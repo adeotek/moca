@@ -1,6 +1,6 @@
 # moca codemode v4 — the exclusive surface (plan)
 
-**Goal:** one declared tool that scripts every capability, so the model does a task in one program
+**Goal:** one declared tool (`codemode`) that scripts every file and command capability, so the model does a task in one program
 instead of a turn per tool call. `codemode.mode: "on"` installs it; `"off"` is exactly main's agent,
 byte for byte. The bar is measured: **on beats off on tokens per solved task, with no pass-rate
 regression and a pinned confidence interval.**
@@ -20,8 +20,8 @@ Every row is something we measured, not something we believe.
 
 | # | lesson | evidence | constraint on v4 |
 |---|---|---|---|
-| L1 | An **additive** code tool loses to the direct tools it competes with | campaign 2026-11-27: with a shell present, control 25/25 vs codemode arms 39/50; at 124 files 5/5 @ 20.0 turns vs 7/8 @ 30.2 | the code tool must be **exclusive** — every other capability is script-only when mode=on |
-| L2 | Removing the alternative is what makes it win | `changeset-noshell` pinned: 0.65 tokens/solved [0.55, 0.77], 13/13 vs 12/13, `need n` 7 | exclusivity is the design, not an option: no "keep shell direct" escape hatch in mode=on |
+| L1 | An **additive** code tool loses to the direct tools it competes with | campaign 2026-11-27: with a shell present, control 25/25 vs codemode arms 39/50; at 124 files 5/5 @ 20.0 turns vs 7/8 @ 30.2 | the mutation/inspection surface must be **exclusive**; `web` is the one declared companion (§4.2a) |
+| L2 | Removing the alternative is what makes it win | `changeset-noshell` pinned: 0.65 tokens/solved [0.55, 0.77], 13/13 vs 12/13, `need n` 7 | exclusivity is the design, not an option: no "keep shell direct" escape hatch in mode=on; the exemption list is closed at `{web}` |
 | L3 | A catalog without mutations cannot express the interesting program | v2 gap 2; read→transform→write was impossible until v3 added `stageEdit` | the script gets **every** verb: read, write, edit, rename, delete, shell, web, mcp |
 | L4 | Synchronous host dispatch makes `await` decorative | `prelude.js` `__moca_invoke` returns an int; `Promise.all` is a loop; a slow call blocks past the deadline | dispatch must support **concurrent independent calls** (§4.3), or the program is slower than the turns it replaces |
 | L5 | Prompt bytes are the scarce resource, not the API | 661 B description, ≤768 B cap, one cache reset per user per edit; v2's 541 B cap | **discovery at runtime** (`searchTools`/`describeTool`), not shapes in the prompt |
@@ -38,7 +38,7 @@ Every row is something we measured, not something we believe.
 
 | | Pi | OpenCode | **moca v4** |
 |---|---|---|---|
-| declared | `code` (+ whatever is `direct`) | one `execute` | **exactly one: `code`** |
+| declared | `code` (+ whatever is `direct`) | one `execute` | **`codemode` + `web`**, nothing else |
 | exposure | per-tool `direct \| codemode \| deferred` | separate catalog that "cannot be called directly" | per-tool `Direct`/`Scriptable` flags in the builtin registry; mode=on flips every `Direct` to false |
 | nested pipeline | real `ctx.executeTool` — validation, hooks, permissions, audit (`nestedCalls`) | `toolCalls` audit, typed errors | the existing `Registry.Run` + `CommandChecker` + `PathChecker` path, unchanged; a bounded `calls` audit on the result |
 | concurrency | promises via a worker | `Promise.allSettled` + `timeoutMs`/`maxToolCalls` | phase-batch-replay dispatch (§4.3) |
@@ -74,11 +74,11 @@ consent/journal machinery — those are the parts that made v3 safe.
 |---|---|
 | `internal/config/config.go:110-122` | add `Codemode CodemodeConfig` beside `Shell`/`MCP`/`Web`, plus validation and `Default*` helpers |
 | `internal/tools/tool.go:330-370` | `Registry` gains `Scriptable() []Capability` and `Call(ctx, env, capability, args)`; `Tool` gains an optional `scriptableMeta` (name, category, shape) |
-| `internal/agent/start.go:473` | `tools.NewRegistry(tools.Builtins()...)` → when mode=on, register `codeTool` instead, and keep the builtins in a **capability registry** the code tool owns |
+| `internal/agent/start.go:473` | `tools.NewRegistry(tools.Builtins()...)` → when mode=on, register `codemodeTool` **plus `webTool`**, and keep the builtins in a **capability registry** the codemode tool owns |
 | `internal/agent/agent.go:425` | unchanged: it already asks the registry for `Specs()`, which in mode=on returns one |
 | `internal/agent/system-prompt*.md` | one generated contribution in mode=on only; mode=off prompt bytes unchanged |
 | new `internal/codemode/` | reactor, bridge, prelude, dispatch (ported from v3, re-shaped) |
-| new `internal/tools/code.go` | the `code` tool: admission, dispatch, receipt assembly |
+| new `internal/tools/codemode.go` | the `codemode` tool: admission, dispatch, receipt assembly |
 | new `internal/tools/changeset.go` + `changeset_journal.go` | ported from v3, verbs extended (§4.4) |
 
 ### 4.1a The one dependency
@@ -99,7 +99,8 @@ out loud.
 
 ### 4.2 The surface, mode=on
 
-Declared: `code` only. Its description is **generated** from the capability table and capped at
+Declared: `codemode` and `web` (see §4.2a for why `web` is the single exemption). The `codemode`
+description is **generated** from the capability table and capped at
 768 B; it names the idiom, the discovery calls, and the safety rule, not the per-capability shapes.
 
 Script-visible (`tools.*`), all generated from the registry:
@@ -114,6 +115,28 @@ Discovery/state/output globals: `ALL_TOOLS`, `searchTools(q)`, `describeTool(nam
 Not scriptable: skills, todos, plan-mode changes — anything that mutates the session rather than the
 tree. That boundary is deliberate: the script changes files and runs allowlisted commands; it does not
 change the agent.
+
+### 4.2a Why `web` stays direct — and is the only exception
+
+Exclusivity exists because a competing tool lets the model take the cheap path out of the program
+(L1/L2). `web` is not that: it cannot touch the tree, so it cannot substitute for the work the program
+does. Three reasons to keep it declared:
+
+1. **The script may not exist yet.** Research is often the step *before* composition — API shapes,
+   version numbers, a vendor's YAML dialect. With `web` script-only, that becomes a throwaway first
+   program that fetches and stores, then a second program that does the work: two turns to buy one.
+2. **Network access should stay visible to the human.** A direct `web` call appears as its own
+   approval/audit line. Buried in a program, the same fetch is one entry in a batch receipt.
+3. **It costs nothing in prompt bytes worth counting** — one small description, and its schema is
+   already frozen.
+
+`web` is `Direct && Scriptable`: the program can still `await tools.web.fetch(...)` when the fetch
+belongs inside the work. Every other builtin is `Scriptable` only.
+
+**The exemption list is closed at `{web}`.** Anything added later has to clear the same bar: it cannot
+mutate the tree, the model may need it before any program exists, and it must stay visible to the
+consent gate. `shell` fails all three; `read` fails the first (it batches fine inside a program);
+`write`/`edit` fail the first and the second.
 
 ### 4.3 Dispatch: phase-batch-replay
 
@@ -256,7 +279,8 @@ than a promise.
   the deadline with `Timeout`, not a hang.
 
 **Accept:** v4gate green including a mutation check on each refusal (make the refusal pass, watch the
-leg fail), 9→1 declared tool in the provider request, prompt contribution ≤ 768 B.
+leg fail); the provider request declares exactly `[codemode, web]` in that order; `web` is reachable
+inside a program as `tools.web.fetch` **and** directly, in both modes; prompt contribution ≤ 768 B.
 
 ### Phase 2 — mutations
 
