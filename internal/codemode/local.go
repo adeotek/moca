@@ -1,0 +1,557 @@
+package codemode
+
+// The local backend: read/search/ls over one rooted directory, answering a
+// DispatchFunc so the engine can run a program with no policy layer wired.
+//
+// It is deliberately read-only and deliberately dumb about authority: it
+// resolves a path inside the root, refuses anything outside it, and mirrors
+// internal/tools/read.go's limits and rendering (1-based offset, default 400
+// lines, at most 2000, a 50 KiB record budget, the same `[lines A-B of TOTAL]`
+// footer). It is the reference backend for the engine slice; the coordinator
+// slice rebinds the same frame names to the live tool policy instead of using
+// this type.
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+)
+
+// read's limits, mirrored from internal/tools/read.go so a script and the
+// direct tool page the same way.
+const (
+	readMaxLines     = 2000
+	readDefaultLines = 400
+	readMaxChars     = 50_000
+	readMaxLineLen   = 2000
+	readMaxFileSize  = 256 << 20
+)
+
+// search's limits, mirrored from internal/tools/search.go.
+const (
+	searchCap         = 100
+	searchSpillCap    = 5000
+	searchMaxFileSize = 4 << 20
+	searchMaxLineLen  = 300
+)
+
+// lsCap is the direct tool's display ceiling.
+const lsCap = 1000
+
+// openReadFile is the safe-open seam: production uses openRegularFile, and a
+// test injects a replacement to prove the descriptor check is what decides.
+var openReadFile = openRegularFile
+
+// Local is a read-only backend rooted at one directory.
+type Local struct {
+	root string
+}
+
+// NewLocal roots a backend at dir. The directory must exist; the root is
+// canonical (symlinks resolved) so containment is a string prefix test.
+func NewLocal(dir string) (*Local, error) {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, fmt.Errorf("codemode: local root: %w", err)
+	}
+	real, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return nil, fmt.Errorf("codemode: local root: %w", err)
+	}
+	fi, err := os.Stat(real)
+	if err != nil {
+		return nil, fmt.Errorf("codemode: local root: %w", err)
+	}
+	if !fi.IsDir() {
+		return nil, fmt.Errorf("codemode: local root %s is not a directory", real)
+	}
+	return &Local{root: real}, nil
+}
+
+// Root is the canonical root the backend resolves inside.
+func (l *Local) Root() string { return l.root }
+
+// Dispatch answers read, search and ls. Every other frame name is a typed
+// refusal: an unknown tool is never a panic and never a silent null.
+func (l *Local) Dispatch(ctx context.Context, call Call) (json.RawMessage, *CallError) {
+	switch call.Name {
+	case "read":
+		return l.read(call.Args)
+	case "search":
+		return l.search(ctx, call.Args)
+	case "ls":
+		return l.ls(call.Args)
+	}
+	return nil, &CallError{Class: "invalid_args", Message: fmt.Sprintf(
+		"the local backend does not serve %q; it serves read, search and ls", call.Name)}
+}
+
+// ReadRow is one numbered row of a read record: the direct tool's `N|content`
+// line as data, with the truncation flag instead of the inline marker.
+type ReadRow struct {
+	N       int    `json:"n"`
+	Text    string `json:"text"`
+	Clipped bool   `json:"clipped"`
+}
+
+// ReadRecord is the typed read window: the rows plus the direct tool's footer
+// metadata, so a program can page without parsing prose and without a cursor.
+type ReadRecord struct {
+	Lines    []ReadRow `json:"lines"`
+	Offset   int       `json:"offset"`
+	Limit    int       `json:"limit"`
+	Total    int       `json:"total"`
+	Complete bool      `json:"complete"`
+	Reasons  []string  `json:"reasons,omitempty"`
+	Footer   string    `json:"footer"`
+}
+
+// SearchHit is one match: the path relative to the root, the 1-based line and
+// the line's text (clipped to 300 bytes).
+type SearchHit struct {
+	Path string `json:"path"`
+	Line int    `json:"line,omitempty"`
+	Text string `json:"text,omitempty"`
+}
+
+// SearchRecord is a search's typed answer with its coverage.
+type SearchRecord struct {
+	Hits     []SearchHit `json:"hits"`
+	Total    int         `json:"total"`
+	Shown    int         `json:"shown"`
+	Complete bool        `json:"complete"`
+	Reasons  []string    `json:"reasons,omitempty"`
+}
+
+// LSEntry is one directory entry: the plain name, its kind, and the direct
+// tool's display form (`dir/`, `link@`, plain name).
+type LSEntry struct {
+	Name    string `json:"name"`
+	Type    string `json:"type"`
+	Display string `json:"display"`
+}
+
+// LSRecord is one directory level.
+type LSRecord struct {
+	Path     string    `json:"path"`
+	Entries  []LSEntry `json:"entries"`
+	Total    int       `json:"total"`
+	Shown    int       `json:"shown"`
+	Complete bool      `json:"complete"`
+	Reasons  []string  `json:"reasons,omitempty"`
+}
+
+type readArgs struct {
+	Path   string `json:"path"`
+	Offset *int   `json:"offset"`
+	Limit  *int   `json:"limit"`
+}
+
+// read mirrors internal/tools/read.go: offset defaults to 1, limit to 400 and
+// is capped at 2000, a line longer than 2000 bytes is clipped (on a UTF-8
+// boundary rather than mid-rune, because this record is JSON the program will
+// parse), and the footer names the window and the total exactly as the direct
+// tool does. An out-of-range offset or a missing file is a typed error — in a
+// batch that error occupies its element slot and the next element still runs.
+func (l *Local) read(raw json.RawMessage) (json.RawMessage, *CallError) {
+	var a readArgs
+	if cerr := decodeStrict(raw, &a, "tools.read"); cerr != nil {
+		return nil, cerr
+	}
+	if a.Path == "" {
+		return nil, &CallError{Class: "invalid_args", Message: "tools.read requires a path"}
+	}
+	offset, limit := 1, readDefaultLines
+	if a.Offset != nil {
+		offset = *a.Offset
+	}
+	if a.Limit != nil {
+		limit = min(*a.Limit, readMaxLines)
+	}
+	if offset < 1 || limit < 1 {
+		return nil, &CallError{Class: "invalid_args", Message: "offset and limit must be >= 1"}
+	}
+	abs, cerr := l.resolve(a.Path)
+	if cerr != nil {
+		return nil, cerr
+	}
+	fi, err := os.Stat(abs)
+	if err != nil {
+		return nil, statError(a.Path, err)
+	}
+	if fi.IsDir() {
+		return nil, &CallError{Class: "invalid_args", Message: a.Path + " is a directory; use tools.ls"}
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, &CallError{Class: "not_regular", Message: fmt.Sprintf("%s is not a regular file (%s); not read", a.Path, fi.Mode().Type())}
+	}
+	if fi.Size() > readMaxFileSize {
+		return nil, &CallError{Class: "limit", Message: fmt.Sprintf(
+			"%s is %d bytes; too large to read in one call (limit %d MB)", a.Path, fi.Size(), readMaxFileSize>>20)}
+	}
+	f, err := openReadFile(abs)
+	if err != nil {
+		return nil, statError(a.Path, err)
+	}
+	defer f.Close()
+	// The descriptor is the truth: the path's stat is only an early refusal, so
+	// a target swapped between the two calls is `changed` and a non-regular one
+	// never reaches the reader.
+	dfi, err := f.Stat()
+	if err != nil {
+		return nil, &CallError{Class: "host", Message: a.Path + ": " + err.Error()}
+	}
+	if !dfi.Mode().IsRegular() {
+		return nil, &CallError{Class: "not_regular", Message: fmt.Sprintf("%s is not a regular file (%s); not read", a.Path, dfi.Mode().Type())}
+	}
+	if !os.SameFile(fi, dfi) {
+		return nil, &CallError{Class: "changed", Message: a.Path + " changed between the check and the open; not read"}
+	}
+	head := make([]byte, 8192)
+	n, rerr := io.ReadFull(f, head)
+	if rerr != nil && rerr != io.ErrUnexpectedEOF && rerr != io.EOF {
+		return nil, &CallError{Class: "host", Message: rerr.Error()}
+	}
+	if bytes.IndexByte(head[:n], 0) >= 0 {
+		return nil, &CallError{Class: "refused", Message: fmt.Sprintf("%s is a binary file (%d bytes); not shown", a.Path, fi.Size())}
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return nil, &CallError{Class: "host", Message: err.Error()}
+	}
+
+	rows := make([]ReadRow, 0, min(limit, 64))
+	br := bufio.NewReaderSize(f, 64<<10)
+	lineNo, last, total, chars := 0, offset-1, 0, 0
+	skippedChars := false
+	for {
+		line, more, rerr := readLine(br, readMaxLineLen)
+		if rerr != nil {
+			if rerr != io.EOF {
+				return nil, &CallError{Class: "host", Message: rerr.Error()}
+			}
+			break
+		}
+		lineNo++
+		total = lineNo
+		if lineNo < offset || lineNo >= offset+limit {
+			continue
+		}
+		if more {
+			line = clipUTF8(line, readMaxLineLen) + " [… line truncated]"
+		}
+		entryBytes := len(line) + len(strconv.Itoa(lineNo)) + 2 // "N|" + "\n"
+		if chars+entryBytes > readMaxChars && lineNo > offset {
+			skippedChars = true
+			continue // keep scanning to report the real total
+		}
+		chars += entryBytes
+		rows = append(rows, ReadRow{N: lineNo, Text: line, Clipped: more})
+		last = lineNo
+	}
+	if total == 0 {
+		return mustJSON(ReadRecord{Lines: []ReadRow{}, Offset: offset, Limit: limit, Total: 0, Complete: true, Footer: "[empty file]"})
+	}
+	if offset > total {
+		return nil, &CallError{Class: "invalid_args", Message: fmt.Sprintf("offset %d is past the end (%d lines)", offset, total)}
+	}
+	rec := ReadRecord{Lines: rows, Offset: offset, Limit: limit, Total: total, Complete: last == total}
+	rec.Footer = fmt.Sprintf("[lines %d-%d of %d]", offset, last, total)
+	if last < total {
+		rec.Footer = fmt.Sprintf("[lines %d-%d of %d — use offset=%d to continue, or search for what you need]",
+			offset, last, total, last+1)
+		rec.Reasons = append(rec.Reasons, fmt.Sprintf("the window is %d of %d lines", last-offset+1, total))
+		if skippedChars {
+			rec.Reasons = append(rec.Reasons, fmt.Sprintf("the %d-byte record budget clipped the window", readMaxChars))
+		}
+	}
+	return mustJSON(rec)
+}
+
+// search mirrors internal/tools/search.go's matching and clipping; ignore files
+// are the coordinator slice's job, not this read-only backend's.
+func (l *Local) search(ctx context.Context, raw json.RawMessage) (json.RawMessage, *CallError) {
+	var a struct {
+		Pattern   string `json:"pattern"`
+		Path      string `json:"path"`
+		Glob      string `json:"glob"`
+		FilesOnly bool   `json:"files_only"`
+	}
+	if cerr := decodeStrict(raw, &a, "tools.search"); cerr != nil {
+		return nil, cerr
+	}
+	if a.Pattern == "" {
+		return nil, &CallError{Class: "invalid_args", Message: "tools.search requires a pattern"}
+	}
+	re, err := regexp.Compile(a.Pattern)
+	if err != nil {
+		return nil, &CallError{Class: "invalid_args", Message: "invalid pattern (Go RE2 syntax — no lookaround or backreferences): " + err.Error()}
+	}
+	if a.Path == "" {
+		a.Path = "."
+	}
+	start, cerr := l.resolve(a.Path)
+	if cerr != nil {
+		return nil, cerr
+	}
+	hits := make([]SearchHit, 0, 16)
+	capped := false
+	skippedLarge := 0
+	err = filepath.WalkDir(start, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			if p == start {
+				return err
+			}
+			return nil
+		}
+		if cerr := ctx.Err(); cerr != nil {
+			return cerr
+		}
+		if p != start && strings.HasPrefix(d.Name(), ".") {
+			if d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if d.IsDir() || !d.Type().IsRegular() {
+			return nil
+		}
+		disp := l.display(p)
+		if a.Glob != "" {
+			target := path.Base(disp)
+			if strings.Contains(a.Glob, "/") {
+				target = disp
+			}
+			if ok, _ := path.Match(a.Glob, target); !ok {
+				return nil
+			}
+		}
+		if fi, ierr := d.Info(); ierr != nil {
+			return nil
+		} else if fi.Size() > searchMaxFileSize {
+			skippedLarge++
+			return nil
+		}
+		data, rerr := os.ReadFile(p)
+		if rerr != nil || bytes.IndexByte(data[:min(len(data), 8192)], 0) >= 0 {
+			return nil
+		}
+		sc := bufio.NewScanner(bytes.NewReader(data))
+		sc.Buffer(make([]byte, 64<<10), 4<<20)
+		for n := 1; sc.Scan(); n++ {
+			line := sc.Text()
+			if !re.MatchString(line) {
+				continue
+			}
+			if len(hits) == searchSpillCap {
+				capped = true
+				return fs.SkipAll
+			}
+			if a.FilesOnly {
+				hits = append(hits, SearchHit{Path: disp})
+				break
+			}
+			if len(line) > searchMaxLineLen {
+				line = clipUTF8(line, searchMaxLineLen) + "…"
+			}
+			hits = append(hits, SearchHit{Path: disp, Line: n, Text: line})
+		}
+		return nil
+	})
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, &CallError{Class: "timeout", Message: "the program exceeded its deadline"}
+		}
+		return nil, statError(a.Path, err)
+	}
+	rec := SearchRecord{Total: len(hits), Complete: !capped}
+	if len(hits) > searchCap {
+		rec.Hits = hits[:searchCap]
+		rec.Reasons = append(rec.Reasons, fmt.Sprintf("%d of %d hits shown; narrow the pattern or path", searchCap, len(hits)))
+	} else {
+		rec.Hits = hits
+	}
+	rec.Shown = len(rec.Hits)
+	if capped {
+		rec.Reasons = append(rec.Reasons, fmt.Sprintf("the search stopped at %d hits", searchSpillCap))
+	}
+	if skippedLarge > 0 {
+		rec.Reasons = append(rec.Reasons, fmt.Sprintf("%d files larger than %d MB skipped", skippedLarge, searchMaxFileSize>>20))
+	}
+	return mustJSON(rec)
+}
+
+// ls mirrors internal/tools/ls.go's rendering: sorted, directories with `/`,
+// symlinks with `@`, hidden entries only on request, a 1000-entry ceiling.
+func (l *Local) ls(raw json.RawMessage) (json.RawMessage, *CallError) {
+	var a struct {
+		Path   string `json:"path"`
+		Hidden bool   `json:"hidden"`
+	}
+	if cerr := decodeStrict(raw, &a, "tools.ls"); cerr != nil {
+		return nil, cerr
+	}
+	if a.Path == "" {
+		a.Path = "."
+	}
+	abs, cerr := l.resolve(a.Path)
+	if cerr != nil {
+		return nil, cerr
+	}
+	ents, err := os.ReadDir(abs)
+	if err != nil {
+		return nil, statError(a.Path, err)
+	}
+	entries := make([]LSEntry, 0, len(ents))
+	for _, e := range ents {
+		name := e.Name()
+		if !a.Hidden && strings.HasPrefix(name, ".") {
+			continue
+		}
+		entry := LSEntry{Name: name, Type: "file", Display: name}
+		switch {
+		case e.Type()&os.ModeSymlink != 0:
+			entry.Type, entry.Display = "link", name+"@"
+		case e.IsDir():
+			entry.Type, entry.Display = "dir", name+"/"
+		}
+		entries = append(entries, entry)
+	}
+	rec := LSRecord{Path: a.Path, Entries: entries, Total: len(entries), Shown: len(entries), Complete: true}
+	if len(entries) == 0 {
+		rec.Reasons = append(rec.Reasons, "[empty directory]")
+	}
+	if len(entries) > lsCap {
+		rec.Entries = entries[:lsCap]
+		rec.Shown = lsCap
+		rec.Complete = false
+		rec.Reasons = append(rec.Reasons, fmt.Sprintf("[… %d more]", len(entries)-lsCap))
+	}
+	return mustJSON(rec)
+}
+
+// resolve maps a guest path into the root and refuses an escape. Symlinks are
+// resolved on the deepest existing ancestor, so a link cannot point outside the
+// workdir and a not-yet-existing leaf still resolves.
+func (l *Local) resolve(p string) (string, *CallError) {
+	if p == "" {
+		p = "."
+	}
+	if strings.HasPrefix(p, "~") {
+		return "", &CallError{Class: "invalid_args", Message: p + ": only paths inside the workdir are readable; ~ is not expanded"}
+	}
+	abs := p
+	if !filepath.IsAbs(abs) {
+		abs = filepath.Join(l.root, p)
+	}
+	real, err := evalDeep(filepath.Clean(abs))
+	if err != nil {
+		return "", statError(p, err)
+	}
+	if real != l.root && !strings.HasPrefix(real, l.root+string(filepath.Separator)) {
+		return "", &CallError{Class: "refused", Message: fmt.Sprintf("%s is outside the workdir %s (symlinks resolved)", p, l.root)}
+	}
+	return real, nil
+}
+
+// display renders an absolute path relative to the root, slash-separated.
+func (l *Local) display(abs string) string {
+	if r, err := filepath.Rel(l.root, abs); err == nil && !strings.HasPrefix(r, "..") {
+		return filepath.ToSlash(r)
+	}
+	return abs
+}
+
+// evalDeep resolves symlinks on the deepest existing ancestor, then re-joins
+// the missing suffix.
+func evalDeep(p string) (string, error) {
+	var suffix []string
+	cur := p
+	for {
+		real, err := filepath.EvalSymlinks(cur)
+		if err == nil {
+			for i := len(suffix) - 1; i >= 0; i-- {
+				real = filepath.Join(real, suffix[i])
+			}
+			return real, nil
+		}
+		if !errors.Is(err, fs.ErrNotExist) {
+			return "", err
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", err
+		}
+		suffix = append(suffix, filepath.Base(cur))
+		cur = parent
+	}
+}
+
+// statError classifies a filesystem error into the v4 vocabulary: a missing
+// path is `not_found`, a permission failure `denied`, anything else `host`.
+func statError(p string, err error) *CallError {
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return &CallError{Class: "not_found", Message: p + " does not exist"}
+	case errors.Is(err, fs.ErrPermission):
+		return &CallError{Class: "denied", Message: p + ": " + err.Error()}
+	default:
+		return &CallError{Class: "host", Message: p + ": " + err.Error()}
+	}
+}
+
+// decodeStrict decodes one argument object, refusing an undeclared field.
+func decodeStrict(raw json.RawMessage, v any, name string) *CallError {
+	if len(raw) == 0 || string(raw) == "null" {
+		raw = json.RawMessage("{}")
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		return &CallError{Class: "invalid_args", Message: name + ": " + err.Error()}
+	}
+	return nil
+}
+
+func mustJSON(v any) (json.RawMessage, *CallError) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return nil, &CallError{Class: "host", Message: err.Error()}
+	}
+	return b, nil
+}
+
+// readLine reads one line (without its newline; a trailing \r is trimmed),
+// capped at max bytes with more=true when the line continues past the cap.
+// io.EOF is returned only when nothing was read. (Mirrors
+// internal/tools/read.go's helper.)
+func readLine(br *bufio.Reader, max int) (line string, more bool, err error) {
+	var sb strings.Builder
+	for {
+		b, err := br.ReadByte()
+		if err != nil {
+			if sb.Len() > 0 {
+				return sb.String(), more, nil
+			}
+			return "", false, err
+		}
+		if b == '\n' {
+			return strings.TrimSuffix(sb.String(), "\r"), more, nil
+		}
+		if sb.Len() < max {
+			sb.WriteByte(b)
+		} else {
+			more = true
+		}
+	}
+}

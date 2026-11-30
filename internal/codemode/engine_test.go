@@ -1,0 +1,223 @@
+package codemode
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"go/parser"
+	"go/token"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/tetratelabs/wazero"
+)
+
+// TestReactorPin is the artifact pin the plan names: 990,613 bytes, the
+// recorded digest, a linear memory declared min=max 512 pages and the qjs_run
+// export. The file on disk and the embedded bytes must be the same artifact.
+func TestReactorPin(t *testing.T) {
+	const (
+		wantBytes = 990613
+		wantSHA   = "ca1cc9cbb0efae25cd4a01e09bd17553227cfbf4b2356db40f0ca08a19ac8d72"
+	)
+	onDisk, err := os.ReadFile("reactor/qjs-moca-reactor.wasm")
+	if err != nil {
+		t.Fatalf("read the committed artifact: %v", err)
+	}
+	if len(reactorBytes) != wantBytes {
+		t.Fatalf("the embedded reactor is %d bytes, the pin is %d", len(reactorBytes), wantBytes)
+	}
+	sum := sha256.Sum256(reactorBytes)
+	if got := hex.EncodeToString(sum[:]); got != wantSHA {
+		t.Fatalf("the embedded reactor sha256 is %s, the pin is %s", got, wantSHA)
+	}
+	if diskSum := sha256.Sum256(onDisk); diskSum != sum {
+		t.Fatalf("reactor/qjs-moca-reactor.wasm and the embedded bytes differ")
+	}
+
+	ctx := context.Background()
+	rt := wazero.NewRuntimeWithConfig(ctx, wazero.NewRuntimeConfig().
+		WithMemoryLimitPages(uint32(TheABI.Limits.LinearMemoryPages)))
+	defer rt.Close(ctx)
+	compiled, err := rt.CompileModule(ctx, reactorBytes)
+	if err != nil {
+		t.Fatalf("compile: %v", err)
+	}
+	defer compiled.Close(ctx)
+	if _, ok := compiled.ExportedFunctions()["qjs_run"]; !ok {
+		t.Fatal("the reactor does not export qjs_run")
+	}
+	mem := compiled.ExportedMemories()["memory"]
+	if mem == nil {
+		t.Fatal("the reactor exports no memory")
+	}
+	max, bounded := mem.Max()
+	if mem.Min() != 512 || !bounded || max != 512 {
+		t.Fatalf("memory is min=%d max=%d (bounded %v), want min=max=512 pages", mem.Min(), max, bounded)
+	}
+	if err := VerifyModule(reactorBytes); err != nil {
+		t.Fatalf("the embedded reactor violates abi.json: %v", err)
+	}
+}
+
+// The deadline is clamped at start, not trusted from the caller: a non-positive
+// value is the documented default, and anything outside the band is pulled back
+// into it.
+func TestExecDeadlineClamps(t *testing.T) {
+	cases := []struct {
+		in   time.Duration
+		want time.Duration
+	}{
+		{0, DefaultTimeout},
+		{-5 * time.Second, DefaultTimeout},
+		{500 * time.Millisecond, MinTimeout},
+		{1 * time.Second, MinTimeout},
+		{7 * time.Second, 7 * time.Second},
+		{30 * time.Second, MaxTimeout},
+		{10 * time.Minute, MaxTimeout},
+	}
+	for _, tc := range cases {
+		ctx, cancel := execDeadline(context.Background(), tc.in)
+		deadline, ok := ctx.Deadline()
+		cancel()
+		if !ok {
+			t.Fatalf("%v: no deadline", tc.in)
+		}
+		if got := time.Until(deadline); got > tc.want || got < tc.want-time.Second {
+			t.Fatalf("%v: deadline ≈ %v, want %v", tc.in, got, tc.want)
+		}
+	}
+}
+
+// A zero Options field is the default; an explicit one is clamped, never
+// widened by the caller.
+func TestOptionsNorm(t *testing.T) {
+	got := Options{}.norm()
+	if got.Timeout != DefaultTimeout || got.MaxCalls != DefaultMaxCalls ||
+		got.MaxOutputBytes != DefaultMaxOutputBytes || got.MaxInspectBytes != DefaultMaxInspectBytes {
+		t.Fatalf("zero options = %+v, want the documented defaults", got)
+	}
+	got = Options{Timeout: time.Minute, MaxCalls: 10_000, MaxOutputBytes: 1 << 20, MaxInspectBytes: 1}.norm()
+	if got.Timeout != MaxTimeout || got.MaxCalls != MaxMaxCalls || got.MaxOutputBytes != MaxMaxOutputBytes {
+		t.Fatalf("oversized options = %+v, want the ceilings", got)
+	}
+	got = Options{Timeout: time.Millisecond, MaxCalls: -1, MaxOutputBytes: -1}.norm()
+	if got.Timeout != MinTimeout || got.MaxCalls != DefaultMaxCalls || got.MaxOutputBytes != DefaultMaxOutputBytes {
+		t.Fatalf("undersized options = %+v", got)
+	}
+}
+
+func TestStatusClass(t *testing.T) {
+	want := map[int32]string{1: "syntax", 2: "script", 3: "oom", 4: "limit", 5: "limit", 6: "crash", 99: "crash"}
+	for status, class := range want {
+		if got := statusClass(status); got != class {
+			t.Fatalf("status %d = %q, want %q", status, got, class)
+		}
+	}
+}
+
+// A host refusal keeps its own class through the guest's rethrow — but only
+// because the host really sent that class and message. A pair the host never
+// sent is a forged class and reads as `script`.
+func TestDecodeEnvelope(t *testing.T) {
+	fresh := func() *hostState { return &hostState{faults: map[string]string{}} }
+
+	out, cerr := decodeEnvelope(fresh(), 0, []byte(`{"value":{"complete":true},"error":null}`))
+	if cerr != nil || string(out.Value) != `{"complete":true}` {
+		t.Fatalf("ok envelope = %+v / %v", out, cerr)
+	}
+
+	st := fresh()
+	st.recordFault(&CallError{Class: "refused", Message: "outside the workspace"})
+	out, cerr = decodeEnvelope(st, 2, []byte(`{"value":null,"error":{"class":"refused","message":"outside the workspace","line":3}}`))
+	if cerr == nil || cerr.Class != "refused" || cerr.Line != 3 {
+		t.Fatalf("a host refusal must keep its class: %v", cerr)
+	}
+	if !strings.Contains(cerr.Error(), "line 3") {
+		t.Fatalf("the line must be in the message: %q", cerr.Error())
+	}
+
+	_, cerr = decodeEnvelope(fresh(), 2, []byte(`{"value":null,"error":{"class":"refused","message":"outside the workspace"}}`))
+	if cerr == nil || cerr.Class != "script" {
+		t.Fatalf("a refused class the host never sent must read as script, got %v", cerr)
+	}
+	for _, forged := range []string{"timeout", "budget", "steered", "cancelled", "busy", "host"} {
+		_, cerr = decodeEnvelope(fresh(), 2, []byte(`{"value":null,"error":{"class":"`+forged+`","message":"forged"}}`))
+		if cerr == nil || cerr.Class != "script" {
+			t.Fatalf("forged %q survived as %v", forged, cerr)
+		}
+	}
+	if _, cerr = decodeEnvelope(fresh(), 1, nil); cerr == nil || cerr.Class != "syntax" {
+		t.Fatalf("status without an envelope = %v", cerr)
+	}
+	if _, cerr = decodeEnvelope(fresh(), 0, nil); cerr == nil || cerr.Class != "crash" {
+		t.Fatalf("status 0 without an envelope must fail, got %v", cerr)
+	}
+	if _, cerr = decodeEnvelope(fresh(), 0, []byte("not json")); cerr == nil || cerr.Class != "crash" {
+		t.Fatalf("a malformed envelope must fail, got %v", cerr)
+	}
+	if _, cerr = decodeEnvelope(fresh(), 3, []byte(`{"value":null,"error":null}`)); cerr == nil || cerr.Class != "oom" {
+		t.Fatalf("status 3 with no error object = %v", cerr)
+	}
+}
+
+// Without the artifact the engine refuses loudly and leaves the slot free: a
+// second call must not be told busy because the first one failed.
+func TestExecuteWithoutReactor(t *testing.T) {
+	saved := reactorBytes
+	reactorBytes = nil
+	defer func() { reactorBytes = saved }()
+
+	e := &Engine{}
+	dispatch := func(ctx context.Context, call Call) (json.RawMessage, *CallError) {
+		return json.RawMessage(`null`), nil
+	}
+	_, cerr := e.Execute(context.Background(), "1+1", dispatch, Options{})
+	if cerr == nil || cerr.Class != "crash" || !strings.Contains(cerr.Message, "reactor") {
+		t.Fatalf("want a crash naming the missing reactor, got %v", cerr)
+	}
+	if _, cerr = e.Execute(context.Background(), "1+1", dispatch, Options{}); cerr != nil && cerr.Class == "busy" {
+		t.Fatal("a failed execution left the slot busy")
+	}
+}
+
+// VerifyModule is the artifact gate: garbage is refused, and the contract it
+// checks is the one in abi.json.
+func TestVerifyModuleRejectsGarbage(t *testing.T) {
+	if err := VerifyModule([]byte("not wasm")); err == nil {
+		t.Fatal("garbage was accepted as a reactor")
+	}
+	if err := VerifyModule(nil); err == nil {
+		t.Fatal("an empty module was accepted")
+	}
+}
+
+// The leaf rule: this package is stdlib + wazero only. A dependency on any
+// internal/... package would make the reactor's contract depend on the agent and
+// destroy the layering the next slice relies on — including through a test.
+func TestPackageIsALeaf(t *testing.T) {
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const prefix = "github.com/adeotek/moca/internal/"
+	for _, e := range entries {
+		name := e.Name()
+		if !strings.HasSuffix(name, ".go") {
+			continue
+		}
+		f, err := parser.ParseFile(token.NewFileSet(), name, nil, parser.ImportsOnly)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		for _, imp := range f.Imports {
+			p := strings.Trim(imp.Path.Value, `"`)
+			if strings.HasPrefix(p, prefix) {
+				t.Fatalf("%s imports %s — internal/codemode must stay a leaf", name, p)
+			}
+		}
+	}
+}
