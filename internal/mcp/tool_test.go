@@ -148,3 +148,56 @@ func TestProxySearchDescriptionRuneSafe(t *testing.T) {
 		t.Fatalf("search output must stay valid UTF-8 and truncate: %q", r.Content)
 	}
 }
+
+// reportMCP runs one proxy call with a host-fact sink and returns both.
+func reportMCP(t *testing.T, p *ProxyTool, env *tools.Env, args map[string]any) (tools.Result, tools.MCPFact) {
+	t.Helper()
+	var got tools.MCPFact
+	ctx := tools.WithMCPFact(context.Background(), func(f tools.MCPFact) { got = f })
+	b, _ := json.Marshal(args)
+	return p.Run(ctx, env, b), got
+}
+
+// The proxy's host fact is the one a nested live lane records: completed when
+// the server answered, refused when the proxy's own gate refused, and
+// not_started when tools/call was never sent.
+func TestProxyReportsTheCallHostFact(t *testing.T) {
+	p := newProxy(t, nil)
+	env := &tools.Env{}
+	r, f := reportMCP(t, p, env, map[string]any{"action": "call", "server": "docs", "tool": "read_doc"})
+	if r.IsError || f.Outcome != tools.EffectCompleted {
+		t.Fatalf("read-only: result %+v fact %+v", r, f)
+	}
+	r, f = reportMCP(t, p, env, map[string]any{"action": "call", "server": "docs", "tool": "create_issue"})
+	if !r.IsError || f.Outcome != tools.EffectRefused {
+		t.Fatalf("refused: result %+v fact %+v", r, f)
+	}
+	r, f = reportMCP(t, p, env, map[string]any{"action": "call", "server": "docs", "tool": "nope"})
+	if !r.IsError || f.Outcome != tools.EffectNotStarted {
+		t.Fatalf("unknown tool: result %+v fact %+v", r, f)
+	}
+	// The fact follows the call, not the proxy's lifetime: a second read-only
+	// call reports completed again.
+	r, f = reportMCP(t, p, env, map[string]any{"action": "call", "server": "docs", "tool": "read_doc"})
+	if r.IsError || f.Outcome != tools.EffectCompleted {
+		t.Fatalf("second read-only: result %+v fact %+v", r, f)
+	}
+}
+
+// A call stopped on the manager's own deadline may have executed: the fact is
+// outcome_unknown with cause timeout, not a not-started refusal.
+func TestProxyReportsACallTimeoutAsUnknown(t *testing.T) {
+	skipWindows(t)
+	s := fakeServer("hangcall")
+	servers := map[string]config.MCPServer{"docs": s}
+	ix, _ := LoadIndex(filepath.Join(t.TempDir(), "ix.json"))
+	m := NewManager(servers, time.Minute, ix, Options{BaseEnv: os.Environ(), CallTimeout: 200 * time.Millisecond})
+	t.Cleanup(m.Close)
+	r, f := reportMCP(t, NewTool(m, servers), &tools.Env{}, map[string]any{"action": "call", "server": "docs", "tool": "read_doc"})
+	if !r.IsError || !strings.Contains(r.Content, "did not answer within") {
+		t.Fatalf("result = %+v", r)
+	}
+	if f.Outcome != tools.EffectUnknown || f.Cause != "timeout" {
+		t.Fatalf("fact = %+v, want outcome_unknown + timeout", f)
+	}
+}

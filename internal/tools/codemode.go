@@ -9,8 +9,8 @@ package tools
 // output budget, the batch and the completion object; this file owns the
 // capability table: read/search/ls through codemode.Local rooted at Env.Root,
 // the stage lane (stageWrite/stageEdit, §4.1), the live lane's serial shell
-// (P3a, §4.2), the declared-but-refused MCP call (P3b) and the two web operations
-// through the existing web tool with the SAME env but a fail-closed asker — a
+// (P3a) and MCP call (P3b-1, §4.2) and the two web operations through the
+// existing web tool with the SAME env but a fail-closed asker — a
 // script-originated fetch that would need a prompt is refused, never answered
 // silently.
 
@@ -35,17 +35,18 @@ import (
 const codemodeVersion = 1
 
 // codemodeDescription is frozen by internal/tools/codemode_spec_test.go and
-// must stay under 768 UTF-8 bytes (§2). It states the synchronous contract, the
-// whole guest surface this build wires, and what is absent, so the model
-// neither invents Promise.all overlap nor looks for a capability this build
-// does not serve (MCP).
-const codemodeDescription = "Run JavaScript in a sandboxed QuickJS reactor: the JSON value it returns becomes this result; text() emits user text. " +
-	"Await every host call: calls run in order and never overlap; batch reads: one tools.batchRead (never Promise.all). API: " +
+// must stay under 768 UTF-8 bytes (§2). It states the synchronous contract and
+// the whole guest surface this build wires, so the model neither invents
+// Promise.all overlap nor looks for an MCP search/describe method this build
+// does not declare.
+const codemodeDescription = "Run JavaScript in a sandboxed QuickJS reactor: the JSON return becomes this result; text() emits text. " +
+	"Await every host call: calls run in order, never overlap; batch reads: one tools.batchRead (never Promise.all). API: " +
 	"tools.read({path,offset?,limit?}); tools.search({pattern,path?,glob?}); tools.ls({path}); " +
-	"tools.batchRead({requests:[{tool,args}]}) runs 1-16 serially; tools.stageWrite and tools.stageEdit stage files in the " +
+	"tools.batchRead({requests:[{tool,args}]}) runs 1-16 serially; tools.stageWrite/tools.stageEdit stage in the " +
 	"stage lane (one applies directly, several ask once and apply in order, no cross-file rollback); " +
-	"tools.shell({command,timeout?}) runs one command serially in the live lane under the shell policy; " +
-	"tools.mcp.call is not available in this build. tools.web.search/fetch use the session's web authority. log(s) is diagnostics."
+	"tools.shell({command,timeout?}) runs one command in the live lane under the shell policy; " +
+	"tools.mcp.call({server,tool,args?}) calls an MCP tool in the live lane under its approvals. " +
+	"tools.web.search/fetch use the web authority. log(s) is diagnostics."
 
 // codemodeSchema is the outer tool's input: the whole program, its lane and an
 // optional deadline. No other field exists — the engine's ABI rejects what it
@@ -135,6 +136,20 @@ func (codemodeTool) Run(ctx context.Context, env *Env, input json.RawMessage) Re
 	}
 	lane := newStageLane(env, a.Lane)
 	live := newLiveLane(env, a.Lane)
+	// A real interactive permission answer is the first of §3's two waits that
+	// suspend the active budget: the question is a human's turn, not the
+	// program's work. The stage lane's aggregate question runs after the
+	// program returns (no clock), and a headless refusal has no asker at all,
+	// so neither pauses.
+	if live.lane == "live" && env.Ask != nil {
+		ask := env.Ask
+		env.Ask = func(ctx context.Context, q Question) Answer {
+			resume := PauseActiveClock(ctx)
+			defer resume()
+			return ask(ctx, q)
+		}
+		defer func() { env.Ask = ask }()
+	}
 	start := time.Now()
 	res, cerr := codemode.DefaultEngine().Execute(ctx, a.Program, codemodeDispatcher(env, local, lane, live), opts)
 	ms := time.Since(start).Milliseconds()
@@ -221,6 +236,13 @@ func codemodeDeny(context.Context, Question) Answer { return Deny }
 // the fail-closed asker above.
 func codemodeDispatcher(env *Env, local *codemode.Local, lane *stageLane, live *liveLane) codemode.DispatchFunc {
 	return func(ctx context.Context, call codemode.Call) (json.RawMessage, *codemode.CallError) {
+		// The engine's active budget becomes a structural hook here: a nested
+		// capability that owns one of the two waits §3 names (the MCP cold
+		// start handshake) suspends it through PauseActiveClock, and no host
+		// package needs to import codemode.
+		if clk, ok := codemode.ClockFrom(ctx); ok {
+			ctx = WithActiveClock(ctx, clk)
+		}
 		switch call.Name {
 		case "read":
 			if v, ok, cerr := lane.overlayRead(call.Args); ok {
@@ -236,9 +258,7 @@ func codemodeDispatcher(env *Env, local *codemode.Local, lane *stageLane, live *
 		case "shell":
 			return live.shell(ctx, call.Args)
 		case "mcp.call":
-			// P3b owns the MCP proxy. This build refuses the call with a typed
-			// host fact instead of pretending a remote tool ran.
-			return nil, &codemode.CallError{Class: "refused", Message: "tools.mcp.call is not available in this build: the MCP proxy is not wired into the codemode surface yet, so no remote tool was called"}
+			return live.mcpCall(ctx, call.Args)
 		case "web.fetch":
 			return codemodeWebFetch(ctx, env, call.Args)
 		case "web.search":
@@ -300,17 +320,18 @@ func (l *liveLane) effects() []effectRow {
 }
 
 // beginJournal syncs the live begin record before the first effect's intent. A
-// live command is never run without a journal it can be recovered from: no
-// journal means no dispatch, not an unlocked attempt.
-func (l *liveLane) beginJournal() error {
+// live effect is never dispatched without a journal it can be recovered from:
+// no journal means no dispatch, not an unlocked attempt. what names the
+// effect in the refusal ("command", "MCP call").
+func (l *liveLane) beginJournal(what string) error {
 	if l.journalBegun {
 		return nil
 	}
 	if l.env.Journal == nil {
-		return errors.New("the crash journal could not be opened (verified exclusive ownership was not available); the command was not run")
+		return fmt.Errorf("the crash journal could not be opened (verified exclusive ownership was not available); the %s was not run", what)
 	}
 	if err := l.env.Journal.BeginLive(); err != nil {
-		return fmt.Errorf("the crash journal could not record this program before its first effect (%v); the command was not run", err)
+		return fmt.Errorf("the crash journal could not record this program before its first effect (%v); the %s was not run", err, what)
 	}
 	l.journalBegun = true
 	return nil
@@ -334,7 +355,7 @@ func (l *liveLane) shell(ctx context.Context, raw json.RawMessage) (json.RawMess
 	idx := len(l.rows) - 1
 	barrier := false
 	rep := (shellTool{}).run(ctx, l.env, raw, func() error {
-		if err := l.beginJournal(); err != nil {
+		if err := l.beginJournal("command"); err != nil {
 			barrier = true
 			l.rows[idx].Outcome, l.rows[idx].Cause = effectRefused, "journal"
 			return err
@@ -349,9 +370,9 @@ func (l *liveLane) shell(ctx context.Context, raw json.RawMessage) (json.RawMess
 	if barrier {
 		return nil, &codemode.CallError{Class: "refused", Message: rep.Content}
 	}
-	outcome, cause := settleShell(rep)
+	outcome, cause := settleShell(ctx, rep)
 	l.rows[idx].Outcome, l.rows[idx].Cause = outcome, cause
-	l.recordOutcome(id, outcome, cause)
+	l.recordOutcome(id, "shell", outcome, cause)
 	if rep.Started {
 		// A command that actually started is this run's own evidence for the
 		// command-claim rule; a refusal or a failed fork never reaches here.
@@ -377,26 +398,29 @@ func (l *liveLane) shell(ctx context.Context, raw json.RawMessage) (json.RawMess
 // recordOutcome syncs the settled fact. A journal failure is logged, never
 // allowed to rewrite the fact the host observed: a resume then sees an intent
 // with no outcome and reports it unknown, which is the conservative reading.
-func (l *liveLane) recordOutcome(id EffectIdentity, outcome, cause string) {
+func (l *liveLane) recordOutcome(id EffectIdentity, op, outcome, cause string) {
 	if !l.journalBegun || l.env.Journal == nil {
 		return
 	}
-	if err := l.env.Journal.EffectOutcome(JournalEffect{Seq: id.Seq, Op: "shell"}, outcome, cause); err != nil {
-		slog.Debug("live effect: outcome could not be journaled; a resume will report it unknown", "seq", id.Seq, "err", err)
+	if err := l.env.Journal.EffectOutcome(JournalEffect{Seq: id.Seq, Op: op}, outcome, cause); err != nil {
+		slog.Debug("live effect: outcome could not be journaled; a resume will report it unknown", "seq", id.Seq, "op", op, "err", err)
 	}
 }
 
 // settleShell maps the shell tool's host facts to an effect outcome. A
 // nonzero exit still COMPLETED: the command ran, and the ordinary result says
 // its exit status. Only an effect that started and did not settle is unknown.
-func settleShell(rep shellRun) (outcome, cause string) {
+func settleShell(ctx context.Context, rep shellRun) (outcome, cause string) {
 	switch {
 	case rep.Started:
 		if rep.Err == nil && !rep.TimedOut {
 			return effectCompleted, ""
 		}
 		switch {
-		case rep.TimedOut || errors.Is(rep.CtxErr, context.DeadlineExceeded):
+		case rep.TimedOut || errors.Is(rep.CtxErr, context.DeadlineExceeded) || ActiveClockExpired(ctx):
+			// The program's own active budget cancels the nested command's
+			// context as a cancellation, but for the effect the cause is the
+			// budget: a timeout.
 			return effectUnknown, "timeout"
 		case errors.Is(rep.CtxErr, context.Canceled):
 			return effectUnknown, "cancelled"
@@ -421,6 +445,137 @@ func unknownClass(cause string) string {
 	default:
 		return "outcome_unknown"
 	}
+}
+
+// mcpCall runs one guest MCP call through the SAME proxy the off-mode `mcp`
+// tool exposes — its read-only/destructive annotations, its approve list and
+// session answers, its question, and its manager, including the manager's own
+// single safe retry for a request that never left or a replay-safe read-only
+// call. The live lane adds no retry of its own and never replays an ambiguous
+// result; it only records what the proxy's host facts say happened.
+func (l *liveLane) mcpCall(ctx context.Context, raw json.RawMessage) (json.RawMessage, *codemode.CallError) {
+	if l.lane != "live" {
+		return nil, &codemode.CallError{Class: "refused", Message: "tools.mcp.call is available only in the live lane; run the call in a separate live program"}
+	}
+	var a struct {
+		Server string          `json:"server"`
+		Tool   string          `json:"tool"`
+		Args   json.RawMessage `json:"args"`
+	}
+	if err := json.Unmarshal(raw, &a); err != nil {
+		return nil, &codemode.CallError{Class: "invalid_args", Message: "tools.mcp.call: " + err.Error()}
+	}
+	if a.Server == "" || a.Tool == "" {
+		return nil, &codemode.CallError{Class: "invalid_args", Message: "tools.mcp.call needs server and tool"}
+	}
+	if l.env.MCP == nil {
+		return nil, &codemode.CallError{Class: "refused", Message: "no MCP servers are configured for this session, so there is nothing to call"}
+	}
+	// An MCP call is an external, unverifiable effect: it gets the same host
+	// identity and crash-journal intent a live command gets.
+	id, ok := l.env.nextEffect()
+	if !ok {
+		return nil, &codemode.CallError{Class: "refused", Message: "this call has no persistence identity (no journal-anchored outer tool_use entry), so a live MCP call is refused rather than run unrecorded"}
+	}
+	l.rows = append(l.rows, effectRow{Session: id.Session, Entry: id.Entry, Ordinal: id.Ordinal,
+		Seq: id.Seq, Op: "mcp", Outcome: effectNotStarted})
+	idx := len(l.rows) - 1
+	if err := l.beginJournal("MCP call"); err != nil {
+		l.rows[idx].Outcome, l.rows[idx].Cause = effectRefused, "journal"
+		return nil, &codemode.CallError{Class: "refused", Message: err.Error()}
+	}
+	if err := l.env.Journal.EffectIntent(JournalEffect{Seq: id.Seq, Op: "mcp"}); err != nil {
+		l.rows[idx].Outcome, l.rows[idx].Cause = effectRefused, "journal"
+		return nil, &codemode.CallError{Class: "refused", Message: fmt.Sprintf(
+			"the crash journal could not record this MCP call's intent (%v); it was not made", err)}
+	}
+	input, err := json.Marshal(map[string]any{"action": "call", "server": a.Server, "tool": a.Tool, "args": a.Args})
+	if err != nil {
+		l.rows[idx].Outcome = effectNotStarted
+		return nil, &codemode.CallError{Class: "invalid_args", Message: "tools.mcp.call: " + err.Error()}
+	}
+	// The proxy reports the host fact the model-facing text cannot carry:
+	// whether the invocation reached the server at all.
+	var fact MCPFact
+	res := l.env.MCP.Run(WithMCPFact(ctx, func(f MCPFact) { fact = f }), l.env, input)
+	outcome, cause := settleMCP(ctx, fact)
+	l.rows[idx].Outcome, l.rows[idx].Cause = outcome, cause
+	l.recordOutcome(id, "mcp", outcome, cause)
+	switch outcome {
+	case effectCompleted:
+		// A server-side isError is still a completed call: the invocation
+		// reached the server and produced an answer, and the program decides.
+		return codemodeJSON(mcpReply{Server: a.Server, Tool: a.Tool, Content: res.Content, IsError: res.IsError})
+	case effectUnknown:
+		return nil, &codemode.CallError{Class: unknownClass(cause), Message: fmt.Sprintf(
+			"mcp effect %d started and its outcome is unknown (cause %s): the %s/%s call may have run — check its effects and do not retry it: %s",
+			id.Seq, cause, a.Server, a.Tool, res.Content)}
+	case effectRefused:
+		return nil, &codemode.CallError{Class: "refused", Message: res.Content}
+	default:
+		if c := mcpCancelCause(ctx); c != "" {
+			return nil, &codemode.CallError{Class: unknownClass(c), Message: fmt.Sprintf(
+				"the %s/%s call was %s before it reached the server: %s", a.Server, a.Tool, c, res.Content)}
+		}
+		if res.IsError && strings.HasPrefix(res.Content, "invalid arguments:") {
+			return nil, &codemode.CallError{Class: "invalid_args", Message: res.Content}
+		}
+		return nil, &codemode.CallError{Class: "host", Message: fmt.Sprintf(
+			"the %s/%s call did not reach the server: %s", a.Server, a.Tool, res.Content)}
+	}
+}
+
+// mcpReply is the guest-facing MCP result: the proxy's model-facing content
+// and the server's own isError flag. A remote server error is data here, not
+// a capability failure (its effect row is completed).
+type mcpReply struct {
+	Server  string `json:"server"`
+	Tool    string `json:"tool"`
+	Content string `json:"content"`
+	IsError bool   `json:"is_error"`
+}
+
+// settleMCP maps the proxy's host fact to an effect outcome. A fact-less
+// return is not_started, never completed: a proxy that cannot say what it did
+// is not evidence that a remote tool ran. A cancellation or budget expiry
+// during a call that DID start leaves the outcome unknown, with the cause.
+func settleMCP(ctx context.Context, fact MCPFact) (outcome, cause string) {
+	switch fact.Outcome {
+	case effectCompleted, effectRefused:
+		return fact.Outcome, fact.Cause
+	case effectUnknown:
+		cause = fact.Cause
+		if clk, ok := ActiveClockFrom(ctx); ok && clk.Expired() {
+			cause = "timeout"
+		}
+		if cause == "" {
+			cause = mcpCancelCause(ctx)
+		}
+		if cause == "" {
+			cause = "host"
+		}
+		return effectUnknown, cause
+	}
+	if c := mcpCancelCause(ctx); c != "" {
+		return effectNotStarted, c
+	}
+	return effectNotStarted, ""
+}
+
+// mcpCancelCause names why the call's context is done, when it is: the active
+// budget's own expiry is a timeout, a caller deadline is a timeout, and a
+// cancellation is cancelled. An empty string means the context is alive.
+func mcpCancelCause(ctx context.Context) string {
+	if ctx.Err() == nil {
+		return ""
+	}
+	if clk, ok := ActiveClockFrom(ctx); ok && clk.Expired() {
+		return "timeout"
+	}
+	if errors.Is(context.Cause(ctx), context.DeadlineExceeded) {
+		return "timeout"
+	}
+	return "cancelled"
 }
 
 // shellReply is the guest-facing shell result declared by abi.json. The output

@@ -12,12 +12,15 @@
 // change that lands through the ordinary guarded path, a program that stages
 // then throws leaves the tree byte-identical, a live program runs an
 // allowlisted command through one ordinary permission answer and reports the
-// completed row, a denied shell does not run, an out-of-scope write is denied
-// and lands nothing, a wedged turn hits its deadline and the child is reaped,
-// and a bare start/close reaps too.
+// completed row, a denied shell does not run, a live program calls a scripted
+// MCP server's read-only tool without a question and its write-ish tool through
+// exactly one permission answer (both values reach the program, both rows are
+// completed), an out-of-scope write is denied and lands nothing, a wedged turn
+// hits its deadline and the child is reaped, and a bare start/close reaps too.
 package acpc
 
 import (
+	"bufio"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -226,6 +229,37 @@ func (sb *sandbox) setCodemode(t *testing.T, baseURL string) {
 	t.Helper()
 	body := fmt.Sprintf(`{"model":"fake/m","codemode":{"mode":"on"},"providers":{"fake":{"baseUrl":%q,"protocol":"openai-completions","auth":"api_key","apiKey":"env:ACPC_KEY","models":{"m":{"contextWindow":65536}}}}}`+"\n", baseURL)
 	if err := os.WriteFile(sb.cfg, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// setCodemodeMCP rewrites the sandbox config with the code-mode switch on, the
+// scripted provider as its model, and one stdio MCP server: this test binary,
+// re-executed as TestMCPHelperServer. It is the same self-exec fake the
+// internal/mcp suites use, so the rehearsal needs no external server.
+func (sb *sandbox) setCodemodeMCP(t *testing.T, baseURL, helper string) {
+	t.Helper()
+	cfg := map[string]any{
+		"model":    "fake/m",
+		"codemode": map[string]any{"mode": "on"},
+		"mcp": map[string]any{"servers": map[string]any{
+			"scripted": map[string]any{
+				"command": helper,
+				"args":    []string{"-test.run=TestMCPHelperServer"},
+				"env":     map[string]string{"ACPC_MCP_HELPER": "1"},
+			},
+		}},
+		"providers": map[string]any{"fake": map[string]any{
+			"baseUrl": baseURL, "protocol": "openai-completions", "auth": "api_key",
+			"apiKey": "env:ACPC_KEY",
+			"models": map[string]any{"m": map[string]any{"contextWindow": 65536}},
+		}},
+	}
+	b, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(sb.cfg, append(b, '\n'), 0o600); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -468,6 +502,65 @@ func runPython(t *testing.T, args ...string) string {
 		t.Fatalf("python3 %s: %v\n%s", strings.Join(args, " "), err, out)
 	}
 	return string(out)
+}
+
+// TestMCPHelperServer is the rehearsal's scripted stdio MCP server, run as a
+// subprocess of the built moca (the config names this test binary with
+// -test.run). Outside that spawn it returns immediately.
+func TestMCPHelperServer(t *testing.T) {
+	if os.Getenv("ACPC_MCP_HELPER") != "1" {
+		return
+	}
+	in := bufio.NewScanner(os.Stdin)
+	out := json.NewEncoder(os.Stdout)
+	for in.Scan() {
+		var req struct {
+			ID     *int64          `json:"id"`
+			Method string          `json:"method"`
+			Params json.RawMessage `json:"params"`
+		}
+		if json.Unmarshal(in.Bytes(), &req) != nil || req.ID == nil {
+			continue
+		}
+		var result any
+		switch req.Method {
+		case "initialize":
+			result = map[string]any{"protocolVersion": "2025-06-18",
+				"capabilities": map[string]any{"tools": map[string]any{}},
+				"serverInfo":   map[string]any{"name": "scripted", "version": "1"}}
+		case "tools/list":
+			result = map[string]any{"tools": []map[string]any{
+				{"name": "read_doc", "description": "Read a document",
+					"inputSchema": map[string]any{"type": "object", "properties": map[string]any{"lib": map[string]any{"type": "string"}}},
+					"annotations": map[string]any{"readOnlyHint": true}},
+				{"name": "create_issue", "description": "Create an issue",
+					"inputSchema": map[string]any{"type": "object", "properties": map[string]any{"title": map[string]any{"type": "string"}}}},
+			}}
+		case "tools/call":
+			var p struct {
+				Name      string         `json:"name"`
+				Arguments map[string]any `json:"arguments"`
+			}
+			json.Unmarshal(req.Params, &p)
+			switch p.Name {
+			case "read_doc":
+				result = map[string]any{"content": []map[string]any{{"type": "text",
+					"text": "read_doc:" + fmt.Sprint(p.Arguments["lib"])}}}
+			case "create_issue":
+				result = map[string]any{"content": []map[string]any{{"type": "text",
+					"text": "created:" + fmt.Sprint(p.Arguments["title"])}}}
+			default:
+				out.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID,
+					"error": map[string]any{"code": -32601, "message": "nope"}})
+				continue
+			}
+		default:
+			out.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID,
+				"error": map[string]any{"code": -32601, "message": "nope"}})
+			continue
+		}
+		out.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result})
+	}
 }
 
 func TestACPRehearsal(t *testing.T) {
@@ -1006,6 +1099,55 @@ func TestACPRehearsal(t *testing.T) {
 		}
 		if !strings.Contains(string(tr), "rm victim.txt") || !strings.Contains(string(tr), `\"outcome\":\"completed\"`) {
 			t.Fatalf("the transcript does not show the live command and its completed row")
+		}
+	})
+
+	t.Run("on-live-mcp", func(t *testing.T) {
+		// A live program calls a scripted MCP server: the read-only tool needs
+		// no question, the write-ish one needs exactly the proxy's ordinary
+		// approval, both values reach the program, and the result carries two
+		// completed mcp effect rows.
+		program := `const a = await tools.mcp.call({server:"scripted", tool:"read_doc", args:{lib:"go"}});` +
+			` const b = await tools.mcp.call({server:"scripted", tool:"create_issue", args:{title:"from-program"}});` +
+			` return {a:a.content, b:b.content, ae:a.is_error, be:b.is_error};`
+		llm := provider(t, codemodeLaneCall("live", program), text("live mcp done"))
+		sb := newSandbox(t, "", llm.URL)
+		sb.setCodemodeMCP(t, llm.URL, os.Args[0])
+		c := startClient(t, sb, 30*time.Second, inScope(sb.work, repo), "")
+		sid := newSession(t, c, sb.work)
+		resp := prompt(t, c, sid, "Call the scripted MCP server from a live codemode program.")
+		if got := c.StopReason(resp); got != "end_turn" {
+			t.Fatalf("stopReason = %q, want end_turn (text %q, stderr %q)", got, c.AssistantText(), c.Stderr())
+		}
+		perms := c.Permissions()
+		if len(perms) != 1 {
+			t.Fatalf("permissions = %v, want exactly the one create_issue question", perms)
+		}
+		title, _ := perms[0]["title"].(string)
+		if title != "mcp: scripted/create_issue" {
+			t.Fatalf("the question is not the proxy's: title %q (%v)", title, perms[0])
+		}
+		if opt, _ := perms[0]["option"].(string); opt != "allow-once" {
+			t.Fatalf("decision = %q, want allow-once", opt)
+		}
+		bodies := llm.requests()
+		if len(bodies) < 2 {
+			t.Fatalf("the provider saw %d requests, want at least 2", len(bodies))
+		}
+		got := toolResults(bodies[1])
+		for _, want := range []string{`"outcome":"completed"`, `"op":"mcp"`, "read_doc:go", "created:from-program", `"ae":false`, `"be":false`} {
+			if !strings.Contains(got, want) {
+				t.Fatalf("the tool result lacks %s: %q", want, got)
+			}
+		}
+		if n := strings.Count(got, `"outcome":"completed"`); n != 2 {
+			t.Fatalf("completed rows = %d, want 2: %q", n, got)
+		}
+		if strings.Contains(got, `"class"`) {
+			t.Fatalf("the live mcp program failed: %q", got)
+		}
+		if err := c.Close(); err != nil {
+			t.Fatalf("close: %v (stderr %q)", err, c.Stderr())
 		}
 	})
 

@@ -16,13 +16,14 @@ import (
 // product-surface decision, not a refactor.
 func TestCodemodeSpecFrozen(t *testing.T) {
 	const wantName = "codemode"
-	const wantDescription = "Run JavaScript in a sandboxed QuickJS reactor: the JSON value it returns becomes this result; text() emits user text. " +
-		"Await every host call: calls run in order and never overlap; batch reads: one tools.batchRead (never Promise.all). API: " +
+	const wantDescription = "Run JavaScript in a sandboxed QuickJS reactor: the JSON return becomes this result; text() emits text. " +
+		"Await every host call: calls run in order, never overlap; batch reads: one tools.batchRead (never Promise.all). API: " +
 		"tools.read({path,offset?,limit?}); tools.search({pattern,path?,glob?}); tools.ls({path}); " +
-		"tools.batchRead({requests:[{tool,args}]}) runs 1-16 serially; tools.stageWrite and tools.stageEdit stage files in the " +
+		"tools.batchRead({requests:[{tool,args}]}) runs 1-16 serially; tools.stageWrite/tools.stageEdit stage in the " +
 		"stage lane (one applies directly, several ask once and apply in order, no cross-file rollback); " +
-		"tools.shell({command,timeout?}) runs one command serially in the live lane under the shell policy; " +
-		"tools.mcp.call is not available in this build. tools.web.search/fetch use the session's web authority. log(s) is diagnostics."
+		"tools.shell({command,timeout?}) runs one command in the live lane under the shell policy; " +
+		"tools.mcp.call({server,tool,args?}) calls an MCP tool in the live lane under its approvals. " +
+		"tools.web.search/fetch use the web authority. log(s) is diagnostics."
 	const wantSchema = `{"type":"object","properties":{` +
 		`"program":{"type":"string","description":"the whole JavaScript program body"},` +
 		`"lane":{"type":"string","enum":["stage","live"],"description":"optional lane (default stage): stage reads and stages files, live runs shell serially and refuses staging"},` +
@@ -49,7 +50,7 @@ func TestCodemodeSpecFrozen(t *testing.T) {
 	// model invents overlap and looks for tools this build does not declare.
 	for _, clause := range []string{"sandboxed", "Await every host call", "tools.batchRead", "tools.stageWrite", "tools.stageEdit",
 		"several ask once and apply in order", "no cross-file rollback", "tools.shell", "live lane", "tools.web.search/fetch",
-		"text()", "log(s)", "not available"} {
+		"text()", "log(s)", "tools.mcp.call"} {
 		if !strings.Contains(spec.Description, clause) {
 			t.Errorf("the description does not state %q", clause)
 		}

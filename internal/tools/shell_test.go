@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -301,6 +302,7 @@ func TestShellOwnBreakageDoesNotArmInvestigation(t *testing.T) {
 // so ordering is checked against disk, not just against call order.
 type liveJournal struct {
 	calls     []string
+	ops       []string
 	fail      string
 	onIntent  func()
 	onOutcome func()
@@ -334,6 +336,7 @@ func (j *liveJournal) BeginLive() error {
 	return j.err("live-begin")
 }
 func (j *liveJournal) EffectIntent(e JournalEffect) error {
+	j.ops = append(j.ops, e.Op)
 	j.calls = append(j.calls, fmt.Sprintf("intent:%d", e.Seq))
 	if err := j.err("intent"); err != nil {
 		return err
@@ -344,6 +347,7 @@ func (j *liveJournal) EffectIntent(e JournalEffect) error {
 	return nil
 }
 func (j *liveJournal) EffectOutcome(e JournalEffect, outcome, cause string) error {
+	j.ops = append(j.ops, e.Op)
 	j.calls = append(j.calls, fmt.Sprintf("outcome:%d:%s:%s", e.Seq, outcome, cause))
 	if err := j.err("outcome"); err != nil {
 		return err
@@ -366,6 +370,11 @@ func liveEnv(t *testing.T) (*Env, string) {
 
 func liveRun(t *testing.T, env *Env, program string, extra ...map[string]any) Result {
 	t.Helper()
+	return liveRunCtx(t, context.Background(), env, program, extra...)
+}
+
+func liveRunCtx(t *testing.T, ctx context.Context, env *Env, program string, extra ...map[string]any) Result {
+	t.Helper()
 	in := map[string]any{"program": program, "lane": "live"}
 	for _, e := range extra {
 		for k, v := range e {
@@ -376,7 +385,7 @@ func liveRun(t *testing.T, env *Env, program string, extra ...map[string]any) Re
 	if err != nil {
 		t.Fatal(err)
 	}
-	return NewRegistry(codemodeTool{}).Run(context.Background(), env, llm.ToolCall{Name: "codemode", Input: b})
+	return NewRegistry(codemodeTool{}).Run(ctx, env, llm.ToolCall{Name: "codemode", Input: b})
 }
 
 type liveResult struct {
@@ -495,6 +504,29 @@ func TestLiveShellAsksOneOrdinaryQuestion(t *testing.T) {
 	}
 	if b, err := os.ReadFile(filepath.Join(root, "allowed.txt")); err != nil || string(b) != "allowed\n" {
 		t.Fatalf("allowed.txt = %q / %v", b, err)
+	}
+}
+
+// A real interactive approval suspends the active budget (the first of the
+// plan's two waits): a human decision that takes longer than the program's
+// whole budget must not time the program out.
+func TestLiveApprovalPausesTheActiveClock(t *testing.T) {
+	env, root := liveEnv(t)
+	env.Commands = &fakeCmds{need: []string{"echo"}}
+	env.Ask = func(context.Context, Question) Answer {
+		time.Sleep(1200 * time.Millisecond) // longer than the 1 s minimum budget
+		return AllowOnce
+	}
+	r := liveRun(t, env, `const r = await tools.shell({command:"echo approved > approved.txt"}); return r.exit_code;`, map[string]any{"timeout_ms": 1000})
+	if r.IsError {
+		t.Fatalf("the answered approval still tripped the budget: %s", r.Content)
+	}
+	out := decodeLive(t, r)
+	if len(out.Effects) != 1 || out.Effects[0].Outcome != effectCompleted {
+		t.Fatalf("row = %+v", out.Effects)
+	}
+	if b, err := os.ReadFile(filepath.Join(root, "approved.txt")); err != nil || string(b) != "approved\n" {
+		t.Fatalf("approved.txt = %q / %v", b, err)
 	}
 }
 
@@ -724,21 +756,286 @@ func TestLiveLaneRefusesStagingBeforeAnythingIsStaged(t *testing.T) {
 	}
 }
 
-// MCP is P3b. This build refuses the call with a typed fact and does not
-// pretend a remote tool ran.
-func TestLiveMCPCallIsTypedNotAvailable(t *testing.T) {
+// fakeMCP is the live lane's proxy in these tests: it reports the same host
+// fact the real proxy reports and can hold (or consume) the active clock the
+// way a cold start handshake does. runs counts proxy invocations — the lane
+// must make exactly one per guest call — and pauses counts suspensions.
+type fakeMCP struct {
+	mu        sync.Mutex
+	runs      int
+	pauses    int
+	inputs    []string
+	handshake func(ctx context.Context)
+	fact      MCPFact
+	content   string
+	isError   bool
+}
+
+func (f *fakeMCP) Run(ctx context.Context, _ *Env, input json.RawMessage) Result {
+	f.mu.Lock()
+	f.runs++
+	f.inputs = append(f.inputs, string(input))
+	f.mu.Unlock()
+	if f.handshake != nil {
+		f.handshake(ctx)
+	}
+	f.mu.Lock()
+	fact := f.fact
+	f.mu.Unlock()
+	ReportMCPFact(ctx, fact)
+	return Result{Content: f.content, IsError: f.isError}
+}
+
+func (f *fakeMCP) counts() (runs, pauses int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.runs, f.pauses
+}
+
+func (f *fakeMCP) pause() {
+	f.mu.Lock()
+	f.pauses++
+	f.mu.Unlock()
+}
+
+// mcpCall is one guest MCP call that catches and returns its typed failure.
+func mcpCall(args string) string {
+	return `let c="", m="", v=null; try { v = await tools.mcp.call(` + args + `); } catch(e) { c=e.class; m=e.message; } return {cls:c, msg:m, value:v};`
+}
+
+// The stage lane has no remote effects: tools.mcp.call refuses before the
+// proxy is touched and no effect row or journal record is invented.
+func TestStageLaneRefusesMCPCall(t *testing.T) {
+	env, _ := liveEnv(t)
+	proxy := &fakeMCP{fact: MCPFact{Outcome: EffectCompleted}, content: "ran"}
+	env.MCP = proxy
+	j := env.Journal.(*liveJournal)
+	r := stageRunLane(t, env, "stage", `let c=""; try { await tools.mcp.call({server:"s", tool:"t"}); } catch(e) { c=e.class; } return c;`)
+	if r.IsError {
+		t.Fatalf("the program caught the refusal: %s", r.Content)
+	}
+	out := decodeStageResult(t, r)
+	if string(out.Value) != `"refused"` {
+		t.Fatalf("guest class = %s", out.Value)
+	}
+	if runs, _ := proxy.counts(); runs != 0 {
+		t.Fatalf("the stage lane reached the proxy %d times", runs)
+	}
+	if len(j.calls) != 0 {
+		t.Fatalf("a refused stage-lane call journaled: %v", j.calls)
+	}
+}
+
+// With no server configured the live lane refuses before any effect exists:
+// there is no proxy to delegate to and nothing is journaled.
+func TestLiveMCPCallWithoutAServerRefuses(t *testing.T) {
 	env, _ := liveEnv(t)
 	j := env.Journal.(*liveJournal)
-	r := liveRun(t, env, `let c="", m=""; try { await tools.mcp.call({server:"s", tool:"t"}); } catch(e) { c=e.class; m=e.message; } return {cls:c, msg:m};`)
+	r := liveRun(t, env, mcpCall(`{server:"s", tool:"t"}`))
 	if r.IsError {
 		t.Fatalf("the program caught the refusal: %s", r.Content)
 	}
 	out := decodeLive(t, r)
-	if !strings.Contains(string(out.Value), `"cls":"refused"`) || !strings.Contains(string(out.Value), "not available in this build") {
+	if !strings.Contains(string(out.Value), `"cls":"refused"`) || !strings.Contains(string(out.Value), "no MCP servers are configured") {
 		t.Fatalf("guest value = %s", out.Value)
 	}
 	if len(out.Effects) != 0 || len(j.calls) != 0 {
-		t.Fatalf("an unavailable MCP call produced effects %+v / journal %v", out.Effects, j.calls)
+		t.Fatalf("an unconfigured MCP call produced effects %+v / journal %v", out.Effects, j.calls)
+	}
+}
+
+// A warm call inside a program is one proxy invocation: the proxy's action=call
+// input is the direct one, the value reaches the program, the effect row is
+// completed, and the journal records an mcp intent/outcome pair.
+func TestLiveMCPWarmCallReturnsTheValue(t *testing.T) {
+	env, _ := liveEnv(t)
+	proxy := &fakeMCP{fact: MCPFact{Outcome: EffectCompleted}, content: "read_doc(map[lib:go])"}
+	env.MCP = proxy
+	j := env.Journal.(*liveJournal)
+	r := liveRun(t, env, `const r = await tools.mcp.call({server:"docs", tool:"read_doc", args:{lib:"go"}}); return {c:r.content, e:r.is_error};`)
+	if r.IsError {
+		t.Fatalf("live mcp: %s", r.Content)
+	}
+	out := decodeLive(t, r)
+	if !strings.Contains(string(out.Value), `"c":"read_doc(map[lib:go])"`) || !strings.Contains(string(out.Value), `"e":false`) {
+		t.Fatalf("the program did not receive the proxy's value: %s", out.Value)
+	}
+	if len(out.Effects) != 1 {
+		t.Fatalf("effects = %+v, want one row", out.Effects)
+	}
+	e := out.Effects[0]
+	if e.Op != "mcp" || e.Outcome != effectCompleted || e.Seq != 1 || e.Cause != "" {
+		t.Fatalf("row = %+v", e)
+	}
+	if e.Session != "session-header" || e.Entry != "use-1" || e.Ordinal != 2 {
+		t.Fatalf("row identity = %+v", e)
+	}
+	if runs, pauses := proxy.counts(); runs != 1 || pauses != 0 {
+		t.Fatalf("runs/pauses = %d/%d, want 1/0 (a warm call never pauses)", runs, pauses)
+	}
+	if len(proxy.inputs) != 1 || !strings.Contains(proxy.inputs[0], `"action":"call"`) ||
+		!strings.Contains(proxy.inputs[0], `"server":"docs"`) || !strings.Contains(proxy.inputs[0], `"tool":"read_doc"`) ||
+		!strings.Contains(proxy.inputs[0], `"args":{"lib":"go"}`) {
+		t.Fatalf("proxy input = %v", proxy.inputs)
+	}
+	if got, want := strings.Join(j.calls, ","), "live-begin,intent:1,outcome:1:completed:"; got != want {
+		t.Fatalf("journal phases = %s, want %s", got, want)
+	}
+	if got, want := strings.Join(j.ops, ","), "mcp,mcp"; got != want {
+		t.Fatalf("journal ops = %s, want %s", got, want)
+	}
+}
+
+// A cold start handshake suspends the program's active budget: the handshake
+// outlasts the whole budget and the program still succeeds, because the clock
+// is stopped for exactly that window and resumed after it.
+func TestLiveMCPColdStartPausesTheActiveClock(t *testing.T) {
+	env, _ := liveEnv(t)
+	proxy := &fakeMCP{fact: MCPFact{Outcome: EffectCompleted}, content: "cold value"}
+	proxy.handshake = func(ctx context.Context) {
+		resume := PauseActiveClock(ctx)
+		proxy.pause()
+		time.Sleep(1200 * time.Millisecond) // longer than the 1 s minimum budget
+		resume()
+	}
+	env.MCP = proxy
+	r := liveRun(t, env, `const r = await tools.mcp.call({server:"docs", tool:"read_doc"}); return r.content;`, map[string]any{"timeout_ms": 1000})
+	if r.IsError {
+		t.Fatalf("the paused handshake still tripped the budget: %s", r.Content)
+	}
+	out := decodeLive(t, r)
+	if string(out.Value) != `"cold value"` {
+		t.Fatalf("value = %s", out.Value)
+	}
+	if len(out.Effects) != 1 || out.Effects[0].Outcome != effectCompleted {
+		t.Fatalf("row = %+v", out.Effects)
+	}
+	if runs, pauses := proxy.counts(); runs != 1 || pauses != 1 {
+		t.Fatalf("runs/pauses = %d/%d, want 1/1", runs, pauses)
+	}
+}
+
+// The control: the same wait WITHOUT a pause is the program's own timeout, and
+// the effect never started.
+func TestLiveMCPColdStartWithoutAPauseTimesOut(t *testing.T) {
+	env, _ := liveEnv(t)
+	proxy := &fakeMCP{fact: MCPFact{Outcome: EffectCompleted}, content: "late"}
+	proxy.handshake = func(context.Context) {
+		time.Sleep(1200 * time.Millisecond)
+	}
+	env.MCP = proxy
+	r := liveRun(t, env, `await tools.mcp.call({server:"docs", tool:"read_doc"}); return 1;`, map[string]any{"timeout_ms": 1000})
+	if !r.IsError {
+		t.Fatalf("an unpaused wait must trip the budget: %s", r.Content)
+	}
+	out := decodeLive(t, r)
+	if out.Class != "timeout" {
+		t.Fatalf("class = %q, want timeout (%s)", out.Class, r.Content)
+	}
+	// The proxy did return a completed fact from the past-deadline call, but
+	// the run aborted: the guest never received it. The row is what the host
+	// observed, so it stays completed — a fact the model must not re-run.
+	if len(out.Effects) != 1 || out.Effects[0].Outcome != effectCompleted {
+		t.Fatalf("row = %+v", out.Effects)
+	}
+}
+
+// A parent cancellation during the cold start handshake is `cancelled`, the
+// invocation never started, and nothing is retried: the proxy is invoked once.
+func TestLiveMCPColdStartCancelledByTheParent(t *testing.T) {
+	env, _ := liveEnv(t)
+	proxy := &fakeMCP{fact: MCPFact{Outcome: EffectNotStarted}, content: "handshake abandoned"}
+	started := make(chan struct{})
+	proxy.handshake = func(ctx context.Context) {
+		resume := PauseActiveClock(ctx)
+		proxy.pause()
+		defer resume()
+		close(started)
+		<-ctx.Done()
+	}
+	env.MCP = proxy
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		<-started
+		cancel()
+	}()
+	r := liveRunCtx(t, ctx, env, `await tools.mcp.call({server:"docs", tool:"read_doc"}); return 1;`)
+	if !r.IsError {
+		t.Fatalf("a cancelled program must fail: %s", r.Content)
+	}
+	out := decodeLive(t, r)
+	if out.Class != "cancelled" {
+		t.Fatalf("class = %q, want cancelled (%s)", out.Class, r.Content)
+	}
+	if len(out.Effects) != 1 || out.Effects[0].Outcome != effectNotStarted || out.Effects[0].Cause != "cancelled" {
+		t.Fatalf("row = %+v, want not_started + cause cancelled", out.Effects)
+	}
+	if runs, pauses := proxy.counts(); runs != 1 || pauses != 1 {
+		t.Fatalf("runs/pauses = %d/%d, want 1/1 (no retry)", runs, pauses)
+	}
+}
+
+// A nested call that outlasts the active budget trips the program's timeout,
+// and the effect row is outcome_unknown with cause timeout: the invocation may
+// have reached the server.
+func TestLiveMCPCallOverrunsTheActiveBudget(t *testing.T) {
+	env, _ := liveEnv(t)
+	proxy := &fakeMCP{}
+	proxy.handshake = func(ctx context.Context) {
+		<-ctx.Done() // no pause: this call runs on the active clock
+		proxy.mu.Lock()
+		proxy.fact = MCPFact{Outcome: EffectUnknown, Cause: "cancelled"}
+		proxy.mu.Unlock()
+	}
+	env.MCP = proxy
+	r := liveRun(t, env, `await tools.mcp.call({server:"docs", tool:"slow"}); return 1;`, map[string]any{"timeout_ms": 1000})
+	if !r.IsError {
+		t.Fatalf("the overrun must fail the program: %s", r.Content)
+	}
+	out := decodeLive(t, r)
+	if out.Class != "timeout" {
+		t.Fatalf("class = %q, want timeout (%s)", out.Class, r.Content)
+	}
+	if len(out.Effects) != 1 || out.Effects[0].Outcome != effectUnknown || out.Effects[0].Cause != "timeout" {
+		t.Fatalf("row = %+v, want outcome_unknown + cause timeout", out.Effects)
+	}
+	if runs, _ := proxy.counts(); runs != 1 {
+		t.Fatalf("runs = %d, want 1 (no replay)", runs)
+	}
+}
+
+// A lost result is outcome_unknown, not a completed call and not a refusal:
+// the program sees the class, the row names the transport as the cause, and
+// the program's own later call is a second invocation — never a replay.
+func TestLiveMCPLostResultIsOutcomeUnknown(t *testing.T) {
+	env, _ := liveEnv(t)
+	proxy := &fakeMCP{fact: MCPFact{Outcome: EffectUnknown, Cause: "transport"},
+		content: "MCP transport is dead: the call may have executed", isError: true}
+	env.MCP = proxy
+	r := liveRun(t, env, `let c1="", m1="", c2="";`+
+		` try { await tools.mcp.call({server:"docs", tool:"create_issue"}); } catch(e) { c1=e.class; m1=e.message; }`+
+		` try { await tools.mcp.call({server:"docs", tool:"create_issue"}); } catch(e) { c2=e.class; }`+
+		` return {first:c1, msg:m1, second:c2};`)
+	if r.IsError {
+		t.Fatalf("the program caught both failures: %s", r.Content)
+	}
+	out := decodeLive(t, r)
+	if !strings.Contains(string(out.Value), `"first":"outcome_unknown"`) ||
+		!strings.Contains(string(out.Value), "may have run") ||
+		!strings.Contains(string(out.Value), `"second":"outcome_unknown"`) {
+		t.Fatalf("guest value = %s", out.Value)
+	}
+	if len(out.Effects) != 2 {
+		t.Fatalf("rows = %+v, want two", out.Effects)
+	}
+	for i, e := range out.Effects {
+		if e.Outcome != effectUnknown || e.Cause != "transport" || e.Seq != i+1 {
+			t.Fatalf("row %d = %+v, want outcome_unknown + cause transport", i, e)
+		}
+	}
+	if runs, _ := proxy.counts(); runs != 2 {
+		t.Fatalf("proxy runs = %d, want exactly one per guest call (2)", runs)
 	}
 }
 

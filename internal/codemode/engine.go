@@ -26,8 +26,8 @@ import (
 var ErrNoReactor = errors.New("codemode: the reactor WASM is not embedded in this build (see internal/codemode/reactor/BUILD.md)")
 
 // The deadline band. A non-positive request falls back to the default, and
-// execDeadline clamps before the program starts: no caller-supplied value can
-// extend the configured bound.
+// clampTimeout pulls every request back into the band before the program
+// starts: no caller-supplied value can extend the configured bound.
 const (
 	DefaultTimeout = 10 * time.Second
 	MinTimeout     = 1 * time.Second
@@ -150,20 +150,140 @@ func DefaultEngine() *Engine {
 //go:embed reactor/qjs-moca-reactor.wasm
 var reactorBytes []byte
 
-// execDeadline clamps the program's timeout to the documented band at start:
-// the guest never runs past it, whatever a later host call does.
-func execDeadline(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+// clampTimeout clamps a requested program timeout into the documented band.
+func clampTimeout(timeout time.Duration) time.Duration {
 	if timeout <= 0 {
-		timeout = DefaultTimeout
+		return DefaultTimeout
 	}
-	if timeout < MinTimeout {
-		timeout = MinTimeout
-	}
-	if timeout > MaxTimeout {
-		timeout = MaxTimeout
-	}
-	return context.WithTimeout(ctx, timeout)
+	return min(max(timeout, MinTimeout), MaxTimeout)
 }
+
+// errBudgetExhausted is the active-work budget's own cancel cause: it is how
+// the engine tells "the program ran too long" from "the caller cancelled",
+// which context.Canceled alone cannot.
+var errBudgetExhausted = errors.New("codemode: the active work budget is exhausted")
+
+// Clock is one program's active-work budget as a host callback sees it (§3).
+// Pause suspends the budget for a scoped wait and returns the resume, which
+// the caller must run on every path. Exactly two waits may suspend it — a
+// real interactive permission answer and the MCP manager's cold start
+// handshake — and everything else (a warm cache hit, lock contention, model
+// classification, the remote invocation itself) runs on it.
+type Clock interface {
+	Pause() func()
+	Expired() bool
+}
+
+type clockKey struct{}
+
+// ClockFrom returns the active clock the engine attached to this execution's
+// context. It is absent outside a running program, so a caller can treat it
+// as an optional seam.
+func ClockFrom(ctx context.Context) (Clock, bool) {
+	c, ok := ctx.Value(clockKey{}).(Clock)
+	return c, ok
+}
+
+// activeClock is a cancellable budget instead of a context deadline: a
+// deadline inherited by the Wasm call cannot be re-armed, so the two waits
+// the contract names would run down the guest's clock. The timer is stopped
+// while paused and re-armed with what remains; the parent's own deadline is
+// never extended.
+type activeClock struct {
+	mu        sync.Mutex
+	ctx       context.Context
+	cancel    context.CancelCauseFunc
+	remaining time.Duration
+	armedAt   time.Time
+	timer     *time.Timer
+	paused    int
+	expired   bool
+	stopped   bool
+}
+
+func newActiveClock(parent context.Context, budget time.Duration) *activeClock {
+	if budget <= 0 {
+		budget = DefaultTimeout
+	}
+	ctx, cancel := context.WithCancelCause(parent)
+	c := &activeClock{ctx: ctx, cancel: cancel, remaining: budget, armedAt: time.Now()}
+	c.timer = time.AfterFunc(c.remaining, c.fire)
+	return c
+}
+
+// fire expires the budget. A timer that fires while a pause is held — or
+// after the clock stopped — changes nothing: the elapsed time before the
+// pause was already charged by Pause, and the resume re-arms what is left.
+func (c *activeClock) fire() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.stopped || c.expired || c.paused > 0 {
+		return
+	}
+	c.remaining = 0
+	c.expired = true
+	c.cancel(errBudgetExhausted)
+}
+
+func (c *activeClock) Pause() func() {
+	c.mu.Lock()
+	if c.stopped || c.expired {
+		c.mu.Unlock()
+		return func() {}
+	}
+	c.paused++
+	if c.paused == 1 {
+		if c.timer != nil {
+			c.timer.Stop()
+		}
+		c.remaining -= time.Since(c.armedAt)
+		if c.remaining <= 0 {
+			c.remaining = 0
+			c.expired = true
+			c.cancel(errBudgetExhausted)
+		}
+	}
+	c.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			if c.paused == 0 {
+				return
+			}
+			c.paused--
+			if c.paused == 0 && !c.stopped && !c.expired {
+				c.armedAt = time.Now()
+				c.timer = time.AfterFunc(c.remaining, c.fire)
+			}
+		})
+	}
+}
+
+func (c *activeClock) Expired() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.expired
+}
+
+// stop ends the program's clock and releases its context. It is not an
+// expiry: the run already returned, and cancelling with a private cause keeps
+// a post-run host callback from reading it as the program's timeout.
+func (c *activeClock) stop() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.stopped {
+		return
+	}
+	c.stopped = true
+	if c.timer != nil {
+		c.timer.Stop()
+	}
+	c.cancel(errClockStopped)
+}
+
+var errClockStopped = errors.New("codemode: the program's clock stopped")
 
 // Execute runs one program. The slot is non-blocking: a second caller gets
 // `busy` rather than a queue, because a program that waits is indistinguishable
@@ -208,8 +328,12 @@ func (e *Engine) Execute(ctx context.Context, src string, dispatch DispatchFunc,
 	}
 	defer inst.close(context.Background())
 
-	cctx, cancel := execDeadline(ctx, opts.Timeout)
-	defer cancel()
+	// The active budget starts when the program does, after the compile and
+	// instance work that runs on the caller's context. A host callback may
+	// suspend it through ClockFrom for the two waits §3 names.
+	clk := newActiveClock(ctx, opts.Timeout)
+	defer clk.stop()
+	cctx := context.WithValue(clk.ctx, clockKey{}, clk)
 	return inst.run(cctx, src, dispatch, opts)
 }
 
@@ -367,13 +491,14 @@ func (in *instance) run(ctx context.Context, src string, dispatch DispatchFunc, 
 		// A trap or a deadline: wasm is gone, but the host already owns what
 		// the program emitted.
 		if cctx.Err() != nil {
-			// A caller/steering cancellation is not an elapsed deadline: the
-			// two are different causes, and a live effect's outcome is unknown
-			// either way.
-			if errors.Is(cctx.Err(), context.Canceled) {
-				return out, &CallError{Class: "cancelled", Message: "the program was cancelled"}
+			// The active budget's expiry and the caller's own deadline are
+			// both timeouts; a caller/steering cancellation is its own cause.
+			// A live effect's outcome is unknown either way.
+			if cause := context.Cause(cctx); errors.Is(cause, errBudgetExhausted) ||
+				errors.Is(cause, context.DeadlineExceeded) {
+				return out, &CallError{Class: "timeout", Message: "the program exceeded its deadline"}
 			}
-			return out, &CallError{Class: "timeout", Message: "the program exceeded its deadline"}
+			return out, &CallError{Class: "cancelled", Message: "the program was cancelled"}
 		}
 		if latched := st.latched(); latched != "" {
 			return out, &CallError{Class: "limit", Message: latched}

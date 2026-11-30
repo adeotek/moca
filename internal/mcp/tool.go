@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -65,6 +66,34 @@ func (p *ProxyTool) Allowed(server, tool string, a Annotations) bool {
 
 func errResult(format string, a ...any) tools.Result {
 	return tools.Result{Content: fmt.Sprintf(format, a...), IsError: true}
+}
+
+// mcpCallFact maps an error from the manager's Call to the host fact a nested
+// caller needs. A failure before the request was sent (a start failure, a
+// not-sent write, a rejected expired session) is not_started; a sent request
+// stopped on its deadline, cancelled, or lost with a dead transport may have
+// executed and is outcome_unknown; a server that answered with its own JSON-RPC
+// error completed the invocation (with an error result); anything else is
+// ambiguous, never assumed not to have run.
+func mcpCallFact(err error) tools.MCPFact {
+	var ns *notStartedError
+	var te *callTimeoutError
+	var rpc *rpcError
+	switch {
+	case errors.As(err, &ns), errors.Is(err, errNotSent), errors.Is(err, errSessionExpired):
+		return tools.MCPFact{Outcome: tools.EffectNotStarted}
+	case errors.As(err, &te):
+		return tools.MCPFact{Outcome: tools.EffectUnknown, Cause: "timeout"}
+	case errors.Is(err, context.DeadlineExceeded):
+		return tools.MCPFact{Outcome: tools.EffectUnknown, Cause: "timeout"}
+	case errors.Is(err, context.Canceled):
+		return tools.MCPFact{Outcome: tools.EffectUnknown, Cause: "cancelled"}
+	case errors.Is(err, errTransportDead):
+		return tools.MCPFact{Outcome: tools.EffectUnknown, Cause: "transport"}
+	case errors.As(err, &rpc):
+		return tools.MCPFact{Outcome: tools.EffectCompleted}
+	}
+	return tools.MCPFact{Outcome: tools.EffectUnknown, Cause: "host"}
 }
 
 // mcpMaxOutput is the model-facing cap of a call result; the rest spills
@@ -131,12 +160,17 @@ func (p *ProxyTool) Run(ctx context.Context, env *tools.Env, input json.RawMessa
 			a.Server, t.Name, t.Description, isTrue(t.Annotations.ReadOnlyHint), isTrue(t.Annotations.DestructiveHint), schema),
 			Summary: "describe " + a.Server + "/" + a.Tool}
 	case "call":
+		// The codemode live lane listens for the host fact the model-facing
+		// text cannot carry: did the invocation reach the server? A direct
+		// call has no sink, so this changes nothing for it.
+		fact := tools.MCPFact{Outcome: tools.EffectNotStarted}
+		defer func() { tools.ReportMCPFact(ctx, fact) }()
 		if a.Server == "" || a.Tool == "" {
 			return errResult("action=call needs server and tool")
 		}
 		t, err := p.m.Describe(ctx, a.Server, a.Tool) // starts the server, gives fresh annotations
 		if err != nil {
-			return errResult("%v", err)
+			return errResult("%v", err) // no tools/call was sent: not_started
 		}
 		if !p.Allowed(a.Server, a.Tool, t.Annotations) {
 			ans := tools.Deny
@@ -146,6 +180,7 @@ func (p *ProxyTool) Run(ctx context.Context, env *tools.Env, input json.RawMessa
 				ans = env.Ask(ctx, tools.Question{Kind: "mcp", Subject: a.Server + "/" + a.Tool, Detail: string(input), CanAlways: true})
 			}
 			if !ans.Allows() { // Deny, and any answer this build does not know
+				fact.Outcome = tools.EffectRefused
 				return errResult("refused: %s/%s is not marked read-only and is not in mcp.servers.%s.approve; the user did not approve it",
 					a.Server, a.Tool, a.Server)
 			}
@@ -157,8 +192,10 @@ func (p *ProxyTool) Run(ctx context.Context, env *tools.Env, input json.RawMessa
 		}
 		res, _, err := p.m.Call(ctx, a.Server, a.Tool, a.Args)
 		if err != nil {
+			fact = mcpCallFact(err)
 			return errResult("%v", err)
 		}
+		fact.Outcome = tools.EffectCompleted
 		var parts []string
 		for _, c := range res.Content {
 			if c.Type == "text" {

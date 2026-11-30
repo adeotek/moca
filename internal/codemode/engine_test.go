@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"go/parser"
 	"go/token"
 	"os"
@@ -66,7 +67,7 @@ func TestReactorPin(t *testing.T) {
 // The deadline is clamped at start, not trusted from the caller: a non-positive
 // value is the documented default, and anything outside the band is pulled back
 // into it.
-func TestExecDeadlineClamps(t *testing.T) {
+func TestTimeoutClamps(t *testing.T) {
 	cases := []struct {
 		in   time.Duration
 		want time.Duration
@@ -80,15 +81,49 @@ func TestExecDeadlineClamps(t *testing.T) {
 		{10 * time.Minute, MaxTimeout},
 	}
 	for _, tc := range cases {
-		ctx, cancel := execDeadline(context.Background(), tc.in)
-		deadline, ok := ctx.Deadline()
-		cancel()
-		if !ok {
-			t.Fatalf("%v: no deadline", tc.in)
+		if got := clampTimeout(tc.in); got != tc.want {
+			t.Fatalf("%v: clamped to %v, want %v", tc.in, got, tc.want)
 		}
-		if got := time.Until(deadline); got > tc.want || got < tc.want-time.Second {
-			t.Fatalf("%v: deadline ≈ %v, want %v", tc.in, got, tc.want)
+	}
+}
+
+// A pause is a real suspension, not a longer budget: the clock stays live
+// past its budget while paused and expires only after the remaining time runs
+// once the resume lands. The parent's own context is untouched either way.
+func TestActiveClockPauseSuspendsTheBudget(t *testing.T) {
+	clk := newActiveClock(context.Background(), 60*time.Millisecond)
+	defer clk.stop()
+	if _, ok := ClockFrom(clk.ctx); ok {
+		t.Fatal("the raw clock context carries no hook until Execute attaches it")
+	}
+	resume := clk.Pause()
+	if clk.Expired() {
+		t.Fatal("a pause at time 0 expired the budget")
+	}
+	time.Sleep(120 * time.Millisecond)
+	if clk.ctx.Err() != nil || clk.Expired() {
+		t.Fatalf("the budget ran down while paused: err=%v expired=%v", clk.ctx.Err(), clk.Expired())
+	}
+	start := time.Now()
+	resume()
+	select {
+	case <-clk.ctx.Done():
+		if elapsed := time.Since(start); elapsed < 40*time.Millisecond {
+			t.Fatalf("the budget expired after only %v of its remaining time", elapsed)
 		}
+		if cause := context.Cause(clk.ctx); !errors.Is(cause, errBudgetExhausted) {
+			t.Fatalf("cause = %v, want the budget's own", cause)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("the resumed budget never expired")
+	}
+	// A second resume is a no-op, and a pause after expiry cannot resurrect it.
+	resume()
+	if r := clk.Pause(); r != nil {
+		r()
+	}
+	if !clk.Expired() {
+		t.Fatal("an expired clock stopped reading as expired")
 	}
 }
 

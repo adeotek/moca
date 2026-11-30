@@ -180,11 +180,16 @@ func BuildSystemPrompt(in PromptInput) string {
 			"  `(×2, <today>)`, and a ×2 line is final. When a rule is wrong, fix or delete it in the same turn.\n")
 		add(b.String())
 	}
-	// Mode on declares no mcp tool: the roster would advertise calls the
-	// session cannot make.
-	if len(in.Servers) > 0 && !in.Codemode {
+	// Mode on declares no mcp tool, but the live codemode lane can call the
+	// same servers through tools.mcp.call: the roster names them without
+	// advertising a tool this surface does not declare.
+	if len(in.Servers) > 0 {
 		var b strings.Builder
-		b.WriteString("# MCP servers (use the mcp tool)\n")
+		if in.Codemode {
+			b.WriteString("# MCP servers (call them inside a live codemode program)\n")
+		} else {
+			b.WriteString("# MCP servers (use the mcp tool)\n")
+		}
 		for _, s := range in.Servers {
 			if s.Description != "" {
 				fmt.Fprintf(&b, "- %s: %s\n", s.Name, s.Description)

@@ -33,7 +33,7 @@ func TestOnStartDeclaresTheCodemodeSurface(t *testing.T) {
 	if web := tools.Builtins()[6].Spec(); specs[1].Description != web.Description || string(specs[1].Schema) != string(web.Schema) {
 		t.Fatal("mode on must declare the frozen web tool")
 	}
-	for _, want := range []string{"codemode", "await tools.read", "tools.batchRead", "not available in this build"} {
+	for _, want := range []string{"codemode", "await tools.read", "tools.batchRead", "tools.mcp.call"} {
 		if !strings.Contains(a.opts.System, want) {
 			t.Errorf("the on system prompt does not state %q", want)
 		}

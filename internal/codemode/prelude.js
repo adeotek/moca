@@ -244,11 +244,11 @@
 
   // searchTools and describeTool answer from the static catalog, in the guest:
   // a local lookup starts no server and costs no host call. The remote overload
-  // (an object argument) needs an MCP proxy, which this build does not have, so
-  // it refuses with a typed class rather than pretending to search.
+  // (an object argument) is not part of this build's guest surface, so it
+  // refuses with a typed class rather than pretending to search.
   globalThis.searchTools = function (query) {
     if (query !== undefined && query !== null && typeof query === "object") {
-      fail("invalid_args", "searchTools({server, query}) needs an MCP proxy, which this build has no backend for; pass a string to search the local catalog");
+      fail("invalid_args", "searchTools({server, query}) is not declared in this build: the remote discovery overload is not part of the guest surface, so call tools.mcp.call with an explicit server and tool");
     }
     var needle = String(query === undefined ? "" : query).toLowerCase();
     var names = Object.keys(API).sort(), out = [];
@@ -263,7 +263,7 @@
 
   globalThis.describeTool = function (name) {
     if (name !== undefined && name !== null && typeof name === "object") {
-      fail("invalid_args", "describeTool({server, tool}) needs an MCP proxy, which this build has no backend for; pass a name to read the local catalog");
+      fail("invalid_args", "describeTool({server, tool}) is not declared in this build: the remote discovery overload is not part of the guest surface, so ask for the tool name outside the program");
     }
     var key = String(name === undefined ? "" : name), i, out = [];
     if (!Object.prototype.hasOwnProperty.call(API, key) && Object.prototype.hasOwnProperty.call(API, "tools." + key)) {

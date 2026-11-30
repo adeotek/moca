@@ -488,11 +488,18 @@ func build(o StartOptions, st *setup, w *session.Writer, system, model string, e
 	// With servers configured, the frozen `mcp` stub is replaced by the lazy
 	// proxy (§10.5): nothing starts here, and no server tool schema ever
 	// reaches the prompt — the roster lines above are all the model sees. On
-	// mode declares no mcp tool at all, so no proxy is built there.
-	if !codemodeOn && len(cfg.MCP.Servers) > 0 {
+	// mode declares no mcp tool, but the live codemode lane calls the same
+	// proxy, so the manager is built there too and injected through Env: one
+	// implementation, one approve list, one lazy lifecycle.
+	if len(cfg.MCP.Servers) > 0 {
 		ix, _ := mcp.LoadIndex(filepath.Join(config.DataDir(), "mcp-index.json"))
 		mgr = mcp.NewManager(cfg.MCP.Servers, time.Duration(cfg.MCP.IdleTimeout)*time.Second, ix, mcp.Options{BaseEnv: os.Environ()})
-		reg.Register(mcp.NewTool(mgr, cfg.MCP.Servers))
+		proxy := mcp.NewTool(mgr, cfg.MCP.Servers)
+		if codemodeOn {
+			env.MCP = proxy
+		} else {
+			reg.Register(proxy)
+		}
 	}
 	a, err := New(Options{Config: cfg, Providers: st.reg, Tools: reg, Env: env,
 		Session: w, Snapshots: snaps, System: system, Model: model, Effort: effort, Emit: o.Emit, Prior: prior, MCP: mgr,

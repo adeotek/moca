@@ -28,6 +28,12 @@ type Tool interface {
 	Run(ctx context.Context, env *Env, input json.RawMessage) Result
 }
 
+// MCPProxy is the one operation the codemode live lane needs from the MCP
+// proxy. The proxy tool satisfies it; a test fake implements only this.
+type MCPProxy interface {
+	Run(ctx context.Context, env *Env, input json.RawMessage) Result
+}
+
 type PathChecker interface {
 	Resolve(path string, write bool) (string, error)
 }
@@ -122,6 +128,90 @@ type Asker func(ctx context.Context, q Question) Answer
 
 // AutoAllow is the yolo-mode Asker: every approval is granted once.
 func AutoAllow(context.Context, Question) Answer { return AllowOnce }
+
+// ActiveClock is the codemode engine's active-work budget as a host callback
+// sees it (§3 of the codemode plan). It is a structural view: the codemode
+// dispatcher installs it in the call context and internal/mcp reads it, so
+// neither package imports the other. Pause suspends the budget for a scoped
+// wait and returns the resume, which the caller must run on every path;
+// Expired reports that the budget itself ran out (not that the caller
+// cancelled).
+type ActiveClock interface {
+	Pause() func()
+	Expired() bool
+}
+
+type activeClockKey struct{}
+
+// WithActiveClock attaches a program's clock to a call context. Only the
+// codemode dispatcher does this, once per host frame.
+func WithActiveClock(ctx context.Context, c ActiveClock) context.Context {
+	return context.WithValue(ctx, activeClockKey{}, c)
+}
+
+// ActiveClockFrom returns the clock the context carries, if any.
+func ActiveClockFrom(ctx context.Context) (ActiveClock, bool) {
+	c, ok := ctx.Value(activeClockKey{}).(ActiveClock)
+	return c, ok
+}
+
+// PauseActiveClock suspends the program's active budget for one scoped window
+// and returns the resume. Outside a codemode host call there is no clock, so
+// the returned function is a no-op: a direct tool use is never budgeted here.
+// This is the seam the MCP manager's cold start handshake uses — it pauses the
+// handshake alone, never a warm cache hit or the remote invocation.
+func PauseActiveClock(ctx context.Context) func() {
+	if c, ok := ActiveClockFrom(ctx); ok {
+		return c.Pause()
+	}
+	return func() {}
+}
+
+// ActiveClockExpired reports that the program's active budget — not the
+// caller's context — ran out, so a nested effect cancelled at that moment is
+// a timeout cause, not a user cancellation.
+func ActiveClockExpired(ctx context.Context) bool {
+	if c, ok := ActiveClockFrom(ctx); ok {
+		return c.Expired()
+	}
+	return false
+}
+
+// MCPFact is one MCP invocation's host fact, reported by the proxy to the
+// codemode live lane through a scoped context hook: the fact the model-facing
+// text cannot carry. Outcome is one of the four effect outcomes below, and
+// Cause is set only for outcome_unknown ("timeout", "cancelled", "transport"
+// or "host").
+type MCPFact struct {
+	Outcome string
+	Cause   string
+}
+
+// The four effect outcomes (also the codemode ledger's vocabulary): one name
+// for one host fact, so the proxy and the ledger cannot drift.
+const (
+	EffectNotStarted = effectNotStarted
+	EffectRefused    = effectRefused
+	EffectCompleted  = effectCompleted
+	EffectUnknown    = effectUnknown
+)
+
+type mcpFactKey struct{}
+
+// WithMCPFact attaches the live lane's sink for one proxy call. The proxy
+// reports exactly once per `call` action; a nil sink reports nowhere.
+func WithMCPFact(ctx context.Context, sink func(MCPFact)) context.Context {
+	return context.WithValue(ctx, mcpFactKey{}, sink)
+}
+
+// ReportMCPFact hands one invocation's fact to the live lane, if it is
+// listening. Outside the codemode live lane this is a no-op: the direct proxy
+// behaves exactly as before.
+func ReportMCPFact(ctx context.Context, f MCPFact) {
+	if sink, ok := ctx.Value(mcpFactKey{}).(func(MCPFact)); ok && sink != nil {
+		sink(f)
+	}
+}
 
 // ApprovablePaths is the optional PathChecker capability behind ask-write
 // roots: a jail may point out a refused write the user can approve (the
@@ -246,6 +336,12 @@ type Env struct {
 	// (overflow.go); empty SpillDir turns spilling off.
 	SpillDir    string
 	SpillPrefix string
+	// MCP is the session's MCP proxy — the same instance the off-mode `mcp`
+	// tool delegates to. Mode on does not declare that tool; the live codemode
+	// lane calls this proxy's action=call, so the annotations, approvals and
+	// the manager's own retry policy are the direct tool's. Nil when no server
+	// is configured.
+	MCP MCPProxy
 	// Trusted, Headless and Mode are the live session view a multi-file stage
 	// reads (never inferred from a non-nil Ask): project trust as the session
 	// was started with it, whether this is a one-shot -p run, and the current

@@ -232,7 +232,7 @@
     "tools.mcp.call": {
       "frame": "mcp.call",
       "op": "call",
-      "summary": "Refused in this build: the MCP proxy is not wired into the codemode surface yet.",
+      "summary": "Call one MCP server's tool serially in the live lane under the same read-only/destructive annotations, approvals and manager as the direct mcp tool.",
       "args": [
         {
           "name": "server",
@@ -253,8 +253,8 @@
           "doc": "the remote tool's arguments"
         }
       ],
-      "returns": "nothing: the call is refused with class refused and a not-available message",
-      "example": "await tools.mcp.call({server: 's', tool: 't'}) // refused in this build"
+      "returns": "{server,tool,content,is_error} on a completed call; a refusal, a call that never reached the server, or a lost result is a typed error",
+      "example": "const r = await tools.mcp.call({server: 'docs', tool: 'read_doc', args: {lib: 'go'}}); return r.content"
     },
     "tools.batchRead": {
       "frame": "batch.read",
