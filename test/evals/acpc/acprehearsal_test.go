@@ -1102,6 +1102,75 @@ func TestACPRehearsal(t *testing.T) {
 		}
 	})
 
+	t.Run("on-steer-cancels", func(t *testing.T) {
+		// A cancel while a live program's command runs: the guest is stopped,
+		// the admitted command's host fact is reported (it started, so its
+		// outcome is unknown with the cancelled cause), and the outer call
+		// still gets exactly one result — the stop that ended it.
+		program := `const r = await tools.shell({command:"touch .started && sleep 10"}); return r.exit_code;`
+		llm := provider(t, codemodeLaneCall("live", program), text("never reached"))
+		sb := newSandbox(t, "", llm.URL)
+		sb.setCodemode(t, llm.URL)
+		var c *Client
+		var mu sync.Mutex
+		sid := ""
+		answer := inScope(sb.work, repo)
+		policy := func(r PermissionRequest) Decision {
+			d := answer(r)
+			// The command is admitted by this answer; cancel once it is
+			// really running, never before (a marker, not a guess).
+			go func() {
+				for i := 0; i < 500; i++ {
+					if _, err := os.Stat(filepath.Join(sb.work, ".started")); err == nil {
+						mu.Lock()
+						id := sid
+						mu.Unlock()
+						_ = c.Notify("session/cancel", map[string]any{"sessionId": id})
+						return
+					}
+					time.Sleep(10 * time.Millisecond)
+				}
+			}()
+			return d
+		}
+		c = startClient(t, sb, 30*time.Second, policy, "")
+		mu.Lock()
+		sid = newSession(t, c, sb.work)
+		mu.Unlock()
+		resp := prompt(t, c, sid, "run a command that will be cancelled")
+		if got := c.StopReason(resp); got != "cancelled" {
+			t.Fatalf("stopReason = %q, want cancelled (text %q, stderr %q)", got, c.AssistantText(), c.Stderr())
+		}
+		if _, err := os.Stat(filepath.Join(sb.work, ".started")); err != nil {
+			t.Fatalf("the approved command never ran: %v", err)
+		}
+		if err := c.Close(); err != nil {
+			t.Fatalf("close: %v (stderr %q)", err, c.Stderr())
+		}
+		entries, err := session.ReadFile(transcriptFor(t, sid))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var results []string
+		for _, e := range entries {
+			if e.Type == session.TypeToolResult && e.ToolResult != nil && e.ToolResult.CallID == "call_0" {
+				results = append(results, e.ToolResult.Content)
+			}
+			if e.Type == session.TypeMessage && e.Message != nil && e.Message.Role == "user" &&
+				strings.Contains(fmt.Sprint(e.Message), "never reached") {
+				t.Fatal("the cancelled run appended a second, repaired answer")
+			}
+		}
+		if len(results) != 1 {
+			t.Fatalf("tool results for the outer call = %d, want exactly one", len(results))
+		}
+		for _, want := range []string{`"stop":"cancel"`, `"status":"stopped"`, `"outcome":"outcome_unknown"`, `"cause":"cancelled"`, `"calls":1`} {
+			if !strings.Contains(results[0], want) {
+				t.Fatalf("the cancelled result lacks %s: %s", want, results[0])
+			}
+		}
+	})
+
 	t.Run("on-live-mcp", func(t *testing.T) {
 		// A live program calls a scripted MCP server: the read-only tool needs
 		// no question, the write-ish one needs exactly the proxy's ordinary

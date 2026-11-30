@@ -101,6 +101,16 @@ type codemodeError struct {
 	Discarded int         `json:"discarded,omitempty"`
 	Batch     *stageBatch `json:"batch,omitempty"`
 	Effects   []effectRow `json:"effects,omitempty"`
+	// Stop names the run's admission cause when it is what ended the program:
+	// "steer" (a queued user message) or "cancel" (a cancelled run). It is
+	// absent for an ordinary failure, and it is never inferred from guest
+	// text — the agent's queue and the engine's latch decide it.
+	Stop string `json:"stop,omitempty"`
+	// Value/Text carry what the program had already produced when it was
+	// stopped, so a steer does not throw away a computation the user can
+	// still use. They are never present on an ordinary failure.
+	Value json.RawMessage `json:"value,omitempty"`
+	Text  []string        `json:"text,omitempty"`
 }
 
 func (codemodeTool) Run(ctx context.Context, env *Env, input json.RawMessage) Result {
@@ -121,6 +131,12 @@ func (codemodeTool) Run(ctx context.Context, env *Env, input json.RawMessage) Re
 	if a.Lane != "stage" && a.Lane != "live" {
 		return errorf("invalid arguments: lane must be \"stage\" or \"live\", not %q", a.Lane)
 	}
+	// One program cannot start after the run stopped admitting work (§4.2):
+	// the barrier is checked before anything is opened, so a steered or
+	// cancelled run dispatches no host call at all.
+	if cause := Interrupted(ctx, env); cause != "" {
+		return codemodeStopped(cause, codemode.Result{}, nil, nil, 0)
+	}
 	local, err := codemode.NewLocal(env.Root)
 	if err != nil {
 		return errorf("codemode: %v", err)
@@ -130,7 +146,7 @@ func (codemodeTool) Run(ctx context.Context, env *Env, input json.RawMessage) Re
 	if env.Reads != nil {
 		local.Reads = func(st codemode.ReadStamp) { env.Reads.RecordStamp(st.Abs, st.Mod, st.Size, st.Sum) }
 	}
-	opts := codemode.Options{}
+	opts := codemode.Options{Admit: func() string { return Interrupted(ctx, env) }}
 	if a.TimeoutMS != nil {
 		opts.Timeout = time.Duration(*a.TimeoutMS) * time.Millisecond
 	}
@@ -153,6 +169,18 @@ func (codemodeTool) Run(ctx context.Context, env *Env, input json.RawMessage) Re
 	start := time.Now()
 	res, cerr := codemode.DefaultEngine().Execute(ctx, a.Program, codemodeDispatcher(env, local, lane, live), opts)
 	ms := time.Since(start).Milliseconds()
+	// A stopped program reports the stop as its cause: the engine latched it
+	// mid-program (res.Stop), or the run was cancelled and the engine's own
+	// cancellation is what ended the guest. A genuine script or host failure
+	// outranks an unlatched stop — it happened first, and nothing is applied
+	// on either path.
+	stop := res.Stop
+	if stop == "" && (cerr == nil || cerr.Class == "cancelled") {
+		stop = Interrupted(ctx, env)
+	}
+	if stop != "" {
+		return codemodeStopped(stop, res, lane, live, ms)
+	}
 	if cerr != nil {
 		return codemodeFailed(cerr, res, lane, live, ms)
 	}
@@ -160,6 +188,12 @@ func (codemodeTool) Run(ctx context.Context, env *Env, input json.RawMessage) Re
 	// staged bytes, and it lands them through the ordinary guarded write path.
 	applied, batch, aerr := lane.apply(ctx)
 	if aerr != nil {
+		// The barrier can close between the program's return and the commit
+		// boundary (a steer in that window): the apply refuses and the result
+		// is the stop, with the batch rows it actually reached.
+		if cause := Interrupted(ctx, env); cause != "" {
+			return codemodeStopped(cause, res, lane, live, ms)
+		}
 		return codemodeFailed(aerr, res, lane, live, ms)
 	}
 	value := res.Value
@@ -185,6 +219,66 @@ func (codemodeTool) Run(ctx context.Context, env *Env, input json.RawMessage) Re
 		summary = fmt.Sprintf("codemode: applied %s (%d calls, %dms)", applied[0].Path, res.Calls, ms)
 	}
 	return Result{Content: string(b), Summary: summary}
+}
+
+// stoppedText is the model-facing fact of an admission stop (§4.2).
+func stoppedText(cause string) string {
+	if cause == InterruptSteer {
+		return "the user sent a message while this program ran, so no new work was started"
+	}
+	return "the run was cancelled, so no new work was started"
+}
+
+// codemodeStopped renders a run the admission barrier stopped: the cause, what
+// the program had already produced, every admitted effect's host fact and the
+// staged batch with its real rows — nothing applied, nothing retried, and no
+// earlier effect un-run. The outer call still owes exactly one result, and the
+// queued user text follows it (§4.2).
+func codemodeStopped(cause string, res codemode.Result, lane *stageLane, live *liveLane, ms int64) Result {
+	msg := stoppedText(cause)
+	discarded := 0
+	var batch *stageBatch
+	if lane != nil {
+		batch = lane.batch
+		if batch == nil && len(lane.targets) > 1 {
+			// Stopped before the apply built the batch: the rows still say
+			// not_started, never silence.
+			batch = lane.newBatch()
+		}
+		if batch != nil {
+			batch.sync()
+			discarded = batch.Discarded
+			switch batch.Outcome {
+			case batchPartial:
+				msg += fmt.Sprintf("; %d of %d staged files had already landed and stay in place (no rollback, no retry)", batch.Applied, batch.Staged)
+			case batchApplied:
+				msg += fmt.Sprintf("; all %d staged files had already landed (no rollback, no retry)", batch.Applied)
+			default:
+				msg += "; no staged file was applied"
+			}
+		} else if len(lane.targets) == 1 {
+			msg += "; the staged file was not applied"
+			discarded = 1
+		}
+	}
+	if cause == InterruptSteer {
+		msg += "; a queued user message follows this result"
+	}
+	out := codemodeError{
+		Version: codemodeVersion, Status: "stopped", Class: "cancelled", Message: msg,
+		Calls: res.Calls, MS: ms, Discarded: discarded, Batch: batch, Effects: live.effects(), Stop: cause,
+	}
+	if v := res.Value; len(v) > 0 && string(v) != "null" {
+		out.Value = v
+	}
+	if len(res.Texts) > 0 {
+		out.Text = res.Texts
+	}
+	b, err := json.Marshal(out)
+	if err != nil {
+		return errorf("codemode: stopped (%s): the result could not be encoded: %v", cause, err)
+	}
+	return Result{Content: string(b), IsError: true, Summary: "codemode: stopped (" + cause + ")"}
 }
 
 // codemodeFailed renders a failed run: a typed status (unserializable is its
@@ -236,6 +330,13 @@ func codemodeDeny(context.Context, Question) Answer { return Deny }
 // the fail-closed asker above.
 func codemodeDispatcher(env *Env, local *codemode.Local, lane *stageLane, live *liveLane) codemode.DispatchFunc {
 	return func(ctx context.Context, call codemode.Call) (json.RawMessage, *codemode.CallError) {
+		// Every nested admission passes the run's barrier first (§4.2): a
+		// staging call, a command, a read — nothing starts after a queued
+		// message or a cancel, even when the guest catches the refusal and
+		// asks again (the engine latches the same cause).
+		if cause := Interrupted(ctx, env); cause != "" {
+			return nil, &codemode.CallError{Class: "cancelled", Message: stoppedText(cause)}
+		}
 		// The engine's active budget becomes a structural hook here: a nested
 		// capability that owns one of the two waits §3 names (the MCP cold
 		// start handshake) suspends it through PauseActiveClock, and no host
@@ -353,8 +454,18 @@ func (l *liveLane) shell(ctx context.Context, raw json.RawMessage) (json.RawMess
 	l.rows = append(l.rows, effectRow{Session: id.Session, Entry: id.Entry, Ordinal: id.Ordinal,
 		Seq: id.Seq, Op: "shell", Outcome: effectNotStarted})
 	idx := len(l.rows) - 1
-	barrier := false
+	barrier, barrierCause := false, ""
 	rep := (shellTool{}).run(ctx, l.env, raw, func() error {
+		// The last admission: the command's approval question may have been
+		// open when the user typed, and an answer does not outlive the run it
+		// was asked for — so the barrier is read again here, before the
+		// process exists (§4.2). The row is already this command's, and it
+		// settles as refused.
+		if cause := Interrupted(ctx, l.env); cause != "" {
+			barrier, barrierCause = true, cause
+			l.rows[idx].Outcome, l.rows[idx].Cause = effectRefused, effectCause(cause)
+			return fmt.Errorf("%s; the command was not run", stoppedText(cause))
+		}
 		if err := l.beginJournal("command"); err != nil {
 			barrier = true
 			l.rows[idx].Outcome, l.rows[idx].Cause = effectRefused, "journal"
@@ -368,7 +479,11 @@ func (l *liveLane) shell(ctx context.Context, raw json.RawMessage) (json.RawMess
 		return nil
 	})
 	if barrier {
-		return nil, &codemode.CallError{Class: "refused", Message: rep.Content}
+		class := "refused"
+		if barrierCause != "" {
+			class = "cancelled"
+		}
+		return nil, &codemode.CallError{Class: class, Message: rep.Content}
 	}
 	outcome, cause := settleShell(ctx, rep)
 	l.rows[idx].Outcome, l.rows[idx].Cause = outcome, cause
@@ -405,6 +520,17 @@ func (l *liveLane) recordOutcome(id EffectIdentity, op, outcome, cause string) {
 	if err := l.env.Journal.EffectOutcome(JournalEffect{Seq: id.Seq, Op: op}, outcome, cause); err != nil {
 		slog.Debug("live effect: outcome could not be journaled; a resume will report it unknown", "seq", id.Seq, "op", op, "err", err)
 	}
+}
+
+// effectCause maps an admission cause to the effect ledger's own cause
+// vocabulary (timeout|cancelled|transport|host, plus steer): a cancelled run
+// reads as "cancelled" in a row, never as the barrier's short word, while a
+// steer is its own cause — it is not a timeout and not a denial.
+func effectCause(cause string) string {
+	if cause == InterruptCancel {
+		return "cancelled"
+	}
+	return cause
 }
 
 // settleShell maps the shell tool's host facts to an effect outcome. A
@@ -494,11 +620,44 @@ func (l *liveLane) mcpCall(ctx context.Context, raw json.RawMessage) (json.RawMe
 		l.rows[idx].Outcome = effectNotStarted
 		return nil, &codemode.CallError{Class: "invalid_args", Message: "tools.mcp.call: " + err.Error()}
 	}
+	// The last admission before the request leaves: a message queued while
+	// the intent was being written stops the call, and its row says refused
+	// rather than not_started — the call was admitted and then stopped (§4.2).
+	if cause := Interrupted(ctx, l.env); cause != "" {
+		l.rows[idx].Outcome, l.rows[idx].Cause = effectRefused, effectCause(cause)
+		l.recordOutcome(id, "mcp", effectRefused, effectCause(cause))
+		return nil, &codemode.CallError{Class: "cancelled", Message: stoppedText(cause) + "; the MCP call was not made"}
+	}
+	// The proxy's own approval question is the last consent point: a message
+	// that arrived while it was open turns the answer into a denial, so the
+	// call is refused before it reaches the server (§4.2) — the same
+	// after-the-answer rule the shell's question gets.
+	env := *l.env
+	invalidated := ""
+	if ask := env.Ask; ask != nil {
+		env.Ask = func(ctx context.Context, q Question) Answer {
+			a := ask(ctx, q)
+			if b := Interrupted(ctx, &env); b != "" {
+				invalidated = b
+				return Deny
+			}
+			return a
+		}
+	}
 	// The proxy reports the host fact the model-facing text cannot carry:
 	// whether the invocation reached the server at all.
 	var fact MCPFact
-	res := l.env.MCP.Run(WithMCPFact(ctx, func(f MCPFact) { fact = f }), l.env, input)
+	res := env.MCP.Run(WithMCPFact(ctx, func(f MCPFact) { fact = f }), &env, input)
 	outcome, cause := settleMCP(ctx, fact)
+	if invalidated != "" && (outcome == effectRefused || outcome == effectNotStarted) {
+		b := invalidated
+		// The proxy's answer was invalidated by the barrier (or the request
+		// never left because the run stopped admitting work): the row's cause
+		// is the stop, not an unexplained denial, and the guest sees a stop.
+		l.rows[idx].Outcome, l.rows[idx].Cause = outcome, effectCause(b)
+		l.recordOutcome(id, "mcp", outcome, effectCause(b))
+		return nil, &codemode.CallError{Class: "cancelled", Message: stoppedText(b) + "; the MCP call was not made"}
+	}
 	l.rows[idx].Outcome, l.rows[idx].Cause = outcome, cause
 	l.recordOutcome(id, "mcp", outcome, cause)
 	switch outcome {

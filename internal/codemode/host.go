@@ -70,6 +70,7 @@ type hostState struct {
 	outBytes int
 	overflow string // latched output-budget message
 	exhaust  string // latched resource message (call cap or inspection bytes)
+	stopped  string // latched admission cause (steer/cancel, §4.2)
 }
 
 type hostKey struct{}
@@ -201,6 +202,32 @@ func encodeReply(r reply, capacity int) ([]byte, error) {
 	return b, nil
 }
 
+// admit consults the run's admission barrier and latches its first cause: once
+// a steering message or a cancel is queued, no later capability frame or batch
+// element starts. The latch is the barrier's memory — a guest that catches the
+// refusal and asks again is refused again, and the program's result reports the
+// stop even if it later returns a value (§4.2).
+func (st *hostState) admit() string {
+	if st.stopped != "" {
+		return st.stopped
+	}
+	if st.opts.Admit != nil {
+		if cause := st.opts.Admit(); cause != "" {
+			st.stopped = cause
+		}
+	}
+	return st.stopped
+}
+
+// stop is the latched cause, read without consulting the barrier again. It
+// locks st.mu, so it is only called from the run's own goroutine between
+// frames — never from inside handleFrame.
+func (st *hostState) stop() string {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.stopped
+}
+
 // handleFrame is the frame's whole host half: id integrity, op dispatch,
 // admission accounting and the faithful class of every refusal.
 func (st *hostState) handleFrame(ctx context.Context, f frame) reply {
@@ -230,6 +257,11 @@ func (st *hostState) handleCall(ctx context.Context, f frame) reply {
 	if st.calls > int64(st.opts.MaxCalls) {
 		st.exhaust = fmt.Sprintf("the program asked for more than %d host calls", st.opts.MaxCalls)
 		return st.refuse(f.ID, "limit", st.exhaust)
+	}
+	// The admission barrier precedes the catalogue: a stopped run starts no
+	// work at all, not even a call that would have been refused anyway.
+	if cause := st.admit(); cause != "" {
+		return st.refuse(f.ID, "cancelled", stopMessage(cause))
 	}
 	op, known := guestByFrame[f.Name]
 	if !known || op.Op != "call" {
@@ -491,6 +523,14 @@ func (st *hostState) handleBatch(ctx context.Context, f frame, args json.RawMess
 			out.Results = append(out.Results, batchResult{NotStarted: true, Reason: stop})
 			continue
 		}
+		// Each element is its own admission: a steering message or a cancel
+		// queued while the batch runs stops the suffix, which is reported
+		// not_started with a reason rather than invented.
+		if cause := st.admit(); cause != "" {
+			stop = fmt.Sprintf("request %d was not started: %s", i, stopMessage(cause))
+			out.Results = append(out.Results, batchResult{NotStarted: true, Reason: stop})
+			continue
+		}
 		if budget-used < minElementRoom {
 			stop = "the batch reply budget is exhausted"
 			out.Results = append(out.Results, batchResult{NotStarted: true, Reason: stop})
@@ -555,6 +595,10 @@ func (st *hostState) handleBatch(ctx context.Context, f frame, args json.RawMess
 		used += int64(len(enc))
 		out.Results = append(out.Results, batchResult{OK: true, Value: value})
 	}
+	// After the batch: a cause that arrived while the last element ran latches
+	// here, so the program's next admission — or its return — is a stop. The
+	// reply still reports the batch it actually ran.
+	st.admit()
 	out.Bytes = st.charged
 	for _, r := range out.Results {
 		if r.NotStarted {

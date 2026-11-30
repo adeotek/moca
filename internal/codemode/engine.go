@@ -57,6 +57,15 @@ type Options struct {
 	MaxCalls        int
 	MaxOutputBytes  int
 	MaxInspectBytes int64
+	// Admit is the run's admission barrier (§4.2): "" admits a capability
+	// frame, any other value names why the run must stop admitting new work —
+	// a queued steering message ("steer") or a pending cancel ("cancel"). It
+	// is consulted before every capability frame and before every batch
+	// element, and the first cause latches: a program that catches the
+	// refusal cannot start more work, and the stop is reported even when the
+	// guest returns normally. A nil Admit admits everything (every engine use
+	// that is not inside an agent run).
+	Admit func() string
 }
 
 func (o Options) norm() Options {
@@ -112,6 +121,10 @@ type Result struct {
 	Bytes   int64
 	Status  string
 	Message string
+	// Stop is the admission cause that stopped the program ("" when it ran to
+	// its own end). The engine reports it as a `cancelled` call error too: a
+	// stop is the program's cause, never a guest-named class.
+	Stop string
 }
 
 // The completion statuses. CompletionVersion is the private object's version;
@@ -156,6 +169,20 @@ func clampTimeout(timeout time.Duration) time.Duration {
 		return DefaultTimeout
 	}
 	return min(max(timeout, MinTimeout), MaxTimeout)
+}
+
+// stopMessage is the model-facing fact of a latched admission stop: what
+// happened, and that nothing was applied. The cause string is the run's own
+// (tools.InterruptSteer / tools.InterruptCancel), carried verbatim so the tool
+// layer can report which one it was.
+func stopMessage(cause string) string {
+	switch cause {
+	case "steer":
+		return "the user sent a message while this program ran, so no new work was started; admitted effects are reported in this result and no staged file was applied"
+	case "cancel":
+		return "the run was cancelled, so no new work was started; admitted effects are reported in this result and no staged file was applied"
+	}
+	return "the run stopped admitting new work (" + cause + "); no staged file was applied"
 }
 
 // errBudgetExhausted is the active-work budget's own cancel cause: it is how
@@ -488,6 +515,11 @@ func (in *instance) run(ctx context.Context, src string, dispatch DispatchFunc, 
 		uint64(in.outPtr), uint64(in.outCap), uint64(lenPtr))
 	out := Result{Texts: st.snapshotTexts(), Logs: st.snapshotLogs(), Calls: st.snapshotCalls(), Bytes: st.snapshotBytes()}
 	if err != nil {
+		// A stop that latched before the trap is the program's cause.
+		if stop := st.stop(); stop != "" {
+			out.Stop = stop
+			return out, &CallError{Class: "cancelled", Message: stopMessage(stop)}
+		}
 		// A trap or a deadline: wasm is gone, but the host already owns what
 		// the program emitted.
 		if cctx.Err() != nil {
@@ -527,6 +559,13 @@ func (in *instance) run(ctx context.Context, src string, dispatch DispatchFunc, 
 	// overran a resource even if it caught the refusal.
 	if latched := st.latched(); latched != "" {
 		return decoded, &CallError{Class: "limit", Message: latched}
+	}
+	// A latched admission stop is a host fact the guest cannot clear by
+	// catching the refusal (§4.2): it is the program's cause, reported with
+	// the output the program had already produced.
+	if stop := st.stop(); stop != "" {
+		decoded.Stop = stop
+		return decoded, &CallError{Class: "cancelled", Message: stopMessage(stop)}
 	}
 	// maxOutputBytes covers the explicit return together with text and log.
 	if emitted := st.outputBytes(); len(decoded.Value)+emitted > opts.MaxOutputBytes {

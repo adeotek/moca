@@ -1082,6 +1082,15 @@ func (s *stageLane) stop(class, why string) *codemode.CallError {
 	return s.latch(&codemode.CallError{Class: class, Message: msg})
 }
 
+// stageCause names an admission-barrier cause for a stage refusal (§4.2): the
+// batch stops where it is, and the message says which fact stopped it.
+func stageCause(cause string) string {
+	if cause == InterruptSteer {
+		return "the user sent a message, so no new work was started"
+	}
+	return "the run was cancelled, so no new work was started"
+}
+
 // applyBatch is §4.1 #5's commit boundary: preflight the complete set, one
 // aggregate question for the immutable manifest, the same preflight again after
 // consent, then ordered per-target publication with a revalidation and a
@@ -1095,9 +1104,11 @@ func (s *stageLane) applyBatch(ctx context.Context) ([]stageOutcome, *stageBatch
 	if cerr := s.validateAll(); cerr != nil {
 		return nil, s.batch, cerr
 	}
-	if err := ctx.Err(); err != nil {
+	// Before consent: a steered or cancelled run asks nobody and writes
+	// nothing (§4.2).
+	if cause := Interrupted(ctx, s.env); cause != "" {
 		return nil, s.batch, s.latch(&codemode.CallError{Class: "cancelled",
-			Message: "cancelled before the batch's approval was requested; nothing was written"})
+			Message: stageCause(cause) + " before the batch's approval was requested; nothing was written"})
 	}
 	if s.syncMode() != "yolo" {
 		// Exactly one question for the whole immutable manifest: no session or
@@ -1110,9 +1121,12 @@ func (s *stageLane) applyBatch(ctx context.Context) ([]stageOutcome, *stageBatch
 				Message: fmt.Sprintf("the multi-file stage was denied; none of the %d files was applied", len(s.targets))})
 		}
 	}
-	if err := ctx.Err(); err != nil {
+	// After the answer and before the first effect: an approval does not
+	// outlive the run it was asked for. A message that arrived while the
+	// question was open stops the batch here.
+	if cause := Interrupted(ctx, s.env); cause != "" {
 		return nil, s.batch, s.latch(&codemode.CallError{Class: "cancelled",
-			Message: "cancelled before the batch was applied; nothing was written"})
+			Message: stageCause(cause) + " after the approval; nothing was written"})
 	}
 	// The approval covered the images the human saw, so the whole set is
 	// revalidated after the answer before the first effect.
@@ -1125,8 +1139,11 @@ func (s *stageLane) applyBatch(ctx context.Context) ([]stageOutcome, *stageBatch
 		return nil, s.batch, cerr
 	}
 	for i, t := range s.targets {
-		if err := ctx.Err(); err != nil {
-			return s.landed, s.batch, s.stop("cancelled", fmt.Sprintf("cancellation before %s was written", t.display))
+		// Before each file commit: the barrier again at the effect boundary,
+		// so a message queued after the last confirmed target stops the
+		// suffix instead of landing one more file.
+		if cause := Interrupted(ctx, s.env); cause != "" {
+			return s.landed, s.batch, s.stop("cancelled", fmt.Sprintf("%s before %s was written", stageCause(cause), t.display))
 		}
 		// The effect boundary: identity, version/absence, parents and the read
 		// guard again, immediately before this target's publication.
@@ -1184,17 +1201,17 @@ func (s *stageLane) applySingle(ctx context.Context) (*stageOutcome, *codemode.C
 		s.env.internalRefusal = true
 		return nil, &codemode.CallError{Class: "refused", Message: planWriteRefusal}
 	}
-	// Cancellation is checked before the effect: a program that was cancelled
-	// or steered away must not land its target on the way out.
-	if err := ctx.Err(); err != nil {
-		return nil, &codemode.CallError{Class: "cancelled", Message: "cancelled before the staged target could be applied; nothing was written"}
+	// The barrier is checked before the effect: a program that was cancelled
+	// or steered away must not land its target on the way out (§4.2).
+	if cause := Interrupted(ctx, s.env); cause != "" {
+		return nil, &codemode.CallError{Class: "cancelled", Message: stageCause(cause) + " before the staged target could be applied; nothing was written"}
 	}
 	w, err := prepareWrite(s.env, abs, t.post)
 	if err != nil {
 		return nil, &codemode.CallError{Class: "refused", Message: err.Error()}
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, &codemode.CallError{Class: "cancelled", Message: "cancelled before the staged target was written; nothing was applied"}
+	if cause := Interrupted(ctx, s.env); cause != "" {
+		return nil, &codemode.CallError{Class: "cancelled", Message: stageCause(cause) + " before the staged target was written; nothing was applied"}
 	}
 	// A singleton is journaled too: preserving the ordinary permission and
 	// undo semantics does not remove the need to explain a crash after

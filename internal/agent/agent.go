@@ -236,6 +236,12 @@ type Agent struct {
 func New(o Options) (*Agent, error) {
 	a := &Agent{opts: o, entries: o.Prior}
 	a.codemode = o.Config.CodemodeMode() == config.CodemodeOn
+	// The codemode programs and the outer batch check their admission barrier
+	// (§4.2) against this session's steering queue. Off never consults it, so
+	// off scheduling is untouched.
+	if a.codemode && a.opts.Env != nil {
+		a.opts.Env.Interrupt = a.interrupt
+	}
 	// One Agent is one session: the "allow for this session" set lives in
 	// this wrapper, so /clear and /resume (a new Agent) start empty and
 	// /mode, /model and /effort keep it. nil in stays nil (-p denies).
@@ -948,6 +954,20 @@ func (a *Agent) run(ctx context.Context, prompt string, o RunOpts) (Outcome, err
 			if ctx.Err() != nil {
 				a.abort(session.AbortedByUser)
 				return Outcome{}, ctx.Err()
+			}
+			if a.codemode {
+				// The admission barrier (§4.2) also guards the outer batch: a
+				// message queued while an earlier sibling ran means no later
+				// sibling starts. The skipped call still gets exactly one
+				// factual result — never silence — and the queued text follows
+				// every result of this batch.
+				if cause := a.interrupt(); cause != "" {
+					a.emit(ToolStart{Call: call})
+					if err := a.result(call, tools.InterruptedResult(cause)); err != nil {
+						return Outcome{}, err
+					}
+					continue
+				}
 			}
 			a.emit(ToolStart{Call: call})
 			var r tools.Result

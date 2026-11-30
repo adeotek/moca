@@ -357,6 +357,15 @@ type Env struct {
 	// be opened fails closed instead of writing unlocked.
 	Journal         Journal
 	JournalRequired bool
+	// Interrupt is the run's admission barrier (§4.2): "" while new work may
+	// start, or the cause once a steering message or a cancel is queued —
+	// InterruptSteer or InterruptCancel. The codemode tool checks it at every
+	// nested admission (each capability call and each batch element, through
+	// the engine), before the aggregate file question, after the answer and
+	// before each file commit, and before applying a returned program. The
+	// agent installs it for a mode-on run; nil (off mode, hand-built Envs)
+	// admits everything, so off scheduling is unchanged.
+	Interrupt func() string
 	// Effect is the persisted outer call identity the agent binds before
 	// Registry.Run (session header entry + tool_use entry id + ordinal). It is
 	// empty in off mode and whenever no journal could anchor the call. The live
@@ -505,6 +514,44 @@ func recordExecuted(env *Env, call llm.ToolCall) {
 	if len(env.Executed) > executedCap {
 		env.Executed = env.Executed[:executedCap]
 	}
+}
+
+// The run's admission barrier's two causes (§4.2). A queued user message and a
+// cancellation both stop new work, but they are not the same fact: the first is
+// followed by the user's own text, the second ends the run.
+const (
+	InterruptSteer  = "steer"
+	InterruptCancel = "cancel"
+)
+
+// Interrupted is the barrier's cause for this call, or "": the run's queued
+// steering first (the agent's latch), then a cancelled context. Every host-side
+// admission point reads the same function, so the program and its file batch
+// can never disagree about whether the run is still admitting work.
+func Interrupted(ctx context.Context, env *Env) string {
+	if env != nil && env.Interrupt != nil {
+		if cause := env.Interrupt(); cause != "" {
+			return cause
+		}
+	}
+	// A program whose own active budget expired is timed out, not steered away:
+	// the deadline keeps its own cause (and its live effect stays
+	// outcome_unknown/cause-timeout) instead of being misreported as a
+	// cancellation.
+	if ctx != nil && ctx.Err() != nil && !ActiveClockExpired(ctx) {
+		return InterruptCancel
+	}
+	return ""
+}
+
+// InterruptedResult is the one factual result a call that never started owes
+// its provider: it names the cause and says nothing ran. A skipped sibling is
+// never silence — every outer tool_use keeps exactly one result (§4.2).
+func InterruptedResult(cause string) Result {
+	if cause == InterruptCancel {
+		return Result{IsError: true, Content: "not executed: the run was cancelled before this call was dispatched; nothing ran and this call will not be retried"}
+	}
+	return Result{IsError: true, Content: "not executed: a queued user message arrived before this call was dispatched, so no new work was started; the message is delivered after this batch's results"}
 }
 
 type Registry struct {
