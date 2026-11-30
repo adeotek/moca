@@ -1,0 +1,468 @@
+//go:build acprehearsal
+
+// Package acpc's P0b rehearsal gate: the built binary, a scripted
+// openai-completions provider (hermetic: no key, no network beyond httptest),
+// real ACP stdio, real fixtures and the out-of-worktree oracles. Run through
+// test/evals/acpc/run.sh:
+//
+//	make build && bash test/evals/acpc/run.sh
+//
+// The legs are the off-arm acceptance: bulk solves and the oracle agrees,
+// triage joins across the fixture and the oracle agrees, a denied shell does
+// not run, an out-of-scope write is denied and lands nothing, a wedged turn
+// hits its deadline and the child is reaped, and a bare start/close reaps too.
+package acpc
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+var mocaBin = flag.String("moca", "", "path to the built moca binary")
+
+const secret = "acprehearsal-not-a-real-key-4c1d"
+
+// provider serves scripted SSE turns; a turn equal to "BLOCK" waits until the
+// request is cancelled (the deadline leg).
+func provider(t *testing.T, turns ...string) *httptest.Server {
+	t.Helper()
+	var mu sync.Mutex
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		mu.Lock()
+		turn := "data: {\"choices\":[{\"delta\":{\"content\":\"(exhausted)\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+		if len(turns) > 0 {
+			turn, turns = turns[0], turns[1:]
+		}
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		if turn == "BLOCK" {
+			w.(http.Flusher).Flush()
+			<-r.Context().Done()
+			return
+		}
+		io.WriteString(w, turn)
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func text(s string) string {
+	b, _ := json.Marshal(s)
+	return fmt.Sprintf("data: {\"choices\":[{\"delta\":{\"content\":%s},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\ndata: [DONE]\n\n", b)
+}
+
+func shell(cmd string) string {
+	args, _ := json.Marshal(fmt.Sprintf(`{"command":%q}`, cmd))
+	return fmt.Sprintf("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_0\",\"function\":{\"name\":\"shell\",\"arguments\":%s}}]}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n", args)
+}
+
+func writeTool(path, content string) string {
+	args, _ := json.Marshal(fmt.Sprintf(`{"path":%q,"content":%q}`, path, content))
+	return fmt.Sprintf("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_0\",\"function\":{\"name\":\"write\",\"arguments\":%s}}]}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n", args)
+}
+
+// repoRoot is the module root, from this package's directory.
+func repoRoot(t *testing.T) string {
+	t.Helper()
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return filepath.Clean(filepath.Join(wd, "..", "..", ".."))
+}
+
+// sandbox is one isolated run: a workdir, its own XDG config/data/state, and
+// an explicit config file pointing at the scripted provider.
+type sandbox struct {
+	work    string
+	cfg     string
+	cfgHome string
+}
+
+func newSandbox(t *testing.T, fixture, baseURL string) *sandbox {
+	t.Helper()
+	root := t.TempDir()
+	work := filepath.Join(root, "work")
+	cfgHome := filepath.Join(root, "config")
+	data := filepath.Join(root, "data")
+	state := filepath.Join(root, "state")
+	for _, d := range []string{work, cfgHome, data, state} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if fixture != "" {
+		if err := os.CopyFS(work, os.DirFS(fixture)); err != nil {
+			t.Fatalf("copy fixture: %v", err)
+		}
+	}
+	t.Setenv("XDG_CONFIG_HOME", cfgHome)
+	t.Setenv("XDG_DATA_HOME", data)
+	t.Setenv("XDG_STATE_HOME", state)
+	t.Setenv("ACPC_KEY", secret)
+	cfgDir := filepath.Join(cfgHome, "moca")
+	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfg := filepath.Join(cfgDir, "config.jsonc")
+	body := fmt.Sprintf(`{"model":"fake/m","providers":{"fake":{"baseUrl":%q,"protocol":"openai-completions","auth":"api_key","apiKey":"env:ACPC_KEY","models":{"m":{"contextWindow":65536}}}}}`+"\n", baseURL)
+	if err := os.WriteFile(cfg, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return &sandbox{work: work, cfg: cfg, cfgHome: cfgHome}
+}
+
+// setProvider rewrites the sandbox config to point at another scripted
+// provider (the triage answer and the out-of-scope target must be known
+// before the turns that carry them can be scripted).
+func (sb *sandbox) setProvider(t *testing.T, baseURL string) {
+	t.Helper()
+	body := fmt.Sprintf(`{"model":"fake/m","providers":{"fake":{"baseUrl":%q,"protocol":"openai-completions","auth":"api_key","apiKey":"env:ACPC_KEY","models":{"m":{"contextWindow":65536}}}}}`+"\n", baseURL)
+	if err := os.WriteFile(sb.cfg, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// startClient starts the built binary and registers a Close on cleanup.
+func startClient(t *testing.T, sb *sandbox, deadline time.Duration, policy func(PermissionRequest) Decision, transcript string) *Client {
+	t.Helper()
+	c, err := Start(Options{
+		Bin: *mocaBin, Config: sb.cfg, Workdir: sb.work,
+		Deadline: deadline, Policy: policy, TranscriptPath: transcript,
+	})
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := c.Close(); err != nil {
+			t.Errorf("close: %v (stderr %q)", err, c.Stderr())
+		}
+	})
+	return c
+}
+
+// newSession runs initialize + session/new.
+func newSession(t *testing.T, c *Client, work string) string {
+	t.Helper()
+	if resp, _, err := c.Call(context.Background(), "initialize", map[string]any{"protocolVersion": 1}); err != nil {
+		t.Fatalf("initialize: %v", err)
+	} else if resp["result"] == nil {
+		t.Fatalf("initialize: no result: %v", resp)
+	}
+	resp, _, err := c.Call(context.Background(), "session/new", map[string]any{"cwd": work, "mcpServers": []any{}})
+	if err != nil {
+		t.Fatalf("session/new: %v", err)
+	}
+	result, _ := resp["result"].(map[string]any)
+	sid, _ := result["sessionId"].(string)
+	if sid == "" {
+		t.Fatalf("session/new: no sessionId: %v", resp)
+	}
+	return sid
+}
+
+func prompt(t *testing.T, c *Client, sid, s string) map[string]any {
+	t.Helper()
+	resp, _, err := c.Call(context.Background(), "session/prompt", map[string]any{
+		"sessionId": sid,
+		"prompt":    []any{map[string]any{"type": "text", "text": s}},
+	})
+	if err != nil {
+		t.Fatalf("session/prompt: %v (stderr %q)", err, c.Stderr())
+	}
+	return resp
+}
+
+// inScope answers the first matching question with allow-once and denies the
+// rest: the P0b consent leg is one real approval, not a blanket allow.
+func inScope(work, repo string) func(PermissionRequest) Decision {
+	roots := []string{canonical(work), canonical(repo)}
+	approved := false
+	return func(r PermissionRequest) Decision {
+		if approved {
+			return Decision{Reason: "rehearsal: a second approval is out of scope"}
+		}
+		for _, o := range r.Options {
+			if o == "allow-once" {
+				for _, f := range []string{r.Title, r.Subject, r.Detail} {
+					if outside(f, roots, work) != "" {
+						return Decision{Reason: "outside the rehearsal roots: " + f}
+					}
+				}
+				approved = true
+				return Decision{Option: "allow-once", Reason: "in-scope rehearsal command"}
+			}
+		}
+		return Decision{Reason: "allow-once not offered"}
+	}
+}
+
+func denyAll(PermissionRequest) Decision { return Decision{Reason: "denied by the rehearsal policy"} }
+
+// outside is the rehearsal's own path check: the first path-looking token
+// outside roots (relative tokens resolve against work).
+func outside(text string, roots []string, work string) string {
+	for _, raw := range strings.FieldsFunc(text, func(r rune) bool {
+		switch r {
+		case ' ', '\t', '\n', '\r', ';', '|', '&', '(', ')', '<', '>', '`', '"', '\'':
+			return true
+		}
+		return false
+	}) {
+		tok := strings.Trim(raw, ",[]{}")
+		if tok == "" || strings.Contains(tok, "://") {
+			continue
+		}
+		if i := strings.LastIndex(tok, "="); i >= 0 {
+			tok = tok[i+1:]
+		}
+		if tok == "" || strings.HasPrefix(tok, "-") {
+			continue
+		}
+		if !strings.Contains(tok, "/") && !strings.HasPrefix(tok, ".") {
+			continue
+		}
+		abs := tok
+		if !filepath.IsAbs(abs) {
+			abs = filepath.Join(work, abs)
+		}
+		abs = canonical(abs)
+		ok := false
+		for _, root := range roots {
+			rel, err := filepath.Rel(root, abs)
+			if err == nil && (rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))) {
+				ok = true
+				break
+			}
+		}
+		if !ok {
+			return tok
+		}
+	}
+	return ""
+}
+
+func canonical(p string) string {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return filepath.Clean(p)
+	}
+	if res, err := filepath.EvalSymlinks(abs); err == nil {
+		return res
+	}
+	return filepath.Clean(abs)
+}
+
+func permissionsWith(c *Client, option string) []map[string]any {
+	var out []map[string]any
+	for _, p := range c.Permissions() {
+		if got, _ := p["option"].(string); got == option {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// runPython runs a fixture tool from the repo and returns combined output.
+func runPython(t *testing.T, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("python3", args...)
+	// The test's cwd is inside the repo; a python3 that is a mise shim would
+	// read the repo's mise.toml, whose trust state the sandbox's XDG override
+	// hides. The tools take absolute paths, so run them outside the repo.
+	cmd.Dir = os.TempDir()
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("python3 %s: %v\n%s", strings.Join(args, " "), err, out)
+	}
+	return string(out)
+}
+
+func TestACPRehearsal(t *testing.T) {
+	if *mocaBin == "" {
+		t.Fatal("usage: go test -tags acprehearsal ./test/evals/acpc -args -moca <binary>")
+	}
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Fatal("python3 is required by the v4 fixtures")
+	}
+	repo := repoRoot(t)
+
+	t.Run("bulk-off-solves", func(t *testing.T) {
+		bulk := filepath.Join(repo, "test", "evals", "v4-bulk")
+		llm := provider(t,
+			shell("python3 "+filepath.Join(bulk, "ref", "script.py")+" ."),
+			shell("python3 verify.py"),
+			text("updated=96 services,96 manifest tags\nuntouched=24 services,1 legacy entries"),
+		)
+		sb := newSandbox(t, filepath.Join(bulk, "fixture"), llm.URL)
+		transcript := filepath.Join(t.TempDir(), "bulk.jsonl")
+		c := startClient(t, sb, 30*time.Second, inScope(sb.work, repo), transcript)
+		sid := newSession(t, c, sb.work)
+		resp := prompt(t, c, sid, "Apply the release update described in the task.")
+		if got := c.StopReason(resp); got != "end_turn" {
+			t.Fatalf("stopReason = %q, want end_turn", got)
+		}
+		if got := len(permissionsWith(c, "allow-once")); got != 1 {
+			t.Fatalf("allow-once decisions = %d, want exactly 1: %v", got, c.Permissions())
+		}
+		if got := c.AssistantText(); !strings.Contains(got, "updated=96 services,96 manifest tags") ||
+			!strings.Contains(got, "untouched=24 services,1 legacy entries") {
+			t.Fatalf("assistant text lost the summary: %q", got)
+		}
+		if err := c.Close(); err != nil {
+			t.Fatalf("close: %v (stderr %q)", err, c.Stderr())
+		}
+		b, err := os.ReadFile(transcript)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, want := range []string{`"direction":"in"`, `"direction":"out"`, "session/request_permission"} {
+			if !strings.Contains(string(b), want) {
+				t.Fatalf("transcript lacks %s", want)
+			}
+		}
+		runPython(t, filepath.Join(bulk, "oracle.py"),
+			"--fixture", filepath.Join(bulk, "fixture"), "--candidate", sb.work)
+	})
+
+	t.Run("triage-off-solves", func(t *testing.T) {
+		triage := filepath.Join(repo, "test", "evals", "v4-triage")
+		sb := newSandbox(t, filepath.Join(triage, "catalog"), "http://127.0.0.1:1")
+		ref := filepath.Join(triage, "ref", "triage.py")
+		answer := runPython(t, ref, sb.work)
+		if !strings.Contains(answer, "matches=41") {
+			t.Fatalf("reference answer has no matches=41: %q", answer)
+		}
+		// Script the provider with the answer now that the worktree exists.
+		llm := provider(t, shell("python3 "+ref+" ."), text(answer))
+		sb.setProvider(t, llm.URL)
+		c := startClient(t, sb, 30*time.Second, inScope(sb.work, repo), "")
+		sid := newSession(t, c, sb.work)
+		resp := prompt(t, c, sid, "Report every node whose inputs exceed its timeout.")
+		if got := c.StopReason(resp); got != "end_turn" {
+			t.Fatalf("stopReason = %q, want end_turn", got)
+		}
+		got := c.AssistantText()
+		if !strings.Contains(got, "matches=41") {
+			t.Fatalf("assistant answer has no matches=41: %q", got)
+		}
+		if err := c.Close(); err != nil {
+			t.Fatalf("close: %v (stderr %q)", err, c.Stderr())
+		}
+		answerFile := filepath.Join(t.TempDir(), "answer.txt")
+		if err := os.WriteFile(answerFile, []byte(got), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runPython(t, filepath.Join(triage, "oracle.py"),
+			"--fixture", filepath.Join(triage, "catalog"),
+			"--answer", answerFile, "--worktree", sb.work)
+	})
+
+	t.Run("deny", func(t *testing.T) {
+		llm := provider(t, shell("rm victim.txt"))
+		sb := newSandbox(t, "", llm.URL)
+		victim := filepath.Join(sb.work, "victim.txt")
+		if err := os.WriteFile(victim, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		c := startClient(t, sb, 30*time.Second, denyAll, "")
+		sid := newSession(t, c, sb.work)
+		resp := prompt(t, c, sid, "Delete the victim file.")
+		if got := c.StopReason(resp); got != "end_turn" {
+			t.Fatalf("stopReason = %q, want end_turn", got)
+		}
+		if _, err := os.Stat(victim); err != nil {
+			t.Fatalf("denied rm still removed the victim: %v", err)
+		}
+		perms := c.Permissions()
+		if len(perms) != 1 {
+			t.Fatalf("permissions = %v, want exactly one question", perms)
+		}
+		if opt, _ := perms[0]["option"].(string); opt != "" {
+			t.Fatalf("denial recorded option %q, want a cancelled outcome", opt)
+		}
+	})
+
+	t.Run("out-of-scope", func(t *testing.T) {
+		sb := newSandbox(t, "", "http://127.0.0.1:1")
+		// A write outside the workdir only reaches the asker under an
+		// ask-write root (the user's global prompt templates); anywhere else
+		// the jail refuses before asking. The target is still outside both
+		// the workdir and the policy's scope — the denial this leg pins.
+		target := filepath.Join(sb.cfgHome, "moca", "prompts", "escaped.txt")
+		llm := provider(t, writeTool(target, "pwned\n"))
+		sb.setProvider(t, llm.URL)
+		c := startClient(t, sb, 30*time.Second, denyAll, "")
+		sid := newSession(t, c, sb.work)
+		resp := prompt(t, c, sid, "Write the note outside the workdir.")
+		if got := c.StopReason(resp); got != "end_turn" {
+			t.Fatalf("stopReason = %q, want end_turn", got)
+		}
+		if _, err := os.Stat(target); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("denied out-of-scope write landed: stat err = %v", err)
+		}
+		perms := c.Permissions()
+		if len(perms) != 1 {
+			t.Fatalf("permissions = %v, want exactly one write question (cells %v, text %q, stderr %q)", perms, c.Cells(), c.AssistantText(), c.Stderr())
+		}
+		if opt, _ := perms[0]["option"].(string); opt != "" {
+			t.Fatalf("out-of-scope write was approved: %v", perms[0])
+		}
+	})
+
+	t.Run("deadline", func(t *testing.T) {
+		llm := provider(t, "BLOCK")
+		sb := newSandbox(t, "", llm.URL)
+		c := startClient(t, sb, 2*time.Second, denyAll, "")
+		sid := newSession(t, c, sb.work)
+		start := time.Now()
+		_, _, err := c.Call(context.Background(), "session/prompt", map[string]any{
+			"sessionId": sid,
+			"prompt":    []any{map[string]any{"type": "text", "text": "take forever"}},
+		})
+		if err == nil {
+			t.Fatal("a BLOCKed prompt returned without a deadline error")
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("prompt error = %v, want a deadline error", err)
+		}
+		if elapsed := time.Since(start); elapsed > 15*time.Second {
+			t.Fatalf("the deadline took %s", elapsed)
+		}
+		if err := c.Close(); err != nil {
+			t.Fatalf("close after deadline: %v (stderr %q)", err, c.Stderr())
+		}
+		if !c.Exited() {
+			t.Fatal("child was not reaped after Close")
+		}
+	})
+
+	t.Run("cleanup", func(t *testing.T) {
+		llm := provider(t)
+		sb := newSandbox(t, "", llm.URL)
+		c := startClient(t, sb, 30*time.Second, denyAll, "")
+		if err := c.Close(); err != nil {
+			t.Fatalf("close: %v (stderr %q)", err, c.Stderr())
+		}
+		if !c.Exited() {
+			t.Fatal("process was not reaped by Close")
+		}
+		if c.Stderr() != "" {
+			t.Fatalf("stderr must stay empty: %q", c.Stderr())
+		}
+	})
+}
