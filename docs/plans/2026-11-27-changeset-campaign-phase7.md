@@ -3,6 +3,12 @@
 Status: **run. 70 valid runs across two sizes, $1.05. The changeset surface lost to the
 status quo on every axis, at both sizes.**
 
+> **Correction appended 2026-11-29.** Two claims below do not survive audit: the additive cohort is
+> **39/45**, not 39/50, and the no-shell "placement" result measured **local versus remote hashing**,
+> not the surface. The ratio `0.65 [0.55, 0.77]` is **withdrawn**, not reinterpreted. See
+> "Correction: the no-shell placement claim is withdrawn" at the end; where the two disagree, the
+> correction governs.
+
 ## Design
 
 Three arms per scenario, model pinned to `opencode-go/deepseek-v4.1-flash`, binary built with
@@ -188,3 +194,68 @@ is not evidence, and the cost and turn intervals straddle 1.00.
 `delete`, `exec`) are not built.** Pinning the cost effect honestly would cost ≈ $11, more than the
 phase's whole cap. Where codemode is worth shipping is unchanged and pinned: `changeset-noshell`,
 0.65 tokens/solved [0.55, 0.77] with 13/13 against the control's 12/13.
+
+---
+
+## Correction: the no-shell placement claim is withdrawn (2026-11-29)
+
+This section supersedes the "Follow-up 4" result and the placement recommendation that follows it.
+It changes no raw outcome: every number below comes from the retained transcripts and the metrics
+files named in the label, re-read on 2026-11-29.
+
+### 1. The count was 39/45, not 39/50
+
+The additive cohort is three cells, two of them ten-run **pairs** of scenarios and one five-run scale
+cell:
+
+| Cell | Pins | Registry | Total |
+|---|---|---|---|
+| `campaign.p7c-workspace` | 9/10 | 9/10 | 18/20 |
+| `campaign.p7c-workspace-edits` | 10/10 | 9/10 | 19/20 |
+| `campaign.p7d-workspace-edits` (scale) | — | — | 2/5 |
+| **candidate** | | | **39/45** |
+| `campaign.p7c-off` / `p7d-off` (control) | | | **25/25** |
+
+"All five codemode failures" above is also wrong: there are **six** across the three cells (2 + 1 + 3).
+
+### 2. The no-shell cell never applied a batch
+
+Twelve transcripts per arm are retained (the 13th run keeps its metrics row only). Counted from the
+tool uses paired with their results:
+
+| | candidate (`cm-workspace-edits`) | control (`cm-off`) |
+|---|---|---|
+| `codemode` calls | 102 (74 non-error) | — |
+| `changeset applied` receipts | **0** | — |
+| discard receipts | **12** (one per run) | — |
+| `edit` | 961 (904 succeeded) | 782 (782) |
+| `write` | 200 (184) | 187 (187) |
+| `web` | 0 | **1,135** (1,126 succeeded), 93–102 per run |
+| `shell` | 7 (0 succeeded) | 49 (1 succeeded: the allowlist's `true`) |
+
+So the candidate solved the task with ordinary edits and writes while **every staged batch was
+discarded** — headless `-p` in ask mode has no approver, and the arm was never able to land one. The
+0.65 tokens/solved ratio therefore describes two arms that both used direct tools, one of which also
+wrote a program per run and had it thrown away.
+
+### 3. What the difference actually measured
+
+The fixture requires SHA-256: the tag is the first seven hex characters of `sha256("salt:name:replicas")`
+(`changeset-scale/prompt.txt:6`, and `fixture/verify.py:30` derives each `releaseId` the same way). The
+candidate had `sha256` locally in its prelude; the control had no local digest and spent ~94 `web`
+calls per run asking a remote API. The measured gap tracks **that primitive**, not the surface.
+
+### 4. What survives, and what does not
+
+- **Does not survive:** "where no shell exists, codemode wins on tokens per solved task", the
+  `0.65 [0.55, 0.77]` interval, and the recommendation to ship on that placement.
+- **Survives:** the additive surface loses to the status quo wherever a shell exists (25/25 control,
+  39/45 candidate; at scale 5/5 against 2/5, and later 7/8 with one genuine content failure). The
+  corrected grader reading — a `codemode` call is a mutation only when the program stages an edit —
+  changes no outcome here.
+- **Untested:** an *exclusive* surface, and a fair no-shell comparison. Both need a driver that can
+  approve a batch (ACP, not `-p`) and a fixture that does not reward a primitive one arm lacks.
+  `docs/plans/2026-11-27-codemode-v4-exclusive-surface-v10.md` specifies exactly that (P0b, §7.1).
+
+The lesson to carry: an arm that cannot apply its own output is not a treatment, and a fixture that
+forces a digest is not a fair test of a surface.
