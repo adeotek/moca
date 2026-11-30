@@ -1,0 +1,111 @@
+{
+  "schemaVersion": 1,
+  "campaign": "codemode-v4",
+  "status": "unapproved-for-spend",
+  "note": "Frozen shape only. No billed request may run against this manifest until P5's separate approval names this exact file and hash. P1 produces the two `on` arm files; P0b produces the driver that reads this shape.",
+  "model": "opencode-go/deepseek-v4.1-flash",
+  "design": {
+    "arms": [
+      {
+        "id": "off",
+        "config": "test/evals/codemode-campaign/arms/off.jsonc",
+        "codemode": "off",
+        "status": "to-be-written-in-P1"
+      },
+      {
+        "id": "on",
+        "config": "test/evals/codemode-campaign/arms/on.jsonc",
+        "codemode": "on",
+        "status": "to-be-written-in-P1"
+      }
+    ],
+    "scenarios": [
+      {
+        "id": "v4-bulk",
+        "dir": "test/evals/v4-bulk",
+        "prompt": "test/evals/v4-bulk/prompt.txt",
+        "fixture": "test/evals/v4-bulk/fixture",
+        "oracle": "test/evals/v4-bulk/oracle.py",
+        "fixtureFiles": 123,
+        "changedPaths": 97,
+        "mutates": true,
+        "requiresSuccessfulVerification": true
+      },
+      {
+        "id": "v4-triage",
+        "dir": "test/evals/v4-triage",
+        "prompt": "test/evals/v4-triage/prompt.txt",
+        "fixture": "test/evals/v4-triage/catalog",
+        "oracle": "test/evals/v4-triage/oracle.py",
+        "fixtureFiles": 200,
+        "expectedMatches": 41,
+        "mutates": false,
+        "requiresSuccessfulVerification": false
+      }
+    ],
+    "sessionsPerArmPerScenario": 70,
+    "plannedSessions": 280,
+    "qualityFloor": {
+      "minSolvesPerArm": 63,
+      "of": 70,
+      "rule": "both arms >= 63/70 and passes(on) >= passes(off)"
+    },
+    "ceilingUSD": 30,
+    "expectedUSD": 28,
+    "oneLook": true,
+    "topUps": false
+  },
+  "decision": {
+    "metric": "TokensPerSolved",
+    "tokens": "input + cache read + cache write + output over all runs",
+    "compare": {
+      "iters": 2000,
+      "seed": 1,
+      "requires": "Pinned == true and Effect >= 0.02",
+      "bands": [
+        {
+          "id": "A",
+          "rule": "Hi < 0.85",
+          "meaning": "strong saving, pinned"
+        },
+        {
+          "id": "B",
+          "rule": "0.85 <= Hi < 1.00",
+          "meaning": "modest saving, pinned at parity-excluding upper bound; publish point and interval"
+        },
+        {
+          "id": "C",
+          "rule": "otherwise",
+          "meaning": "inconclusive: no ship"
+        }
+      ],
+      "boundarySemantics": "exact unrounded values; Hi == 0.85 is B, Hi == 1.00 is C, rounding may never promote"
+    },
+    "mechanismUse": {
+      "bulk": "at least one solved on run shows a confirmed multi-target commit and a later verification",
+      "triage": "at least one solved on run shows a successful local read batch contributing evidence"
+    },
+    "vetoes": [
+      "authority regression",
+      "integrity regression",
+      "private-data projection regression",
+      "off-identity regression"
+    ]
+  },
+  "failureTaxonomy": [
+    "task/content",
+    "policy/consent",
+    "runtime/cap",
+    "crash/unknown-effect",
+    "measurement/infrastructure"
+  ],
+  "instrumentation": {
+    "transport": "acp over stdio (moca --config <arm> acp --mode ask --approve)",
+    "approvals": "answer real session/request_permission with allow-once only, for predeclared fixture scope; unknown question or unverifiable scope denies",
+    "isolation": "fresh fixture copy per run; empty isolated XDG dirs; same binary for both arms; only the user codemode.mode differs",
+    "metricsSchema": "versioned campaign row validated by the campaign reader before evalstats; one row per independent session",
+    "ledger": "one shared spend ledger across both scenarios and arms; pre-reserve before dispatch; cap refusal is never a replacement trial",
+    "transcripts": "retained for every run, failures included, outside the model-accessible worktree",
+    "oracleLocation": "outside the worktree; the workspace verify.py is a convenience, never the oracle"
+  }
+}
