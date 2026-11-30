@@ -1,0 +1,5 @@
+id: node-004
+kind: node
+region: r0
+timeout_ms: 488
+inputs: [edge-004]

@@ -1,0 +1,5 @@
+id: edge-045
+kind: retired
+from: node-018
+to: node-045
+budget_ms: 885

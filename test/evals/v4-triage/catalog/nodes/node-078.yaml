@@ -1,0 +1,5 @@
+id: node-078
+kind: node
+region: r2
+timeout_ms: 466
+inputs: [edge-035, edge-078, edge-978]
