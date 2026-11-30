@@ -10,9 +10,11 @@
 // The legs are the acceptance: bulk solves and the oracle agrees, triage joins
 // across the fixture and the oracle agrees, a codemode program stages a file
 // change that lands through the ordinary guarded path, a program that stages
-// then throws leaves the tree byte-identical, a denied shell does not run, an
-// out-of-scope write is denied and lands nothing, a wedged turn hits its
-// deadline and the child is reaped, and a bare start/close reaps too.
+// then throws leaves the tree byte-identical, a live program runs an
+// allowlisted command through one ordinary permission answer and reports the
+// completed row, a denied shell does not run, an out-of-scope write is denied
+// and lands nothing, a wedged turn hits its deadline and the child is reaped,
+// and a bare start/close reaps too.
 package acpc
 
 import (
@@ -108,7 +110,16 @@ func writeTool(path, content string) string {
 
 // codemodeCall is one `codemode` tool call carrying a whole program.
 func codemodeCall(program string) string {
-	args, _ := json.Marshal(fmt.Sprintf(`{"program":%q}`, program))
+	return codemodeCallWith(`{"program":%q}`, program)
+}
+
+// codemodeLaneCall is the same with an explicit lane.
+func codemodeLaneCall(lane, program string) string {
+	return codemodeCallWith(fmt.Sprintf(`{"program":%%q,"lane":%q}`, lane), program)
+}
+
+func codemodeCallWith(format, arg string) string {
+	args, _ := json.Marshal(fmt.Sprintf(format, arg))
 	return fmt.Sprintf("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_0\",\"function\":{\"name\":\"codemode\",\"arguments\":%s}}]}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n", args)
 }
 
@@ -935,6 +946,66 @@ func TestACPRehearsal(t *testing.T) {
 		}
 		if again != 1 {
 			t.Fatalf("a repeated resume appended another result: %d", again)
+		}
+	})
+
+	t.Run("on-live-shell", func(t *testing.T) {
+		// A live program runs one command through the ordinary shell tool:
+		// exactly one permission question, allow-once, the command really runs
+		// (the victim file disappears), the program receives its output, and
+		// the result carries the completed effect row.
+		program := `const r = await tools.shell({command:"rm victim.txt && echo removed"});` +
+			` return {code: r.exit_code, out: r.output, timed: r.timed_out};`
+		llm := provider(t, codemodeLaneCall("live", program), text("live shell done"))
+		sb := newSandbox(t, "", llm.URL)
+		victim := filepath.Join(sb.work, "victim.txt")
+		if err := os.WriteFile(victim, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		sb.setCodemode(t, llm.URL)
+		c := startClient(t, sb, 30*time.Second, inScope(sb.work, repo), "")
+		sid := newSession(t, c, sb.work)
+		resp := prompt(t, c, sid, "Run one command through a live codemode program.")
+		if got := c.StopReason(resp); got != "end_turn" {
+			t.Fatalf("stopReason = %q, want end_turn (text %q, stderr %q)", got, c.AssistantText(), c.Stderr())
+		}
+		perms := c.Permissions()
+		if len(perms) != 1 {
+			t.Fatalf("permissions = %v, want exactly one ordinary question", perms)
+		}
+		title, _ := perms[0]["title"].(string)
+		detail, _ := perms[0]["detail"].(string)
+		if !strings.Contains(title+" "+detail, "rm victim.txt") {
+			t.Fatalf("the question does not show the command: title %q detail %q", title, detail)
+		}
+		if opt, _ := perms[0]["option"].(string); opt != "allow-once" {
+			t.Fatalf("decision = %q, want allow-once", opt)
+		}
+		if _, err := os.Stat(victim); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("the approved command did not run: %v", err)
+		}
+		bodies := llm.requests()
+		if len(bodies) < 2 {
+			t.Fatalf("the provider saw %d requests, want at least 2", len(bodies))
+		}
+		got := toolResults(bodies[1])
+		for _, want := range []string{`"outcome":"completed"`, `"op":"shell"`, "removed"} {
+			if !strings.Contains(got, want) {
+				t.Fatalf("the tool result lacks %s: %q", want, got)
+			}
+		}
+		if strings.Contains(got, `"class"`) {
+			t.Fatalf("the live call failed: %q", got)
+		}
+		if err := c.Close(); err != nil {
+			t.Fatalf("close: %v (stderr %q)", err, c.Stderr())
+		}
+		tr, err := os.ReadFile(transcriptFor(t, sid))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(tr), "rm victim.txt") || !strings.Contains(string(tr), `\"outcome\":\"completed\"`) {
+			t.Fatalf("the transcript does not show the live command and its completed row")
 		}
 	})
 

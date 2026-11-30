@@ -28,6 +28,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -106,8 +107,17 @@ type JournalTarget struct {
 	Pre    string `json:"pre,omitempty"`
 }
 
-// JournalRecord is one JSONL line. Type is begin | intent | record | finish |
-// abort; Session, Entry, Ordinal and Seq are on every phase.
+// JournalEffect is one live effect's content-free journal identity: the
+// operation class and the increasing inner sequence. It carries no command, no
+// arguments and no output.
+type JournalEffect struct {
+	Seq int    `json:"seq"`
+	Op  string `json:"op"`
+}
+
+// JournalRecord is one JSONL line. Type is begin | intent | record |
+// effect_intent | effect_outcome | finish | abort; Session, Entry, Ordinal and
+// Seq are on every phase.
 type JournalRecord struct {
 	Type    string          `json:"type"`
 	At      string          `json:"at"`
@@ -126,6 +136,16 @@ type JournalRecord struct {
 	Post    string          `json:"post,omitempty"`
 	Targets []JournalTarget `json:"targets,omitempty"`
 	Reason  string          `json:"reason,omitempty"`
+	// P3a live effects. Live marks a begin record for a program whose effects
+	// are commands rather than file targets; Effect is the effect's increasing
+	// inner sequence (never the guest frame id), Outcome is the fact the host
+	// settled (completed | refused | not_started | outcome_unknown) and Cause
+	// explains an unknown outcome (timeout, cancelled, host) without turning it
+	// into evidence that nothing ran.
+	Live    bool   `json:"live,omitempty"`
+	Effect  int    `json:"effect,omitempty"`
+	Outcome string `json:"outcome,omitempty"`
+	Cause   string `json:"cause,omitempty"`
 }
 
 // Journal is one transcript's changeset journal handle. It owns the lock from
@@ -384,6 +404,12 @@ func (j *Journal) validate(recs []JournalRecord) error {
 	return nil
 }
 
+// Identity returns the full header identity every record carries. The agent
+// binds it (with the outer tool_use entry and ordinal) as the host identity of
+// an admitted live effect, so a journal record and an effect row name the same
+// occurrence.
+func (j *Journal) Identity() JournalIdentity { return j.ident }
+
 // Records returns a copy of the complete records read or written so far.
 func (j *Journal) Records() []JournalRecord {
 	j.mu.Lock()
@@ -403,12 +429,24 @@ func (j *Journal) Started() bool {
 // image digest. It must return before the first change; a refusal here means
 // nothing was written.
 func (j *Journal) Begin(entryID string, ordinal int, targets []JournalTarget) error {
+	return j.begin(entryID, ordinal, targets, false)
+}
+
+// BeginLive syncs the begin record of a live program: the same outer identity,
+// no file targets. It must return before the first effect's intent; a live
+// program with no effects never begins, so a read-only program leaves no
+// sidecar.
+func (j *Journal) BeginLive(entryID string, ordinal int) error {
+	return j.begin(entryID, ordinal, nil, true)
+}
+
+func (j *Journal) begin(entryID string, ordinal int, targets []JournalTarget, live bool) error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if j.started {
 		return errors.New("journal: begin already recorded")
 	}
-	if entryID == "" || ordinal < 0 || len(targets) == 0 {
+	if entryID == "" || ordinal < 0 || (!live && len(targets) == 0) {
 		return errors.New("journal: a begin record needs the outer tool_use entry, its ordinal and at least one target")
 	}
 	if err := j.claim(); err != nil {
@@ -436,7 +474,7 @@ func (j *Journal) Begin(entryID string, ordinal int, targets []JournalTarget) er
 	}
 	j.f = f
 	j.entryID, j.ordinal = entryID, ordinal
-	if err := j.appendLocked(JournalRecord{Type: "begin", Targets: targets}); err != nil {
+	if err := j.appendLocked(JournalRecord{Type: "begin", Targets: targets, Live: live}); err != nil {
 		j.releaseLock()
 		return err
 	}
@@ -455,6 +493,34 @@ func (j *Journal) Intent(t JournalTarget) error {
 func (j *Journal) Landed(t JournalTarget) error {
 	return j.phase(JournalRecord{Type: "record", Op: t.Op, Path: t.Path, Absent: t.Absent,
 		Bytes: t.Bytes, Pre: t.Pre, Post: t.SHA256}, false)
+}
+
+// EffectIntent syncs a content-free record before one live effect is
+// dispatched: the operation class and the increasing inner sequence, never the
+// command, its arguments or its output. A crash after this record and before
+// the matching outcome leaves the effect outcome_unknown; it is never evidence
+// that the command did not run.
+func (j *Journal) EffectIntent(e JournalEffect) error {
+	if e.Seq <= 0 || e.Op == "" {
+		return errors.New("journal: an effect intent needs a positive sequence and an operation")
+	}
+	return j.phase(JournalRecord{Type: "effect_intent", Op: e.Op, Effect: e.Seq}, false)
+}
+
+// EffectOutcome syncs the fact the host settled for one live effect. An
+// outcome_unknown keeps its cause (timeout, cancelled, host); the reader must
+// not read it as "did not run".
+func (j *Journal) EffectOutcome(e JournalEffect, outcome, cause string) error {
+	if e.Seq <= 0 || e.Op == "" {
+		return errors.New("journal: an effect outcome needs a positive sequence and an operation")
+	}
+	switch outcome {
+	case "completed", "refused", "not_started", "outcome_unknown":
+	default:
+		return fmt.Errorf("journal: %q is not an effect outcome", outcome)
+	}
+	return j.phase(JournalRecord{Type: "effect_outcome", Op: e.Op, Effect: e.Seq,
+		Outcome: outcome, Cause: clip(cause, 40)}, false)
 }
 
 // Abort syncs the terminal record of a batch that landed nothing (or stopped
@@ -583,9 +649,28 @@ type JournalUse struct {
 	Entry    string
 	Ordinal  int
 	Targets  []JournalTarget
+	Live     bool
 	rows     []JournalRow
+	effects  []JournalEffectRow
 	Terminal string
 }
+
+// JournalEffectRow is one live effect's recovered status. It is a host fact,
+// never a guess: an intent without an outcome is outcome_unknown, not "did not
+// run".
+type JournalEffectRow struct {
+	Seq    int
+	Op     string
+	Status string
+	Cause  string
+}
+
+const (
+	effectCompletedJ  = "completed"
+	effectRefusedJ    = "refused"
+	effectNotStartedJ = "not_started"
+	effectUnknownJ    = "outcome_unknown"
+)
 
 // JournalUses groups complete records by outer tool_use entry and derives each
 // target's status. A record for a path the begin manifest does not name, an
@@ -596,6 +681,8 @@ func JournalUses(recs []JournalRecord) ([]JournalUse, error) {
 	idx := map[string]int{}
 	confirmed := map[string]map[string]JournalTarget{}
 	intended := map[string]map[string]bool{}
+	effIntents := map[string]map[int]JournalEffect{}
+	effOutcomes := map[string]map[int]JournalEffectRow{}
 	for _, r := range recs {
 		if r.Entry == "" {
 			return nil, fmt.Errorf("%w: a %s record carries no outer entry", ErrJournalMismatch, r.Type)
@@ -607,18 +694,58 @@ func JournalUses(recs []JournalRecord) ([]JournalUse, error) {
 			idx[r.Entry] = i
 			confirmed[r.Entry] = map[string]JournalTarget{}
 			intended[r.Entry] = map[string]bool{}
+			effIntents[r.Entry] = map[int]JournalEffect{}
+			effOutcomes[r.Entry] = map[int]JournalEffectRow{}
 		}
 		u := &uses[i]
 		switch r.Type {
 		case "begin":
-			if len(u.Targets) > 0 {
+			if len(u.Targets) > 0 || u.Live {
 				return nil, fmt.Errorf("%w: entry %s has two begin records", ErrJournalMismatch, r.Entry)
 			}
-			if len(r.Targets) == 0 {
+			if !r.Live && len(r.Targets) == 0 {
 				return nil, fmt.Errorf("%w: entry %s has an empty begin record", ErrJournalMismatch, r.Entry)
 			}
+			if r.Live && len(r.Targets) > 0 {
+				return nil, fmt.Errorf("%w: entry %s has a live begin record with file targets", ErrJournalMismatch, r.Entry)
+			}
+			u.Live = r.Live
 			u.Targets = append([]JournalTarget(nil), r.Targets...)
+		case "effect_intent":
+			if !u.Live || len(u.Targets) > 0 {
+				return nil, fmt.Errorf("%w: entry %s records an effect before a live begin", ErrJournalMismatch, r.Entry)
+			}
+			if r.Effect <= 0 || r.Op == "" {
+				return nil, fmt.Errorf("%w: entry %s has an effect intent without a sequence or operation", ErrJournalMismatch, r.Entry)
+			}
+			if _, dup := effIntents[r.Entry][r.Effect]; dup {
+				return nil, fmt.Errorf("%w: entry %s records effect %d twice", ErrJournalMismatch, r.Entry, r.Effect)
+			}
+			effIntents[r.Entry][r.Effect] = JournalEffect{Seq: r.Effect, Op: r.Op}
+		case "effect_outcome":
+			if !u.Live || len(u.Targets) > 0 {
+				return nil, fmt.Errorf("%w: entry %s records an effect outcome before a live begin", ErrJournalMismatch, r.Entry)
+			}
+			intent, ok := effIntents[r.Entry][r.Effect]
+			if !ok {
+				return nil, fmt.Errorf("%w: entry %s records an outcome for effect %d, which has no intent", ErrJournalMismatch, r.Entry, r.Effect)
+			}
+			if r.Op != intent.Op {
+				return nil, fmt.Errorf("%w: entry %s records effect %d as %q and %q", ErrJournalMismatch, r.Entry, r.Effect, intent.Op, r.Op)
+			}
+			if _, dup := effOutcomes[r.Entry][r.Effect]; dup {
+				return nil, fmt.Errorf("%w: entry %s records effect %d's outcome twice", ErrJournalMismatch, r.Entry, r.Effect)
+			}
+			switch r.Outcome {
+			case effectCompletedJ, effectRefusedJ, effectNotStartedJ, effectUnknownJ:
+			default:
+				return nil, fmt.Errorf("%w: entry %s records an unknown effect outcome %q", ErrJournalMismatch, r.Entry, r.Outcome)
+			}
+			effOutcomes[r.Entry][r.Effect] = JournalEffectRow{Seq: r.Effect, Op: r.Op, Status: r.Outcome, Cause: r.Cause}
 		case "intent":
+			if u.Live {
+				return nil, fmt.Errorf("%w: entry %s mixes file targets into a live program", ErrJournalMismatch, r.Entry)
+			}
 			if len(u.Targets) == 0 {
 				return nil, fmt.Errorf("%w: entry %s records an intent before its begin", ErrJournalMismatch, r.Entry)
 			}
@@ -627,7 +754,7 @@ func JournalUses(recs []JournalRecord) ([]JournalUse, error) {
 			}
 			intended[r.Entry][r.Path] = true
 		case "record":
-			if len(u.Targets) == 0 {
+			if u.Live || len(u.Targets) == 0 {
 				return nil, fmt.Errorf("%w: entry %s records an outcome before its begin", ErrJournalMismatch, r.Entry)
 			}
 			if !hasTarget(u.Targets, r.Path) {
@@ -641,6 +768,23 @@ func JournalUses(recs []JournalRecord) ([]JournalUse, error) {
 		}
 	}
 	for i := range uses {
+		if uses[i].Live {
+			seqs := make([]int, 0, len(effIntents[uses[i].Entry]))
+			for seq := range effIntents[uses[i].Entry] {
+				seqs = append(seqs, seq)
+			}
+			sort.Ints(seqs)
+			for _, seq := range seqs {
+				e := effIntents[uses[i].Entry][seq]
+				row := JournalEffectRow{Seq: seq, Op: e.Op, Status: effectUnknownJ,
+					Cause: "no outcome was recorded before the process stopped"}
+				if o, ok := effOutcomes[uses[i].Entry][seq]; ok {
+					row = o
+				}
+				uses[i].effects = append(uses[i].effects, row)
+			}
+			continue
+		}
 		if len(uses[i].Targets) == 0 {
 			return nil, fmt.Errorf("%w: entry %s has no begin record", ErrJournalMismatch, uses[i].Entry)
 		}
@@ -669,10 +813,18 @@ func hasTarget(ts []JournalTarget, path string) bool {
 // Rows is the derived per-target status, in the manifest's declaration order.
 func (u JournalUse) Rows() []JournalRow { return append([]JournalRow(nil), u.rows...) }
 
+// Effects is the derived per-effect status, in the inner sequence's order.
+func (u JournalUse) Effects() []JournalEffectRow {
+	return append([]JournalEffectRow(nil), u.effects...)
+}
+
 // Receipt is the one bounded factual tool_result a crashed batch owes the
 // model: confirmed, unknown and not-started rows, and an explicit statement
 // that nothing was re-executed, retried or reconstructed.
 func (u JournalUse) Receipt() string {
+	if u.Live {
+		return u.liveReceipt()
+	}
 	rows := u.rows
 	var confirmed, unknown, notStarted int
 	for _, r := range rows {
@@ -705,6 +857,52 @@ func (u JournalUse) Receipt() string {
 		}
 	}
 	b.WriteString("No file was re-executed, no write was retried and no state was reconstructed. Read the named files before continuing.")
+	return b.String()
+}
+
+// liveReceipt is the one bounded factual tool_result a crashed live program
+// owes the model: per-effect host outcomes and an explicit statement that
+// nothing was re-executed. An unknown outcome may have run; it is never
+// presented as "did not run".
+func (u JournalUse) liveReceipt() string {
+	var completed, refused, notStarted, unknown int
+	for _, r := range u.effects {
+		switch r.Status {
+		case effectCompletedJ:
+			completed++
+		case effectRefusedJ:
+			refused++
+		case effectNotStartedJ:
+			notStarted++
+		default:
+			unknown++
+		}
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "moca restarted before this call's result was recorded. Its live program left a journal: %d completed, %d refused, %d not started, %d outcome unknown.\n",
+		completed, refused, notStarted, unknown)
+	for _, status := range []string{effectCompletedJ, effectRefusedJ, effectNotStartedJ, effectUnknownJ} {
+		for _, r := range u.effects {
+			if r.Status != status {
+				continue
+			}
+			switch status {
+			case effectCompletedJ:
+				fmt.Fprintf(&b, "- completed: %s (effect %d)\n", r.Op, r.Seq)
+			case effectRefusedJ:
+				fmt.Fprintf(&b, "- refused: %s (effect %d) — it was not dispatched\n", r.Op, r.Seq)
+			case effectNotStartedJ:
+				fmt.Fprintf(&b, "- not started: %s (effect %d)\n", r.Op, r.Seq)
+			default:
+				cause := r.Cause
+				if cause == "" {
+					cause = "no outcome"
+				}
+				fmt.Fprintf(&b, "- outcome unknown: %s (effect %d, cause %s) — it may have run; check its effects before continuing\n", r.Op, r.Seq, clip(cause, 40))
+			}
+		}
+	}
+	b.WriteString("No command was re-executed or retried: an unknown outcome is not evidence that a command did not run.")
 	return b.String()
 }
 

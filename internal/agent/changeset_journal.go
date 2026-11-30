@@ -50,6 +50,18 @@ func (t toolsJournal) Landed(tg tools.JournalTarget) error {
 
 func (t toolsJournal) Abort(reason string) error { return t.j.Abort(reason) }
 
+// BeginLive starts a live program's effect journal: the same outer occurrence,
+// no file targets. A live command's intent and outcome follow it.
+func (t toolsJournal) BeginLive() error { return t.j.BeginLive(t.entryID, t.ordinal) }
+
+func (t toolsJournal) EffectIntent(e tools.JournalEffect) error {
+	return t.j.EffectIntent(session.JournalEffect{Seq: e.Seq, Op: e.Op})
+}
+
+func (t toolsJournal) EffectOutcome(e tools.JournalEffect, outcome, cause string) error {
+	return t.j.EffectOutcome(session.JournalEffect{Seq: e.Seq, Op: e.Op}, outcome, cause)
+}
+
 // openCallJournal opens this call's journal handle and binds it to the outer
 // tool_use entry's ordinal. A failure is logged and represented by a nil
 // handle: the batch then refuses (Env.JournalRequired), because an unlocked
@@ -87,13 +99,19 @@ func (a *Agent) runTool(ctx context.Context, call llm.ToolCall, use session.Entr
 		return a.opts.Tools.Run(ctx, a.opts.Env, call), nil
 	}
 	j, ordinal := a.openCallJournal(use)
+	// The host identity of an admitted live effect is the persisted outer
+	// occurrence — the session header entry the journal binds to, the tool_use
+	// entry id and its ordinal — never the provider call id.
+	a.opts.Env.Effect = tools.EffectIdentity{}
 	if j != nil {
 		a.opts.Env.Journal = toolsJournal{j: j, entryID: use.ID, ordinal: ordinal}
+		a.opts.Env.Effect = tools.EffectIdentity{Session: j.Identity().Entry, Entry: use.ID, Ordinal: ordinal}
 	}
 	a.opts.Env.JournalRequired = true
 	defer func() {
 		a.opts.Env.Journal = nil
 		a.opts.Env.JournalRequired = false
+		a.opts.Env.Effect = tools.EffectIdentity{}
 	}()
 	return a.opts.Tools.Run(ctx, a.opts.Env, call), j
 }
@@ -155,6 +173,23 @@ func reconcileJournal(w *session.Writer, entries []session.Entry, emit func(Even
 // recoveredBatchWarning is the bounded human notice for one reconciled batch:
 // counts only, never file contents.
 func recoveredBatchWarning(u session.JournalUse) string {
+	if u.Live {
+		var completed, refused, notStarted, unknown int
+		for _, r := range u.Effects() {
+			switch r.Status {
+			case "completed":
+				completed++
+			case "refused":
+				refused++
+			case "not_started":
+				notStarted++
+			default:
+				unknown++
+			}
+		}
+		return fmt.Sprintf("recovered an interrupted live program: %d commands completed, %d refused, %d not started, %d outcome unknown — no command was retried",
+			completed, refused, notStarted, unknown)
+	}
 	var confirmed, unknown, notStarted int
 	for _, r := range u.Rows() {
 		switch r.Status {

@@ -349,6 +349,18 @@ func TestFixtureInspectionByteCharging(t *testing.T) {
 	}
 }
 
+// A cancellation before the first instruction is its own cause, not a reactor
+// crash: no program ran, and a live effect's outcome is unaffected.
+func TestFixtureCancelBeforeStart(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, cerr := DefaultEngine().Execute(ctx, `return 1`,
+		func(context.Context, Call) (json.RawMessage, *CallError) { return nil, nil }, Options{})
+	if cerr == nil || cerr.Class != "cancelled" {
+		t.Fatalf("want cancelled, got %v", cerr)
+	}
+}
+
 // The deadline interrupts WASM: wazero closes the guest under the call, and the
 // result is a timeout, not a hang.
 func TestFixtureTimeout(t *testing.T) {
@@ -490,7 +502,7 @@ func TestFixtureDiscovery(t *testing.T) {
 	}
 }
 
-// The guest surface is exactly this slice's: the eight tool methods, the four
+// The guest surface is exactly this slice's: the served tool methods, the four
 // globals, and nothing v3 left behind (no sha256, ALL_TOOLS, store, load, exit).
 func TestFixtureGuestSurfaceIsExact(t *testing.T) {
 	rec := &recorder{}
@@ -512,7 +524,7 @@ func TestFixtureGuestSurfaceIsExact(t *testing.T) {
 	if err := json.Unmarshal(res.Value, &got); err != nil {
 		t.Fatalf("value %s: %v", res.Value, err)
 	}
-	if strings.Join(got.Tools, ",") != "batchRead,ls,read,search,stageEdit,stageWrite,web" {
+	if strings.Join(got.Tools, ",") != "batchRead,ls,mcp,read,search,shell,stageEdit,stageWrite,web" {
 		t.Fatalf("tools keys = %v", got.Tools)
 	}
 	if strings.Join(got.Web, ",") != "fetch,search" {

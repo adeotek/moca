@@ -1,7 +1,8 @@
 // The v4 guest prelude: the only JavaScript the model never wrote. It defines
 // the guest API (`tools.read`, `tools.search`, `tools.ls`, `tools.batchRead`,
-// `tools.stageWrite`, `tools.stageEdit`, `tools.web.search`, `tools.web.fetch`,
-// `text`, `log`, `searchTools`, `describeTool`), encodes one ID-bearing host
+// `tools.stageWrite`, `tools.stageEdit`, `tools.shell`, `tools.mcp.call`,
+// `tools.web.search`, `tools.web.fetch`, `text`, `log`, `searchTools`,
+// `describeTool`), encodes one ID-bearing host
 // frame per call, invokes the single import (`moca.invoke`) and decodes the
 // typed answer.
 //

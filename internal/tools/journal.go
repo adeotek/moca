@@ -16,6 +16,14 @@ type Journal interface {
 	Intent(target JournalTarget) error
 	Landed(target JournalTarget) error
 	Abort(reason string) error
+	// P3a live effects. BeginLive returns before the program's first effect;
+	// EffectIntent returns before that effect is dispatched and EffectOutcome
+	// after it is joined. A live effect never becomes a file target, and an
+	// unknown outcome is a fact about what this journal knows, never a claim
+	// that the command did not run.
+	BeginLive() error
+	EffectIntent(effect JournalEffect) error
+	EffectOutcome(effect JournalEffect, outcome, cause string) error
 }
 
 // JournalBatch is the immutable manifest the begin record carries: every
@@ -34,4 +42,12 @@ type JournalTarget struct {
 	Bytes  int
 	SHA256 string
 	Pre    string
+}
+
+// JournalEffect is one live effect's content-free identity: the operation
+// class (shell) and the increasing inner sequence the host bound to this outer
+// call. Command text, arguments and output never enter the journal.
+type JournalEffect struct {
+	Seq int
+	Op  string
 }

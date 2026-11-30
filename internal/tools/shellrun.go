@@ -15,6 +15,10 @@ type ShellOutput struct {
 	Output   string
 	ExitCode int
 	TimedOut bool
+	// Started reports whether the process actually started. A fork/exec
+	// failure returns Started=false with no side effect, while a wait error
+	// after Start is an ambiguous effect — the live lane records the difference.
+	Started bool
 }
 
 var forcedEnv = []string{"PAGER=cat", "GIT_PAGER=cat", "GIT_EDITOR=true", "GIT_TERMINAL_PROMPT=0"}
@@ -64,7 +68,7 @@ func RunShell(ctx context.Context, dir string, env []string, command string, tim
 		KillProcessGroup(cmd)
 		werr = <-done
 	}
-	out := ShellOutput{Output: strings.ToValidUTF8(w.String(), "\uFFFD")}
+	out := ShellOutput{Output: strings.ToValidUTF8(w.String(), "\uFFFD"), Started: true}
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		out.TimedOut = true
 	}

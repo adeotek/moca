@@ -199,6 +199,11 @@ func (e *Engine) Execute(ctx context.Context, src string, dispatch DispatchFunc,
 	// milliseconds.
 	inst, cerr := e.instance(ctx)
 	if cerr != nil {
+		// Cancellation during the first compile/instantiation is not a reactor
+		// crash: no program ran, and the caller's cancellation is its own cause.
+		if ctx.Err() != nil {
+			return Result{}, &CallError{Class: "cancelled", Message: "the program was cancelled before it started"}
+		}
 		return Result{}, cerr
 	}
 	defer inst.close(context.Background())
@@ -362,6 +367,12 @@ func (in *instance) run(ctx context.Context, src string, dispatch DispatchFunc, 
 		// A trap or a deadline: wasm is gone, but the host already owns what
 		// the program emitted.
 		if cctx.Err() != nil {
+			// A caller/steering cancellation is not an elapsed deadline: the
+			// two are different causes, and a live effect's outcome is unknown
+			// either way.
+			if errors.Is(cctx.Err(), context.Canceled) {
+				return out, &CallError{Class: "cancelled", Message: "the program was cancelled"}
+			}
 			return out, &CallError{Class: "timeout", Message: "the program exceeded its deadline"}
 		}
 		if latched := st.latched(); latched != "" {

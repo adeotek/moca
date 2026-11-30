@@ -208,6 +208,19 @@ func samePath(a, b string) bool {
 	return true
 }
 
+// EffectIdentity is one outer tool call's host identity for admitted live
+// effects (plan §4.2, P3a): the session header entry the call's journal binds
+// to, the persisted assistant tool_use entry id and its ordinal, and — bound
+// per admitted effect by Env.nextEffect — an increasing inner sequence. The
+// provider call id is deliberately absent (a provider may reuse it across
+// turns) and so is the guest frame id (it is transport provenance, not a key).
+type EffectIdentity struct {
+	Session string
+	Entry   string
+	Ordinal int
+	Seq     int
+}
+
 type Env struct {
 	Root     string
 	Paths    PathChecker
@@ -248,6 +261,17 @@ type Env struct {
 	// be opened fails closed instead of writing unlocked.
 	Journal         Journal
 	JournalRequired bool
+	// Effect is the persisted outer call identity the agent binds before
+	// Registry.Run (session header entry + tool_use entry id + ordinal). It is
+	// empty in off mode and whenever no journal could anchor the call. The live
+	// codemode lane refuses an effect it cannot identify.
+	Effect EffectIdentity
+	// effectCall is the identity Registry.Run bound for the call in flight and
+	// effectSeq the inner sequence it allocates: a tool reads them through
+	// nextEffect, so an admitted effect can never inherit another call's
+	// identity or a reused provider id.
+	effectCall EffectIdentity
+	effectSeq  int
 	// Plan/PlanWrote drive plan mode (rev 20): Plan confines write/edit to
 	// docs/plans/*.md and suppresses the failing-test investigation banner
 	// (plan runs inspect, they don't fix); PlanWrote is set by a successful
@@ -348,6 +372,45 @@ type Env struct {
 // not advertise the feature (Agent.SelfManagedSkills reads it too).
 func (e *Env) SkillLearning() bool { return e.SkillGuard != nil && !e.SkillGuardRefusing }
 
+// bindEffectCall fixes the identity of the call about to run and starts its
+// inner sequence at zero. Only Registry.Run calls it: that is the layer where
+// a tool call's occurrence is known, and the same entry the agent persisted.
+func (e *Env) bindEffectCall() {
+	e.effectCall = e.Effect
+	e.effectSeq = 0
+}
+
+// clearEffectCall ends the binding when the call returns, so a later call
+// cannot inherit it even if the agent fails to reset Env.Effect.
+func (e *Env) clearEffectCall() {
+	e.effectCall = EffectIdentity{}
+	e.effectSeq = 0
+}
+
+// nextEffect allocates the next admitted effect's identity. It reports false
+// when this call has no bound persistence identity: a live effect is then
+// refused rather than run unidentifiable.
+func (e *Env) nextEffect() (EffectIdentity, bool) {
+	if e.effectCall.Entry == "" {
+		return EffectIdentity{}, false
+	}
+	e.effectSeq++
+	id := e.effectCall
+	id.Seq = e.effectSeq
+	return id, true
+}
+
+// recordExecuted appends one shell call's segments to the run's own executed
+// evidence. Registry.Run does it for a direct call; the live lane does it for a
+// nested command that actually started, so the command-claim rule sees what the
+// session ran and a refusal never becomes evidence.
+func recordExecuted(env *Env, call llm.ToolCall) {
+	env.Executed = append(env.Executed, ExecutedFromCall(call)...)
+	if len(env.Executed) > executedCap {
+		env.Executed = env.Executed[:executedCap]
+	}
+}
+
 type Registry struct {
 	order []string
 	tools map[string]Tool
@@ -387,16 +450,17 @@ func (r *Registry) Run(ctx context.Context, env *Env, call llm.ToolCall) Result 
 			"Split the work into smaller calls, e.g. write a large file in parts with edit.", call.Name)
 	}
 	env.skillRefused, env.skillWrote, env.internalRefusal = false, false, false // per-call flags
+	// Bind this call's occurrence before the tool runs: the persisted identity
+	// is the agent's, the inner sequence is the registry's.
+	env.bindEffectCall()
+	defer env.clearEffectCall()
 	start := time.Now()
 	res := runRecovered(ctx, t, env, call)
 	// A shell call that ran is evidence for the command-claim rule. A refusal
 	// (permission, guard, plan-mode) proves nothing about the command and must
 	// not count — the model may not cite what it was not allowed to run.
 	if call.Name == "shell" && !strings.HasPrefix(res.Content, "refused:") {
-		env.Executed = append(env.Executed, ExecutedFromCall(call)...)
-		if len(env.Executed) > executedCap {
-			env.Executed = env.Executed[:executedCap]
-		}
+		recordExecuted(env, call)
 	}
 	slog.Debug("tool", "name", call.Name, "duration", time.Since(start).Round(time.Millisecond),
 		"is_error", res.IsError, "bytes", len(res.Content))

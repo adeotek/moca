@@ -204,6 +204,84 @@ func TestResumeKeepsACommittedResultOnce(t *testing.T) {
 	}
 }
 
+// crashOnLiveUse is crashOnUse for a live program: a live begin (no file
+// targets), the chosen effect phases, no result and no terminal record.
+func crashOnLiveUse(t *testing.T, a *Agent, steps func(*session.Journal)) (string, string) {
+	t.Helper()
+	m, err := a.append(session.Entry{Type: session.TypeMessage, Message: &llm.Message{Role: llm.RoleAssistant}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err := a.append(session.Entry{Type: session.TypeToolUse,
+		ToolUse: &session.ToolUse{MessageID: m.ID, Call: llm.ToolCall{ID: "call_0", Name: "codemode"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := a.Session().Path()
+	a.Session().Close()
+	entries, err := session.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	j, err := session.OpenChangesetJournal(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := j.BeginLive(u.ID, session.ToolUseOrdinal(entries, u.ID)); err != nil {
+		t.Fatal(err)
+	}
+	if steps != nil {
+		steps(j)
+	}
+	if err := j.Close(); err != nil { // the crash: no finish, no retire
+		t.Fatal(err)
+	}
+	return path, u.ID
+}
+
+// A live command's intent with no outcome may have run: resume appends one
+// factual result that says so and never re-executes it.
+func TestResumeJournalsALiveEffectAsUnknown(t *testing.T) {
+	s := newScript(t)
+	a := startCodemode(t, s)
+	path, _ := crashOnLiveUse(t, a, func(j *session.Journal) {
+		_ = j.EffectIntent(session.JournalEffect{Seq: 1, Op: "shell"})
+		_ = j.EffectOutcome(session.JournalEffect{Seq: 1, Op: "shell"}, "completed", "")
+		_ = j.EffectIntent(session.JournalEffect{Seq: 2, Op: "shell"})
+	})
+	b, err := resumeCodemode(t, a, s, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Session().Close()
+	got := toolResultsFor(t, path, "call_0")
+	if len(got) != 1 {
+		t.Fatalf("results = %d, want exactly one factual receipt", len(got))
+	}
+	rc := got[0].ToolResult.Content
+	for _, want := range []string{"1 completed", "1 outcome unknown", "may have run", "No command was re-executed"} {
+		if !strings.Contains(rc, want) {
+			t.Fatalf("receipt lacks %q: %s", want, rc)
+		}
+	}
+	if !got[0].ToolResult.IsError {
+		t.Fatal("a crash receipt must read as an error, never a success")
+	}
+	if _, err := os.Stat(session.ChangesetJournalPath(path)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the reconciled journal must be retired: %v", err)
+	}
+	// Repeated resume stays idempotent: still one receipt.
+	b.Session().Close()
+	c, err := resumeCodemode(t, a, s, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Session().Close()
+	if got := toolResultsFor(t, path, "call_0"); len(got) != 1 {
+		t.Fatalf("a second resume appended another result: %d", len(got))
+	}
+}
+
 // A missing journal is clean: the ordinary Interrupted repair answers the use
 // and no sidecar appears.
 func TestResumeWithoutAJournalIsClean(t *testing.T) {

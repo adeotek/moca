@@ -331,6 +331,114 @@ func TestJournalRowsDistinguishUnknownFromNotStarted(t *testing.T) {
 	}
 }
 
+// A live program's journal carries no file targets: a live begin, a
+// content-free intent per effect and its outcome. An intent with no outcome is
+// unknown, never "did not run", and the receipt says nothing was re-executed.
+func TestJournalLiveEffectsAndTheirOutcomes(t *testing.T) {
+	w := journalSession(t)
+	path := w.Path()
+	crashJournal(t, path, func(j *Journal) {
+		if err := j.BeginLive("entry-1", 3); err != nil {
+			t.Fatal(err)
+		}
+		if err := j.EffectIntent(JournalEffect{Seq: 1, Op: "shell"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := j.EffectOutcome(JournalEffect{Seq: 1, Op: "shell"}, "completed", ""); err != nil {
+			t.Fatal(err)
+		}
+		if err := j.EffectIntent(JournalEffect{Seq: 2, Op: "shell"}); err != nil {
+			t.Fatal(err)
+		}
+	})
+	j := openJournal(t, path)
+	defer j.Close()
+	uses, err := JournalUses(j.Records())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(uses) != 1 || !uses[0].Live || uses[0].Ordinal != 3 {
+		t.Fatalf("uses = %+v", uses)
+	}
+	if len(uses[0].Rows()) != 0 {
+		t.Fatalf("a live use has no file rows: %+v", uses[0].Rows())
+	}
+	eff := uses[0].Effects()
+	want := []JournalEffectRow{
+		{Seq: 1, Op: "shell", Status: "completed"},
+		{Seq: 2, Op: "shell", Status: "outcome_unknown", Cause: "no outcome was recorded before the process stopped"},
+	}
+	if len(eff) != len(want) {
+		t.Fatalf("effects = %+v", eff)
+	}
+	for i := range want {
+		if eff[i] != want[i] {
+			t.Fatalf("effect %d = %+v, want %+v", i, eff[i], want[i])
+		}
+	}
+	rc := uses[0].Receipt()
+	for _, phrase := range []string{"1 completed", "1 outcome unknown", "may have run", "No command was re-executed", "not evidence that a command did not run"} {
+		if !strings.Contains(rc, phrase) {
+			t.Fatalf("live receipt lacks %q: %s", phrase, rc)
+		}
+	}
+	// Content-free: the records carry the operation class and sequence, never
+	// a command, arguments or output.
+	for _, rec := range j.Records() {
+		if rec.Type == "effect_intent" || rec.Type == "effect_outcome" {
+			if rec.Op != "shell" || rec.Effect <= 0 || rec.Path != "" || rec.Bytes != 0 || rec.Reason != "" {
+				t.Fatalf("an effect record carries more than its class and sequence: %+v", rec)
+			}
+		}
+	}
+}
+
+// A file batch's begin still needs targets; a live begin does not, and the
+// first record says it is live.
+func TestJournalLiveBeginNeedsNoTargets(t *testing.T) {
+	w := journalSession(t)
+	path := w.Path()
+	j := openJournal(t, path)
+	defer j.Close()
+	if err := j.Begin("entry-1", 0, nil); err == nil {
+		t.Fatal("a file batch begin without targets must refuse")
+	}
+	if err := j.BeginLive("entry-1", 2); err != nil {
+		t.Fatal(err)
+	}
+	recs := j.Records()
+	if len(recs) != 1 || recs[0].Type != "begin" || !recs[0].Live || len(recs[0].Targets) != 0 {
+		t.Fatalf("records = %+v", recs)
+	}
+	if err := j.EffectOutcome(JournalEffect{Seq: 1, Op: "shell"}, "made_up", ""); err == nil {
+		t.Fatal("an unknown effect outcome must be refused")
+	}
+}
+
+// A live use never mixes file targets or an outcome with no intent: recovery
+// refuses rather than inventing rows.
+func TestJournalLiveUseRejectsMixedEvidence(t *testing.T) {
+	cases := map[string][]JournalRecord{
+		"target-intent-after-live-begin": {
+			{Type: "begin", Entry: "e", Live: true},
+			{Type: "intent", Entry: "e", Op: "create", Path: "a.txt"},
+		},
+		"outcome-without-intent": {
+			{Type: "begin", Entry: "e", Live: true},
+			{Type: "effect_outcome", Entry: "e", Effect: 1, Op: "shell", Outcome: "completed"},
+		},
+		"target-outcome-after-live-begin": {
+			{Type: "begin", Entry: "e", Live: true},
+			{Type: "record", Entry: "e", Op: "create", Path: "a.txt"},
+		},
+	}
+	for name, recs := range cases {
+		if _, err := JournalUses(recs); !errors.Is(err, ErrJournalMismatch) {
+			t.Errorf("%s: err = %v, want ErrJournalMismatch", name, err)
+		}
+	}
+}
+
 // The sidecar and its lock are not sessions: discovery only looks at *.jsonl,
 // so the journal neither appears in a picker nor resolves as an id.
 func TestJournalSidecarIsNotASession(t *testing.T) {

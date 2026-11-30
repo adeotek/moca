@@ -208,6 +208,54 @@
       "returns": "{staged:true,path,bytes,sha256,content,truncated}",
       "example": "await tools.stageEdit({path: 'notes.txt', old_string: 'hello', new_string: 'hi'})"
     },
+    "tools.shell": {
+      "frame": "shell",
+      "op": "call",
+      "summary": "Run one command serially through the session's ordinary shell tool and policy; live lane only.",
+      "args": [
+        {
+          "name": "command",
+          "type": "string",
+          "required": true,
+          "doc": "the command line (the same rules, approvals and guards as the direct shell tool)"
+        },
+        {
+          "name": "timeout",
+          "type": "integer",
+          "required": false,
+          "doc": "seconds (default 30, max 300)"
+        }
+      ],
+      "returns": "{exit_code,output,timed_out}",
+      "example": "const r = await tools.shell({command: 'go test ./...'}); return r.output"
+    },
+    "tools.mcp.call": {
+      "frame": "mcp.call",
+      "op": "call",
+      "summary": "Refused in this build: the MCP proxy is not wired into the codemode surface yet.",
+      "args": [
+        {
+          "name": "server",
+          "type": "string",
+          "required": true,
+          "doc": "server name"
+        },
+        {
+          "name": "tool",
+          "type": "string",
+          "required": true,
+          "doc": "remote tool name"
+        },
+        {
+          "name": "args",
+          "type": "object",
+          "required": false,
+          "doc": "the remote tool's arguments"
+        }
+      ],
+      "returns": "nothing: the call is refused with class refused and a not-available message",
+      "example": "await tools.mcp.call({server: 's', tool: 't'}) // refused in this build"
+    },
     "tools.batchRead": {
       "frame": "batch.read",
       "op": "call",

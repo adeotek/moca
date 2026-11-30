@@ -16,16 +16,16 @@ import (
 // product-surface decision, not a refactor.
 func TestCodemodeSpecFrozen(t *testing.T) {
 	const wantName = "codemode"
-	const wantDescription = "Run JavaScript in a sandboxed QuickJS reactor: the JSON value it returns becomes this result; user-facing text " +
-		"goes through text(). Await every host call: calls run in order and never overlap; gather reads in one " +
-		"tools.batchRead (never Promise.all). API: tools.read({path,offset?,limit?}); tools.search({pattern,path?,glob?}); " +
-		"tools.ls({path}); tools.batchRead({requests:[{tool,args}]}) runs 1-16 calls serially; " +
-		"tools.stageWrite({path,content}) and tools.stageEdit({path,old_string,new_string,replace_all?}) stage changes landing only on a successful return; " +
-		"one target applies directly, several ask once and apply in order, each verified (no cross-file rollback). " +
-		"tools.web.search/fetch use the session's web authority. log(s) is diagnostics. Shell is not available."
+	const wantDescription = "Run JavaScript in a sandboxed QuickJS reactor: the JSON value it returns becomes this result; text() emits user text. " +
+		"Await every host call: calls run in order and never overlap; batch reads: one tools.batchRead (never Promise.all). API: " +
+		"tools.read({path,offset?,limit?}); tools.search({pattern,path?,glob?}); tools.ls({path}); " +
+		"tools.batchRead({requests:[{tool,args}]}) runs 1-16 serially; tools.stageWrite and tools.stageEdit stage files in the " +
+		"stage lane (one applies directly, several ask once and apply in order, no cross-file rollback); " +
+		"tools.shell({command,timeout?}) runs one command serially in the live lane under the shell policy; " +
+		"tools.mcp.call is not available in this build. tools.web.search/fetch use the session's web authority. log(s) is diagnostics."
 	const wantSchema = `{"type":"object","properties":{` +
 		`"program":{"type":"string","description":"the whole JavaScript program body"},` +
-		`"lane":{"type":"string","enum":["stage","live"],"description":"optional lane (default stage): stage may read and stage files, live refuses staging"},` +
+		`"lane":{"type":"string","enum":["stage","live"],"description":"optional lane (default stage): stage reads and stages files, live runs shell serially and refuses staging"},` +
 		`"timeout_ms":{"type":"integer","description":"optional active deadline in milliseconds (1-30000, default 10000)"}},` +
 		`"required":["program"],"additionalProperties":false}`
 
@@ -48,7 +48,8 @@ func TestCodemodeSpecFrozen(t *testing.T) {
 	// The description must carry the contract clauses the plan names, or the
 	// model invents overlap and looks for tools this build does not declare.
 	for _, clause := range []string{"sandboxed", "Await every host call", "tools.batchRead", "tools.stageWrite", "tools.stageEdit",
-		"several ask once and apply in order", "no cross-file rollback", "tools.web.search/fetch", "text()", "log(s)", "not available"} {
+		"several ask once and apply in order", "no cross-file rollback", "tools.shell", "live lane", "tools.web.search/fetch",
+		"text()", "log(s)", "not available"} {
 		if !strings.Contains(spec.Description, clause) {
 			t.Errorf("the description does not state %q", clause)
 		}

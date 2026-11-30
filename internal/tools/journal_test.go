@@ -10,6 +10,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -95,6 +96,31 @@ func (p *probeJournal) Landed(tg JournalTarget) error {
 
 func (p *probeJournal) Abort(string) error {
 	p.calls = append(p.calls, "abort")
+	return nil
+}
+
+// Live effects (P3a): the probe records the phases and can fail one on demand.
+func (p *probeJournal) BeginLive() error {
+	if err := p.fail("live-begin"); err != nil {
+		return err
+	}
+	p.calls = append(p.calls, "live-begin")
+	return nil
+}
+
+func (p *probeJournal) EffectIntent(e JournalEffect) error {
+	if err := p.fail("effect-intent"); err != nil {
+		return err
+	}
+	p.calls = append(p.calls, fmt.Sprintf("effect-intent:%d:%s", e.Seq, e.Op))
+	return nil
+}
+
+func (p *probeJournal) EffectOutcome(e JournalEffect, outcome, cause string) error {
+	if err := p.fail("effect-outcome"); err != nil {
+		return err
+	}
+	p.calls = append(p.calls, fmt.Sprintf("effect-outcome:%d:%s:%s", e.Seq, outcome, cause))
 	return nil
 }
 
