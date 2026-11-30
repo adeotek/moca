@@ -1,8 +1,9 @@
 // The v4 guest prelude: the only JavaScript the model never wrote. It defines
 // the guest API (`tools.read`, `tools.search`, `tools.ls`, `tools.batchRead`,
-// `tools.web.search`, `tools.web.fetch`, `text`, `log`, `searchTools`,
-// `describeTool`), encodes one ID-bearing host frame per call, invokes the
-// single import (`moca.invoke`) and decodes the typed answer.
+// `tools.stageWrite`, `tools.stageEdit`, `tools.web.search`, `tools.web.fetch`,
+// `text`, `log`, `searchTools`, `describeTool`), encodes one ID-bearing host
+// frame per call, invokes the single import (`moca.invoke`) and decodes the
+// typed answer.
 //
 // It runs inside QuickJS-NG under the reactor, which wraps the whole source in
 // `(async () => { … })()`: every call is written `await tools.…` and v4 returns

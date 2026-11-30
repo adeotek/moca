@@ -5,6 +5,7 @@ package codemode
 // lazy: creating an Engine compiles nothing and touches no file.
 
 import (
+	"bytes"
 	"context"
 	_ "embed"
 	"encoding/json"
@@ -98,13 +99,28 @@ func (e *CallError) Error() string {
 // Result is the accepted output of one program. Texts and Logs are host-owned
 // copies taken as the program ran, so a later trap loses only the epilogue.
 // Calls and Bytes are the host's own accounting, never the program's claim.
+//
+// Status and Message come from the private completion object §3.2 requires:
+// "ok" when the program returned a value JSON can carry, "unserializable"
+// when it did not (a cycle, a BigInt, a function). A value that cannot cross
+// the bridge is a typed status, never a silent null.
 type Result struct {
-	Value json.RawMessage
-	Texts []string
-	Logs  []string
-	Calls int
-	Bytes int64
+	Value   json.RawMessage
+	Texts   []string
+	Logs    []string
+	Calls   int
+	Bytes   int64
+	Status  string
+	Message string
 }
+
+// The completion statuses. CompletionVersion is the private object's version;
+// Go refuses any other, so a future wrapper cannot be mistaken for this one.
+const (
+	CompletionVersion    = 1
+	StatusOK             = "ok"
+	StatusUnserializable = "unserializable"
+)
 
 // Engine owns the process-wide runtime, the compiled module and the slot.
 // Creating it compiles nothing and opens no workspace root.
@@ -291,6 +307,28 @@ func (in *instance) close(ctx context.Context) {
 	}
 }
 
+// completionHead opens the program's own async function inside the trusted
+// completion wrapper. One line on purpose: it continues the prelude's last line
+// so the model's source keeps the line numbering it had before the wrapper.
+//
+// __done is a const of the wrapper's own scope, not a global: guest code cannot
+// reach, replace or forge it, and the object it returns is plain JSON. A cycle
+// or a BigInt would make the reactor's own stringify fail silently into null,
+// so the value is stringified here, where the failure is still observable.
+const completionHead = `;return (async () => { const __done = (v) => {` +
+	` let status = "ok", value = null, message = "";` +
+	` if (v === undefined) { v = null; }` +
+	` try { const s = JSON.stringify(v);` +
+	` if (s === undefined) { status = "unserializable"; message = "the program returned a function or symbol, which JSON cannot carry"; }` +
+	` else { value = JSON.parse(s); }` +
+	` } catch (e) { status = "unserializable"; message = "the program returned a value JSON cannot carry: " + (e && e.message ? e.message : String(e)); }` +
+	` return { moca: 1, status: status, value: value, message: message };` +
+	` }; const __v = await (async () => {`
+
+// completionTail closes the program's function, awaits it and settles with the
+// completion object.
+const completionTail = "\n})(); return __done(__v); })()"
+
 // run copies the source in, calls qjs_run and decodes the envelope. The host
 // keeps the accepted events, so a trap still returns what the program already
 // printed (§Failure ABI).
@@ -301,9 +339,11 @@ func (in *instance) run(ctx context.Context, src string, dispatch DispatchFunc, 
 	cctx, st := withHost(ctx, dispatch, opts)
 	cctx = withMemory(cctx, in.mem)
 
-	// The prelude is prepended on the Go side: the guest evaluates one program,
-	// and the model's own source keeps its own line numbering from there on.
-	full := renderedPrelude + "\n" + src
+	// The prelude is prepended on the Go side, and the program runs inside its
+	// own async function inside the trusted completion wrapper (§3.2). The
+	// wrapper's first line continues the prelude's last one, so the model's own
+	// source keeps its own line numbering.
+	full := renderedPrelude + completionHead + "\n" + src + completionTail
 	srcPtr, cerr := in.write(cctx, []byte(full))
 	if cerr != nil {
 		return Result{}, cerr
@@ -443,10 +483,6 @@ func decodeEnvelope(st *hostState, status int32, raw []byte) (Result, *CallError
 	if err := json.Unmarshal(raw, &env); err != nil {
 		return out, &CallError{Class: "crash", Message: "the reactor returned a malformed envelope"}
 	}
-	out.Value = env.Value
-	if out.Value == nil {
-		out.Value = json.RawMessage("null")
-	}
 	if env.Error != nil {
 		class := classFromStatus(status, env.Error.Class)
 		if class == "script" {
@@ -461,7 +497,60 @@ func decodeEnvelope(st *hostState, status int32, raw []byte) (Result, *CallError
 	if status != 0 {
 		return out, &CallError{Class: statusClass(status), Message: "the program failed"}
 	}
+	completion, cerr := decodeCompletion(env.Value)
+	if cerr != nil {
+		return out, cerr
+	}
+	out.Value, out.Status, out.Message = completion.Value, completion.Status, completion.Message
+	if out.Value == nil {
+		out.Value = json.RawMessage("null")
+	}
+	if out.Status == StatusUnserializable {
+		// A non-JSON result is failure, not a successful null (§3.2).
+		return out, &CallError{Class: StatusUnserializable, Message: out.Message}
+	}
 	return out, nil
+}
+
+// completion is the private object the trusted wrapper settles with. Only its
+// value slot ever reaches the model; the status and message are host facts.
+type completion struct {
+	Version int             `json:"moca"`
+	Status  string          `json:"status"`
+	Value   json.RawMessage `json:"value"`
+	Message string          `json:"message"`
+}
+
+// decodeCompletion strictly validates the completion object: a missing object,
+// an unknown version, an unknown status or a missing field is a crash — never
+// a successful null and never a value guessed from a malformed envelope.
+func decodeCompletion(raw json.RawMessage) (completion, *CallError) {
+	var c completion
+	if len(raw) == 0 || string(raw) == "null" {
+		return c, &CallError{Class: "crash", Message: "the reactor returned no completion object"}
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&c); err != nil {
+		return c, &CallError{Class: "crash", Message: "the reactor returned a malformed completion object"}
+	}
+	if c.Version != CompletionVersion {
+		return c, &CallError{Class: "crash", Message: fmt.Sprintf(
+			"the completion object is version %d; this build speaks version %d", c.Version, CompletionVersion)}
+	}
+	switch c.Status {
+	case StatusOK:
+		if c.Message != "" {
+			return c, &CallError{Class: "crash", Message: "a successful completion carries a message"}
+		}
+	case StatusUnserializable:
+		if c.Message == "" {
+			return c, &CallError{Class: "crash", Message: "an unserializable completion carries no message"}
+		}
+	default:
+		return c, &CallError{Class: "crash", Message: fmt.Sprintf("unknown completion status %q", c.Status)}
+	}
+	return c, nil
 }
 
 // statusClass maps qjs_run's status codes. 4 (job limit) and 5 (output too

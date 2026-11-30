@@ -97,7 +97,7 @@
           "doc": "max lines to return (default 400, max 2000)"
         }
       ],
-      "returns": "{lines:[{n,text,clipped}],offset,limit,total,complete,reasons,footer}",
+      "returns": "{lines:[{n,text,clipped}],offset,limit,total,complete,reasons,footer,staged?}",
       "example": "const r = await tools.read({path: 'go.mod', limit: 40}); return r.lines"
     },
     "tools.search": {
@@ -153,6 +153,60 @@
       ],
       "returns": "{path,entries:[{name,type,display}],total,shown,complete,reasons}",
       "example": "const d = await tools.ls({path: 'internal'}); return d.entries.map(e => e.name)"
+    },
+    "tools.stageWrite": {
+      "frame": "stage.write",
+      "op": "call",
+      "summary": "Stage a whole-file create or replace; it lands only if the whole program returns successfully.",
+      "args": [
+        {
+          "name": "path",
+          "type": "string",
+          "required": true,
+          "doc": "file path, relative to the workdir"
+        },
+        {
+          "name": "content",
+          "type": "string",
+          "required": true,
+          "doc": "the complete proposed file content"
+        }
+      ],
+      "returns": "{staged:true,path,bytes,sha256,content,truncated}",
+      "example": "await tools.stageWrite({path: 'notes.txt', content: 'hello\\n'})"
+    },
+    "tools.stageEdit": {
+      "frame": "stage.edit",
+      "op": "call",
+      "summary": "Stage one exact edit against a read file or an earlier staged image; applied on successful return.",
+      "args": [
+        {
+          "name": "path",
+          "type": "string",
+          "required": true,
+          "doc": "file path, relative to the workdir"
+        },
+        {
+          "name": "old_string",
+          "type": "string",
+          "required": true,
+          "doc": "exact text to replace (non-empty)"
+        },
+        {
+          "name": "new_string",
+          "type": "string",
+          "required": true,
+          "doc": "replacement text"
+        },
+        {
+          "name": "replace_all",
+          "type": "boolean",
+          "required": false,
+          "doc": "replace every exact occurrence (default false)"
+        }
+      ],
+      "returns": "{staged:true,path,bytes,sha256,content,truncated}",
+      "example": "await tools.stageEdit({path: 'notes.txt', old_string: 'hello', new_string: 'hi'})"
     },
     "tools.batchRead": {
       "frame": "batch.read",

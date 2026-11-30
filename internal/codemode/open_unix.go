@@ -17,3 +17,7 @@ import (
 func openRegularFile(p string) (*os.File, error) {
 	return os.OpenFile(p, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 }
+
+// OpenRegularFile is openRegularFile for the stage lane's preimage read: a FIFO
+// swapped onto the path must not block a host call either.
+func OpenRegularFile(p string) (*os.File, error) { return openRegularFile(p) }

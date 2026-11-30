@@ -15,6 +15,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -26,6 +27,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // read's limits, mirrored from internal/tools/read.go so a script and the
@@ -53,9 +55,22 @@ const lsCap = 1000
 // test injects a replacement to prove the descriptor check is what decides.
 var openReadFile = openRegularFile
 
-// Local is a read-only backend rooted at one directory.
+// ReadStamp is one successful disk read's whole-file identity, taken from the
+// descriptor the rows came from. A coordinator that records it can prove a
+// later stage's preimage is the version this program read; the engine itself
+// attaches no meaning to it (§4.1 #1).
+type ReadStamp struct {
+	Abs  string
+	Size int64
+	Sum  [32]byte
+	Mod  time.Time
+}
+
+// Local is a read-only backend rooted at one directory. Reads, when set,
+// receives one stamp per successful disk read — never for an overlay read.
 type Local struct {
-	root string
+	root  string
+	Reads func(ReadStamp)
 }
 
 // NewLocal roots a backend at dir. The directory must exist; the root is
@@ -107,6 +122,8 @@ type ReadRow struct {
 
 // ReadRecord is the typed read window: the rows plus the direct tool's footer
 // metadata, so a program can page without parsing prose and without a cursor.
+// Staged marks a record rendered from a staged overlay image rather than from
+// disk (§4.1: a read of a staged path sees the overlay, and says so).
 type ReadRecord struct {
 	Lines    []ReadRow `json:"lines"`
 	Offset   int       `json:"offset"`
@@ -115,6 +132,7 @@ type ReadRecord struct {
 	Complete bool      `json:"complete"`
 	Reasons  []string  `json:"reasons,omitempty"`
 	Footer   string    `json:"footer"`
+	Staged   bool      `json:"staged,omitempty"`
 }
 
 // SearchHit is one match: the path relative to the root, the 1-based line and
@@ -226,19 +244,79 @@ func (l *Local) read(raw json.RawMessage) (json.RawMessage, *CallError) {
 	if bytes.IndexByte(head[:n], 0) >= 0 {
 		return nil, &CallError{Class: "refused", Message: fmt.Sprintf("%s is a binary file (%d bytes); not shown", a.Path, fi.Size())}
 	}
+	// The whole-file identity comes from the SAME descriptor the rows come
+	// from — never a second open, so a file swapped after the safe-open check
+	// cannot be stamped (V8-05). A failed or unstable stream grants nothing.
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return nil, &CallError{Class: "host", Message: err.Error()}
+	}
+	h := sha256.New()
+	n64, herr := io.Copy(h, f)
+	if herr != nil {
+		return nil, &CallError{Class: "host", Message: a.Path + ": " + herr.Error()}
+	}
+	after, serr := f.Stat()
+	if serr != nil {
+		return nil, &CallError{Class: "host", Message: a.Path + ": " + serr.Error()}
+	}
+	if !os.SameFile(dfi, after) || after.Size() != n64 {
+		return nil, &CallError{Class: "changed", Message: a.Path + " changed while it was being read; not read"}
+	}
+	var sum [32]byte
+	copy(sum[:], h.Sum(nil))
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
 		return nil, &CallError{Class: "host", Message: err.Error()}
 	}
 
+	rec, cerr := readWindow(bufio.NewReaderSize(f, 64<<10), offset, limit)
+	if cerr != nil {
+		// A read that produced no rows — a bad offset included — grants no
+		// freshness: the stamp is published only with a successful record.
+		cerr.Message = strings.Replace(cerr.Message, "%s", a.Path, 1)
+		return nil, cerr
+	}
+	if l.Reads != nil {
+		l.Reads(ReadStamp{Abs: abs, Size: n64, Sum: sum, Mod: after.ModTime()})
+	}
+	return mustJSON(rec)
+}
+
+// ReadImage renders the same record from an in-memory image: the view a read of
+// a staged path gets. It never touches the disk or the read tracker — the
+// overlay is the program's own proposed bytes, not a new disk stamp.
+func ReadImage(name string, data []byte, offset, limit int) (json.RawMessage, *CallError) {
+	if offset < 1 || limit < 1 {
+		return nil, &CallError{Class: "invalid_args", Message: "offset and limit must be >= 1"}
+	}
+	if limit > readMaxLines {
+		limit = readMaxLines
+	}
+	if bytes.IndexByte(data[:min(len(data), 8192)], 0) >= 0 {
+		return nil, &CallError{Class: "refused", Message: fmt.Sprintf(
+			"%s is a staged binary image (%d bytes); not shown", name, len(data))}
+	}
+	rec, cerr := readWindow(bytes.NewReader(data), offset, limit)
+	if cerr != nil {
+		cerr.Message = strings.Replace(cerr.Message, "%s", name, 1)
+		return nil, cerr
+	}
+	rec.Staged = true
+	return mustJSON(rec)
+}
+
+// readWindow builds one read record from a stream: the shared implementation
+// of a disk read and an overlay read, so the two cannot page differently.
+// A message with %s names the file the caller substitutes.
+func readWindow(r io.Reader, offset, limit int) (ReadRecord, *CallError) {
 	rows := make([]ReadRow, 0, min(limit, 64))
-	br := bufio.NewReaderSize(f, 64<<10)
+	br := bufio.NewReaderSize(r, 64<<10)
 	lineNo, last, total, chars := 0, offset-1, 0, 0
 	skippedChars := false
 	for {
 		line, more, rerr := readLine(br, readMaxLineLen)
 		if rerr != nil {
 			if rerr != io.EOF {
-				return nil, &CallError{Class: "host", Message: rerr.Error()}
+				return ReadRecord{}, &CallError{Class: "host", Message: rerr.Error()}
 			}
 			break
 		}
@@ -260,10 +338,10 @@ func (l *Local) read(raw json.RawMessage) (json.RawMessage, *CallError) {
 		last = lineNo
 	}
 	if total == 0 {
-		return mustJSON(ReadRecord{Lines: []ReadRow{}, Offset: offset, Limit: limit, Total: 0, Complete: true, Footer: "[empty file]"})
+		return ReadRecord{Lines: []ReadRow{}, Offset: offset, Limit: limit, Total: 0, Complete: true, Footer: "[empty file]"}, nil
 	}
 	if offset > total {
-		return nil, &CallError{Class: "invalid_args", Message: fmt.Sprintf("offset %d is past the end (%d lines)", offset, total)}
+		return ReadRecord{}, &CallError{Class: "invalid_args", Message: fmt.Sprintf("offset %d is past the end (%d lines)", offset, total)}
 	}
 	rec := ReadRecord{Lines: rows, Offset: offset, Limit: limit, Total: total, Complete: last == total}
 	rec.Footer = fmt.Sprintf("[lines %d-%d of %d]", offset, last, total)
@@ -275,7 +353,7 @@ func (l *Local) read(raw json.RawMessage) (json.RawMessage, *CallError) {
 			rec.Reasons = append(rec.Reasons, fmt.Sprintf("the %d-byte record budget clipped the window", readMaxChars))
 		}
 	}
-	return mustJSON(rec)
+	return rec, nil
 }
 
 // search mirrors internal/tools/search.go's matching and clipping; ignore files

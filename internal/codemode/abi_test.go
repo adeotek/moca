@@ -58,10 +58,11 @@ func TestABIContract(t *testing.T) {
 	}
 }
 
-// The guest surface of this slice is a deliberate, small set: six tool methods.
-// Growing it is a contract change, so the pin fails rather than drifting.
+// The guest surface of this slice is a deliberate, small set: eight tool
+// methods. Growing it is a contract change, so the pin fails rather than
+// drifting.
 func TestGuestSurfaceIsPinned(t *testing.T) {
-	want := []string{"tools.batchRead", "tools.ls", "tools.read", "tools.search", "tools.web.fetch", "tools.web.search"}
+	want := []string{"tools.batchRead", "tools.ls", "tools.read", "tools.search", "tools.stageEdit", "tools.stageWrite", "tools.web.fetch", "tools.web.search"}
 	if got := GuestNames(); !slices.Equal(got, want) {
 		t.Fatalf("guest surface = %v, want %v", got, want)
 	}

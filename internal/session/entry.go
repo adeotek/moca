@@ -170,6 +170,11 @@ type SnapshotRec struct {
 	After string `json:"after,omitempty"` // sha256 of content moca wrote
 	Git   bool   `json:"git,omitempty"`   // skipped: tracked + clean in git
 	Mode  uint32 `json:"mode,omitempty"`  // pre-edit permission bits, restored by undo
+	// Absent marks a created file explicitly: the preimage did not exist, which
+	// is not the same as a zero-byte file. Undo removes the created file rather
+	// than restoring an empty blob. (Entries written before this field existed
+	// carry Blob=="" for the same case, and undo keeps honouring that.)
+	Absent bool `json:"absent,omitempty"`
 }
 
 type ErrorInfo struct {

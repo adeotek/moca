@@ -125,9 +125,34 @@ func TestStatusClass(t *testing.T) {
 func TestDecodeEnvelope(t *testing.T) {
 	fresh := func() *hostState { return &hostState{faults: map[string]string{}} }
 
-	out, cerr := decodeEnvelope(fresh(), 0, []byte(`{"value":{"complete":true},"error":null}`))
-	if cerr != nil || string(out.Value) != `{"complete":true}` {
+	out, cerr := decodeEnvelope(fresh(), 0, []byte(`{"value":{"moca":1,"status":"ok","value":{"complete":true},"message":""},"error":null}`))
+	if cerr != nil || string(out.Value) != `{"complete":true}` || out.Status != StatusOK {
 		t.Fatalf("ok envelope = %+v / %v", out, cerr)
+	}
+
+	// The completion object is strictly validated: a missing one, an unknown
+	// version, an unknown status or a smuggle-through status are all crashes,
+	// never a successful null.
+	bad := []struct {
+		name string
+		raw  string
+	}{
+		{"no object", `{"value":null,"error":null}`},
+		{"not an object", `{"value":7,"error":null}`},
+		{"version", `{"value":{"moca":2,"status":"ok","value":1,"message":""},"error":null}`},
+		{"status", `{"value":{"moca":1,"status":"maybe","value":1,"message":""},"error":null}`},
+		{"ok with message", `{"value":{"moca":1,"status":"ok","value":1,"message":"x"},"error":null}`},
+		{"unserializable without message", `{"value":{"moca":1,"status":"unserializable","value":null,"message":""},"error":null}`},
+		{"unknown field", `{"value":{"moca":1,"status":"ok","value":1,"message":"","extra":true},"error":null}`},
+	}
+	for _, tc := range bad {
+		if _, cerr := decodeEnvelope(fresh(), 0, []byte(tc.raw)); cerr == nil || cerr.Class != "crash" {
+			t.Fatalf("%s: envelope = %s, want crash, got %v", tc.name, tc.raw, cerr)
+		}
+	}
+	out, cerr = decodeEnvelope(fresh(), 0, []byte(`{"value":{"moca":1,"status":"unserializable","value":null,"message":"cycle"},"error":null}`))
+	if cerr == nil || cerr.Class != StatusUnserializable || out.Status != StatusUnserializable || out.Message != "cycle" {
+		t.Fatalf("unserializable completion = %+v / %v", out, cerr)
 	}
 
 	st := fresh()

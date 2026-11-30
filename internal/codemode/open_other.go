@@ -11,3 +11,6 @@ import "os"
 func openRegularFile(p string) (*os.File, error) {
 	return os.Open(p)
 }
+
+// OpenRegularFile is openRegularFile for the stage lane's preimage read.
+func OpenRegularFile(p string) (*os.File, error) { return openRegularFile(p) }

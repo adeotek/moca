@@ -16,14 +16,16 @@ import (
 // product-surface decision, not a refactor.
 func TestCodemodeSpecFrozen(t *testing.T) {
 	const wantName = "codemode"
-	const wantDescription = "Run JavaScript in a sandboxed QuickJS reactor: the JSON-serializable value the program returns becomes this result, " +
-		"and anything the user should see goes through text(). Await every host call: calls run in order and never overlap, so gather independent " +
-		"reads in one tools.batchRead (never Promise.all). API: tools.read({path,offset?,limit?}); tools.search({pattern,path?,glob?}); " +
-		"tools.ls({path}); tools.batchRead({requests:[{tool:\"read\"|\"search\"|\"ls\",args:{...}}]}) runs 1-16 local calls serially, in order; " +
-		"tools.web.search({query}) and tools.web.fetch({url,format?}) use the session's web authority and a fetch needing approval is refused. " +
-		"log(s) is diagnostics. Writes and shell are not available in this build."
+	const wantDescription = "Run JavaScript in a sandboxed QuickJS reactor: the JSON value the program returns becomes this result; user-facing text " +
+		"goes through text(). Await every host call: calls run in order and never overlap, so gather reads in one " +
+		"tools.batchRead (never Promise.all). API: tools.read({path,offset?,limit?}); tools.search({pattern,path?,glob?}); " +
+		"tools.ls({path}); tools.batchRead({requests:[{tool,args}]}) runs 1-16 local calls serially; " +
+		"tools.stageWrite({path,content}) and tools.stageEdit({path,old_string,new_string,replace_all?}) stage file changes that " +
+		"land only if the whole program returns successfully; a batch of more than one target is refused in this build. " +
+		"tools.web.search/fetch use the session's web authority. log(s) is diagnostics. Shell is not available."
 	const wantSchema = `{"type":"object","properties":{` +
 		`"program":{"type":"string","description":"the whole JavaScript program body"},` +
+		`"lane":{"type":"string","enum":["stage","live"],"description":"optional lane (default stage): stage may read and stage files, live refuses staging"},` +
 		`"timeout_ms":{"type":"integer","description":"optional active deadline in milliseconds (1-30000, default 10000)"}},` +
 		`"required":["program"],"additionalProperties":false}`
 
@@ -45,7 +47,8 @@ func TestCodemodeSpecFrozen(t *testing.T) {
 	}
 	// The description must carry the contract clauses the plan names, or the
 	// model invents overlap and looks for tools this build does not declare.
-	for _, clause := range []string{"sandboxed", "Await every host call", "tools.batchRead", "tools.web.search", "tools.web.fetch", "text()", "log(s)", "not available"} {
+	for _, clause := range []string{"sandboxed", "Await every host call", "tools.batchRead", "tools.stageWrite", "tools.stageEdit",
+		"more than one target is refused in this build", "tools.web.search/fetch", "text()", "log(s)", "not available"} {
 		if !strings.Contains(spec.Description, clause) {
 			t.Errorf("the description does not state %q", clause)
 		}

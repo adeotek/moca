@@ -7,8 +7,10 @@
 // embedded reactor, one import (`moca.invoke`), an ID-bearing frame per guest
 // call, the v4 guest API rendered from abi.json, and the faithful host error
 // classes. It deliberately carries no policy: what a call may touch is the
-// dispatcher's decision, and staging (write/edit), store/load, exit, sha256 and
-// ALL_TOOLS are not part of this slice.
+// dispatcher's decision. The stage frames (stageWrite/stageEdit), their
+// overlay/budgets/apply and the freshness rule live in the coordinator; the
+// engine transports those frames and validates the private completion object.
+// store/load, exit, sha256 and ALL_TOOLS are not part of this slice.
 package codemode
 
 // ABI pinned in abi.json and verified against the built reactor. The reactor

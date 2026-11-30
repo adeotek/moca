@@ -7,10 +7,12 @@
 //
 //	make build && bash test/evals/acpc/run.sh
 //
-// The legs are the off-arm acceptance: bulk solves and the oracle agrees,
-// triage joins across the fixture and the oracle agrees, a denied shell does
-// not run, an out-of-scope write is denied and lands nothing, a wedged turn
-// hits its deadline and the child is reaped, and a bare start/close reaps too.
+// The legs are the acceptance: bulk solves and the oracle agrees, triage joins
+// across the fixture and the oracle agrees, a codemode program stages a file
+// change that lands through the ordinary guarded path, a program that stages
+// then throws leaves the tree byte-identical, a denied shell does not run, an
+// out-of-scope write is denied and lands nothing, a wedged turn hits its
+// deadline and the child is reaped, and a bare start/close reaps too.
 package acpc
 
 import (
@@ -533,6 +535,80 @@ func TestACPRehearsal(t *testing.T) {
 		}
 		if !strings.Contains(c.AssistantText(), "read it") {
 			t.Fatalf("the final text turn was not delivered: %q", c.AssistantText())
+		}
+	})
+
+	t.Run("on-stages-and-applies", func(t *testing.T) {
+		// One program reads the file, stages an edit and returns; the host
+		// applies the single target through the ordinary guarded write path,
+		// and the tool result says what landed.
+		program := `const r = await tools.read({path:"note.txt"});` +
+			` await tools.stageEdit({path:"note.txt", old_string:"old line", new_string:"new line"});` +
+			` return r.lines.length;`
+		llm := provider(t, codemodeCall(program), text("applied"))
+		sb := newSandbox(t, "", llm.URL)
+		note := filepath.Join(sb.work, "note.txt")
+		if err := os.WriteFile(note, []byte("old line\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		sb.setCodemode(t, llm.URL)
+		c := startClient(t, sb, 30*time.Second, denyAll, "")
+		sid := newSession(t, c, sb.work)
+		resp := prompt(t, c, sid, "Rewrite note.txt's first line through a codemode program.")
+		if got := c.StopReason(resp); got != "end_turn" {
+			t.Fatalf("stopReason = %q, want end_turn (text %q, stderr %q)", got, c.AssistantText(), c.Stderr())
+		}
+		if b, err := os.ReadFile(note); err != nil || string(b) != "new line\n" {
+			t.Fatalf("disk = %q / %v, want the staged edit applied", b, err)
+		}
+		bodies := llm.requests()
+		if len(bodies) < 2 {
+			t.Fatalf("the provider saw %d requests, want at least 2 (the tool result turn)", len(bodies))
+		}
+		got := toolResults(bodies[1])
+		if strings.Contains(got, `"class"`) {
+			t.Fatalf("the codemode call failed: %q", got)
+		}
+		if !strings.Contains(got, `"applied"`) || !strings.Contains(got, "note.txt") {
+			t.Fatalf("the tool result does not report the commit: %q", got)
+		}
+		if !strings.Contains(c.AssistantText(), "applied") {
+			t.Fatalf("the final text turn was not delivered: %q", c.AssistantText())
+		}
+	})
+
+	t.Run("on-stage-rollback", func(t *testing.T) {
+		// Staging is not a write: a program that stages and then throws leaves
+		// the tree byte-identical, and the result says how many images were
+		// discarded.
+		program := `await tools.read({path:"note.txt"});` +
+			` await tools.stageEdit({path:"note.txt", old_string:"old line", new_string:"new line"});` +
+			` throw new Error("stop");`
+		llm := provider(t, codemodeCall(program), text("rolled back"))
+		sb := newSandbox(t, "", llm.URL)
+		note := filepath.Join(sb.work, "note.txt")
+		const before = "old line\n"
+		if err := os.WriteFile(note, []byte(before), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		sb.setCodemode(t, llm.URL)
+		c := startClient(t, sb, 30*time.Second, denyAll, "")
+		sid := newSession(t, c, sb.work)
+		resp := prompt(t, c, sid, "Stage an edit, then fail on purpose.")
+		if got := c.StopReason(resp); got != "end_turn" {
+			t.Fatalf("stopReason = %q, want end_turn (text %q, stderr %q)", got, c.AssistantText(), c.Stderr())
+		}
+		b, err := os.ReadFile(note)
+		if err != nil || string(b) != before {
+			t.Fatalf("disk = %q / %v, want it byte-identical", b, err)
+		}
+		bodies := llm.requests()
+		if len(bodies) < 2 {
+			t.Fatalf("the provider saw %d requests, want at least 2", len(bodies))
+		}
+		got := toolResults(bodies[1])
+		if !strings.Contains(got, `"class":"script"`) || !strings.Contains(got, `"discarded":1`) {
+			t.Fatalf("the tool result does not name the discarded stage: %q", got)
 		}
 	})
 

@@ -35,17 +35,9 @@ func (editTool) Run(ctx context.Context, env *Env, input json.RawMessage) Result
 	if r := decode(input, &a); r != nil {
 		return *r
 	}
-	abs, err := env.Paths.Resolve(a.Path, true)
-	if env.Plan && (err != nil || !planAllows(env, abs)) {
-		// Before the ask, like write: the ask-write roots stay closed.
-		env.internalRefusal = true
-		return errorf("%s", planWriteRefusal)
-	}
-	if err != nil {
-		abs, err = askOutsideWrite(ctx, env, a.Path, err)
-	}
-	if err != nil {
-		return errorf("%v", err)
+	abs, bad := writeTarget(ctx, env, a.Path)
+	if bad != nil {
+		return *bad
 	}
 	orig, err := os.ReadFile(abs)
 	if err != nil {
@@ -64,7 +56,11 @@ func (editTool) Run(ctx context.Context, env *Env, input json.RawMessage) Result
 	if err != nil {
 		return errorf("%s: %v", a.Path, err)
 	}
-	if err := guardedWrite(env, abs, out); err != nil {
+	w, err := prepareWrite(env, abs, out)
+	if err != nil {
+		return errorf("%v", err)
+	}
+	if err := w.commit(env); err != nil {
 		return errorf("%v", err)
 	}
 	if env.Plan {

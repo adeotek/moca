@@ -627,8 +627,11 @@ func catalogFrames() string {
 	return strings.Join(frames, ", ")
 }
 
-// clipUTF8 truncates s to at most n bytes without splitting a rune: a clipped
-// record is JSON the program will parse, so it must stay valid UTF-8.
+// ClipUTF8 truncates s to at most n bytes without splitting a rune. A clipped
+// record is JSON a program will parse, so it must stay valid UTF-8; the stage
+// lane reuses it for the proposed-image window.
+func ClipUTF8(s string, n int) string { return clipUTF8(s, n) }
+
 func clipUTF8(s string, n int) string {
 	if n <= 0 {
 		return ""

@@ -1,0 +1,690 @@
+package tools
+
+// The stage lane's hermetic pins (§4.1, P2a): overlay composition, identity,
+// the budgets and their restage re-audit, the latch, the single-target apply
+// through the ordinary guarded path, the multi-target refusal and the
+// completion object's typed failure.
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"unicode/utf8"
+
+	"github.com/adeotek/moca/internal/codemode"
+)
+
+// stageRun runs one codemode program through the real reactor.
+func stageRun(t *testing.T, env *Env, program string) Result {
+	t.Helper()
+	return run(t, codemodeTool{}, env, map[string]any{"program": program})
+}
+
+// stageRunLane is the same with an explicit lane.
+func stageRunLane(t *testing.T, env *Env, lane, program string) Result {
+	t.Helper()
+	return run(t, codemodeTool{}, env, map[string]any{"program": program, "lane": lane})
+}
+
+// stageResult is the tool result envelope, decoded.
+type stageResult struct {
+	Version   int             `json:"version"`
+	Value     json.RawMessage `json:"value"`
+	Status    string          `json:"status"`
+	Class     string          `json:"class"`
+	Message   string          `json:"message"`
+	Calls     int             `json:"calls"`
+	Applied   []stageOutcome  `json:"applied"`
+	Discarded int             `json:"discarded"`
+}
+
+func decodeStageResult(t *testing.T, r Result) stageResult {
+	t.Helper()
+	var out stageResult
+	if err := json.Unmarshal([]byte(r.Content), &out); err != nil {
+		t.Fatalf("result is not the documented JSON: %v (%s)", err, r.Content)
+	}
+	return out
+}
+
+// laneArgs encodes one stage frame's arguments.
+func laneArgs(t *testing.T, m map[string]any) json.RawMessage {
+	t.Helper()
+	b, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// stageLaneFor builds a lane over a real env.
+func stageLaneFor(env *Env) *stageLane { return newStageLane(env, "stage") }
+
+func writeAndRead(t *testing.T, env *Env, root, name, content string) string {
+	t.Helper()
+	p := filepath.Join(root, name)
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if r := run(t, readTool{}, env, map[string]any{"path": name}); r.IsError {
+		t.Fatalf("read %s: %s", name, r.Content)
+	}
+	return p
+}
+
+// Two edits on one path compose on the overlay in declaration order, never by
+// reopening disk: the second edit's old_string exists only in the first edit's
+// output, and a read inside the program sees the overlay.
+func TestStageOverlayComposesInDeclarationOrder(t *testing.T) {
+	env, root := testEnv(t)
+	p := writeAndRead(t, env, root, "a.txt", "alpha\nbeta\n")
+	snap := &fakeSnap{}
+	env.Snap = snap
+	r := stageRun(t, env,
+		`await tools.stageEdit({path:"a.txt", old_string:"alpha", new_string:"ALPHA"});`+
+			` const r = await tools.read({path:"a.txt"});`+
+			` if (!r.lines.map(l => l.text).join("\n").includes("ALPHA")) { throw new Error("the overlay is not what read sees"); }`+
+			` if (!r.staged) { throw new Error("a staged read must say so"); }`+
+			` await tools.stageEdit({path:"a.txt", old_string:"ALPHA\nbeta", new_string:"ALPHA\nBETA"});`+
+			` return 1;`)
+	if r.IsError {
+		t.Fatalf("stage: %s", r.Content)
+	}
+	if b, _ := os.ReadFile(p); string(b) != "ALPHA\nBETA\n" {
+		t.Fatalf("disk = %q, want the composed image", b)
+	}
+	out := decodeStageResult(t, r)
+	if out.Version != 1 || len(out.Applied) != 1 || out.Applied[0].Path != "a.txt" || out.Applied[0].Created {
+		t.Fatalf("result = %+v", out)
+	}
+	if len(snap.paths) != 1 || snap.paths[0] != p {
+		t.Fatalf("snapshot paths = %v, want [%s]", snap.paths, p)
+	}
+	if !env.Edited {
+		t.Fatal("a landed stage must set Edited")
+	}
+}
+
+// A second spelling of the same filesystem object must not become a second
+// target; a symbolic link is refused rather than followed.
+func TestStageAliasAndSymlinkRefused(t *testing.T) {
+	env, root := testEnv(t)
+	p := writeAndRead(t, env, root, "f.txt", "same\n")
+	if err := os.Link(p, filepath.Join(root, "hard.txt")); err != nil {
+		t.Skipf("hard links unavailable: %v", err)
+	}
+	if r := run(t, readTool{}, env, map[string]any{"path": "hard.txt"}); r.IsError {
+		t.Fatal(r.Content)
+	}
+	lane := stageLaneFor(env)
+	if _, cerr := lane.stageWrite(laneArgs(t, map[string]any{"path": "f.txt", "content": "one\n"})); cerr != nil {
+		t.Fatalf("first stage: %v", cerr)
+	}
+	_, cerr := lane.stageWrite(laneArgs(t, map[string]any{"path": "hard.txt", "content": "two\n"}))
+	if cerr == nil || cerr.Class != "refused" || !strings.Contains(cerr.Message, "same file") {
+		t.Fatalf("hard-link alias = %v, want refused", cerr)
+	}
+	// The refusal latched the batch: nothing may apply.
+	if _, aerr := lane.apply(t.Context()); aerr == nil || aerr.Class != "refused" {
+		t.Fatalf("apply after a latched alias = %v", aerr)
+	}
+	if b, _ := os.ReadFile(p); string(b) != "same\n" {
+		t.Fatalf("disk changed: %q", b)
+	}
+
+	env2, root2 := testEnv(t)
+	writeAndRead(t, env2, root2, "target.txt", "ok\n")
+	if err := os.Symlink(filepath.Join(root2, "target.txt"), filepath.Join(root2, "link.txt")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	lane2 := stageLaneFor(env2)
+	_, cerr = lane2.stageWrite(laneArgs(t, map[string]any{"path": "link.txt", "content": "via link\n"}))
+	if cerr == nil || cerr.Class != "not_regular" || !strings.Contains(cerr.Message, "symbolic link") {
+		t.Fatalf("symlink alias = %v, want not_regular", cerr)
+	}
+}
+
+// A restage REPLACES its entry and re-audits the budgets: the donor's two
+// defects (budget() counted before the replacement, growth() re-added the
+// retained images) would refuse here.
+func TestStageRestageReauditsBudgets(t *testing.T) {
+	env, root := testEnv(t)
+	// 32 distinct targets: the 32nd must be restageable.
+	lane := stageLaneFor(env)
+	for i := 0; i < maxStageTargets; i++ {
+		name := fmt.Sprintf("f%02d.txt", i)
+		writeAndRead(t, env, root, name, "v0\n")
+		if _, cerr := lane.stageWrite(laneArgs(t, map[string]any{"path": name, "content": "v1\n"})); cerr != nil {
+			t.Fatalf("stage %s: %v", name, cerr)
+		}
+	}
+	last := fmt.Sprintf("f%02d.txt", maxStageTargets-1)
+	if _, cerr := lane.stageWrite(laneArgs(t, map[string]any{"path": last, "content": "v2\n"})); cerr != nil {
+		t.Fatalf("restaging the 32nd target refused: %v", cerr)
+	}
+	if len(lane.targets) != maxStageTargets {
+		t.Fatalf("targets = %d, want %d", len(lane.targets), maxStageTargets)
+	}
+
+	// Retained images: one 200 KiB image re-staged six times is 400 KiB, not
+	// 2.4 MiB. The donor's growth() accumulated every version.
+	env2, root2 := testEnv(t)
+	body := strings.Repeat("x", 200<<10)
+	writeAndRead(t, env2, root2, "big.txt", body)
+	lane2 := stageLaneFor(env2)
+	for i := 0; i < 6; i++ {
+		content := strings.Repeat("y", 200<<10) + fmt.Sprint(i)
+		if _, cerr := lane2.stageWrite(laneArgs(t, map[string]any{"path": "big.txt", "content": content})); cerr != nil {
+			t.Fatalf("restage %d refused: %v", i, cerr)
+		}
+	}
+
+	// Edit text: ten ~30 KiB restages of one target are 30 KiB of pending edit
+	// text, not 300 KiB. The donor never refunded a superseded entry.
+	env3, root3 := testEnv(t)
+	block := strings.Repeat("m", 15<<10)
+	writeAndRead(t, env3, root3, "edit.txt", strings.Repeat("x", 15<<10)+"\n"+block+"\n"+strings.Repeat("y", 15<<10)+"\n")
+	lane3 := stageLaneFor(env3)
+	for i := 0; i < 10; i++ {
+		old, fresh := block, strings.Repeat("n", 15<<10)
+		if i%2 == 1 {
+			old, fresh = strings.Repeat("n", 15<<10), block
+		}
+		if _, cerr := lane3.stageEdit(laneArgs(t, map[string]any{
+			"path": "edit.txt", "old_string": old, "new_string": fresh,
+		})); cerr != nil {
+			t.Fatalf("edit restage %d refused: %v", i, cerr)
+		}
+	}
+}
+
+// Every per-program bound refuses with its own class and latches.
+func TestStageBounds(t *testing.T) {
+	t.Run("32 targets", func(t *testing.T) {
+		env, root := testEnv(t)
+		lane := stageLaneFor(env)
+		for i := 0; i < maxStageTargets; i++ {
+			name := fmt.Sprintf("t%02d.txt", i)
+			writeAndRead(t, env, root, name, "x\n")
+			if _, cerr := lane.stageWrite(laneArgs(t, map[string]any{"path": name, "content": "y\n"})); cerr != nil {
+				t.Fatalf("stage %d: %v", i, cerr)
+			}
+		}
+		_, cerr := lane.stageWrite(laneArgs(t, map[string]any{"path": "one-too-many.txt", "content": "z\n"}))
+		if cerr == nil || cerr.Class != "budget" || !strings.Contains(cerr.Message, "at most 32") {
+			t.Fatalf("33rd target = %v, want budget", cerr)
+		}
+	})
+	t.Run("512 KiB desired", func(t *testing.T) {
+		env, _ := testEnv(t)
+		lane := stageLaneFor(env)
+		_, cerr := lane.stageWrite(laneArgs(t, map[string]any{"path": "n.txt", "content": strings.Repeat("x", maxStageFile+1)}))
+		if cerr == nil || cerr.Class != "budget" {
+			t.Fatalf("oversized content = %v", cerr)
+		}
+	})
+	t.Run("512 KiB preimage", func(t *testing.T) {
+		env, root := testEnv(t)
+		if err := os.WriteFile(filepath.Join(root, "big.txt"), []byte(strings.Repeat("x", maxStageFile+1)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		lane := stageLaneFor(env)
+		_, cerr := lane.stageWrite(laneArgs(t, map[string]any{"path": "big.txt", "content": "small\n"}))
+		if cerr == nil || cerr.Class != "budget" || !strings.Contains(cerr.Message, "512") {
+			t.Fatalf("oversized preimage = %v", cerr)
+		}
+	})
+	t.Run("32 KiB edit text", func(t *testing.T) {
+		env, root := testEnv(t)
+		writeAndRead(t, env, root, "e.txt", "x\n")
+		lane := stageLaneFor(env)
+		_, cerr := lane.stageEdit(laneArgs(t, map[string]any{
+			"path": "e.txt", "old_string": strings.Repeat("a", 20<<10), "new_string": strings.Repeat("b", 20<<10),
+		}))
+		if cerr == nil || cerr.Class != "budget" || !strings.Contains(cerr.Message, "32 KiB") {
+			t.Fatalf("oversized edit = %v", cerr)
+		}
+	})
+	t.Run("256 KiB edit text total", func(t *testing.T) {
+		env, root := testEnv(t)
+		lane := stageLaneFor(env)
+		for i := 0; i < 9; i++ {
+			name := fmt.Sprintf("m%d.txt", i)
+			writeAndRead(t, env, root, name, "head\n"+strings.Repeat(string(rune('a'+i)), 15<<10)+"\ntail\n")
+			_, cerr := lane.stageEdit(laneArgs(t, map[string]any{
+				"path": name, "old_string": strings.Repeat(string(rune('a'+i)), 15<<10), "new_string": strings.Repeat(string(rune('z'-i)), 15<<10),
+			}))
+			if i < 8 && cerr != nil {
+				t.Fatalf("edit %d: %v", i, cerr)
+			}
+			if i == 8 {
+				if cerr == nil || cerr.Class != "budget" || !strings.Contains(cerr.Message, "256 KiB") {
+					t.Fatalf("9th edit = %v, want the total budget", cerr)
+				}
+			}
+		}
+	})
+	t.Run("2 MiB retained", func(t *testing.T) {
+		env, root := testEnv(t)
+		lane := stageLaneFor(env)
+		body := strings.Repeat("x", maxStageFile)
+		for i := 0; i < 2; i++ {
+			name := fmt.Sprintf("r%d.txt", i)
+			writeAndRead(t, env, root, name, body)
+			if _, cerr := lane.stageWrite(laneArgs(t, map[string]any{"path": name, "content": body})); cerr != nil {
+				t.Fatalf("retained %d: %v", i, cerr)
+			}
+		}
+		writeAndRead(t, env, root, "r2.txt", body)
+		_, cerr := lane.stageWrite(laneArgs(t, map[string]any{"path": "r2.txt", "content": body}))
+		if cerr == nil || cerr.Class != "budget" || !strings.Contains(cerr.Message, "2 MiB") {
+			t.Fatalf("third image = %v, want the retained budget", cerr)
+		}
+	})
+}
+
+// The proposed-content window is 64 KiB of encoded JSON, clipped on a UTF-8
+// boundary; the digest and byte count still describe the whole image, and the
+// reply never claims a clipped image was fully checked.
+func TestStageReplyClipsOnAUTF8Boundary(t *testing.T) {
+	env, _ := testEnv(t)
+	lane := stageLaneFor(env)
+	content := strings.Repeat("€", (100<<10)/3) // 3 bytes each, well past the window
+	v, cerr := lane.stageWrite(laneArgs(t, map[string]any{"path": "wide.txt", "content": content}))
+	if cerr != nil {
+		t.Fatalf("stage: %v", cerr)
+	}
+	var reply struct {
+		Staged    bool   `json:"staged"`
+		Path      string `json:"path"`
+		Bytes     int    `json:"bytes"`
+		SHA256    string `json:"sha256"`
+		Content   string `json:"content"`
+		Truncated bool   `json:"truncated"`
+	}
+	if err := json.Unmarshal(v, &reply); err != nil {
+		t.Fatalf("reply %s: %v", v, err)
+	}
+	sum := sha256.Sum256([]byte(content))
+	if !reply.Staged || !reply.Truncated || reply.Bytes != len(content) || reply.SHA256 != hex.EncodeToString(sum[:]) {
+		t.Fatalf("reply = %+v (want the whole image's bytes and digest, truncated)", reply)
+	}
+	if len(v) > maxStageContent {
+		t.Fatalf("encoded reply is %d bytes; the window is %d", len(v), maxStageContent)
+	}
+	if !utf8.ValidString(reply.Content) || len(reply.Content) == 0 || len(reply.Content) >= len(content) {
+		t.Fatalf("content window: valid=%v len=%d of %d", utf8.ValidString(reply.Content), len(reply.Content), len(content))
+	}
+	// Escape-heavy content must still fit: a quote doubles, a control byte
+	// six-folds, so the window shrinks rather than overflowing the reply.
+	quoted := strings.Repeat("\"\n", 40<<10)
+	v, cerr = lane.stageWrite(laneArgs(t, map[string]any{"path": "quotes.txt", "content": quoted}))
+	if cerr != nil {
+		t.Fatalf("quote-heavy stage: %v", cerr)
+	}
+	if len(v) > maxStageContent {
+		t.Fatalf("quote-heavy reply is %d bytes", len(v))
+	}
+	if !strings.Contains(string(v), `"truncated":true`) {
+		t.Fatalf("quote-heavy reply lost the truncated flag: %.200s", v)
+	}
+}
+
+// An existing target needs a successful tracked read of the same version; the
+// staging preimage read never grants freshness by itself.
+func TestStageExistingTargetNeedsATrackedRead(t *testing.T) {
+	env, root := testEnv(t)
+	p := filepath.Join(root, "f.txt")
+	if err := os.WriteFile(p, []byte("old\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	lane := stageLaneFor(env)
+	_, cerr := lane.stageEdit(laneArgs(t, map[string]any{"path": "f.txt", "old_string": "old", "new_string": "new"}))
+	if cerr == nil || cerr.Class != "refused" || !strings.Contains(cerr.Message, "read it first") {
+		t.Fatalf("unread existing target = %v", cerr)
+	}
+	if _, aerr := lane.apply(t.Context()); aerr == nil {
+		t.Fatal("a latched batch must not apply")
+	}
+	// A read of the same version unlocks the stage; a changed disk re-locks it.
+	if r := run(t, readTool{}, env, map[string]any{"path": "f.txt"}); r.IsError {
+		t.Fatal(r.Content)
+	}
+	if err := os.WriteFile(p, []byte("changed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, cerr = lane.stageEdit(laneArgs(t, map[string]any{"path": "f.txt", "old_string": "changed", "new_string": "new"}))
+	if cerr == nil || !strings.Contains(cerr.Message, "changed on disk") {
+		t.Fatalf("stale preimage = %v", cerr)
+	}
+}
+
+// An unreadable preimage refuses at stage time, before any question could
+// disclose it, and latches the batch.
+func TestStageUnreadablePreimageRefusesFirst(t *testing.T) {
+	env, root := testEnv(t)
+	writeAndRead(t, env, root, "f.txt", "old\n")
+	saved := openStageRead
+	t.Cleanup(func() { openStageRead = saved })
+	openStageRead = func(string) (*os.File, error) { return nil, fs.ErrPermission }
+	asked := false
+	env.Ask = func(context.Context, Question) Answer { asked = true; return AllowOnce }
+	lane := stageLaneFor(env)
+	_, cerr := lane.stageEdit(laneArgs(t, map[string]any{"path": "f.txt", "old_string": "old", "new_string": "new"}))
+	if cerr == nil || cerr.Class != "refused" || !strings.Contains(cerr.Message, "cannot be read") {
+		t.Fatalf("unreadable preimage = %v", cerr)
+	}
+	if asked {
+		t.Fatal("an unreadable preimage must refuse before any question")
+	}
+	if _, aerr := lane.apply(t.Context()); aerr == nil {
+		t.Fatal("a latched batch must not apply")
+	}
+	if b, _ := os.ReadFile(filepath.Join(root, "f.txt")); string(b) != "old\n" {
+		t.Fatalf("disk = %q", b)
+	}
+}
+
+// A throw after a successful stage discards the batch: the tree stays
+// byte-identical and the outer result says how many images were discarded.
+func TestStageThrowAfterStageWritesNothing(t *testing.T) {
+	env, root := testEnv(t)
+	p := writeAndRead(t, env, root, "a.txt", "alpha\n")
+	r := stageRun(t, env,
+		`await tools.stageEdit({path:"a.txt", old_string:"alpha", new_string:"beta"});`+
+			` throw new Error("boom");`)
+	if !r.IsError {
+		t.Fatalf("a throwing program must fail: %s", r.Content)
+	}
+	out := decodeStageResult(t, r)
+	if out.Class != "script" || out.Discarded != 1 || out.Status != "failed" {
+		t.Fatalf("result = %+v", out)
+	}
+	if b, _ := os.ReadFile(p); string(b) != "alpha\n" {
+		t.Fatalf("disk = %q, want it untouched", b)
+	}
+}
+
+// A quota error the program catches still latches the batch: a failed target
+// is not downgraded to the remaining singleton.
+func TestStageCaughtQuotaStillLatches(t *testing.T) {
+	env, root := testEnv(t)
+	p := writeAndRead(t, env, root, "a.txt", "alpha\n")
+	r := stageRun(t, env,
+		`await tools.stageEdit({path:"a.txt", old_string:"alpha", new_string:"beta"});`+
+			` let caught = "";`+
+			` try { await tools.stageEdit({path:"b.txt", old_string:"x".repeat(20000), new_string:"y".repeat(20000)}); } catch (e) { caught = e.class; }`+
+			` return caught;`)
+	if !r.IsError {
+		t.Fatalf("a caught quota must still refuse the apply: %s", r.Content)
+	}
+	out := decodeStageResult(t, r)
+	if out.Class != "refused" || !strings.Contains(out.Message, "cannot commit") {
+		t.Fatalf("result = %+v", out)
+	}
+	if b, _ := os.ReadFile(p); string(b) != "alpha\n" {
+		t.Fatalf("disk = %q, want it untouched", b)
+	}
+}
+
+// A single target lands through the ordinary guarded write path: parent
+// creation, a snapshot record, the counters and the created/absent marker.
+func TestStageSingleTargetApplies(t *testing.T) {
+	env, root := testEnv(t)
+	snap := &fakeSnap{}
+	env.Snap = snap
+	r := stageRun(t, env, `return await tools.stageWrite({path:"pkg/deep/x.txt", content:"hello\n"});`)
+	if r.IsError {
+		t.Fatalf("create: %s", r.Content)
+	}
+	out := decodeStageResult(t, r)
+	if out.Version != 1 || len(out.Applied) != 1 {
+		t.Fatalf("result = %+v", out)
+	}
+	if a := out.Applied[0]; a.Path != "pkg/deep/x.txt" || !a.Created || a.Bytes != 6 {
+		t.Fatalf("applied = %+v", a)
+	}
+	p := filepath.Join(root, "pkg", "deep", "x.txt")
+	if b, err := os.ReadFile(p); err != nil || string(b) != "hello\n" {
+		t.Fatalf("landed = %q / %v", b, err)
+	}
+	if len(snap.paths) != 1 || snap.paths[0] != p {
+		t.Fatalf("snapshot paths = %v, want [%s]", snap.paths, p)
+	}
+	if !env.Edited {
+		t.Fatal("a landed stage must set Edited")
+	}
+	// A stage reply is the value: the whole image's metadata came back.
+	var reply struct {
+		Bytes     int    `json:"bytes"`
+		SHA256    string `json:"sha256"`
+		Truncated bool   `json:"truncated"`
+	}
+	if err := json.Unmarshal(out.Value, &reply); err != nil || reply.Bytes != 6 || reply.Truncated || reply.SHA256 == "" {
+		t.Fatalf("value = %s / %v", out.Value, err)
+	}
+
+	// An existing file keeps its mode; a staged edit needs the tracked read
+	// and lands it.
+	env2, root2 := testEnv(t)
+	q := writeAndRead(t, env2, root2, "run.sh", "#!/bin/sh\necho old\n")
+	if err := os.Chmod(q, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if r := stageRun(t, env2, `return await tools.stageEdit({path:"run.sh", old_string:"echo old", new_string:"echo new"});`); r.IsError {
+		t.Fatalf("edit: %s", r.Content)
+	}
+	if fi, err := os.Stat(q); err != nil || fi.Mode().Perm() != 0o755 {
+		t.Fatalf("mode = %v / %v, want 0755", fi.Mode().Perm(), err)
+	}
+	if b, _ := os.ReadFile(q); string(b) != "#!/bin/sh\necho new\n" {
+		t.Fatalf("content = %q", b)
+	}
+}
+
+// More than one target is refused with the typed multi-target class, and
+// nothing lands: P2b owns the aggregate consent.
+func TestStageMultiTargetRefusedTyped(t *testing.T) {
+	env, root := testEnv(t)
+	snap := &fakeSnap{}
+	env.Snap = snap
+	r := stageRun(t, env,
+		`await tools.stageWrite({path:"a.txt", content:"a\n"});`+
+			` await tools.stageWrite({path:"b.txt", content:"b\n"}); return 2;`)
+	if !r.IsError {
+		t.Fatalf("multi-target must refuse: %s", r.Content)
+	}
+	out := decodeStageResult(t, r)
+	if out.Class != "refused" || !strings.Contains(out.Message, "multi-target apply is not available in this build") {
+		t.Fatalf("result = %+v", out)
+	}
+	for _, name := range []string{"a.txt", "b.txt"} {
+		if _, err := os.Stat(filepath.Join(root, name)); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("%s landed: %v", name, err)
+		}
+	}
+	if len(snap.paths) != 0 {
+		t.Fatalf("snapshots recorded: %v", snap.paths)
+	}
+}
+
+// The lane is stage-only: a live program refuses file staging before anything
+// is opened.
+func TestStageLiveLaneRefuses(t *testing.T) {
+	env, root := testEnv(t)
+	r := stageRunLane(t, env, "live", `return await tools.stageWrite({path:"x.txt", content:"x"});`)
+	if !r.IsError {
+		t.Fatalf("live lane staged a file: %s", r.Content)
+	}
+	out := decodeStageResult(t, r)
+	if out.Class != "refused" || !strings.Contains(out.Message, "stage lane") {
+		t.Fatalf("result = %+v", out)
+	}
+	if _, err := os.Stat(filepath.Join(root, "x.txt")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("live lane wrote x.txt: %v", err)
+	}
+}
+
+// Plan mode survives the stage lane: docs/plans/*.md may land (and set
+// PlanWrote); anything else refuses.
+func TestStagePlanZone(t *testing.T) {
+	env, root := testEnv(t)
+	env.Plan = true
+	if r := stageRun(t, env, `return await tools.stageWrite({path:"docs/plans/p.md", content:"# plan\n"});`); r.IsError {
+		t.Fatalf("plan file: %s", r.Content)
+	}
+	if !env.PlanWrote {
+		t.Fatal("a landed plan file must set PlanWrote")
+	}
+	r := stageRun(t, env, `return await tools.stageWrite({path:"src/x.go", content:"package x\n"});`)
+	if !r.IsError || !strings.Contains(r.Content, "plan mode only writes") {
+		t.Fatalf("non-plan target = %s", r.Content)
+	}
+	if _, err := os.Stat(filepath.Join(root, "src", "x.go")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("a plan refusal wrote src/x.go: %v", err)
+	}
+}
+
+// The self-managed skill contract judges the staged post image: a refusing
+// guard lands nothing, a validating one counts the creation after it lands.
+func TestStageSkillGuard(t *testing.T) {
+	env, root := testEnv(t)
+	env.SkillDir = filepath.Join(root, ".moca", "skills")
+	env.SkillCold = true
+	env.SkillGuard = func(abs, rel string, data []byte) error {
+		return errors.New("refused: the skill body needs a `when` rule")
+	}
+	r := stageRun(t, env, `return await tools.stageWrite({path:".moca/skills/x/SKILL.md", content:"---\n"});`)
+	if !r.IsError || !strings.Contains(r.Content, "when` rule") {
+		t.Fatalf("refusing guard = %s", r.Content)
+	}
+	if _, err := os.Stat(filepath.Join(root, ".moca", "skills", "x", "SKILL.md")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("a refused skill write landed: %v", err)
+	}
+	env.SkillGuard = func(abs, rel string, data []byte) error { return nil }
+	if r := stageRun(t, env, `return await tools.stageWrite({path:".moca/skills/x/SKILL.md", content:"---\nauto: true\n---\n"});`); r.IsError {
+		t.Fatalf("validating guard: %s", r.Content)
+	}
+	if env.SkillCreations != 1 || !env.skillWrote || env.SkillCold {
+		t.Fatalf("skill counters = creations %d wrote %v cold %v", env.SkillCreations, env.skillWrote, env.SkillCold)
+	}
+}
+
+// A new file under an ask-write root is staged without a question and asks
+// exactly once on apply; a denial lands nothing.
+func TestStageOutsideRootAsksOnApply(t *testing.T) {
+	root := t.TempDir()
+	prompts := filepath.Join(t.TempDir(), "prompts")
+	if err := os.MkdirAll(prompts, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	env := &Env{Root: root, Paths: askRootChecker{root, prompts}, Reads: NewReadTracker()}
+	dst := filepath.Join(prompts, "deploy.md")
+	var asked int
+	env.Ask = func(_ context.Context, q Question) Answer {
+		asked++
+		if q.Kind != "write" || q.Subject != dst {
+			t.Fatalf("question = %+v", q)
+		}
+		return AllowOnce
+	}
+	r := stageRun(t, env, `return await tools.stageWrite({path:`+fmt.Sprintf("%q", dst)+`, content:"ship\n"});`)
+	if r.IsError {
+		t.Fatalf("outside-root stage: %s", r.Content)
+	}
+	if asked != 1 {
+		t.Fatalf("questions = %d, want exactly one at apply", asked)
+	}
+	if b, _ := os.ReadFile(dst); string(b) != "ship\n" {
+		t.Fatalf("landed = %q", b)
+	}
+
+	// Denied: nothing lands and no singleton is applied.
+	env.Ask = func(context.Context, Question) Answer { return Deny }
+	dst2 := filepath.Join(prompts, "other.md")
+	r = stageRun(t, env, `return await tools.stageWrite({path:`+fmt.Sprintf("%q", dst2)+`, content:"no\n"});`)
+	if !r.IsError {
+		t.Fatalf("denied outside write = %s", r.Content)
+	}
+	if _, err := os.Stat(dst2); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("a denied write landed: %v", err)
+	}
+}
+
+// A return JSON cannot carry is the envelope's typed unserializable status,
+// never a null value.
+func TestStageUnserializableIsTyped(t *testing.T) {
+	env, _ := testEnv(t)
+	r := stageRun(t, env, `const o = {a: 1}; o.self = o; return o;`)
+	if !r.IsError {
+		t.Fatalf("a cycle must fail: %s", r.Content)
+	}
+	out := decodeStageResult(t, r)
+	if out.Status != codemode.StatusUnserializable || out.Class != codemode.StatusUnserializable || out.Message == "" {
+		t.Fatalf("result = %+v", out)
+	}
+	if len(out.Value) != 0 {
+		t.Fatalf("an unserializable run carried a value: %s", out.Value)
+	}
+}
+
+// search and ls never see an uncommitted staged path; a read of the same path
+// does, and says it is staged.
+func TestStageEnumerationDoesNotSeeTheOverlay(t *testing.T) {
+	env, root := testEnv(t)
+	writeAndRead(t, env, root, "keep.txt", "plain\n")
+	r := stageRun(t, env,
+		`await tools.stageWrite({path:"new.txt", content:"needle\n"});`+
+			` const s = await tools.search({pattern:"needle"});`+
+			` const l = await tools.ls({path:"."});`+
+			` const names = l.entries.map(e => e.name);`+
+			` return {hits: s.hits.length, listed: names.indexOf("new.txt") >= 0};`)
+	if r.IsError {
+		t.Fatalf("program: %s", r.Content)
+	}
+	out := decodeStageResult(t, r)
+	if got := strings.TrimSpace(string(out.Value)); got != `{"hits":0,"listed":false}` {
+		t.Fatalf("search/ls saw the staged file: %s", got)
+	}
+	if b, err := os.ReadFile(filepath.Join(root, "new.txt")); err != nil || string(b) != "needle\n" {
+		t.Fatalf("the applied file = %q / %v", b, err)
+	}
+}
+
+// A nested tools.read is a real read: it records the version from the same
+// admitted descriptor, so a program can read a file and then stage an edit to
+// it in one call. A staged overlay read is NOT a disk read and records
+// nothing — the apply below would fail its freshness check if it had.
+func TestStageNestedReadGrantsFreshness(t *testing.T) {
+	env, root := testEnv(t)
+	p := filepath.Join(root, "n.txt")
+	if err := os.WriteFile(p, []byte("one\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	r := stageRun(t, env,
+		`const before = await tools.read({path:"n.txt"});`+
+			` await tools.stageEdit({path:"n.txt", old_string:"one", new_string:"two"});`+
+			` const after = await tools.read({path:"n.txt"});`+
+			` if (!after.staged || after.lines[0].text !== "two") { throw new Error("overlay read"); }`+
+			` return before.total;`)
+	if r.IsError {
+		t.Fatalf("read-then-stage: %s", r.Content)
+	}
+	if b, _ := os.ReadFile(p); string(b) != "two\n" {
+		t.Fatalf("disk = %q", b)
+	}
+	if fi, _ := os.Stat(p); fi.Mode().Perm() != 0o640 {
+		t.Fatalf("mode = %v", fi.Mode().Perm())
+	}
+}

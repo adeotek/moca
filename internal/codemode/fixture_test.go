@@ -76,6 +76,44 @@ func TestFixtureArithmetic(t *testing.T) {
 	}
 }
 
+// A return JSON cannot carry is a typed completion status, never a silent
+// null: a cycle and a BigInt both come back as `unserializable` with a
+// message, and the failure is not a success.
+func TestFixtureUnserializableCompletion(t *testing.T) {
+	rec := &recorder{}
+	cases := []struct {
+		name string
+		src  string
+	}{
+		{"cycle", `const o = {a: 1}; o.self = o; return o`},
+		{"bigint", `return {n: 10n}`},
+		{"root bigint", `return 10n`},
+		{"function", `return function () {}`},
+	}
+	for _, tc := range cases {
+		res, cerr := run(t, tc.src, rec, Options{})
+		if cerr == nil || cerr.Class != StatusUnserializable {
+			t.Fatalf("%s: completion = %+v / %v, want unserializable", tc.name, res, cerr)
+		}
+		if res.Status != StatusUnserializable || res.Message == "" {
+			t.Fatalf("%s: status = %q message = %q", tc.name, res.Status, res.Message)
+		}
+		if got := strings.TrimSpace(string(res.Value)); got != "null" {
+			t.Fatalf("%s: value = %s, want null", tc.name, got)
+		}
+	}
+	// A deliberate JSON null and a bare return are both `ok` with a null value.
+	for _, src := range []string{`return null`, `return;`, `({ignored: 1})`} {
+		res, cerr := run(t, src, rec, Options{})
+		if cerr != nil || res.Status != StatusOK {
+			t.Fatalf("%s: completion = %+v / %v, want ok", src, res, cerr)
+		}
+		if got := strings.TrimSpace(string(res.Value)); got != "null" {
+			t.Fatalf("%s: value = %s, want null", src, got)
+		}
+	}
+}
+
 // Every frame carries an id that starts at 1 and increases by one — including
 // text and log, which never reach the dispatcher.
 func TestFixtureFrameIDs(t *testing.T) {
@@ -452,7 +490,7 @@ func TestFixtureDiscovery(t *testing.T) {
 	}
 }
 
-// The guest surface is exactly this slice's: the six tool methods, the four
+// The guest surface is exactly this slice's: the eight tool methods, the four
 // globals, and nothing v3 left behind (no sha256, ALL_TOOLS, store, load, exit).
 func TestFixtureGuestSurfaceIsExact(t *testing.T) {
 	rec := &recorder{}
@@ -474,7 +512,7 @@ func TestFixtureGuestSurfaceIsExact(t *testing.T) {
 	if err := json.Unmarshal(res.Value, &got); err != nil {
 		t.Fatalf("value %s: %v", res.Value, err)
 	}
-	if strings.Join(got.Tools, ",") != "batchRead,ls,read,search,web" {
+	if strings.Join(got.Tools, ",") != "batchRead,ls,read,search,stageEdit,stageWrite,web" {
 		t.Fatalf("tools keys = %v", got.Tools)
 	}
 	if strings.Join(got.Web, ",") != "fetch,search" {
