@@ -242,6 +242,12 @@ type Env struct {
 	Trusted  bool
 	Headless bool
 	Mode     string
+	// Journal is the crash journal a staged file batch writes before its
+	// first change (P2b-2); nil when there is none. JournalRequired makes a
+	// missing journal a refusal: mode on sets it, so a journal that could not
+	// be opened fails closed instead of writing unlocked.
+	Journal         Journal
+	JournalRequired bool
 	// Plan/PlanWrote drive plan mode (rev 20): Plan confines write/edit to
 	// docs/plans/*.md and suppresses the failing-test investigation banner
 	// (plan runs inspect, they don't fix); PlanWrote is set by a successful

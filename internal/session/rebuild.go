@@ -301,3 +301,102 @@ func Repair(entries []Entry, reason string) []Entry {
 	}
 	return fix
 }
+
+// RepairPair is one unanswered tool_use and the synthetic result that answers
+// that exact occurrence.
+type RepairPair struct {
+	Use    Entry
+	Result Entry
+}
+
+// pairUses matches tool_result entries to tool_use entries by occurrence: a
+// result answers the earliest still-unanswered use with its provider call id.
+// A bare membership set is not enough — a provider may reuse a call id on two
+// turns, and then the second use is a different occurrence that still owes a
+// result. Returns every tool_use index and which ones are answered.
+func pairUses(entries []Entry) (uses []int, answered map[int]bool) {
+	queue := map[string][]int{}
+	answered = map[int]bool{}
+	for i, e := range entries {
+		switch {
+		case e.Type == TypeToolUse && e.ToolUse != nil:
+			queue[e.ToolUse.Call.ID] = append(queue[e.ToolUse.Call.ID], i)
+			uses = append(uses, i)
+		case e.Type == TypeToolResult && e.ToolResult != nil && e.ToolResult.CallID != "":
+			q := queue[e.ToolResult.CallID]
+			if len(q) == 0 {
+				continue // a result with no use of its own answers nothing
+			}
+			answered[q[0]] = true
+			queue[e.ToolResult.CallID] = q[1:]
+		}
+	}
+	return uses, answered
+}
+
+// Unanswered returns the tool_use entries no result answers, in transcript
+// order, pairing by occurrence.
+func Unanswered(entries []Entry) []Entry {
+	uses, answered := pairUses(entries)
+	out := make([]Entry, 0, len(uses))
+	for _, i := range uses {
+		if !answered[i] {
+			out = append(out, entries[i])
+		}
+	}
+	return out
+}
+
+// AnsweredUses returns the entry ids of tool_use occurrences a tool_result
+// answers. On-mode journal reconciliation uses it to let an existing committed
+// result win once, instead of appending a second receipt for the same use.
+func AnsweredUses(entries []Entry) map[string]bool {
+	uses, answered := pairUses(entries)
+	out := map[string]bool{}
+	for _, i := range uses {
+		if answered[i] {
+			out[entries[i].ID] = true
+		}
+	}
+	return out
+}
+
+// RepairPairs is Repair for on mode: one synthetic result per genuinely
+// unanswered occurrence, paired with the use it answers so the caller reports
+// the right call even when provider call ids repeat across turns. Off keeps
+// Repair's historic bare-CallID behaviour.
+func RepairPairs(entries []Entry, reason string) []RepairPair {
+	var out []RepairPair
+	for _, u := range Unanswered(entries) {
+		out = append(out, RepairPair{Use: u, Result: Entry{Type: TypeToolResult,
+			ToolResult: &llm.ToolResult{CallID: u.ToolUse.Call.ID, Content: reason, IsError: true}}})
+	}
+	return out
+}
+
+// ToolUseOrdinal is the position of the tool_use entry with id among the
+// transcript's tool_use entries (0-based), -1 when it is not there. It is the
+// ordinal a journal record carries beside the entry id.
+func ToolUseOrdinal(entries []Entry, id string) int {
+	n := 0
+	for _, e := range entries {
+		if e.Type != TypeToolUse || e.ToolUse == nil {
+			continue
+		}
+		if e.ID == id {
+			return n
+		}
+		n++
+	}
+	return -1
+}
+
+// EntryByID returns the entry with the given id.
+func EntryByID(entries []Entry, id string) (Entry, bool) {
+	for _, e := range entries {
+		if e.ID == id {
+			return e, true
+		}
+	}
+	return Entry{}, false
+}

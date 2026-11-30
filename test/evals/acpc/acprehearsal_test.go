@@ -35,6 +35,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/adeotek/moca/internal/session"
 	"github.com/adeotek/moca/internal/tools"
 )
 
@@ -337,6 +338,12 @@ func outside(text string, roots []string, work string) string {
 	return ""
 }
 
+// sha is one image's digest, for the journal fixture's targets.
+func sha(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
 // treeDigest hashes every path and byte under root, for the denial leg's
 // byte-identical claim.
 func treeDigest(t *testing.T, root string) string {
@@ -376,6 +383,55 @@ func canonical(p string) string {
 		return res
 	}
 	return filepath.Clean(abs)
+}
+
+// transcriptFor finds the stored session file for an ACP session id.
+func transcriptFor(t *testing.T, id string) string {
+	t.Helper()
+	dir := filepath.Join(os.Getenv("XDG_DATA_HOME"), "moca", "sessions")
+	matches, err := filepath.Glob(filepath.Join(dir, "*-"+id+".jsonl"))
+	if err != nil || len(matches) != 1 {
+		t.Fatalf("transcript for %s: %v (%v)", id, matches, err)
+	}
+	return matches[0]
+}
+
+// rewindToToolUse drops every transcript entry after the named tool_use and
+// returns that entry's ordinal. It reconstructs the instant a crash leaves:
+// the assistant turn and its call persisted, no result.
+func rewindToToolUse(t *testing.T, path, name string) (string, int) {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.SplitAfter(string(b), "\n")
+	ordinal := 0
+	for i, line := range lines {
+		var e struct {
+			ID      string `json:"id"`
+			Type    string `json:"type"`
+			ToolUse *struct {
+				Call struct {
+					ID   string `json:"id"`
+					Name string `json:"name"`
+				} `json:"call"`
+			} `json:"toolUse"`
+		}
+		if json.Unmarshal([]byte(strings.TrimSpace(line)), &e) != nil || e.Type != "tool_use" {
+			continue
+		}
+		if e.ToolUse != nil && e.ToolUse.Call.Name == name {
+			prefix := strings.Join(lines[:i+1], "")
+			if err := os.WriteFile(path, []byte(prefix), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			return e.ID, ordinal
+		}
+		ordinal++
+	}
+	t.Fatalf("no %s tool_use in %s", name, path)
+	return "", 0
 }
 
 func permissionsWith(c *Client, option string) []map[string]any {
@@ -753,6 +809,132 @@ func TestACPRehearsal(t *testing.T) {
 			if !strings.Contains(got, want) {
 				t.Fatalf("the tool result lacks %s: %q", want, got)
 			}
+		}
+	})
+
+	t.Run("on-journal-resume", func(t *testing.T) {
+		// A three-file batch lands. The fixture is then rewound to the instant
+		// a crash leaves: the transcript stops at the codemode tool_use, c.txt
+		// does not exist, and the journal holds begin + a's and b's records
+		// with no record for c (a seam: the real records, written by the real
+		// journal API, then abandoned without finish). A second process
+		// resumes and must add exactly one factual result with the confirmed
+		// rows — never re-execute the batch.
+		program := `await tools.stageWrite({path:"a.txt", content:"alpha\n"});` +
+			` await tools.stageWrite({path:"b.txt", content:"beta\n"});` +
+			` await tools.stageWrite({path:"c.txt", content:"gamma\n"});` +
+			` return "staged three";`
+		llm := provider(t, codemodeCall(program), text("batch applied"), text("resumed"))
+		sb := newSandbox(t, "", llm.URL)
+		sb.setCodemode(t, llm.URL)
+		c := startClient(t, sb, 30*time.Second, inScope(sb.work, repo), "")
+		sid := newSession(t, c, sb.work)
+		if got := c.StopReason(prompt(t, c, sid, "Stage three files in one codemode program.")); got != "end_turn" {
+			t.Fatalf("stopReason = %q, want end_turn (text %q, stderr %q)", got, c.AssistantText(), c.Stderr())
+		}
+		if err := c.Close(); err != nil {
+			t.Fatalf("close: %v (stderr %q)", err, c.Stderr())
+		}
+		path := transcriptFor(t, sid)
+		useID, ordinal := rewindToToolUse(t, path, "codemode")
+		cPath := filepath.Join(sb.work, "c.txt")
+		if err := os.Remove(cPath); err != nil {
+			t.Fatalf("rewind the fixture: %v", err)
+		}
+		before := treeDigest(t, sb.work)
+
+		j, err := session.OpenChangesetJournal(path)
+		if err != nil {
+			t.Fatalf("open journal: %v", err)
+		}
+		targets := []session.JournalTarget{
+			{Op: "create", Path: "a.txt", Absent: true, Bytes: 6, SHA256: sha("alpha\n")},
+			{Op: "create", Path: "b.txt", Absent: true, Bytes: 5, SHA256: sha("beta\n")},
+			{Op: "create", Path: "c.txt", Absent: true, Bytes: 6, SHA256: sha("gamma\n")},
+		}
+		if err := j.Begin(useID, ordinal, targets); err != nil {
+			t.Fatalf("begin: %v", err)
+		}
+		if err := j.Intent(targets[0]); err != nil {
+			t.Fatal(err)
+		}
+		if err := j.Landed(targets[0]); err != nil {
+			t.Fatal(err)
+		}
+		if err := j.Intent(targets[1]); err != nil {
+			t.Fatal(err)
+		}
+		if err := j.Landed(targets[1]); err != nil {
+			t.Fatal(err)
+		}
+		if err := j.Close(); err != nil { // the crash: no finish, no retire
+			t.Fatal(err)
+		}
+
+		c2 := startClient(t, sb, 30*time.Second, denyAll, "")
+		if resp, _, err := c2.Call(context.Background(), "initialize", map[string]any{"protocolVersion": 1}); err != nil || resp["result"] == nil {
+			t.Fatalf("initialize: %v / %v", err, resp)
+		}
+		if _, _, err := c2.Call(context.Background(), "session/resume", map[string]any{"sessionId": sid, "cwd": sb.work, "mcpServers": []any{}}); err != nil {
+			t.Fatalf("session/resume: %v (stderr %q)", err, c2.Stderr())
+		}
+		entries, err := session.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var receipt string
+		receipts := 0
+		for _, e := range entries {
+			if e.Type == session.TypeToolResult && e.ToolResult != nil && e.ToolResult.CallID == "call_0" {
+				receipts++
+				receipt = e.ToolResult.Content
+			}
+		}
+		if receipts != 1 {
+			t.Fatalf("tool results = %d, want exactly one factual receipt", receipts)
+		}
+		for _, want := range []string{"2 of 3 targets confirmed landed", "1 not started", "- not started: create c.txt", "No file was re-executed"} {
+			if !strings.Contains(receipt, want) {
+				t.Fatalf("receipt lacks %q: %s", want, receipt)
+			}
+		}
+		if _, err := os.Stat(cPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("resume re-executed the batch: c.txt appeared")
+		}
+		if after := treeDigest(t, sb.work); after != before {
+			t.Fatal("resume changed the workdir during recovery")
+		}
+		// The next provider request carries the receipt.
+		prompt(t, c2, sid, "Continue.")
+		found := false
+		for _, b := range llm.requests() {
+			if strings.Contains(toolResults(b), "No file was re-executed") {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatal("the model never received the factual receipt")
+		}
+		if err := c2.Close(); err != nil {
+			t.Fatalf("close second process: %v (stderr %q)", err, c2.Stderr())
+		}
+		// Repeated resume stays idempotent: still one receipt.
+		c3 := startClient(t, sb, 30*time.Second, denyAll, "")
+		if _, _, err := c3.Call(context.Background(), "initialize", map[string]any{"protocolVersion": 1}); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := c3.Call(context.Background(), "session/resume", map[string]any{"sessionId": sid, "cwd": sb.work, "mcpServers": []any{}}); err != nil {
+			t.Fatalf("second resume: %v (stderr %q)", err, c3.Stderr())
+		}
+		entries, _ = session.ReadFile(path)
+		again := 0
+		for _, e := range entries {
+			if e.Type == session.TypeToolResult && e.ToolResult != nil && e.ToolResult.CallID == "call_0" {
+				again++
+			}
+		}
+		if again != 1 {
+			t.Fatalf("a repeated resume appended another result: %d", again)
 		}
 	})
 

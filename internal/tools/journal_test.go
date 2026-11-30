@@ -1,0 +1,236 @@
+package tools
+
+// The stage lane's journal contract (plan §4.1 #6, §4.2, P2b-2): begin is
+// synced before the first change, a content-free intent precedes each target's
+// effect, a record follows each verified landing, and a journal failure stops
+// the batch instead of letting it write unrecorded effects. The probe checks
+// the disk at each phase — not just the call order.
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+type probeJournal struct {
+	t      *testing.T
+	calls  []string
+	failAt string
+}
+
+func (p *probeJournal) fail(step string) error {
+	if p.failAt == step {
+		return errors.New("injected journal failure")
+	}
+	return nil
+}
+
+func (p *probeJournal) checkPre(tg JournalTarget) {
+	p.t.Helper()
+	pth := tg.Path
+	if tg.Absent {
+		if _, err := os.Stat(pth); !errors.Is(err, os.ErrNotExist) {
+			p.t.Fatalf("journal %q: %s exists before its effect: %v", p.calls, pth, err)
+		}
+		return
+	}
+	b, err := os.ReadFile(pth)
+	if err != nil {
+		p.t.Fatalf("journal %q: read %s: %v", p.calls, pth, err)
+	}
+	sum := sha256.Sum256(b)
+	if hex.EncodeToString(sum[:]) != tg.Pre {
+		p.t.Fatalf("journal %q: %s already changed before its intent", p.calls, pth)
+	}
+}
+
+func (p *probeJournal) checkPost(tg JournalTarget) {
+	p.t.Helper()
+	b, err := os.ReadFile(tg.Path)
+	if err != nil {
+		p.t.Fatalf("journal %q: read %s: %v", p.calls, tg.Path, err)
+	}
+	sum := sha256.Sum256(b)
+	if hex.EncodeToString(sum[:]) != tg.SHA256 {
+		p.t.Fatalf("journal %q: %s does not hold the recorded image", p.calls, tg.Path)
+	}
+}
+
+func absTargets(p *probeJournal, batch JournalBatch) []JournalTarget {
+	return batch.Targets
+}
+
+func (p *probeJournal) Begin(b JournalBatch) error {
+	if err := p.fail("begin"); err != nil {
+		return err
+	}
+	for _, tg := range absTargets(p, b) {
+		p.checkPre(tg)
+	}
+	p.calls = append(p.calls, "begin")
+	return nil
+}
+
+func (p *probeJournal) Intent(tg JournalTarget) error {
+	if err := p.fail("intent:" + tg.Path); err != nil {
+		return err
+	}
+	p.checkPre(tg)
+	p.calls = append(p.calls, "intent:"+tg.Path)
+	return nil
+}
+
+func (p *probeJournal) Landed(tg JournalTarget) error {
+	if err := p.fail("landed:" + tg.Path); err != nil {
+		return err
+	}
+	p.checkPost(tg)
+	p.calls = append(p.calls, "landed:"+tg.Path)
+	return nil
+}
+
+func (p *probeJournal) Abort(string) error {
+	p.calls = append(p.calls, "abort")
+	return nil
+}
+
+// The probe needs absolute paths; the lane journals display paths. A thin
+// wrapper resolves them against the workdir for the disk checks.
+type absJournal struct {
+	probeJournal
+	root string
+}
+
+func (a *absJournal) Begin(b JournalBatch) error {
+	return a.probeJournal.Begin(JournalBatch{Targets: a.resolve(b.Targets)})
+}
+func (a *absJournal) Intent(tg JournalTarget) error { return a.probeJournal.Intent(a.resolveOne(tg)) }
+func (a *absJournal) Landed(tg JournalTarget) error { return a.probeJournal.Landed(a.resolveOne(tg)) }
+func (a *absJournal) Abort(reason string) error     { return a.probeJournal.Abort(reason) }
+func (a *absJournal) resolveOne(tg JournalTarget) JournalTarget {
+	tg.Path = filepath.Join(a.root, filepath.FromSlash(tg.Path))
+	return tg
+}
+func (a *absJournal) resolve(ts []JournalTarget) []JournalTarget {
+	out := make([]JournalTarget, 0, len(ts))
+	for _, t := range ts {
+		out = append(out, a.resolveOne(t))
+	}
+	return out
+}
+
+func journalProbe(t *testing.T, root string) *absJournal {
+	return &absJournal{probeJournal: probeJournal{t: t}, root: root}
+}
+
+func TestStageBatchJournalsBeforeEachChange(t *testing.T) {
+	env, root, _, _ := batchEnv(t)
+	writeAndRead(t, env, root, "c.txt", "old line\n")
+	p := journalProbe(t, root)
+	env.Journal = p
+	r := stageRun(t, env,
+		`await tools.stageWrite({path:"a.txt", content:"alpha\n"});`+
+			` await tools.stageWrite({path:"b.txt", content:"beta\n"});`+
+			` await tools.stageEdit({path:"c.txt", old_string:"old line", new_string:"new line"});`+
+			` return "ok";`)
+	if r.IsError {
+		t.Fatalf("batch: %s", r.Content)
+	}
+	want := strings.Join([]string{"begin",
+		"intent:" + filepath.Join(root, "a.txt"), "landed:" + filepath.Join(root, "a.txt"),
+		"intent:" + filepath.Join(root, "b.txt"), "landed:" + filepath.Join(root, "b.txt"),
+		"intent:" + filepath.Join(root, "c.txt"), "landed:" + filepath.Join(root, "c.txt")}, ",")
+	if got := strings.Join(p.calls, ","); got != want {
+		t.Fatalf("journal phases = %s, want %s", got, want)
+	}
+}
+
+func TestStageSingleTargetIsJournaledToo(t *testing.T) {
+	env, root := testEnv(t)
+	p := journalProbe(t, root)
+	env.Journal = p
+	if r := stageRun(t, env, `return await tools.stageWrite({path:"s.txt", content:"one\n"});`); r.IsError {
+		t.Fatalf("single: %s", r.Content)
+	}
+	if got, want := strings.Join(p.calls, ","), "begin,intent:"+filepath.Join(root, "s.txt")+",landed:"+filepath.Join(root, "s.txt"); got != want {
+		t.Fatalf("journal phases = %s", got)
+	}
+}
+
+// Required but unavailable is a refusal before any write — never an unlocked
+// journal.
+func TestStageRefusesWithoutARequiredJournal(t *testing.T) {
+	env, root, _, _ := batchEnv(t)
+	env.JournalRequired = true
+	env.Journal = nil
+	before := treeState(t, root)
+	r := stageRun(t, env,
+		`await tools.stageWrite({path:"a.txt", content:"alpha\n"});`+
+			` await tools.stageWrite({path:"b.txt", content:"beta\n"});`+
+			` return "ok";`)
+	if !r.IsError || !strings.Contains(r.Content, "crash journal could not be opened") {
+		t.Fatalf("result = %q, want the fail-closed journal refusal", r.Content)
+	}
+	if after := treeState(t, root); after != before {
+		t.Fatal("a refused batch changed the tree")
+	}
+}
+
+// A journal that cannot record an intent stops the batch before that target's
+// effect: the confirmed prefix stands, the rest is not started.
+func TestStageJournalIntentFailureStopsTheBatch(t *testing.T) {
+	env, root, _, _ := batchEnv(t)
+	p := journalProbe(t, root)
+	p.failAt = "intent:" + filepath.Join(root, "b.txt")
+	env.Journal = p
+	r := stageRun(t, env,
+		`await tools.stageWrite({path:"a.txt", content:"alpha\n"});`+
+			` await tools.stageWrite({path:"b.txt", content:"beta\n"});`+
+			` await tools.stageWrite({path:"c.txt", content:"gamma\n"});`+
+			` return "ok";`)
+	if !r.IsError {
+		t.Fatal("a journal intent failure must fail the batch")
+	}
+	out := decodeStageResult(t, r)
+	if out.Batch == nil || out.Batch.Outcome != batchPartial || out.Batch.Applied != 1 || out.Batch.Discarded != 2 {
+		t.Fatalf("batch = %+v", out.Batch)
+	}
+	if b, _ := os.ReadFile(root + "/a.txt"); string(b) != "alpha\n" {
+		t.Fatalf("confirmed prefix = %q", b)
+	}
+	for _, name := range []string{"b.txt", "c.txt"} {
+		if _, err := os.Stat(root + "/" + name); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s must not exist after the journal stopped the batch", name)
+		}
+	}
+}
+
+// A failed record after a verified landing keeps that target's row confirmed:
+// the batch is partial, never "nothing happened".
+func TestStageJournalRecordFailureKeepsTheConfirmedRow(t *testing.T) {
+	env, root, _, _ := batchEnv(t)
+	p := journalProbe(t, root)
+	p.failAt = "landed:" + filepath.Join(root, "a.txt")
+	env.Journal = p
+	r := stageRun(t, env,
+		`await tools.stageWrite({path:"a.txt", content:"alpha\n"});`+
+			` await tools.stageWrite({path:"b.txt", content:"beta\n"});`+
+			` return "ok";`)
+	if !r.IsError {
+		t.Fatal("a journal record failure must fail the batch")
+	}
+	out := decodeStageResult(t, r)
+	if out.Batch == nil || out.Batch.Outcome != batchPartial || out.Batch.Applied != 1 || out.Batch.Discarded != 1 {
+		t.Fatalf("batch = %+v", out.Batch)
+	}
+	if b, _ := os.ReadFile(root + "/a.txt"); string(b) != "alpha\n" {
+		t.Fatalf("a landed file must stay recorded: %q", b)
+	}
+	if _, err := os.Stat(root + "/b.txt"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("b must not be written after the journal stopped the batch")
+	}
+}

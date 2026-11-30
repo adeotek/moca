@@ -500,6 +500,15 @@ func build(o StartOptions, st *setup, w *session.Writer, system, model string, e
 	if err != nil {
 		return nil, err
 	}
+	if codemodeOn && prior == nil && w.Created() {
+		// Mode on needs a real, verified exclusive journal lock before it
+		// writes anything. A deferred session has no materialized transcript
+		// yet; its first Begin performs the same check before the first
+		// change (and refuses if it cannot).
+		if perr := session.ProbeJournalOwnership(w.Path()); perr != nil {
+			return nil, fmt.Errorf("codemode mode is on, so this session needs verified exclusive changeset-journal ownership: %w", perr)
+		}
+	}
 	// The mode and plan never cross: plan rides only on default (a plan
 	// run at default even when the resolved mode is wider — the TUI's
 	// SetPlan-to-plan lands there the same way).

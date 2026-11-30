@@ -193,6 +193,13 @@ func lastNewline(f *os.File, size int64) (int64, error) {
 }
 
 func (w *Writer) Append(e Entry) (Entry, error) {
+	return w.appendEntry(e, false)
+}
+
+// appendEntry is Append with the on-mode durability rule: sync also fsyncs the
+// entry before the caller may retire the journal evidence it explains. Off
+// never passes true, so its writer behaviour is byte-for-byte unchanged.
+func (w *Writer) appendEntry(e Entry, sync bool) (Entry, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if e.ID == "" {
@@ -214,6 +221,11 @@ func (w *Writer) Append(e Entry) (Entry, error) {
 	}
 	if err := w.write(e); err != nil {
 		return e, err
+	}
+	if sync {
+		if err := writerSync(w.f); err != nil {
+			return e, err
+		}
 	}
 	w.last = e.ID
 	return e, nil

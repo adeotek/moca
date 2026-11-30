@@ -71,7 +71,8 @@ func Resume(o StartOptions, path string) (*Agent, error) {
 	}
 	// The frozen surface must match the mode this process runs, in both
 	// directions, and an unknown revision is refused in both (§2).
-	switch mode := o.Config.CodemodeMode(); {
+	mode := o.Config.CodemodeMode()
+	switch {
 	case h.CodemodeSurface != "" && h.CodemodeSurface != codemodeSurfaceV1:
 		return nil, fmt.Errorf("%s: session froze codemode surface %q; this build declares %q. Restore the build that wrote it or start a new session",
 			filepath.Base(path), h.CodemodeSurface, codemodeSurfaceV1)
@@ -81,6 +82,14 @@ func Resume(o StartOptions, path string) (*Agent, error) {
 	case h.CodemodeSurface == "" && mode == config.CodemodeOn:
 		return nil, fmt.Errorf("%s: this session started with codemode.mode \"off\" (its header freezes no surface), and this build runs mode \"on\" declaring only [codemode, web]. Resume it with codemode.mode \"off\" or start a new session",
 			filepath.Base(path))
+	}
+	if mode == config.CodemodeOn {
+		// Verified exclusive journal ownership before repair, effects or
+		// state access. A platform (or a live peer) that cannot give it
+		// refuses the resume — never an unlocked reconciliation.
+		if err := session.ProbeJournalOwnership(path); err != nil {
+			return nil, fmt.Errorf("%s: codemode mode is on, so resume needs verified exclusive changeset-journal ownership: %w", filepath.Base(path), err)
+		}
 	}
 	stored, storedEffort := h.Model, llm.Effort(h.Effort)
 	for _, e := range head {
@@ -135,13 +144,36 @@ func Resume(o StartOptions, path string) (*Agent, error) {
 		}
 		return nil, err
 	}
-	for _, fix := range session.Repair(entries, session.Interrupted) {
-		e, err := w.Append(fix)
-		if err != nil {
+	// Journal reconciliation runs before generic Repair, under the same
+	// ownership: an unanswered use with journal evidence gets ONE factual
+	// result (confirmed/unknown/not-started rows), a committed result wins
+	// once, and Repair then handles the genuinely unanswered siblings.
+	if mode == config.CodemodeOn {
+		if entries, err = reconcileJournal(w, entries, o.Emit); err != nil {
 			w.Close()
+			var se *StartError
+			if errors.Is(err, session.ErrJournalHeld) && !errors.As(err, &se) {
+				return nil, &StartError{err}
+			}
 			return nil, err
 		}
-		entries = append(entries, e)
+		for _, p := range session.RepairPairs(entries, session.Interrupted) {
+			e, aerr := w.Append(p.Result)
+			if aerr != nil {
+				w.Close()
+				return nil, aerr
+			}
+			entries = append(entries, e)
+		}
+	} else {
+		for _, fix := range session.Repair(entries, session.Interrupted) {
+			e, err := w.Append(fix)
+			if err != nil {
+				w.Close()
+				return nil, err
+			}
+			entries = append(entries, e)
+		}
 	}
 	a, err := build(o, st, w, h.SystemPrompt, model, effort, entries, filepath.Join(config.DataDir(), "snapshot"))
 	if err != nil {

@@ -4,6 +4,7 @@ package flock
 
 import (
 	"context"
+	"errors"
 	"os"
 	"syscall"
 	"time"
@@ -21,6 +22,10 @@ const (
 	lockfileExclusiveLock   = 0x2
 	errorLockViolation      = syscall.Errno(33)
 )
+
+// ErrHeld reports that an exclusive lock is already held by another process
+// (or another open handle): TryLock never waits for it.
+var ErrHeld = errors.New("lock is held by another process")
 
 // Lock takes an exclusive lock (LockFileEx), waiting until it is
 // available or ctx is done (it polls with LOCKFILE_FAIL_IMMEDIATELY so the
@@ -47,6 +52,28 @@ func Lock(ctx context.Context, path string) (func(), error) {
 			return nil, ctx.Err()
 		case <-time.After(wait):
 		}
+	}
+	return func() {
+		procUnlockFile.Call(f.Fd(), 0, 1, 0, uintptr(unsafe.Pointer(&ol)))
+		f.Close()
+	}, nil
+}
+
+// TryLock takes the same exclusive lock without waiting: it returns ErrHeld
+// when another handle holds it. The returned func releases it.
+func TryLock(path string) (func(), error) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	var ol syscall.Overlapped
+	r, _, e := procLockFileEx.Call(f.Fd(), lockfileExclusiveLock|lockfileFailImmediately, 0, 1, 0, uintptr(unsafe.Pointer(&ol)))
+	if r == 0 {
+		f.Close()
+		if e == errorLockViolation {
+			return nil, ErrHeld
+		}
+		return nil, e
 	}
 	return func() {
 		procUnlockFile.Call(f.Fd(), 0, 1, 0, uintptr(unsafe.Pointer(&ol)))

@@ -8,10 +8,12 @@ package tools
 // workspace and one aggregate question (ask/auto, interactive only), then
 // revalidates the whole set after consent and again at each effect boundary and
 // publishes each target in declaration order, verifying its postimage. It never
-// claims cross-file atomicity or an automatic rollback. The journal, its
-// ownership, second-process reconciliation and crash recovery are P2b-2 and are
-// not implemented here: an outcome that cannot be verified is reported as
-// outcome_unknown rather than guessed.
+// claims cross-file atomicity or an automatic rollback. The crash journal
+// (§4.2, P2b-2) is written through Env.Journal: begin is synced before the
+// first change, a content-free intent precedes each effect, a record follows
+// each verified landing, and a journal failure halts the batch instead of
+// letting it write unrecorded effects. An outcome that cannot be verified is
+// still reported as outcome_unknown rather than guessed.
 //
 // The lane is the host's, not the guest's. A refusal latches the whole batch
 // even when the program catches the exception, and no error path writes.
@@ -26,6 +28,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -944,6 +947,86 @@ func (s *stageLane) confirm(i int, t *stagedTarget) {
 	}
 }
 
+// stageOp is the manifest's operation word for one target.
+func stageOp(t *stagedTarget) string {
+	if t.op != "" {
+		return t.op
+	}
+	if t.absent {
+		return "create"
+	}
+	return "replace"
+}
+
+// sumHex is a whole image's digest for the journal.
+func sumHex(b []byte) string {
+	h := sha256.Sum256(b)
+	return hex.EncodeToString(h[:])
+}
+
+// journalTarget is the journal's description of one target: the operation, the
+// display path, the absence marker, the whole proposed image's length/digest
+// and the preimage's digest ("" when absent).
+func journalTarget(t *stagedTarget) JournalTarget {
+	tg := JournalTarget{Op: stageOp(t), Path: t.display, Absent: t.absent, Bytes: len(t.post), SHA256: sumHex(t.post)}
+	if !t.absent {
+		tg.Pre = sumHex(t.pre)
+	}
+	return tg
+}
+
+// journalTargets is the begin record's immutable manifest, in declaration
+// order.
+func (s *stageLane) journalTargets() []JournalTarget {
+	out := make([]JournalTarget, 0, len(s.targets))
+	for _, t := range s.targets {
+		out = append(out, journalTarget(t))
+	}
+	return out
+}
+
+// beginJournal syncs the batch's begin record before the first change. A
+// journal that is required by the session but could not be opened refuses the
+// batch here: nothing has been written, and an unlocked journal is never a
+// fallback (P2b-2's fail-closed rule).
+func (s *stageLane) beginJournal() *codemode.CallError {
+	if s.env.Journal == nil {
+		if s.env.JournalRequired {
+			return s.latch(&codemode.CallError{Class: "refused",
+				Message: "the crash journal could not be opened (verified exclusive ownership was not available); nothing was written"})
+		}
+		return nil
+	}
+	if err := s.env.Journal.Begin(JournalBatch{Targets: s.journalTargets()}); err != nil {
+		return s.latch(&codemode.CallError{Class: "refused",
+			Message: "the crash journal could not record this batch before its first change (" + err.Error() + "); nothing was written"})
+	}
+	return nil
+}
+
+// intentJournal syncs a content-free intent before this target's effect: a
+// crash after the disk change and before the matching record is then an
+// unknown outcome, never "untouched".
+func (s *stageLane) intentJournal(t *stagedTarget) *codemode.CallError {
+	if s.env.Journal == nil {
+		return nil
+	}
+	if err := s.env.Journal.Intent(journalTarget(t)); err != nil {
+		return &codemode.CallError{Class: "host",
+			Message: fmt.Sprintf("%s was not started (its journal intent could not be recorded: %v)", t.display, err)}
+	}
+	return nil
+}
+
+// landedJournal records a target whose postimage verified on disk. It is
+// called after the row is confirmed: a failure here never rewrites the row.
+func (s *stageLane) landedJournal(t *stagedTarget) error {
+	if s.env.Journal == nil {
+		return nil
+	}
+	return s.env.Journal.Landed(journalTarget(t))
+}
+
 // classifyAfterError decides what a failed commit actually did: the postimage
 // verifies (the write landed and a later step failed), the preimage/absence is
 // still there (nothing was written), or it is ambiguous. Ambiguity is
@@ -976,6 +1059,11 @@ func (s *stageLane) classifyAfterError(t *stagedTarget) string {
 // there is no rollback and no retry.
 func (s *stageLane) stop(class, why string) *codemode.CallError {
 	s.batch.sync()
+	if s.env.Journal != nil && len(s.landed) == 0 {
+		// Nothing landed: the journal's terminal record says so, so a crash
+		// before the result is appended leaves no ambiguous evidence.
+		_ = s.env.Journal.Abort(why)
+	}
 	var msg string
 	switch s.batch.Outcome {
 	case batchApplied:
@@ -1031,6 +1119,11 @@ func (s *stageLane) applyBatch(ctx context.Context) ([]stageOutcome, *stageBatch
 	if cerr := s.validateAll(); cerr != nil {
 		return nil, s.batch, cerr
 	}
+	// The journal's begin must be durable before the first change; a refusal
+	// here means no file was touched.
+	if cerr := s.beginJournal(); cerr != nil {
+		return nil, s.batch, cerr
+	}
 	for i, t := range s.targets {
 		if err := ctx.Err(); err != nil {
 			return s.landed, s.batch, s.stop("cancelled", fmt.Sprintf("cancellation before %s was written", t.display))
@@ -1043,6 +1136,9 @@ func (s *stageLane) applyBatch(ctx context.Context) ([]stageOutcome, *stageBatch
 		w, err := prepareWrite(s.env, t.path, t.post)
 		if err != nil {
 			return s.landed, s.batch, s.stop("refused", fmt.Sprintf("%s was not started (%v)", t.display, err))
+		}
+		if cerr := s.intentJournal(t); cerr != nil {
+			return s.landed, s.batch, s.stop("host", cerr.Message)
 		}
 		if t.absent {
 			err = w.commitCreate(s.env) // O_EXCL: a file that appeared is not replaced
@@ -1062,6 +1158,10 @@ func (s *stageLane) applyBatch(ctx context.Context) ([]stageOutcome, *stageBatch
 			return s.landed, s.batch, s.stop("host", fmt.Sprintf("%s was written but its postimage could not be verified (%v)", t.display, err))
 		}
 		s.confirm(i, t)
+		if err := s.landedJournal(t); err != nil {
+			s.batch.sync()
+			return s.landed, s.batch, s.stop("host", fmt.Sprintf("%s landed but its journal record could not be written (%v)", t.display, err))
+		}
 		s.batch.sync()
 	}
 	s.batch.sync()
@@ -1096,8 +1196,23 @@ func (s *stageLane) applySingle(ctx context.Context) (*stageOutcome, *codemode.C
 	if err := ctx.Err(); err != nil {
 		return nil, &codemode.CallError{Class: "cancelled", Message: "cancelled before the staged target was written; nothing was applied"}
 	}
+	// A singleton is journaled too: preserving the ordinary permission and
+	// undo semantics does not remove the need to explain a crash after
+	// publication. Begin and the content-free intent return before the write.
+	if cerr := s.beginJournal(); cerr != nil {
+		return nil, cerr
+	}
+	if cerr := s.intentJournal(t); cerr != nil {
+		return nil, cerr
+	}
 	if err := w.commit(s.env); err != nil {
 		return nil, &codemode.CallError{Class: "host", Message: err.Error()}
+	}
+	if err := s.landedJournal(t); err != nil {
+		// The bytes landed and this result must still say so; the journal keeps
+		// the intent, so a resume that finds no committed result reports the
+		// outcome as unknown instead of replaying the write.
+		slog.Debug("stage: landed file could not be journaled", "path", t.display, "err", err)
 	}
 	if s.env.Plan {
 		s.env.PlanWrote = true
