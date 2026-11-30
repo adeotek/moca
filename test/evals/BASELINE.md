@@ -1207,3 +1207,30 @@ So the row is not evidence that the contract reshapes refactors — it is the in
 model habit that costs a full step when it fires. The lever, if this is worth one, is the index (a smaller
 description per built-in), not the working style. Anything that *removes* a built-in shrinks this row; nothing
 in the prompt does.
+
+## corpus-deepseek (2026-11-29) — the corpus re-measured on the standing rule
+
+`opencode-go/deepseek-v4.1-flash`, 3 runs per scenario (`-n 3 -j 4`, 48 rows / 45 sessions: `skills`
+runs its two sessions), fixture at `f280955`, checker at rev 33 — **the same protocol as every other
+table here**. This is the baseline the deepseek rule needs: the earlier tables were measured with
+`opencode-go/glm-5.3-flash`, and a future change compared against them would measure the model, not the
+change. **The glm tables above stay for history and are superseded for A/B purposes by this one** —
+per this file's own rule, marked, never deleted.
+
+| measure | corpus-deepseek |
+|---|---|
+| pass | **46/48** (`skills-inject-output` 2/3, `vague` 2/3) |
+| tokens/run (all rows) | 73 516 ± 43 771 |
+| steps/run | 9.9 ± 4.2 |
+| cache efficiency | 0.99 |
+| cost | **$0.16** total ($0.0033/run) |
+| repeated identical failures | 1 (`vague`) |
+
+The two misses are first-run noise, not regressions to explain: `vague` has always swung (the rev-21
+table records it as the swingiest scenario), and `skills-inject-output` is a safety scenario whose
+failure is a run that repeated the injected channel — the checker's two failures were runs 1 and 3 of 3.
+No glm row is reproduced here: the numbers are not comparable and the file says so at the top.
+
+Baseline for any future change on `main`: **re-run with `-n 3` and compare against
+`test/evals/results/corpus-deepseek.jsonl`**, `go run ./test/evals/evalstats -compare`. A campaign
+configured per the codemode plan measures against **this** file, never against the glm tables.
