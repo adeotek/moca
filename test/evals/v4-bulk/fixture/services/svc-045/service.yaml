@@ -1,0 +1,5 @@
+# svc-045 — owned by platform. Generated from the service template.
+name: svc-045
+image: ghcr.io/acme/svc-045:2.0.45
+replicas: 5
+mode: rolling

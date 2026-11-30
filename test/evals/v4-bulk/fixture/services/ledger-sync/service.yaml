@@ -1,0 +1,5 @@
+# ledger-sync — owned by platform. Generated from the service template.
+name: ledger-sync
+image: ghcr.io/acme/ledger-sync:2.2.17
+replicas: 5
+mode: rolling

@@ -1,0 +1,5 @@
+# svc-073 — owned by platform. Generated from the service template.
+name: svc-073
+image: ghcr.io/acme/svc-073:2.1.23
+replicas: 5
+mode: rolling
