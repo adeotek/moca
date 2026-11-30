@@ -130,7 +130,11 @@ type Config struct {
 	// joins the MCP servers (§4, §10.5).
 	Permissions PermissionsConfig `json:"permissions"`
 	Skills      SkillsConfig      `json:"skills"`
-	Project     *ProjectConfig    `json:"-"`
+	// Codemode is the code-mode switch (§4, internal/config/codemode.go):
+	// user-level only, "off" when absent. There is no project key and no
+	// runtime toggle — a change needs a new moca process.
+	Codemode CodemodeConfig `json:"codemode,omitempty"`
+	Project  *ProjectConfig `json:"-"`
 }
 
 // SkillsConfig is the self-managed project skills switch (SPECS §4/§12). In
@@ -698,6 +702,9 @@ func SplitModel(q string) (string, string, error) {
 // id is checked by provider.Registry (it owns the catalog).
 func (c Config) Validate() error {
 	if err := c.Permissions.validate("permissions"); err != nil {
+		return err
+	}
+	if err := c.Codemode.validate("codemode"); err != nil {
 		return err
 	}
 	for _, e := range []struct{ key, val string }{{"modelEffort", c.ModelEffort}, {"modelHardEffort", c.ModelHardEffort}} {

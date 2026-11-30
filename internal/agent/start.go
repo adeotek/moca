@@ -131,6 +131,14 @@ func OpenRegistry(o StartOptions) (*provider.Registry, error) {
 
 func prepare(o StartOptions, jailRoot string, applyHygiene bool, spillDir string) (*setup, error) {
 	cfg, emit, reg := effectiveConfig(o), o.Emit, o.Registry
+	// mode "on" is refused before anything else — before OpenRegistry and
+	// before a session file can exist — because this build has no codemode
+	// surface to honor it with (§3): a switch that silently behaved like off
+	// would make the off-identity tests meaningless and hand the model a tool
+	// that is not in its request.
+	if mode := cfg.CodemodeMode(); mode == config.CodemodeOn {
+		return nil, &StartError{fmt.Errorf(`codemode.mode "on" is not available in this build: the codemode surface ships with the exclusive-surface work; leave it "off" or remove the block`)}
+	}
 	if reg == nil {
 		var err error
 		if reg, err = OpenRegistry(o); err != nil {

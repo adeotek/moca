@@ -60,7 +60,7 @@ func LoadProject(workdir string) (*ProjectConfig, error) {
 	dec := json.NewDecoder(bytes.NewReader(std))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&f); err != nil {
-		return nil, fmt.Errorf("%s: %w", path, withPosition(data, err))
+		return nil, projectCodemodeRejection(path, withPosition(data, err))
 	}
 	// T-7: one object only — trailing content is a config error, not ignored.
 	if err := dec.Decode(new(json.RawMessage)); err != io.EOF {

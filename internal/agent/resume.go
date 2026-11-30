@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/adeotek/moca/internal/config"
 	"github.com/adeotek/moca/internal/llm"
@@ -52,6 +53,23 @@ func Resume(o StartOptions, path string) (*Agent, error) {
 			err = errors.New("not a directory")
 		}
 		return nil, fmt.Errorf("session workdir %s is not available: %w", h.Workdir, err)
+	}
+	// Surface mismatch is refused before prepare opens a registry or writes a
+	// repair entry (§10.6): a session this build cannot honor must not be
+	// "successfully" resumed into an off run whose prompt still promises the
+	// tools the stored session declared. The typed decode below drops the
+	// donor keys, so the raw header is the only place they are visible.
+	raw, err := session.ReadRawHeader(path)
+	if err != nil {
+		return nil, err
+	}
+	if keys := session.RawHeaderCodemodeKeys(raw); len(keys) > 0 {
+		return nil, fmt.Errorf("%s: a codemode-enabled session (header keys: %s); this build has no codemode surface, so its stored prompt would promise tools it cannot run. Restore the build that wrote it or start a new session",
+			filepath.Base(path), strings.Join(keys, ", "))
+	}
+	if h.CodemodeSurface != "" {
+		return nil, fmt.Errorf("%s: session froze codemode surface %q; this build is mode \"off\" and declares no codemode tool. Restore the build that wrote it or start a new session",
+			filepath.Base(path), h.CodemodeSurface)
 	}
 	stored, storedEffort := h.Model, llm.Effort(h.Effort)
 	for _, e := range head {

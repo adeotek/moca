@@ -139,6 +139,13 @@
     // "recordNudge": true
   },
 
+  // Code mode (SPECS §4): "on" declares an exclusive `codemode` tool (plus
+  // `web`) and demotes every other builtin to script-only; "off" is the
+  // ordinary surface. Absent means "off". This build refuses "on" at startup
+  // until the surface ships — a switch that silently behaved like "off" would
+  // promise the model a tool it cannot call.
+  // "codemode": { "mode": "off" },      // "off" | "on"
+
   // Diagnostic log: ~/.local/state/moca/logs (MOCA_LOG overrides for one run).
   "log": { "level": "info" } // "info" | "debug" | "off"
 }
