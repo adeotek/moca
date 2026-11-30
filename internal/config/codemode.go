@@ -2,16 +2,11 @@ package config
 
 import "fmt"
 
-// CodemodeConfig is the code-mode switch (§4): mode "on" declares an
-// exclusive `codemode` tool (plus `web`) and demotes every other builtin to
-// script-only; "off" is this build's ordinary surface.
-//
-// The key exists in this build so a user can write it without a decode error,
-// but "on" is refused at startup until the surface ships: a switch that
-// silently behaved like off would make the off-identity tests meaningless and
-// hand a user a tool that does not exist. That refusal lives with the agent
-// start path (§3), not here — the config layer only owns what is legal to
-// write.
+// CodemodeConfig is the code-mode switch (§4): mode "on" declares the
+// exclusive surface — exactly `[codemode, web]`, the codemode tool first — and
+// "off" is the ordinary eight-tool surface. The surface itself (its prompt
+// variant, session-header surface and resume rule) lives with the agent start
+// path; this layer only owns which values are legal to write.
 type CodemodeConfig struct {
 	// Mode is nil when the block or the key is absent — "missing means off" —
 	// and "off"/"on" are the only accepted strings. A nil pointer also keeps

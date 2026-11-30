@@ -29,19 +29,43 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/adeotek/moca/internal/tools"
 )
 
 var mocaBin = flag.String("moca", "", "path to the built moca binary")
 
 const secret = "acprehearsal-not-a-real-key-4c1d"
 
+// scripted is the provider plus what it saw: every request body, in order, so
+// a leg can assert the declaration on the wire and the tool_result the model
+// actually received rather than the run's own output.
+type scripted struct {
+	*httptest.Server
+	mu     sync.Mutex
+	bodies []map[string]any
+}
+
+func (s *scripted) requests() []map[string]any {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]map[string]any(nil), s.bodies...)
+}
+
 // provider serves scripted SSE turns; a turn equal to "BLOCK" waits until the
 // request is cancelled (the deadline leg).
-func provider(t *testing.T, turns ...string) *httptest.Server {
+func provider(t *testing.T, turns ...string) *scripted {
 	t.Helper()
+	s := &scripted{}
 	var mu sync.Mutex
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		io.Copy(io.Discard, r.Body)
+		body, _ := io.ReadAll(r.Body)
+		var req map[string]any
+		if json.Unmarshal(body, &req) == nil && req != nil {
+			s.mu.Lock()
+			s.bodies = append(s.bodies, req)
+			s.mu.Unlock()
+		}
 		mu.Lock()
 		turn := "data: {\"choices\":[{\"delta\":{\"content\":\"(exhausted)\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
 		if len(turns) > 0 {
@@ -56,8 +80,9 @@ func provider(t *testing.T, turns ...string) *httptest.Server {
 		}
 		io.WriteString(w, turn)
 	}))
+	s.Server = srv
 	t.Cleanup(srv.Close)
-	return srv
+	return s
 }
 
 func text(s string) string {
@@ -73,6 +98,47 @@ func shell(cmd string) string {
 func writeTool(path, content string) string {
 	args, _ := json.Marshal(fmt.Sprintf(`{"path":%q,"content":%q}`, path, content))
 	return fmt.Sprintf("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_0\",\"function\":{\"name\":\"write\",\"arguments\":%s}}]}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n", args)
+}
+
+// codemodeCall is one `codemode` tool call carrying a whole program.
+func codemodeCall(program string) string {
+	args, _ := json.Marshal(fmt.Sprintf(`{"program":%q}`, program))
+	return fmt.Sprintf("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_0\",\"function\":{\"name\":\"codemode\",\"arguments\":%s}}]}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n", args)
+}
+
+// declaredTools reads one request body's function declarations, in order.
+func declaredTools(t *testing.T, body map[string]any) ([]string, []string) {
+	t.Helper()
+	raw, _ := body["tools"].([]any)
+	names := make([]string, 0, len(raw))
+	descs := make([]string, 0, len(raw))
+	for _, r := range raw {
+		decl, _ := r.(map[string]any)
+		fn, _ := decl["function"].(map[string]any)
+		name, _ := fn["name"].(string)
+		desc, _ := fn["description"].(string)
+		names = append(names, name)
+		descs = append(descs, desc)
+	}
+	return names, descs
+}
+
+// toolResults concatenates the role=tool message contents of one request body:
+// what the model actually received as a tool result.
+func toolResults(body map[string]any) string {
+	var b strings.Builder
+	msgs, _ := body["messages"].([]any)
+	for _, m := range msgs {
+		msg, _ := m.(map[string]any)
+		if role, _ := msg["role"].(string); role != "tool" {
+			continue
+		}
+		if c, ok := msg["content"].(string); ok {
+			b.WriteString(c)
+			b.WriteString("\n")
+		}
+	}
+	return b.String()
 }
 
 // repoRoot is the module root, from this package's directory.
@@ -132,6 +198,16 @@ func newSandbox(t *testing.T, fixture, baseURL string) *sandbox {
 func (sb *sandbox) setProvider(t *testing.T, baseURL string) {
 	t.Helper()
 	body := fmt.Sprintf(`{"model":"fake/m","providers":{"fake":{"baseUrl":%q,"protocol":"openai-completions","auth":"api_key","apiKey":"env:ACPC_KEY","models":{"m":{"contextWindow":65536}}}}}`+"\n", baseURL)
+	if err := os.WriteFile(sb.cfg, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// setCodemode rewrites the sandbox config with the code-mode switch on and the
+// scripted provider as its model.
+func (sb *sandbox) setCodemode(t *testing.T, baseURL string) {
+	t.Helper()
+	body := fmt.Sprintf(`{"model":"fake/m","codemode":{"mode":"on"},"providers":{"fake":{"baseUrl":%q,"protocol":"openai-completions","auth":"api_key","apiKey":"env:ACPC_KEY","models":{"m":{"contextWindow":65536}}}}}`+"\n", baseURL)
 	if err := os.WriteFile(sb.cfg, []byte(body), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -370,6 +446,94 @@ func TestACPRehearsal(t *testing.T) {
 		runPython(t, filepath.Join(triage, "oracle.py"),
 			"--fixture", filepath.Join(triage, "catalog"),
 			"--answer", answerFile, "--worktree", sb.work)
+	})
+
+	t.Run("on-declares", func(t *testing.T) {
+		// The off arm first: one text turn, and the request carries the eight
+		// frozen builtins in registry order. This is the declaration the on
+		// arm must differ from, measured on the same wire.
+		offLLM := provider(t, text("ok"))
+		offSB := newSandbox(t, "", offLLM.URL)
+		offC := startClient(t, offSB, 30*time.Second, denyAll, "")
+		offSID := newSession(t, offC, offSB.work)
+		if got := offC.StopReason(prompt(t, offC, offSID, "hello")); got != "end_turn" {
+			t.Fatalf("off stopReason = %q, want end_turn", got)
+		}
+		if err := offC.Close(); err != nil {
+			t.Fatalf("close off arm: %v (stderr %q)", err, offC.Stderr())
+		}
+		offBodies := offLLM.requests()
+		if len(offBodies) == 0 {
+			t.Fatal("the off arm made no provider request")
+		}
+		offNames, _ := declaredTools(t, offBodies[0])
+		wantOff := make([]string, 0, 8)
+		for _, spec := range tools.Builtins() {
+			wantOff = append(wantOff, spec.Spec().Name)
+		}
+		if strings.Join(offNames, ",") != strings.Join(wantOff, ",") {
+			t.Fatalf("off declaration = %v, want %v (registry order)", offNames, wantOff)
+		}
+
+		// The on arm: exactly [codemode, web], in that order, with the frozen
+		// codemode description on the wire.
+		onLLM := provider(t, text("ok"))
+		onSB := newSandbox(t, "", onLLM.URL)
+		onSB.setCodemode(t, onLLM.URL)
+		onC := startClient(t, onSB, 30*time.Second, denyAll, "")
+		onSID := newSession(t, onC, onSB.work)
+		if got := onC.StopReason(prompt(t, onC, onSID, "hello")); got != "end_turn" {
+			t.Fatalf("on stopReason = %q, want end_turn (stderr %q)", got, onC.Stderr())
+		}
+		onBodies := onLLM.requests()
+		if len(onBodies) == 0 {
+			t.Fatalf("the on arm made no provider request (stderr %q)", onC.Stderr())
+		}
+		names, descs := declaredTools(t, onBodies[0])
+		if strings.Join(names, ",") != "codemode,web" {
+			t.Fatalf("on declaration = %v, want exactly [codemode web]", names)
+		}
+		frozen := tools.CodemodeSurface()[0].Spec().Description
+		if descs[0] != frozen {
+			t.Fatalf("the wire description is not the frozen codemode one:\n got %q\nwant %q", descs[0], frozen)
+		}
+		if len(descs[0]) > 768 {
+			t.Fatalf("the codemode description is %d bytes, the cap is 768", len(descs[0]))
+		}
+	})
+
+	t.Run("on-runs", func(t *testing.T) {
+		// One codemode program reading the workdir file, then a text turn. The
+		// program returns the typed read record's rows (v4's tools.read has no
+		// `content` field; the rows carry the text).
+		program := `const r = await tools.read({path:"hello.txt"}); return r.lines.map(l => l.text).join("\n");`
+		llm := provider(t, codemodeCall(program), text("read it"))
+		sb := newSandbox(t, "", llm.URL)
+		const body = "hello from the codemode leg"
+		if err := os.WriteFile(filepath.Join(sb.work, "hello.txt"), []byte(body+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		sb.setCodemode(t, llm.URL)
+		c := startClient(t, sb, 30*time.Second, denyAll, "")
+		sid := newSession(t, c, sb.work)
+		resp := prompt(t, c, sid, "Read hello.txt through a codemode program and answer.")
+		if got := c.StopReason(resp); got != "end_turn" {
+			t.Fatalf("stopReason = %q, want end_turn (text %q, stderr %q)", got, c.AssistantText(), c.Stderr())
+		}
+		bodies := llm.requests()
+		if len(bodies) < 2 {
+			t.Fatalf("the provider saw %d requests, want at least 2 (the tool result turn)", len(bodies))
+		}
+		got := toolResults(bodies[1])
+		if !strings.Contains(got, body) {
+			t.Fatalf("the tool result the provider received lacks the file text: %q", got)
+		}
+		if strings.Contains(got, `"class"`) {
+			t.Fatalf("the codemode call failed: %q", got)
+		}
+		if !strings.Contains(c.AssistantText(), "read it") {
+			t.Fatalf("the final text turn was not delivered: %q", c.AssistantText())
+		}
 	})
 
 	t.Run("deny", func(t *testing.T) {

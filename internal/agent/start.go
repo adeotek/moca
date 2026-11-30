@@ -131,14 +131,6 @@ func OpenRegistry(o StartOptions) (*provider.Registry, error) {
 
 func prepare(o StartOptions, jailRoot string, applyHygiene bool, spillDir string) (*setup, error) {
 	cfg, emit, reg := effectiveConfig(o), o.Emit, o.Registry
-	// mode "on" is refused before anything else — before OpenRegistry and
-	// before a session file can exist — because this build has no codemode
-	// surface to honor it with (§3): a switch that silently behaved like off
-	// would make the off-identity tests meaningless and hand the model a tool
-	// that is not in its request.
-	if mode := cfg.CodemodeMode(); mode == config.CodemodeOn {
-		return nil, &StartError{fmt.Errorf(`codemode.mode "on" is not available in this build: the codemode surface ships with the exclusive-surface work; leave it "off" or remove the block`)}
-	}
 	if reg == nil {
 		var err error
 		if reg, err = OpenRegistry(o); err != nil {
@@ -396,6 +388,10 @@ func build(o StartOptions, st *setup, w *session.Writer, system, model string, e
 		return nil, err
 	}
 	m := o.mode()
+	// Mode on declares the codemode surface (§2): exactly the two outer tools,
+	// no builtin, no MCP proxy, and no self-managed-skills contract — that
+	// feature is a write path this surface does not have.
+	codemodeOn := cfg.CodemodeMode() == config.CodemodeOn
 	// ConfigFile keeps the session allow away from the file that holds the
 	// permission policy; the ask-write approval resolves it when it asks.
 	env := &tools.Env{
@@ -419,8 +415,11 @@ func build(o StartOptions, st *setup, w *session.Writer, system, model string, e
 	// without the block has no contract in its frozen prompt, so it stays off.
 	hadBlock := len(prior) > 0 && prior[0].Session != nil && prior[0].Session.SelfManagedSkills
 	resumed := prior != nil
-	switchOn := st.smOn && (!resumed || hadBlock)
+	switchOn := !codemodeOn && st.smOn && (!resumed || hadBlock)
 	switch {
+	case codemodeOn:
+		// No write tool exists in mode on, so there is nothing to guard or
+		// warn about (SPECS §4/§12).
 	case hadBlock && st.skillDirErr != nil && o.Emit != nil:
 		// The frozen prompt still invites writes, but the dir cannot resolve
 		// right now (a broken symlink, .moca/skills replaced by a file): name
@@ -478,12 +477,18 @@ func build(o StartOptions, st *setup, w *session.Writer, system, model string, e
 		env.SkillGuard = refusingAutoGuard(dir)
 		env.SkillGuardRefusing = true
 	}
-	reg := tools.NewRegistry(tools.Builtins()...)
+	var reg *tools.Registry
+	var mgr *mcp.Manager
+	if codemodeOn {
+		reg = tools.NewRegistry(tools.CodemodeSurface()...)
+	} else {
+		reg = tools.NewRegistry(tools.Builtins()...)
+	}
 	// With servers configured, the frozen `mcp` stub is replaced by the lazy
 	// proxy (§10.5): nothing starts here, and no server tool schema ever
-	// reaches the prompt — the roster lines above are all the model sees.
-	var mgr *mcp.Manager
-	if len(cfg.MCP.Servers) > 0 {
+	// reaches the prompt — the roster lines above are all the model sees. On
+	// mode declares no mcp tool at all, so no proxy is built there.
+	if !codemodeOn && len(cfg.MCP.Servers) > 0 {
 		ix, _ := mcp.LoadIndex(filepath.Join(config.DataDir(), "mcp-index.json"))
 		mgr = mcp.NewManager(cfg.MCP.Servers, time.Duration(cfg.MCP.IdleTimeout)*time.Second, ix, mcp.Options{BaseEnv: os.Environ()})
 		reg.Register(mcp.NewTool(mgr, cfg.MCP.Servers))
@@ -669,14 +674,22 @@ func Start(o StartOptions) (*Agent, error) {
 	verify, verifySrc := DetectVerify(jail.Root())
 	// The block is added only when a validating guard will be installed for
 	// the same dir (C5): block present ⇒ guard installed.
+	codemodeOn := codemodeEnabled(cfg)
+	// The self-managed block is a write contract and the roster names the mcp
+	// tool: neither exists in mode on, so neither reaches its prompt.
 	var selfManaged *SelfManagedInput
-	if st.smOn {
+	if st.smOn && !codemodeOn {
 		selfManaged = &SelfManagedInput{Dir: st.skillDir}
+	}
+	promptServers := servers
+	if codemodeOn {
+		promptServers = nil
 	}
 	system := BuildSystemPrompt(PromptInput{Workdir: jail.Root(), OS: osName, Arch: arch, Verify: verify, VerifySource: verifySrc,
 		Date: time.Now().Format("2006-01-02"), Git: GitState(jail.Root()), Version: config.Version,
 		ConfigDir: config.ConfigDir(), PromptsDir: config.PromptsDir(), SkillsDir: filepath.Join(config.ConfigDir(), "skills"),
-		RTK: toolOnPath("rtk"), Skills: st.skills, Servers: servers, Instructions: instr, SelfManaged: selfManaged})
+		RTK: toolOnPath("rtk"), Skills: st.skills, Servers: promptServers, Instructions: instr, SelfManaged: selfManaged,
+		Codemode: codemodeOn})
 
 	session.Prune(filepath.Join(config.DataDir(), "snapshot"), cfg.RetentionDays())
 	pruneOverflow(cfg.RetentionDays())
@@ -692,7 +705,7 @@ func Start(o StartOptions) (*Agent, error) {
 	h := session.Header{
 		Workdir: jail.Root(), Provider: m.Provider, Model: cfg.Model, Effort: string(effort),
 		MocaVersion: config.Version, SystemPrompt: system, Yolo: o.mode() == ModeYolo, Mode: string(o.mode()),
-		SelfManagedSkills: selfManaged != nil, SpillDir: st.spillDir}
+		SelfManagedSkills: selfManaged != nil, SpillDir: st.spillDir, CodemodeSurface: codemodeSurface(codemodeOn)}
 	var w *session.Writer
 	if o.DeferSession {
 		w, err = session.CreateLazy(filepath.Join(config.DataDir(), "sessions"), h, slug)

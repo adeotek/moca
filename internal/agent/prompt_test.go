@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"os"
 	"regexp"
 	"strings"
 	"testing"
@@ -198,7 +199,7 @@ func TestPromptTemplateSlots(t *testing.T) {
 		"{{config_dir}}", "{{prompts_dir}}", "{{skills_dir}}"}
 	re := regexp.MustCompile(`\{\{[a-z_-]+\}\}`)
 	used := map[string]bool{}
-	for _, templ := range []string{promptTemplate, envTemplate} {
+	for _, templ := range []string{promptTemplate, codemodePromptTemplate, envTemplate} {
 		for _, tok := range re.FindAllString(templ, -1) {
 			used[tok] = true
 		}
@@ -239,5 +240,75 @@ func TestPromptTemplateSlots(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// offPromptFixture exercises every appended section (skills, self-managed,
+// MCP roster, project instructions) so the golden covers the whole builder,
+// not only the fixed text.
+func offPromptFixture() PromptInput {
+	return PromptInput{
+		Workdir: "/w", OS: "Linux", Arch: "x86_64", Date: "2026-11-30", Git: "branch main",
+		Version: "v0.8.5", RTK: true, Verify: "make test", VerifySource: "Makefile",
+		ConfigDir: "/cfg", PromptsDir: "/cfg/prompts", SkillsDir: "/cfg/skills",
+		Skills: []skills.Skill{{Name: "review", Description: "code review", Path: "/cfg/skills/review/SKILL.md", Source: "global"},
+			{Name: "moca-go", Description: "go suite", Path: "/w/.moca/skills/moca-go/SKILL.md", Source: "project", Auto: true}},
+		Servers:      []ServerLine{{Name: "fs", Description: "files"}},
+		Instructions: []skills.Instruction{{Path: "/w/AGENTS.md", Content: "be careful"}},
+		SelfManaged:  &SelfManagedInput{Dir: "/w/.moca/skills"},
+	}
+}
+
+// TestOffPromptIsByteIdentical: adding the mode-on variant must not move a
+// byte of the off prompt (§2). The golden was captured from the pre-variant
+// tree for offPromptFixture.
+func TestOffPromptIsByteIdentical(t *testing.T) {
+	want, err := os.ReadFile("testdata/system-prompt-off.golden")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := BuildSystemPrompt(offPromptFixture())
+	if got != string(want) {
+		t.Fatalf("the off prompt changed; it must stay byte-identical (§2).\n--- got %d bytes ---\n%s", len(got), got)
+	}
+}
+
+// TestCodemodePromptIsItsOwnVariant: same inputs, on mode. The fixed text is
+// the codemode template (the off bytes must not leak in), it describes the
+// guest API the tool declares, it never presents read/edit/shell/write as
+// available tools, and the environment block stays the tail so
+// SplitSystemPrompt still splits.
+func TestCodemodePromptIsItsOwnVariant(t *testing.T) {
+	in := offPromptFixture()
+	in.Codemode = true
+	on := BuildSystemPrompt(in)
+	if on == BuildSystemPrompt(offPromptFixture()) {
+		t.Fatal("mode on rendered the off prompt")
+	}
+	if strings.Contains(on, "{{") {
+		t.Fatalf("the on prompt leaves a raw slot:\n%s", on)
+	}
+	for _, want := range []string{"codemode", "await tools.read", "tools.batchRead", "tools.web.search", "tools.web.fetch", "not available in this build"} {
+		if !strings.Contains(on, want) {
+			t.Errorf("the on prompt does not state %q", want)
+		}
+	}
+	// Never presented as tools of this session.
+	for _, bad := range []string{"use the read tool", "with the read tool", "use edit", "the edit tool", "the shell tool", "use shell", "the write tool", "use write"} {
+		if strings.Contains(on, bad) {
+			t.Errorf("the on prompt names an absent tool: %q", bad)
+		}
+	}
+	// The self-managed block and the MCP roster are write/MCP contracts the
+	// on surface cannot honor; neither may appear.
+	if strings.Contains(on, "Project skills you maintain") || strings.Contains(on, "use the mcp tool") {
+		t.Fatalf("the on prompt advertises a capability mode on does not declare:\n%s", on)
+	}
+	head, tail := SplitSystemPrompt(on)
+	if !strings.HasPrefix(tail, envHeading) || !strings.Contains(tail, "/w") {
+		t.Fatalf("the environment block must stay the tail: head=%q tail=%q", head, tail)
+	}
+	if strings.Contains(head, envHeading) {
+		t.Fatal("the environment heading leaked into the head")
 	}
 }

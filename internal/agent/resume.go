@@ -56,20 +56,31 @@ func Resume(o StartOptions, path string) (*Agent, error) {
 	}
 	// Surface mismatch is refused before prepare opens a registry or writes a
 	// repair entry (§10.6): a session this build cannot honor must not be
-	// "successfully" resumed into an off run whose prompt still promises the
-	// tools the stored session declared. The typed decode below drops the
-	// donor keys, so the raw header is the only place they are visible.
+	// "successfully" resumed into a run whose stored prompt promises a surface
+	// it does not declare. The typed decode below drops the donor keys, so the
+	// raw header is the only place they are visible.
 	raw, err := session.ReadRawHeader(path)
 	if err != nil {
 		return nil, err
 	}
+	// A donor-marked header is incompatible with both modes: its stored prompt
+	// describes a surface neither this build's off nor its on defines.
 	if keys := session.RawHeaderCodemodeKeys(raw); len(keys) > 0 {
 		return nil, fmt.Errorf("%s: a codemode-enabled session (header keys: %s); this build has no codemode surface, so its stored prompt would promise tools it cannot run. Restore the build that wrote it or start a new session",
 			filepath.Base(path), strings.Join(keys, ", "))
 	}
-	if h.CodemodeSurface != "" {
+	// The frozen surface must match the mode this process runs, in both
+	// directions, and an unknown revision is refused in both (§2).
+	switch mode := o.Config.CodemodeMode(); {
+	case h.CodemodeSurface != "" && h.CodemodeSurface != codemodeSurfaceV1:
+		return nil, fmt.Errorf("%s: session froze codemode surface %q; this build declares %q. Restore the build that wrote it or start a new session",
+			filepath.Base(path), h.CodemodeSurface, codemodeSurfaceV1)
+	case h.CodemodeSurface != "" && mode != config.CodemodeOn:
 		return nil, fmt.Errorf("%s: session froze codemode surface %q; this build is mode \"off\" and declares no codemode tool. Restore the build that wrote it or start a new session",
 			filepath.Base(path), h.CodemodeSurface)
+	case h.CodemodeSurface == "" && mode == config.CodemodeOn:
+		return nil, fmt.Errorf("%s: this session started with codemode.mode \"off\" (its header freezes no surface), and this build runs mode \"on\" declaring only [codemode, web]. Resume it with codemode.mode \"off\" or start a new session",
+			filepath.Base(path))
 	}
 	stored, storedEffort := h.Model, llm.Effort(h.Effort)
 	for _, e := range head {
