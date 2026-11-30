@@ -1,0 +1,41 @@
+# The reactor artifact is a pinned binary in the tree (A2): rebuild it on the
+# one platform its pinned SDK supports and require the bytes to match. This is
+# the check that keeps `internal/codemode/reactor/qjs-moca-reactor.wasm` honest
+# — a modified wasm, a moved quickjs pin or a drifted SDK shows up as a diff.
+#
+# No `if:` may skip the build: the job's whole value is that a reactor change
+# cannot land without a clean rebuild. Make `reactor` a required status check
+# in branch protection so a path-filtered skip cannot pass as green.
+name: reactor
+
+on:
+  pull_request:
+    paths:
+      - "internal/codemode/reactor/**"
+      - ".github/workflows/reactor.yml"
+  push:
+    branches: [main]
+    paths:
+      - "internal/codemode/reactor/**"
+      - ".github/workflows/reactor.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: reactor-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rebuild:
+    # x86_64 Linux only: build.sh refuses any other host because the pinned
+    # wasi-sdk 29.0 (119,441,678 B, sha256 87d1d1a2…) ships one toolchain. The
+    # artifact it produces is portable — the host restriction is the SDK's.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: toolchain
+        run: |
+          git --version
+          curl --version | head -1
+      - name: pinned SDK, pinned quickjs, two clean builds, byte-compare
+        run: bash internal/codemode/reactor/build.sh --check
