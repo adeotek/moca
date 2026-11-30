@@ -397,6 +397,7 @@ func build(o StartOptions, st *setup, w *session.Writer, system, model string, e
 	env := &tools.Env{
 		Root: jail.Root(), Paths: jail, AutoJail: jail.WithWritable(permissions.TempRoots()...),
 		Ask: o.Ask, Reads: tools.NewReadTracker(), Snap: snaps, ConfigFile: config.ConfigFile(),
+		Trusted: o.Trusted, Headless: o.Headless, Mode: string(m),
 		ShellEnv:    tools.ShellEnv(os.Environ(), config.EnvRefs(cfg)),
 		WebProvider: cfg.Web.Search.Provider, WebKey: webKey,
 		SpillDir: st.spillDir, SpillPrefix: w.ID8() + "-"}

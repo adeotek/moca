@@ -289,7 +289,7 @@ func TestCodemodePromptIsItsOwnVariant(t *testing.T) {
 		t.Fatalf("the on prompt leaves a raw slot:\n%s", on)
 	}
 	for _, want := range []string{"codemode", "await tools.read", "tools.batchRead", "tools.stageWrite", "tools.stageEdit",
-		"more than one target is refused", "tools.web.search", "tools.web.fetch", "not available in this build"} {
+		"asks one approval question", "no cross-file atomicity", "outcome_unknown", "tools.web.search", "tools.web.fetch", "not available in this build"} {
 		if !strings.Contains(on, want) {
 			t.Errorf("the on prompt does not state %q", want)
 		}

@@ -85,11 +85,36 @@ func prepareWrite(env *Env, abs string, data []byte) (*preparedWrite, error) {
 // commit snapshots the preimage, writes the bytes and books what actually
 // landed. Parent creation is the ordinary write behaviour.
 func (w *preparedWrite) commit(env *Env) error {
+	return w.publish(env, false)
+}
+
+// commitCreate is commit for a target the batch saw as absent: the file is
+// created with O_EXCL, so a file that appeared while the batch waited for
+// consent is not replaced (the ordinary singleton create keeps its own path).
+func (w *preparedWrite) commitCreate(env *Env) error {
+	return w.publish(env, true)
+}
+
+// publish is the one commit step: snapshot guard, parent creation, bytes, then
+// the counters and the read stamp. exclusive makes the write itself refuse an
+// existing file rather than truncate it.
+func (w *preparedWrite) publish(env *Env, exclusive bool) error {
 	do := func() error {
 		if err := os.MkdirAll(filepath.Dir(w.abs), 0o755); err != nil {
 			return err
 		}
-		return os.WriteFile(w.abs, w.data, w.mode)
+		if !exclusive {
+			return os.WriteFile(w.abs, w.data, w.mode)
+		}
+		f, err := os.OpenFile(w.abs, os.O_WRONLY|os.O_CREATE|os.O_EXCL, w.mode)
+		if err != nil {
+			return err
+		}
+		if _, err := f.Write(w.data); err != nil {
+			f.Close()
+			return err
+		}
+		return f.Close()
 	}
 	var err error
 	if env.Snap != nil {

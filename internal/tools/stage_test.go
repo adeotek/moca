@@ -15,6 +15,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -43,6 +44,7 @@ type stageResult struct {
 	Message   string          `json:"message"`
 	Calls     int             `json:"calls"`
 	Applied   []stageOutcome  `json:"applied"`
+	Batch     *stageBatch     `json:"batch"`
 	Discarded int             `json:"discarded"`
 }
 
@@ -136,7 +138,7 @@ func TestStageAliasAndSymlinkRefused(t *testing.T) {
 		t.Fatalf("hard-link alias = %v, want refused", cerr)
 	}
 	// The refusal latched the batch: nothing may apply.
-	if _, aerr := lane.apply(t.Context()); aerr == nil || aerr.Class != "refused" {
+	if _, _, aerr := lane.apply(t.Context()); aerr == nil || aerr.Class != "refused" {
 		t.Fatalf("apply after a latched alias = %v", aerr)
 	}
 	if b, _ := os.ReadFile(p); string(b) != "same\n" {
@@ -354,7 +356,7 @@ func TestStageExistingTargetNeedsATrackedRead(t *testing.T) {
 	if cerr == nil || cerr.Class != "refused" || !strings.Contains(cerr.Message, "read it first") {
 		t.Fatalf("unread existing target = %v", cerr)
 	}
-	if _, aerr := lane.apply(t.Context()); aerr == nil {
+	if _, _, aerr := lane.apply(t.Context()); aerr == nil {
 		t.Fatal("a latched batch must not apply")
 	}
 	// A read of the same version unlocks the stage; a changed disk re-locks it.
@@ -388,7 +390,7 @@ func TestStageUnreadablePreimageRefusesFirst(t *testing.T) {
 	if asked {
 		t.Fatal("an unreadable preimage must refuse before any question")
 	}
-	if _, aerr := lane.apply(t.Context()); aerr == nil {
+	if _, _, aerr := lane.apply(t.Context()); aerr == nil {
 		t.Fatal("a latched batch must not apply")
 	}
 	if b, _ := os.ReadFile(filepath.Join(root, "f.txt")); string(b) != "old\n" {
@@ -493,12 +495,15 @@ func TestStageSingleTargetApplies(t *testing.T) {
 	}
 }
 
-// More than one target is refused with the typed multi-target class, and
-// nothing lands: P2b owns the aggregate consent.
-func TestStageMultiTargetRefusedTyped(t *testing.T) {
+// An untrusted workspace refuses a multi-file batch before any question and
+// lands nothing: trust is a live session fact, never inferred from Env.Ask.
+func TestStageMultiTargetUntrustedRefused(t *testing.T) {
 	env, root := testEnv(t)
 	snap := &fakeSnap{}
 	env.Snap = snap
+	env.Mode = "auto"
+	asked := 0
+	env.Ask = func(context.Context, Question) Answer { asked++; return AllowOnce }
 	r := stageRun(t, env,
 		`await tools.stageWrite({path:"a.txt", content:"a\n"});`+
 			` await tools.stageWrite({path:"b.txt", content:"b\n"}); return 2;`)
@@ -506,8 +511,12 @@ func TestStageMultiTargetRefusedTyped(t *testing.T) {
 		t.Fatalf("multi-target must refuse: %s", r.Content)
 	}
 	out := decodeStageResult(t, r)
-	if out.Class != "refused" || !strings.Contains(out.Message, "multi-target apply is not available in this build") {
+	if out.Class != stageIneligible || !strings.Contains(out.Message, "trusted workspace") ||
+		!strings.Contains(out.Message, "stage one file per program") {
 		t.Fatalf("result = %+v", out)
+	}
+	if asked != 0 {
+		t.Fatalf("a non-eligible batch asked %d questions", asked)
 	}
 	for _, name := range []string{"a.txt", "b.txt"} {
 		if _, err := os.Stat(filepath.Join(root, name)); !errors.Is(err, fs.ErrNotExist) {
@@ -686,5 +695,605 @@ func TestStageNestedReadGrantsFreshness(t *testing.T) {
 	}
 	if fi, _ := os.Stat(p); fi.Mode().Perm() != 0o640 {
 		t.Fatalf("mode = %v", fi.Mode().Perm())
+	}
+}
+
+// --- P2b-1: the aggregate consent and the multi-target commit boundary ---
+
+// askRecorder is an interactive asker that records every question.
+type askRecorder struct {
+	answer Answer
+	n      int
+	qs     []Question
+	onAsk  func()
+}
+
+// batchEnv is a trusted, interactive ask/auto session — the state in which a
+// multi-file batch is eligible — with a snapshotter and an asker a test owns.
+func batchEnv(t *testing.T) (*Env, string, *askRecorder, *fakeSnap) {
+	t.Helper()
+	env, root := testEnv(t)
+	env.Trusted = true
+	env.Mode = "auto"
+	snap := &fakeSnap{}
+	env.Snap = snap
+	rec := &askRecorder{answer: AllowOnce}
+	env.Ask = func(ctx context.Context, q Question) Answer {
+		rec.n++
+		rec.qs = append(rec.qs, q)
+		if rec.onAsk != nil {
+			rec.onAsk()
+		}
+		return rec.answer
+	}
+	return env, root, rec, snap
+}
+
+func stageDigest(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
+// treeState hashes every path and byte under root: a denial must leave it equal.
+func treeState(t *testing.T, root string) string {
+	t.Helper()
+	h := sha256.New()
+	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(root, p)
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			fmt.Fprintf(h, "d %s\n", rel)
+			return nil
+		}
+		b, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(h, "f %s %d %x\n", rel, len(b), sha256.Sum256(b))
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// A three-target batch asks exactly once, applies in declaration order, and
+// verifies every postimage; the result's manifest is the question's manifest.
+func TestStageBatchAppliesAfterOneQuestion(t *testing.T) {
+	env, root, rec, snap := batchEnv(t)
+	writeAndRead(t, env, root, "c.txt", "old line\n")
+	r := stageRun(t, env,
+		`await tools.stageWrite({path:"a.txt", content:"alpha\n"});`+
+			` await tools.stageEdit({path:"c.txt", old_string:"old line", new_string:"new line"});`+
+			` await tools.stageWrite({path:"b.txt", content:"beta\n"});`+
+			` return "ok";`)
+	if r.IsError {
+		t.Fatalf("batch: %s", r.Content)
+	}
+	out := decodeStageResult(t, r)
+	if out.Batch == nil {
+		t.Fatalf("a multi-target apply must carry the batch: %s", r.Content)
+	}
+	b := out.Batch
+	if b.Outcome != batchApplied || b.Staged != 3 || b.Applied != 3 || b.Discarded != 0 || b.Atomic {
+		t.Fatalf("batch = %+v", b)
+	}
+	if len(out.Applied) != 3 {
+		t.Fatalf("applied rows = %d, want 3", len(out.Applied))
+	}
+	for name, want := range map[string]string{"a.txt": "alpha\n", "b.txt": "beta\n", "c.txt": "new line\n"} {
+		if got, err := os.ReadFile(filepath.Join(root, name)); err != nil || string(got) != want {
+			t.Fatalf("%s = %q / %v, want %q", name, got, err, want)
+		}
+	}
+	if rec.n != 1 {
+		t.Fatalf("questions = %d, want exactly one for the whole batch", rec.n)
+	}
+	q := rec.qs[0]
+	if q.Kind != "changeset" || !q.NoSession || q.CanAlways {
+		t.Fatalf("question = %+v, want changeset/NoSession/CanAlways:false", q)
+	}
+	want := []stageManifestEntry{
+		{Op: "create", Path: "a.txt", Bytes: 6, SHA256: stageDigest("alpha\n"), Absent: true},
+		{Op: "edit", Path: "c.txt", Bytes: 9, SHA256: stageDigest("new line\n"), Edits: 1},
+		{Op: "create", Path: "b.txt", Bytes: 5, SHA256: stageDigest("beta\n"), Absent: true},
+	}
+	if !reflect.DeepEqual(b.Manifest, want) {
+		t.Fatalf("manifest = %+v, want %+v", b.Manifest, want)
+	}
+	for _, e := range want {
+		if !strings.Contains(q.Detail, e.Op+" "+e.Path) || !strings.Contains(q.Detail, e.SHA256) {
+			t.Fatalf("the question omits %s %s:\n%s", e.Op, e.Path, q.Detail)
+		}
+	}
+	if got := strings.Count(q.Detail, "\n- "); got != len(want) {
+		t.Fatalf("the question lists %d targets, want %d:\n%s", got, len(want), q.Detail)
+	}
+	// Reconstruct the question's manifest from its lines and compare it with
+	// the result's: the human approved exactly the set the result reports.
+	var asked, reported []string
+	for _, line := range strings.Split(q.Detail, "\n") {
+		if !strings.HasPrefix(line, "- ") {
+			continue
+		}
+		op, rest, _ := strings.Cut(strings.TrimPrefix(line, "- "), " ")
+		path, _, _ := strings.Cut(rest, " (")
+		asked = append(asked, op+" "+path)
+	}
+	for _, e := range b.Manifest {
+		reported = append(reported, e.Op+" "+e.Path)
+	}
+	if !reflect.DeepEqual(asked, reported) {
+		t.Fatalf("the question's manifest = %v, the result's = %v", asked, reported)
+	}
+	for _, row := range b.Targets {
+		if row.Status != rowConfirmed {
+			t.Fatalf("row %s = %s, want confirmed", row.Path, row.Status)
+		}
+	}
+	wantSnaps := []string{filepath.Join(root, "a.txt"), filepath.Join(root, "c.txt"), filepath.Join(root, "b.txt")}
+	if !reflect.DeepEqual(snap.paths, wantSnaps) {
+		t.Fatalf("snapshots = %v, want declaration order %v", snap.paths, wantSnaps)
+	}
+	if !env.Edited {
+		t.Fatal("a landed batch must set Edited")
+	}
+}
+
+// A denial leaves the tree byte-identical: the manifest was shown, one answer
+// covered all of it, and no target was started.
+func TestStageBatchDenyLandsNothing(t *testing.T) {
+	env, root, rec, snap := batchEnv(t)
+	rec.answer = Deny
+	before := treeState(t, root)
+	r := stageRun(t, env,
+		`await tools.stageWrite({path:"a.txt", content:"alpha\n"});`+
+			` await tools.stageWrite({path:"dir/b.txt", content:"beta\n"});`+
+			` await tools.stageWrite({path:"c.txt", content:"gamma\n"}); return 3;`)
+	if !r.IsError {
+		t.Fatalf("a denied batch must fail: %s", r.Content)
+	}
+	out := decodeStageResult(t, r)
+	if out.Class != "refused" || !strings.Contains(out.Message, "denied") {
+		t.Fatalf("result = %+v", out)
+	}
+	if rec.n != 1 {
+		t.Fatalf("questions = %d, want exactly one", rec.n)
+	}
+	b := out.Batch
+	if b == nil || b.Outcome != batchDiscarded || b.Applied != 0 || b.Discarded != 3 || b.Staged != 3 {
+		t.Fatalf("batch = %+v", b)
+	}
+	if out.Discarded != 3 {
+		t.Fatalf("discarded = %d, want 3", out.Discarded)
+	}
+	for _, row := range b.Targets {
+		if row.Status != rowNotStarted {
+			t.Fatalf("row %s = %s, want not_started", row.Path, row.Status)
+		}
+	}
+	for _, e := range b.Manifest {
+		if !strings.Contains(rec.qs[0].Detail, e.Op+" "+e.Path) {
+			t.Fatalf("the denied batch's manifest lost %s %s", e.Op, e.Path)
+		}
+	}
+	if after := treeState(t, root); after != before {
+		t.Fatal("a denied batch changed the tree")
+	}
+	if len(snap.paths) != 0 {
+		t.Fatalf("snapshots recorded: %v", snap.paths)
+	}
+}
+
+// A -p run has nobody to ask: the batch refuses with its typed class before the
+// asker is called, and the message offers the singleton path instead of a hidden
+// direct tool.
+func TestStageBatchHeadlessRefusesBeforeAsking(t *testing.T) {
+	env, root, rec, snap := batchEnv(t)
+	env.Headless = true
+	r := stageRun(t, env,
+		`await tools.stageWrite({path:"a.txt", content:"a\n"});`+
+			` await tools.stageWrite({path:"b.txt", content:"b\n"});`+
+			` await tools.stageWrite({path:"c.txt", content:"c\n"}); return 3;`)
+	if !r.IsError {
+		t.Fatalf("headless batch must refuse: %s", r.Content)
+	}
+	out := decodeStageResult(t, r)
+	if out.Class != stageIneligible || !strings.Contains(out.Message, "-p") ||
+		!strings.Contains(out.Message, "stage one file per program") {
+		t.Fatalf("result = %+v", out)
+	}
+	if strings.Contains(out.Message, "write tool") || strings.Contains(out.Message, "edit tool") {
+		t.Fatalf("a headless refusal must not suggest a hidden direct tool: %s", out.Message)
+	}
+	if rec.n != 0 {
+		t.Fatalf("a headless batch asked %d questions, want 0", rec.n)
+	}
+	for _, name := range []string{"a.txt", "b.txt", "c.txt"} {
+		if _, err := os.Stat(filepath.Join(root, name)); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("%s landed in a headless run: %v", name, err)
+		}
+	}
+	if len(snap.paths) != 0 {
+		t.Fatalf("snapshots recorded: %v", snap.paths)
+	}
+	if out.Batch == nil || out.Batch.Outcome != batchDiscarded || out.Batch.Discarded != 3 {
+		t.Fatalf("batch = %+v", out.Batch)
+	}
+}
+
+// Plan mode and an outside-root target are ineligible before any question.
+func TestStageBatchPlanAndOutsideRefuse(t *testing.T) {
+	t.Run("plan", func(t *testing.T) {
+		env, root, rec, _ := batchEnv(t)
+		env.Plan = true
+		r := stageRun(t, env,
+			`await tools.stageWrite({path:"docs/plans/a.md", content:"# a\n"});`+
+				` await tools.stageWrite({path:"docs/plans/b.md", content:"# b\n"}); return 2;`)
+		if !r.IsError {
+			t.Fatalf("a plan batch must refuse: %s", r.Content)
+		}
+		out := decodeStageResult(t, r)
+		if out.Class != stageIneligible || !strings.Contains(out.Message, "plan mode") {
+			t.Fatalf("result = %+v", out)
+		}
+		if rec.n != 0 {
+			t.Fatalf("a plan batch asked %d questions, want 0", rec.n)
+		}
+		if !env.internalRefusal {
+			t.Fatal("a plan refusal is an internal guard and must set internalRefusal")
+		}
+		for _, name := range []string{"a.md", "b.md"} {
+			if _, err := os.Stat(filepath.Join(root, "docs", "plans", name)); !errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("docs/plans/%s landed: %v", name, err)
+			}
+		}
+	})
+
+	t.Run("outside root", func(t *testing.T) {
+		root := t.TempDir()
+		prompts := filepath.Join(t.TempDir(), "prompts")
+		if err := os.MkdirAll(prompts, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		env := &Env{Root: root, Paths: askRootChecker{root, prompts}, Reads: NewReadTracker(),
+			Trusted: true, Mode: "auto", Snap: &fakeSnap{}}
+		asked := 0
+		env.Ask = func(context.Context, Question) Answer { asked++; return AllowOnce }
+		outside := filepath.Join(prompts, "deploy.md")
+		r := stageRun(t, env,
+			`await tools.stageWrite({path:"a.txt", content:"a\n"});`+
+				` await tools.stageWrite({path:`+fmt.Sprintf("%q", outside)+`, content:"ship\n"}); return 2;`)
+		if !r.IsError {
+			t.Fatalf("an outside-root batch must refuse: %s", r.Content)
+		}
+		out := decodeStageResult(t, r)
+		if out.Class != stageIneligible || !strings.Contains(out.Message, "outside the workdir") {
+			t.Fatalf("result = %+v", out)
+		}
+		if asked != 0 {
+			t.Fatalf("an outside-root batch asked %d questions, want 0", asked)
+		}
+		for _, p := range []string{filepath.Join(root, "a.txt"), outside} {
+			if _, err := os.Stat(p); !errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("%s landed: %v", p, err)
+			}
+		}
+	})
+}
+
+// Trusted yolo pre-authorises the batch: no question, but every path, size,
+// snapshot and outcome rule still runs.
+func TestStageBatchYoloAppliesWithoutQuestion(t *testing.T) {
+	env, root, rec, snap := batchEnv(t)
+	env.Mode = "yolo"
+	r := stageRun(t, env,
+		`await tools.stageWrite({path:"a.txt", content:"a\n"});`+
+			` await tools.stageWrite({path:"pkg/b.txt", content:"b\n"}); return 2;`)
+	if r.IsError {
+		t.Fatalf("yolo batch: %s", r.Content)
+	}
+	if rec.n != 0 {
+		t.Fatalf("trusted yolo asked %d questions, want 0", rec.n)
+	}
+	out := decodeStageResult(t, r)
+	if out.Batch == nil || out.Batch.Outcome != batchApplied || out.Batch.Applied != 2 {
+		t.Fatalf("batch = %+v", out.Batch)
+	}
+	for name, want := range map[string]string{"a.txt": "a\n", "pkg/b.txt": "b\n"} {
+		if got, err := os.ReadFile(filepath.Join(root, name)); err != nil || string(got) != want {
+			t.Fatalf("%s = %q / %v", name, got, err)
+		}
+	}
+	if len(snap.paths) != 2 {
+		t.Fatalf("snapshots = %v, want two", snap.paths)
+	}
+}
+
+// The donor's narrower protected-path rules, an unrepresentable manifest, an
+// ineligible parent and a missing asker each refuse the batch before a question.
+func TestStageBatchEligibilityRefusals(t *testing.T) {
+	cases := []struct {
+		name    string
+		setup   func(t *testing.T, env *Env, root string)
+		program string
+		want    string
+	}{
+		{
+			name:    "repository instruction",
+			program: `await tools.stageWrite({path:"a.txt", content:"a\n"}); await tools.stageWrite({path:"AGENTS.md", content:"# x\n"}); return 2;`,
+			want:    "protected path",
+		},
+		{
+			name:    "dot moca path",
+			program: `await tools.stageWrite({path:"a.txt", content:"a\n"}); await tools.stageWrite({path:".moca/prompts/x.md", content:"x\n"}); return 2;`,
+			want:    "protected path",
+		},
+		{
+			name:    "credential",
+			program: `await tools.stageWrite({path:"a.txt", content:"a\n"}); await tools.stageWrite({path:"sub/id_rsa", content:"k\n"}); return 2;`,
+			want:    "protected path",
+		},
+		{
+			name:    "control character in a path",
+			program: `await tools.stageWrite({path:"a.txt", content:"a\n"}); await tools.stageWrite({path:"line\nbreak.txt", content:"x\n"}); return 2;`,
+			want:    "batch manifest",
+		},
+		{
+			name: "symlinked parent",
+			setup: func(t *testing.T, env *Env, root string) {
+				if err := os.MkdirAll(filepath.Join(root, "real"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(filepath.Join(root, "real"), filepath.Join(root, "link")); err != nil {
+					t.Skipf("symlinks unavailable: %v", err)
+				}
+			},
+			program: `await tools.stageWrite({path:"a.txt", content:"a\n"}); await tools.stageWrite({path:"link/x.txt", content:"x\n"}); return 2;`,
+			want:    "symbolic link",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env, root, rec, snap := batchEnv(t)
+			if tc.setup != nil {
+				tc.setup(t, env, root)
+			}
+			r := stageRun(t, env, tc.program)
+			if !r.IsError {
+				t.Fatalf("the batch must refuse: %s", r.Content)
+			}
+			out := decodeStageResult(t, r)
+			if out.Class != stageIneligible || !strings.Contains(out.Message, tc.want) ||
+				!strings.Contains(out.Message, "stage one file per program") {
+				t.Fatalf("result = %+v, want %q plus the singleton path", out, tc.want)
+			}
+			if rec.n != 0 {
+				t.Fatalf("questions = %d, want 0", rec.n)
+			}
+			if len(snap.paths) != 0 {
+				t.Fatalf("snapshots = %v, want none", snap.paths)
+			}
+			if b := out.Batch; b == nil || b.Outcome != batchDiscarded || b.Discarded != 2 {
+				t.Fatalf("batch = %+v", out.Batch)
+			}
+		})
+	}
+
+	t.Run("no asker", func(t *testing.T) {
+		env, root, _, _ := batchEnv(t)
+		env.Ask = nil
+		r := stageRun(t, env,
+			`await tools.stageWrite({path:"a.txt", content:"a\n"});`+
+				` await tools.stageWrite({path:"b.txt", content:"b\n"}); return 2;`)
+		out := decodeStageResult(t, r)
+		if out.Class != stageIneligible || !strings.Contains(out.Message, "no approval channel") {
+			t.Fatalf("result = %+v", out)
+		}
+		for _, name := range []string{"a.txt", "b.txt"} {
+			if _, err := os.Stat(filepath.Join(root, name)); !errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("%s landed: %v", name, err)
+			}
+		}
+	})
+}
+
+// hookSnap runs onGuard before the real write: a test can make something happen
+// between the compile-time manifest and an effect boundary.
+type hookSnap struct {
+	fakeSnap
+	onGuard func(string)
+}
+
+func (h *hookSnap) Guard(p string, w func() error) error {
+	if h.onGuard != nil {
+		h.onGuard(p)
+	}
+	return h.fakeSnap.Guard(p, w)
+}
+
+// failSnap refuses one target's snapshot guard before any write.
+type failSnap struct{ failOn string }
+
+func (f *failSnap) Guard(p string, w func() error) error {
+	if p == f.failOn {
+		return errors.New("snapshot refused")
+	}
+	return w()
+}
+
+// afterSnap writes, then runs after and returns its error: a failure after the
+// bytes landed is not a failed write.
+type afterSnap struct{ after func(string) error }
+
+func (a *afterSnap) Guard(p string, w func() error) error {
+	if err := w(); err != nil {
+		return err
+	}
+	return a.after(p)
+}
+
+// A file that appears after consent is not overwritten at the effect boundary:
+// the earlier target still lands and is reported confirmed, the raced target is
+// not_started, and the batch is partial — never atomic, never rolled back.
+func TestStageBatchAppearingTargetIsNotOverwritten(t *testing.T) {
+	env, root, rec, _ := batchEnv(t)
+	writeAndRead(t, env, root, "a.txt", "old a\n")
+	bPath := filepath.Join(root, "b.txt")
+	snap := &hookSnap{onGuard: func(p string) {
+		if p == filepath.Join(root, "a.txt") {
+			if err := os.WriteFile(bPath, []byte("planted\n"), 0o644); err != nil {
+				t.Error(err)
+			}
+		}
+	}}
+	env.Snap = snap
+	r := stageRun(t, env,
+		`await tools.stageWrite({path:"a.txt", content:"new a\n"});`+
+			` await tools.stageWrite({path:"b.txt", content:"ours\n"}); return 2;`)
+	if !r.IsError {
+		t.Fatalf("a raced batch must report a failure: %s", r.Content)
+	}
+	out := decodeStageResult(t, r)
+	b := out.Batch
+	if b == nil || b.Outcome != batchPartial || b.Applied != 1 || b.Discarded != 1 {
+		t.Fatalf("batch = %+v", b)
+	}
+	if b.Targets[0].Status != rowConfirmed || b.Targets[1].Status != rowNotStarted {
+		t.Fatalf("rows = %+v, want [confirmed not_started]", b.Targets)
+	}
+	if got, _ := os.ReadFile(bPath); string(got) != "planted\n" {
+		t.Fatalf("the appeared file = %q, want it untouched", got)
+	}
+	if got, _ := os.ReadFile(filepath.Join(root, "a.txt")); string(got) != "new a\n" {
+		t.Fatalf("the confirmed prefix = %q", got)
+	}
+	if !strings.Contains(out.Message, "1 of 2") || !strings.Contains(out.Message, "not started") ||
+		!strings.Contains(out.Message, "no write will be retried") {
+		t.Fatalf("message = %q", out.Message)
+	}
+	if rec.n != 1 {
+		t.Fatalf("questions = %d, want 1", rec.n)
+	}
+}
+
+// A mid-batch failure reports partial with the confirmed prefix and the rest
+// not_started — the failure is typed, nothing is retried, nothing is rolled back.
+func TestStageBatchMidFailureIsPartial(t *testing.T) {
+	env, root, rec, _ := batchEnv(t)
+	env.Snap = &failSnap{failOn: filepath.Join(root, "b.txt")}
+	r := stageRun(t, env,
+		`await tools.stageWrite({path:"a.txt", content:"a\n"});`+
+			` await tools.stageWrite({path:"b.txt", content:"b\n"});`+
+			` await tools.stageWrite({path:"c.txt", content:"c\n"}); return 3;`)
+	if !r.IsError {
+		t.Fatalf("a mid-batch failure must fail: %s", r.Content)
+	}
+	out := decodeStageResult(t, r)
+	b := out.Batch
+	if b == nil || b.Outcome != batchPartial || b.Staged != 3 || b.Applied != 1 || b.Discarded != 2 {
+		t.Fatalf("batch = %+v", b)
+	}
+	if out.Class != "host" {
+		t.Fatalf("class = %q, want host", out.Class)
+	}
+	if b.Targets[0].Status != rowConfirmed || b.Targets[1].Status != rowNotStarted || b.Targets[2].Status != rowNotStarted {
+		t.Fatalf("rows = %+v", b.Targets)
+	}
+	if out.Discarded != 2 {
+		t.Fatalf("discarded = %d, want 2", out.Discarded)
+	}
+	if _, err := os.Stat(filepath.Join(root, "a.txt")); err != nil {
+		t.Fatalf("the confirmed prefix did not land: %v", err)
+	}
+	for _, name := range []string{"b.txt", "c.txt"} {
+		if _, err := os.Stat(filepath.Join(root, name)); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("%s landed after the failure: %v", name, err)
+		}
+	}
+	if !strings.Contains(out.Message, "1 of 3") {
+		t.Fatalf("message = %q", out.Message)
+	}
+	if rec.n != 1 {
+		t.Fatalf("questions = %d, want 1", rec.n)
+	}
+}
+
+// An ambiguous effect is outcome_unknown, never "untouched": the write returned
+// an error but the postimage no longer matches either image.
+func TestStageBatchUnknownIsNotUntouched(t *testing.T) {
+	env, root, _, _ := batchEnv(t)
+	writeAndRead(t, env, root, "a.txt", "keep\n")
+	env.Snap = &afterSnap{after: func(p string) error {
+		if p == filepath.Join(root, "a.txt") {
+			if err := os.WriteFile(p, []byte("tampered\n"), 0o644); err != nil {
+				return err
+			}
+		}
+		return errors.New("record failed")
+	}}
+	r := stageRun(t, env,
+		`await tools.stageWrite({path:"a.txt", content:"ours\n"});`+
+			` await tools.stageWrite({path:"b.txt", content:"b\n"}); return 2;`)
+	if !r.IsError {
+		t.Fatalf("an ambiguous batch must fail: %s", r.Content)
+	}
+	out := decodeStageResult(t, r)
+	b := out.Batch
+	if b == nil || b.Outcome != batchUnknown || b.Applied != 0 || b.Discarded != 1 {
+		t.Fatalf("batch = %+v", b)
+	}
+	if out.Class != batchUnknown {
+		t.Fatalf("class = %q, want %s", out.Class, batchUnknown)
+	}
+	if b.Targets[0].Status != rowUnknown || b.Targets[1].Status != rowNotStarted {
+		t.Fatalf("rows = %+v, want [unknown not_started]", b.Targets)
+	}
+	if !strings.Contains(out.Message, "outcome is unknown") {
+		t.Fatalf("message = %q", out.Message)
+	}
+	if _, err := os.Stat(filepath.Join(root, "b.txt")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("the later target ran after an ambiguous effect: %v", err)
+	}
+}
+
+// A failure after the last target's bytes landed is a failed receipt, not a
+// failed write: every row is confirmed and the outcome is applied, but the
+// result still surfaces the error and claims no rollback.
+func TestStageBatchLandedButRecordFailed(t *testing.T) {
+	env, root, _, _ := batchEnv(t)
+	env.Snap = &afterSnap{after: func(p string) error {
+		if p == filepath.Join(root, "b.txt") {
+			return errors.New("snapshot record failed")
+		}
+		return nil
+	}}
+	r := stageRun(t, env,
+		`await tools.stageWrite({path:"a.txt", content:"a\n"});`+
+			` await tools.stageWrite({path:"b.txt", content:"b\n"}); return 2;`)
+	if !r.IsError {
+		t.Fatalf("a failed snapshot record must surface: %s", r.Content)
+	}
+	out := decodeStageResult(t, r)
+	b := out.Batch
+	if b == nil || b.Outcome != batchApplied || b.Applied != 2 || b.Discarded != 0 {
+		t.Fatalf("batch = %+v", b)
+	}
+	if b.Targets[0].Status != rowConfirmed || b.Targets[1].Status != rowConfirmed {
+		t.Fatalf("rows = %+v, want both confirmed", b.Targets)
+	}
+	if !strings.Contains(out.Message, "all 2 staged files landed") || !strings.Contains(out.Message, "no rollback") {
+		t.Fatalf("message = %q", out.Message)
+	}
+	for name, want := range map[string]string{"a.txt": "a\n", "b.txt": "b\n"} {
+		if got, err := os.ReadFile(filepath.Join(root, name)); err != nil || string(got) != want {
+			t.Fatalf("%s = %q / %v", name, got, err)
+		}
 	}
 }

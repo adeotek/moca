@@ -16,12 +16,12 @@ import (
 // product-surface decision, not a refactor.
 func TestCodemodeSpecFrozen(t *testing.T) {
 	const wantName = "codemode"
-	const wantDescription = "Run JavaScript in a sandboxed QuickJS reactor: the JSON value the program returns becomes this result; user-facing text " +
-		"goes through text(). Await every host call: calls run in order and never overlap, so gather reads in one " +
+	const wantDescription = "Run JavaScript in a sandboxed QuickJS reactor: the JSON value it returns becomes this result; user-facing text " +
+		"goes through text(). Await every host call: calls run in order and never overlap; gather reads in one " +
 		"tools.batchRead (never Promise.all). API: tools.read({path,offset?,limit?}); tools.search({pattern,path?,glob?}); " +
-		"tools.ls({path}); tools.batchRead({requests:[{tool,args}]}) runs 1-16 local calls serially; " +
-		"tools.stageWrite({path,content}) and tools.stageEdit({path,old_string,new_string,replace_all?}) stage file changes that " +
-		"land only if the whole program returns successfully; a batch of more than one target is refused in this build. " +
+		"tools.ls({path}); tools.batchRead({requests:[{tool,args}]}) runs 1-16 calls serially; " +
+		"tools.stageWrite({path,content}) and tools.stageEdit({path,old_string,new_string,replace_all?}) stage changes landing only on a successful return; " +
+		"one target applies directly, several ask once and apply in order, each verified (no cross-file rollback). " +
 		"tools.web.search/fetch use the session's web authority. log(s) is diagnostics. Shell is not available."
 	const wantSchema = `{"type":"object","properties":{` +
 		`"program":{"type":"string","description":"the whole JavaScript program body"},` +
@@ -48,7 +48,7 @@ func TestCodemodeSpecFrozen(t *testing.T) {
 	// The description must carry the contract clauses the plan names, or the
 	// model invents overlap and looks for tools this build does not declare.
 	for _, clause := range []string{"sandboxed", "Await every host call", "tools.batchRead", "tools.stageWrite", "tools.stageEdit",
-		"more than one target is refused in this build", "tools.web.search/fetch", "text()", "log(s)", "not available"} {
+		"several ask once and apply in order", "no cross-file rollback", "tools.web.search/fetch", "text()", "log(s)", "not available"} {
 		if !strings.Contains(spec.Description, clause) {
 			t.Errorf("the description does not state %q", clause)
 		}

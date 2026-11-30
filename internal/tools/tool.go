@@ -77,10 +77,12 @@ func (a Answer) Allows() bool {
 	return a == AllowOnce || a == AllowAlways || a == AllowSession
 }
 
-// Question is an approval request. Kind is "shell", "mcp", "web" (a fetch of a private address) or "write"
-// (a tool write outside the workdir: the global prompt templates — slash
-// commands the agent writes for the user); Subject the command name, the
-// server/tool or the path; Detail the full command, the args or the reason.
+// Question is an approval request. Kind is "shell", "mcp", "web" (a fetch of
+// a private address), "write" (a tool write outside the workdir: the global
+// prompt templates — slash commands the agent writes for the user) or
+// "changeset" (one multi-file stage: Subject is the file count, Detail the
+// complete manifest); Subject the command name, the server/tool or the path;
+// Detail the full command, the args or the reason.
 type Question struct {
 	Kind, Subject, Detail string
 	CanAlways             bool
@@ -231,6 +233,15 @@ type Env struct {
 	// (overflow.go); empty SpillDir turns spilling off.
 	SpillDir    string
 	SpillPrefix string
+	// Trusted, Headless and Mode are the live session view a multi-file stage
+	// reads (never inferred from a non-nil Ask): project trust as the session
+	// was started with it, whether this is a one-shot -p run, and the current
+	// permission mode ("ask"|"auto"|"yolo"; "" in a hand-built Env reads as
+	// ask). applyMode rewrites Mode between runs; Trusted and Headless are
+	// session constants.
+	Trusted  bool
+	Headless bool
+	Mode     string
 	// Plan/PlanWrote drive plan mode (rev 20): Plan confines write/edit to
 	// docs/plans/*.md and suppresses the failing-test investigation banner
 	// (plan runs inspect, they don't fix); PlanWrote is set by a successful

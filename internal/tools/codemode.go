@@ -35,12 +35,12 @@ const codemodeVersion = 1
 // must stay under 768 UTF-8 bytes (§2). It states the synchronous contract, the
 // whole guest surface this build wires, and what is absent, so the model
 // neither invents Promise.all overlap nor looks for a shell op.
-const codemodeDescription = "Run JavaScript in a sandboxed QuickJS reactor: the JSON value the program returns becomes this result; user-facing text " +
-	"goes through text(). Await every host call: calls run in order and never overlap, so gather reads in one " +
+const codemodeDescription = "Run JavaScript in a sandboxed QuickJS reactor: the JSON value it returns becomes this result; user-facing text " +
+	"goes through text(). Await every host call: calls run in order and never overlap; gather reads in one " +
 	"tools.batchRead (never Promise.all). API: tools.read({path,offset?,limit?}); tools.search({pattern,path?,glob?}); " +
-	"tools.ls({path}); tools.batchRead({requests:[{tool,args}]}) runs 1-16 local calls serially; " +
-	"tools.stageWrite({path,content}) and tools.stageEdit({path,old_string,new_string,replace_all?}) stage file changes that " +
-	"land only if the whole program returns successfully; a batch of more than one target is refused in this build. " +
+	"tools.ls({path}); tools.batchRead({requests:[{tool,args}]}) runs 1-16 calls serially; " +
+	"tools.stageWrite({path,content}) and tools.stageEdit({path,old_string,new_string,replace_all?}) stage changes landing only on a successful return; " +
+	"one target applies directly, several ask once and apply in order, each verified (no cross-file rollback). " +
 	"tools.web.search/fetch use the session's web authority. log(s) is diagnostics. Shell is not available."
 
 // codemodeSchema is the outer tool's input: the whole program, its lane and an
@@ -73,19 +73,24 @@ type codemodeOutput struct {
 	Calls   int             `json:"calls"`
 	MS      int64           `json:"ms"`
 	Applied []stageOutcome  `json:"applied,omitempty"`
+	Batch   *stageBatch     `json:"batch,omitempty"`
 }
 
 // codemodeError is the failed result envelope: a typed status, never a null
-// value, and the count of staged images the error path discarded.
+// value, the count of staged images this result knows did not land, and — for a
+// multi-target batch — the same aggregate (outcome, counts, manifest, rows) the
+// success envelope carries, so a partial or ambiguous batch is never summarized
+// away.
 type codemodeError struct {
-	Version   int    `json:"version"`
-	Status    string `json:"status"`
-	Class     string `json:"class"`
-	Message   string `json:"message"`
-	Line      int    `json:"line,omitempty"`
-	Calls     int    `json:"calls"`
-	MS        int64  `json:"ms"`
-	Discarded int    `json:"discarded,omitempty"`
+	Version   int         `json:"version"`
+	Status    string      `json:"status"`
+	Class     string      `json:"class"`
+	Message   string      `json:"message"`
+	Line      int         `json:"line,omitempty"`
+	Calls     int         `json:"calls"`
+	MS        int64       `json:"ms"`
+	Discarded int         `json:"discarded,omitempty"`
+	Batch     *stageBatch `json:"batch,omitempty"`
 }
 
 func (codemodeTool) Run(ctx context.Context, env *Env, input json.RawMessage) Result {
@@ -128,7 +133,7 @@ func (codemodeTool) Run(ctx context.Context, env *Env, input json.RawMessage) Re
 	}
 	// The program returned successfully: this is the only path that can land
 	// staged bytes, and it lands them through the ordinary guarded write path.
-	applied, aerr := lane.apply(ctx)
+	applied, batch, aerr := lane.apply(ctx)
 	if aerr != nil {
 		return codemodeFailed(aerr, res, lane, ms)
 	}
@@ -140,20 +145,19 @@ func (codemodeTool) Run(ctx context.Context, env *Env, input json.RawMessage) Re
 	if texts == nil {
 		texts = []string{}
 	}
-	var one []stageOutcome
-	if applied != nil {
-		one = []stageOutcome{*applied}
-	}
 	b, err := json.Marshal(codemodeOutput{
 		Version: codemodeVersion, Value: value, Text: texts, Log: res.Logs,
-		Calls: res.Calls, MS: ms, Applied: one,
+		Calls: res.Calls, MS: ms, Applied: applied, Batch: batch,
 	})
 	if err != nil {
 		return errorf("codemode: the result could not be encoded: %v", err)
 	}
 	summary := fmt.Sprintf("codemode: program ok (%d calls, %dms)", res.Calls, ms)
-	if applied != nil {
-		summary = fmt.Sprintf("codemode: applied %s (%d calls, %dms)", applied.Path, res.Calls, ms)
+	switch {
+	case batch != nil:
+		summary = fmt.Sprintf("codemode: applied %d of %d files (%d calls, %dms)", batch.Applied, batch.Staged, res.Calls, ms)
+	case len(applied) == 1:
+		summary = fmt.Sprintf("codemode: applied %s (%d calls, %dms)", applied[0].Path, res.Calls, ms)
 	}
 	return Result{Content: string(b), Summary: summary}
 }
@@ -167,12 +171,24 @@ func codemodeFailed(cerr *codemode.CallError, res codemode.Result, lane *stageLa
 		status = codemode.StatusUnserializable
 	}
 	discarded := 0
+	var batch *stageBatch
 	if lane != nil {
 		discarded = len(lane.targets)
+		batch = lane.batch
+		if batch == nil && len(lane.targets) > 1 {
+			// A program that failed before apply never had a question; the
+			// result still carries the batch's manifest and counts, with every
+			// row not_started.
+			batch = lane.newBatch()
+			batch.sync()
+		}
+		if batch != nil {
+			discarded = batch.Discarded
+		}
 	}
 	b, err := json.Marshal(codemodeError{
 		Version: codemodeVersion, Status: status, Class: cerr.Class, Message: cerr.Message,
-		Line: cerr.Line, Calls: res.Calls, MS: ms, Discarded: discarded,
+		Line: cerr.Line, Calls: res.Calls, MS: ms, Discarded: discarded, Batch: batch,
 	})
 	if err != nil {
 		return errorf("codemode: %s: %s", cerr.Class, cerr.Message)

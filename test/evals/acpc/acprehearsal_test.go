@@ -17,11 +17,14 @@ package acpc
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -334,6 +337,36 @@ func outside(text string, roots []string, work string) string {
 	return ""
 }
 
+// treeDigest hashes every path and byte under root, for the denial leg's
+// byte-identical claim.
+func treeDigest(t *testing.T, root string) string {
+	t.Helper()
+	h := sha256.New()
+	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(root, p)
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			fmt.Fprintf(h, "d %s\n", rel)
+			return nil
+		}
+		b, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(h, "f %s %d %x\n", rel, len(b), sha256.Sum256(b))
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
 func canonical(p string) string {
 	abs, err := filepath.Abs(p)
 	if err != nil {
@@ -609,6 +642,117 @@ func TestACPRehearsal(t *testing.T) {
 		got := toolResults(bodies[1])
 		if !strings.Contains(got, `"class":"script"`) || !strings.Contains(got, `"discarded":1`) {
 			t.Fatalf("the tool result does not name the discarded stage: %q", got)
+		}
+	})
+
+	t.Run("on-batch-allow", func(t *testing.T) {
+		// A three-file stage is one aggregate question: exactly one
+		// session/request_permission whose detail lists every path, allow
+		// once, and all three postimages land.
+		program := `await tools.stageWrite({path:"batch-a.txt", content:"alpha\n"});` +
+			` await tools.stageWrite({path:"batch-b.txt", content:"beta\n"});` +
+			` await tools.stageWrite({path:"batch-c.txt", content:"gamma\n"});` +
+			` return "staged three";`
+		llm := provider(t, codemodeCall(program), text("batch applied"))
+		sb := newSandbox(t, "", llm.URL)
+		sb.setCodemode(t, llm.URL)
+		c := startClient(t, sb, 30*time.Second, inScope(sb.work, repo), "")
+		sid := newSession(t, c, sb.work)
+		resp := prompt(t, c, sid, "Stage three files in one codemode program.")
+		if got := c.StopReason(resp); got != "end_turn" {
+			t.Fatalf("stopReason = %q, want end_turn (text %q, stderr %q)", got, c.AssistantText(), c.Stderr())
+		}
+		perms := c.Permissions()
+		if len(perms) != 1 {
+			t.Fatalf("permissions = %v, want exactly one aggregate question", perms)
+		}
+		title, _ := perms[0]["title"].(string)
+		detail, _ := perms[0]["detail"].(string)
+		for _, name := range []string{"batch-a.txt", "batch-b.txt", "batch-c.txt"} {
+			if !strings.Contains(title, name) && !strings.Contains(detail, name) {
+				t.Fatalf("the permission does not list %s: title %q detail %q", name, title, detail)
+			}
+		}
+		if opts, _ := perms[0]["options"].([]string); len(opts) != 2 || opts[0] != "allow-once" || opts[1] != "reject" {
+			t.Fatalf("options = %v, want allow-once and reject only (no session answer)", opts)
+		}
+		if opt, _ := perms[0]["option"].(string); opt != "allow-once" {
+			t.Fatalf("decision = %q, want allow-once", opt)
+		}
+		if err := c.Close(); err != nil {
+			t.Fatalf("close: %v (stderr %q)", err, c.Stderr())
+		}
+		for name, want := range map[string]string{
+			"batch-a.txt": "alpha\n", "batch-b.txt": "beta\n", "batch-c.txt": "gamma\n",
+		} {
+			if b, err := os.ReadFile(filepath.Join(sb.work, name)); err != nil || string(b) != want {
+				t.Fatalf("%s = %q / %v, want %q", name, b, err, want)
+			}
+		}
+		bodies := llm.requests()
+		if len(bodies) < 2 {
+			t.Fatalf("the provider saw %d requests, want at least 2", len(bodies))
+		}
+		got := toolResults(bodies[1])
+		for _, want := range []string{`"batch"`, `"outcome":"applied"`, `"staged":3`, `"applied":3`, `"atomic":false`} {
+			if !strings.Contains(got, want) {
+				t.Fatalf("the tool result lacks %s: %q", want, got)
+			}
+		}
+	})
+
+	t.Run("on-batch-deny", func(t *testing.T) {
+		// The same three-file stage, denied: the tree stays byte-identical,
+		// zero files land, and the result carries the same manifest with
+		// every row not_started.
+		program := `await tools.stageWrite({path:"batch-a.txt", content:"alpha\n"});` +
+			` await tools.stageWrite({path:"batch-b.txt", content:"beta\n"});` +
+			` await tools.stageWrite({path:"batch-c.txt", content:"gamma\n"});` +
+			` return "staged three";`
+		llm := provider(t, codemodeCall(program), text("batch denied"))
+		sb := newSandbox(t, "", llm.URL)
+		sb.setCodemode(t, llm.URL)
+		c := startClient(t, sb, 30*time.Second, denyAll, "")
+		sid := newSession(t, c, sb.work)
+		before := treeDigest(t, sb.work)
+		resp := prompt(t, c, sid, "Stage three files in one codemode program.")
+		if got := c.StopReason(resp); got != "end_turn" {
+			t.Fatalf("stopReason = %q, want end_turn (text %q, stderr %q)", got, c.AssistantText(), c.Stderr())
+		}
+		perms := c.Permissions()
+		if len(perms) != 1 {
+			t.Fatalf("permissions = %v, want exactly one aggregate question", perms)
+		}
+		title, _ := perms[0]["title"].(string)
+		detail, _ := perms[0]["detail"].(string)
+		for _, name := range []string{"batch-a.txt", "batch-b.txt", "batch-c.txt"} {
+			if !strings.Contains(title, name) && !strings.Contains(detail, name) {
+				t.Fatalf("the denied permission does not list %s: title %q detail %q", name, title, detail)
+			}
+		}
+		if opt, _ := perms[0]["option"].(string); opt != "" {
+			t.Fatalf("denial recorded option %q, want a cancelled outcome", opt)
+		}
+		if err := c.Close(); err != nil {
+			t.Fatalf("close: %v (stderr %q)", err, c.Stderr())
+		}
+		for _, name := range []string{"batch-a.txt", "batch-b.txt", "batch-c.txt"} {
+			if _, err := os.Stat(filepath.Join(sb.work, name)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("%s landed after a denied batch: %v", name, err)
+			}
+		}
+		if after := treeDigest(t, sb.work); after != before {
+			t.Fatal("a denied batch changed the workdir tree")
+		}
+		bodies := llm.requests()
+		if len(bodies) < 2 {
+			t.Fatalf("the provider saw %d requests, want at least 2", len(bodies))
+		}
+		got := toolResults(bodies[1])
+		for _, want := range []string{`"outcome":"discarded"`, `"staged":3`, `"discarded":3`, `"status":"failed"`} {
+			if !strings.Contains(got, want) {
+				t.Fatalf("the tool result lacks %s: %q", want, got)
+			}
 		}
 	})
 
