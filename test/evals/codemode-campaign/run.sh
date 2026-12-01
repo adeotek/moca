@@ -10,7 +10,10 @@
 # analysis) and does not require the manifest's approval flag: it exists to prove
 # the instrument records cost, tokens, cache and the codemode envelope before any
 # funded run.
-set -euo pipefail
+# No `set -e`: this is an orchestrator, and a command that returns non-zero
+# (a grep that finds nothing, a subshell convenience) must not silently kill a
+# multi-hour run. Every failure that matters is checked explicitly below.
+set -uo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 evals=$(cd "$here/.." && pwd)
@@ -99,12 +102,34 @@ print(f"{t:.6f}")
 PY
 }
 
+# Resume: a session that already has a result line is never re-run. Without this
+# a restart after an interruption would silently duplicate cells and inflate n
+# past the pre-registered 70 — the one thing a funded campaign must never do.
+has_result() {
+  python3 - "$ledger" "$1" "$2" "$3" <<'PY'
+import json,os,sys
+ledger,arm,scen,run=sys.argv[1],sys.argv[2],sys.argv[3],int(sys.argv[4])
+if not os.path.exists(ledger): sys.exit(1)
+for line in open(ledger):
+    try: r=json.loads(line)
+    except Exception: continue
+    if (r.get("kind")=="result" and r.get("arm")==arm and r.get("scenario")==scen
+            and int(r.get("run") or 0)==run and not r.get("smoke")):
+        sys.exit(0)
+sys.exit(1)
+PY
+}
+
 for scen in "${scenarios[@]}"; do
   [ -f "$evals/$scen/prompt.txt" ] || { echo "refusing: $scen has no prompt.txt" >&2; exit 4; }
   [ -f "$evals/$scen/check.sh" ] || { echo "refusing: $scen has no check.sh" >&2; exit 4; }
   n=$runs
   [ "$smoke" -eq 1 ] && n=1
   for ((i=1; i<=n; i++)); do
+    if [ "$smoke" -eq 0 ] && has_result "$arm" "$scen" "$i"; then
+      echo "-- skip $arm/$scen/$i (already recorded)"
+      continue
+    fi
     est=$(reserve); already=$(spent)
     if [ "$smoke" -eq 0 ] && python3 -c "import sys; sys.exit(0 if float(sys.argv[1])+float(sys.argv[2])>float(sys.argv[3]) else 1)" "$already" "$est" "$ceiling"; then
       echo "refusing: spent $already + reserve $est exceeds the $ceiling ceiling — campaign stops here" >&2
