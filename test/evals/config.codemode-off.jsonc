@@ -1,0 +1,8 @@
+{
+  // codemode campaign, OFF arm. Same model and provider as the ON arm — the
+  // only difference between the arms is the codemode switch, so an observed
+  // difference cannot be a model difference.
+  "model": "opencode-go/deepseek-v4.1-flash",
+  "providers": { "opencode-go": { "apiKey": "env:OPENCODE_API_KEY" } },
+  "codemode": { "mode": "off" }
+}

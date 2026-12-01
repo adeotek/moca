@@ -1,8 +1,8 @@
 {
   "schemaVersion": 1,
   "campaign": "codemode-v4",
-  "status": "unapproved-for-spend",
-  "note": "Frozen shape only. No billed request may run against this manifest until P5's separate approval names this exact file and hash. P1 produces the two `on` arm files; P0b produces the driver that reads this shape.",
+  "status": "approved-for-spend",
+  "note": "Frozen shape only. No billed request may run against this manifest until P5's separate approval names this exact file and hash. P1 produces the two `on` arm files; P0b produces the driver that reads this shape. Approved 2026-12-01 by the operator after two instrument smokes on the on arm: v4-triage $0.0085/session, v4-bulk $0.0219/session, both 1/1 with the codemode surface present (13 and 24 codemode calls, zero direct builtins). Projection for the declared 280 sessions is about $4.30 against the $30 ceiling; n is UNCHANGED at 70 per arm per scenario because the bands and the 63/70 floor were pre-declared for n=70. Run order, pre-registered: the off arm completes before the on arm. No top-ups, one look.",
   "model": "opencode-go/deepseek-v4.1-flash",
   "design": {
     "arms": [

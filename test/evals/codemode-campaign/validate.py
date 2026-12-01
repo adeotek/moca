@@ -22,7 +22,16 @@ def main() -> int:
         if not cond:
             bad.append(msg)
 
-    want(m.get("status") == "unapproved-for-spend", "status must stay unapproved-for-spend")
+    # The manifest is shape-only until the instrument exists, then one transition
+    # to approved-for-spend is allowed — and only with the approval recorded
+    # (who/when and the measured basis), because an unapproved flip is exactly the
+    # spend this campaign is not allowed to make silently.
+    want(m.get("status") in ("unapproved-for-spend", "approved-for-spend"),
+         "status must be unapproved-for-spend or approved-for-spend")
+    if m.get("status") == "approved-for-spend":
+        note = m.get("note") or ""
+        want("Approved " in note, "approved-for-spend must record the approval in note")
+        want("$" in note, "approved-for-spend must record the measured cost basis in note")
     d = m["design"]
     want(d["sessionsPerArmPerScenario"] == 70, "sessionsPerArmPerScenario must be 70")
     arms = d["arms"]
@@ -57,7 +66,7 @@ def main() -> int:
         for b in bad:
             print(" -", b)
         return 1
-    print("PASS campaign manifest shape (unapproved for spend)")
+    print(f"PASS campaign manifest shape ({m.get('status')})")
     return 0
 
 

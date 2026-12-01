@@ -1,0 +1,11 @@
+{
+  // codemode campaign, ON arm. Identical to the OFF arm except the switch:
+  // the exclusive surface (codemode + web declared, every other builtin
+  // script-only). A run in this arm must show at least one `codemode` tool
+  // call in its transcript — the smoke asserts that, because an arm that
+  // silently runs off would make the whole campaign a comparison of off with
+  // itself.
+  "model": "opencode-go/deepseek-v4.1-flash",
+  "providers": { "opencode-go": { "apiKey": "env:OPENCODE_API_KEY" } },
+  "codemode": { "mode": "on" }
+}
