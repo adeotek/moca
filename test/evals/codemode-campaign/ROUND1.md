@@ -1,0 +1,71 @@
+# codemode v4 — round 1 result (2026-12-01)
+
+Pre-registered in `manifest.json` (`status: approved-for-spend`, n=70 per arm per scenario, floor 63/70,
+bands A/B/C on the interval's upper bound). Instrument: the two fixtures, the oracle, the two checkers
+and `run.sh` in this directory. **Nothing below was re-run, filtered or excluded after the fact**, except
+that three smoke rows were removed from the aggregate because they carry `-smoke` in their label and are
+not part of the campaign (they are still in `results/` and in the ledger, marked `smoke: true`).
+
+## Completeness and spend
+
+| cell | sessions | passes | s/session | spend |
+|---|---|---|---|---|
+| off / v4-bulk | 70/70 | 70/70 | 348 | $3.0519 |
+| off / v4-triage | 70/70 | 69/70 | 80 | $0.5206 |
+| on / v4-bulk | 70/70 | 69/70 | 223 | $1.9087 |
+| on / v4-triage | 70/70 | 67/70 | 99 | $0.6940 |
+
+**280 sessions, $6.1751 of the $30 ceiling (20.6%).** Quality floor 63/70 cleared by every cell.
+
+## Effect (tokens/solved, candidate ÷ baseline)
+
+```
+scenario     passes      runs     cv   need n  tokens/solved [lo, hi]   cost/run [lo, hi]
+v4-bulk.1    70→69     70→70    37%   33 ✓    0.74 [0.66, 0.83]          0.63 [0.56, 0.69]
+v4-triage.1  69→67     70→70    38%   98      1.29 [1.15, 1.45]          1.33 [1.23, 1.45]
+∑ all        139→136  140→140   89%   93 ✓    0.79 [0.72, 0.88]          0.73 [0.67, 0.79]
+```
+
+- **v4-bulk: Band A.** 26% fewer tokens per solved task, upper bound 0.83 < 0.85, pinned at n=70
+  (need 33). The surface pays for itself on bulk mutation: 97 files through one program and one
+  aggregate consent, versus ~95 separate direct calls.
+- **v4-triage: not pinned and a regression.** 29% *more* tokens per solved task; `need n` is 98, so
+  n=70 cannot pin this cell in either direction. The read-only join is small, and the fixed cost of
+  writing a program exceeds the cost of the handful of reads it replaces.
+- **Overall: 0.79 [0.72, 0.88], pinned at n=140 (need 93), effect 0.21.** Upper bound 0.88 puts the
+  aggregate in **Band B** (modest saving, pinned at a parity-excluding upper bound).
+
+## The conflict, stated rather than resolved
+
+`evalstats -compare` prints **"Verdict: worse — tokens/solved Lo 0.72 with passes 139→136"**. That line
+keys on the three-session pass drop (139→136, 2.1 pp). The plan's pre-declared rule keys on the upper
+bound and pinning, which gives Band B. **The tool's ship line and the pre-declared band disagree.**
+Both are reported here; neither is dismissed. Resolving it in either direction requires a rule that was
+not pre-declared before the run, which is exactly the move the campaign forbids.
+
+## What the data says about the design
+
+1. **Codemode is for bulk work.** It wins where one program replaces many calls (0.74 on bulk) and
+   loses where the program is larger than the work (1.29 on triage). The switch is off by default and
+   should stay opt-in; any "codemode is faster" claim must carry the workload qualifier.
+2. **The pass-rate cost is real but small** (139→136 across both scenarios; bulk 70→69, triage 69→67).
+   No cell fell near the floor, so the surface does not break the model's ability to solve.
+3. **Cost tracks the token result** (0.73 [0.67, 0.79] per run overall, 0.63 on bulk): the saving is
+   not an accounting artifact of the token metric.
+4. **Steps go up (1.09 [1.04, 1.14]) while tokens go down** — the program is one call but the model
+   spends more turns reading results and iterating. Worth remembering when reading latency claims.
+
+## Reproduce
+
+```bash
+cd <repo>
+bash test/evals/codemode-campaign/progress.sh                  # completeness from the ledger
+cd test/evals/results
+ls campaign-off-*.jsonl | grep -v smoke | xargs cat > campaign-off.jsonl
+ls campaign-on-*.jsonl  | grep -v smoke | xargs cat > campaign-on.jsonl
+cd <repo>
+go run ./test/evals/evalstats -compare \
+  test/evals/results/campaign-off.jsonl,test/evals/results/campaign-on.jsonl
+```
+
+The aggregates are archived in `records/` so the analysis survives the gitignored `results/` directory.
