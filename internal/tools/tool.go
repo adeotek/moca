@@ -391,10 +391,11 @@ type Env struct {
 	Trusted  bool
 	Headless bool
 	Mode     string
-	// Journal is the crash journal a staged file batch writes before its
-	// first change (P2b-2); nil when there is none. JournalRequired makes a
-	// missing journal a refusal: mode on sets it, so a journal that could not
-	// be opened fails closed instead of writing unlocked.
+	// Journal is the crash journal this call writes before its first change
+	// (P2b-2/P6b); nil when there is none. JournalRequired makes a missing
+	// journal a refusal: the agent sets it for every mutating direct call, so
+	// a journal that could not be opened fails closed instead of writing or
+	// running unlocked.
 	Journal         Journal
 	JournalRequired bool
 	// Interrupt is the run's admission barrier (§4.2): "" while new work may
@@ -407,9 +408,12 @@ type Env struct {
 	// admits everything, so off scheduling is unchanged.
 	Interrupt func() string
 	// Effect is the persisted outer call identity the agent binds before
-	// Registry.Run (session header entry + tool_use entry id + ordinal). It is
-	// empty in off mode and whenever no journal could anchor the call. The live
-	// codemode lane refuses an effect it cannot identify.
+	// Registry.Run (session header entry + tool_use entry id + ordinal). The
+	// agent sets it for every journaled mutating call — mode on's outer
+	// codemode call and off's write/edit/shell/mcp — and leaves it empty for a
+	// read-only direct call or when no journal could anchor the call. The live
+	// codemode lane and the direct effect tools refuse an effect they cannot
+	// identify.
 	Effect EffectIdentity
 	// effectCall is the identity Registry.Run bound for the call in flight and
 	// effectSeq the inner sequence it allocates: a tool reads them through
@@ -544,6 +548,12 @@ func (e *Env) nextEffect() (EffectIdentity, bool) {
 	id.Seq = e.effectSeq
 	return id, true
 }
+
+// NextEffect allocates the next admitted effect's identity for a tool outside
+// this package (the MCP proxy journals a direct call's effect itself). It is
+// the same binding Registry.Run made: a call with no persisted occurrence
+// gets no identity, and the caller must refuse rather than run unrecorded.
+func (e *Env) NextEffect() (EffectIdentity, bool) { return e.nextEffect() }
 
 // recordExecuted appends one shell call's segments to the run's own executed
 // evidence. Registry.Run does it for a direct call; the live lane does it for a

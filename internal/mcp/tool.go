@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
 	"sync"
@@ -189,6 +190,40 @@ func (p *ProxyTool) Run(ctx context.Context, env *tools.Env, input json.RawMessa
 				p.session[a.Server+"/"+a.Tool] = true
 				p.mu.Unlock()
 			}
+		}
+		// A direct MCP call is an external, unverifiable effect (P6b): it gets
+		// the same content-free journal intent before dispatch and outcome
+		// after that a live-lane call gets. An index read (search/describe)
+		// is not an effect and never reaches this branch. The live lane has
+		// already journaled around its proxy call, so it clears Journal on the
+		// copy it passes and the two never record the same effect twice.
+		var effect *tools.JournalEffect
+		if env.Journal != nil || env.JournalRequired {
+			if env.Journal == nil {
+				fact.Outcome = tools.EffectRefused
+				return errResult("refused: the crash journal could not be opened with verified exclusive ownership; the %s/%s call was not made (%s)", a.Server, a.Tool, tools.JournalRemedy)
+			}
+			id, ok := env.NextEffect()
+			if !ok {
+				fact.Outcome = tools.EffectRefused
+				return errResult("refused: this call has no persistence identity (no journal-anchored outer tool_use entry), so the %s/%s call was not made unrecorded", a.Server, a.Tool)
+			}
+			if err := env.Journal.BeginLive(); err != nil {
+				fact.Outcome = tools.EffectRefused
+				return errResult("refused: the crash journal could not record this MCP call before it was made (%v); it was not made (%s)", err, tools.JournalRemedy)
+			}
+			e := tools.JournalEffect{Seq: id.Seq, Op: "mcp"}
+			if err := env.Journal.EffectIntent(e); err != nil {
+				_ = env.Journal.Abort("the MCP call's journal intent could not be recorded")
+				fact.Outcome = tools.EffectRefused
+				return errResult("refused: the crash journal could not record this MCP call's intent (%v); it was not made (%s)", err, tools.JournalRemedy)
+			}
+			effect = &e
+			defer func() {
+				if err := env.Journal.EffectOutcome(*effect, fact.Outcome, fact.Cause); err != nil {
+					slog.Debug("mcp: effect outcome could not be journaled; a resume reports it unknown", "seq", effect.Seq, "err", err)
+				}
+			}()
 		}
 		res, _, err := p.m.Call(ctx, a.Server, a.Tool, a.Args)
 		if err != nil {

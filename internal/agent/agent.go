@@ -615,16 +615,18 @@ func (a *Agent) result(call llm.ToolCall, r tools.Result) error {
 	return a.resultWithJournal(call, r, nil)
 }
 
-// resultWithJournal persists the outer result. In mode on the entry is
-// fsynced, and only then is the call's journal retired: the receipt must be
-// durable before the evidence explaining an unanswered use is removed
-// (baseline Writer.write only calls Write). Off keeps that behaviour
-// unchanged. A failed append closes the journal without retiring it — the next
-// resume reconciles from the complete disk records.
+// resultWithJournal persists the outer result. When the call had a journal,
+// the entry is fsynced and only then is the journal retired: the receipt must
+// be durable before the evidence explaining an unanswered use is removed
+// (a plain Writer.write only calls Write). A journaled call whose journal
+// never started is still fsynced, but only closed — there is no evidence to
+// retire. A failed append closes the journal without retiring it, so the next
+// resume reconciles from the complete disk records. Read-only off calls keep
+// the historic unsynced append.
 func (a *Agent) resultWithJournal(call llm.ToolCall, r tools.Result, j *session.Journal) error {
 	e := session.Entry{Type: session.TypeToolResult,
 		ToolResult: &llm.ToolResult{CallID: call.ID, Content: r.Content, IsError: r.IsError}}
-	if a.codemode {
+	if j != nil || a.codemode {
 		a.mu.Lock()
 		var err error
 		if j != nil && j.Started() {

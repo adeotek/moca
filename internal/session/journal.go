@@ -865,6 +865,13 @@ func (u JournalUse) Receipt() string {
 // nothing was re-executed. An unknown outcome may have run; it is never
 // presented as "did not run".
 func (u JournalUse) liveReceipt() string {
+	if len(u.effects) == 0 {
+		// The intent is synced before dispatch, so a live begin with no
+		// effect intent proves no effect was admitted: the process stopped
+		// before its first dispatch. Say that plainly rather than listing
+		// zero rows the reader would have to interpret.
+		return "moca restarted before this call's result was recorded. Its live program left a journal with no effect intent, so no command or MCP call was dispatched and nothing ran.\nNo command was re-executed or retried."
+	}
 	var completed, refused, notStarted, unknown int
 	for _, r := range u.effects {
 		switch r.Status {

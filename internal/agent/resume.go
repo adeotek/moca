@@ -144,36 +144,27 @@ func Resume(o StartOptions, path string) (*Agent, error) {
 		}
 		return nil, err
 	}
-	// Journal reconciliation runs before generic Repair, under the same
-	// ownership: an unanswered use with journal evidence gets ONE factual
-	// result (confirmed/unknown/not-started rows), a committed result wins
-	// once, and Repair then handles the genuinely unanswered siblings.
-	if mode == config.CodemodeOn {
-		if entries, err = reconcileJournal(w, entries, o.Emit); err != nil {
+	// Journal reconciliation runs before generic Repair in every mode, under
+	// the same ownership: an unanswered use with journal evidence gets ONE
+	// factual result (confirmed/unknown/not-started rows), a committed result
+	// wins once, and occurrence-aware RepairPairs then handles the genuinely
+	// unanswered siblings. Nothing is re-executed. A journal this process
+	// cannot own refuses the resume before anything is appended.
+	if entries, err = reconcileJournal(w, entries, o.Emit); err != nil {
+		w.Close()
+		var se *StartError
+		if errors.Is(err, session.ErrJournalHeld) && !errors.As(err, &se) {
+			return nil, &StartError{err}
+		}
+		return nil, err
+	}
+	for _, p := range session.RepairPairs(entries, session.Interrupted) {
+		e, aerr := w.Append(p.Result)
+		if aerr != nil {
 			w.Close()
-			var se *StartError
-			if errors.Is(err, session.ErrJournalHeld) && !errors.As(err, &se) {
-				return nil, &StartError{err}
-			}
-			return nil, err
+			return nil, aerr
 		}
-		for _, p := range session.RepairPairs(entries, session.Interrupted) {
-			e, aerr := w.Append(p.Result)
-			if aerr != nil {
-				w.Close()
-				return nil, aerr
-			}
-			entries = append(entries, e)
-		}
-	} else {
-		for _, fix := range session.Repair(entries, session.Interrupted) {
-			e, err := w.Append(fix)
-			if err != nil {
-				w.Close()
-				return nil, err
-			}
-			entries = append(entries, e)
-		}
+		entries = append(entries, e)
 	}
 	a, err := build(o, st, w, h.SystemPrompt, model, effort, entries, filepath.Join(config.DataDir(), "snapshot"))
 	if err != nil {

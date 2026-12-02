@@ -63,14 +63,14 @@ func (t toolsJournal) EffectOutcome(e tools.JournalEffect, outcome, cause string
 }
 
 // openCallJournal opens this call's journal handle and binds it to the outer
-// tool_use entry's ordinal. A failure is logged and represented by a nil
-// handle: the batch then refuses (Env.JournalRequired), because an unlocked
-// journal is not a fallback.
-func (a *Agent) openCallJournal(use session.Entry) (*session.Journal, int) {
+// tool_use entry's ordinal. The error names the sidecar (or the missing
+// occurrence) so a refusal can say what could not be proven and what to do;
+// a nil handle is never a fallback for a mutating call.
+func (a *Agent) openCallJournal(use session.Entry) (*session.Journal, int, error) {
 	path, ok := a.opts.Session.ExistingPath()
 	if !ok {
-		slog.Warn("changeset journal: the session has not materialized; file batches will refuse")
-		return nil, -1
+		return nil, -1, fmt.Errorf("%s: the session transcript has not been materialized, so its changeset journal has no sidecar",
+			session.ChangesetJournalPath(a.opts.Session.Path()))
 	}
 	a.mu.Lock()
 	entries := append([]session.Entry(nil), a.entries...)
@@ -78,28 +78,56 @@ func (a *Agent) openCallJournal(use session.Entry) (*session.Journal, int) {
 	ordinal := session.ToolUseOrdinal(entries, use.ID)
 	if use.ID == "" || ordinal < 0 {
 		// Without the persisted tool_use entry there is no occurrence to join
-		// a record to, so no journal: the batch will refuse rather than write
-		// with an identity that cannot be reconciled.
-		slog.Warn("changeset journal: the outer tool_use entry is not in the transcript; file batches will refuse")
-		return nil, -1
+		// a record to, so no journal: the call refuses rather than run with
+		// an identity that cannot be reconciled.
+		return nil, -1, fmt.Errorf("%s: the outer tool_use entry is not in the transcript, so the journal has no occurrence to bind",
+			session.ChangesetJournalPath(path))
 	}
 	j, err := session.OpenChangesetJournal(path)
 	if err != nil {
-		slog.Warn("changeset journal unavailable; file batches will refuse", "err", err)
-		return nil, -1
+		return nil, -1, err
 	}
-	return j, ordinal
+	return j, ordinal, nil
 }
 
-// runTool dispatches one outer call with its journal wired in. In off mode the
-// env is untouched. In on mode the journal is required for the duration of the
-// call: a stage that cannot record its begin refuses before writing.
+// journalRefusal is the one factual result a mutating direct call owes when
+// its journal cannot be opened with verified exclusive ownership. It names
+// the sidecar/lock (the wrapped error carries both paths) and the remedy, and
+// says plainly that nothing ran: an unjournaled mutating call is never a
+// fallback.
+func journalRefusal(toolName string, err error) tools.Result {
+	verb := "written"
+	switch toolName {
+	case "shell":
+		verb = "run"
+	case "mcp":
+		verb = "made"
+	}
+	return tools.Result{IsError: true, Content: fmt.Sprintf(
+		"refused: the changeset journal could not be opened with verified exclusive ownership (%v); the %s call was not dispatched and nothing was %s. Remedy: %s; moca will not run a mutating call unjournaled",
+		err, toolName, verb, tools.JournalRemedy)}
+}
+
+// runTool dispatches one outer call with its journal wired in. Every mutating
+// direct call — write, edit, shell, mcp — is journaled in every mode; a
+// read-only direct call (read, search, ls, web) opens nothing and takes no
+// lock. In off mode a mutating call whose journal cannot be opened with
+// verified exclusive ownership refuses before dispatch — never an unjournaled
+// effect. In on mode the outer tool is codemode and the journal is required
+// for the whole call: a stage or effect that cannot record itself refuses
+// before writing or running.
 func (a *Agent) runTool(ctx context.Context, call llm.ToolCall, use session.Entry) (tools.Result, *session.Journal) {
-	if !a.codemode {
+	if !a.codemode && !tools.IsMutatingTool(call.Name) {
 		return a.opts.Tools.Run(ctx, a.opts.Env, call), nil
 	}
-	j, ordinal := a.openCallJournal(use)
-	// The host identity of an admitted live effect is the persisted outer
+	j, ordinal, jerr := a.openCallJournal(use)
+	if jerr != nil {
+		if !a.codemode {
+			return journalRefusal(call.Name, jerr), nil
+		}
+		slog.Warn("changeset journal unavailable; the codemode call will refuse its batch/effects", "err", jerr)
+	}
+	// The host identity of an admitted effect is the persisted outer
 	// occurrence — the session header entry the journal binds to, the tool_use
 	// entry id and its ordinal — never the provider call id.
 	a.opts.Env.Effect = tools.EffectIdentity{}

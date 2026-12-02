@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/adeotek/moca/internal/config"
+	"github.com/adeotek/moca/internal/llm"
 	"github.com/adeotek/moca/internal/tools"
 )
 
@@ -235,5 +237,89 @@ func TestProxyReportsACallTimeoutAsUnknown(t *testing.T) {
 	}
 	if f.Outcome != tools.EffectUnknown || f.Cause != "timeout" {
 		t.Fatalf("fact = %+v, want outcome_unknown + timeout", f)
+	}
+}
+
+// directJournal is the structural tools.Journal the direct proxy call writes
+// through in P6b; it records the phases and can fail one.
+type directJournal struct {
+	live    int
+	effects []string
+	failAt  string
+}
+
+func (d *directJournal) Begin(tools.JournalBatch) error   { return nil }
+func (d *directJournal) Intent(tools.JournalTarget) error { return nil }
+func (d *directJournal) Landed(tools.JournalTarget) error { return nil }
+func (d *directJournal) Abort(string) error               { return nil }
+func (d *directJournal) BeginLive() error {
+	if d.failAt == "live" {
+		return errors.New("injected journal failure")
+	}
+	d.live++
+	return nil
+}
+func (d *directJournal) EffectIntent(e tools.JournalEffect) error {
+	if d.failAt == "intent" {
+		return errors.New("injected journal failure")
+	}
+	d.effects = append(d.effects, fmt.Sprintf("intent:%d:%s", e.Seq, e.Op))
+	return nil
+}
+func (d *directJournal) EffectOutcome(e tools.JournalEffect, outcome, cause string) error {
+	d.effects = append(d.effects, fmt.Sprintf("outcome:%d:%s:%s:%s", e.Seq, e.Op, outcome, cause))
+	return nil
+}
+
+// A direct action=call is journaled as one content-free effect: the intent is
+// recorded before dispatch and the host's completed outcome after. An index
+// read and a policy refusal are not effects and record nothing.
+func TestProxyDirectCallJournalsTheEffect(t *testing.T) {
+	p := newProxy(t, nil)
+	// The identity is bound by the real Registry.Run, exactly as the agent
+	// wires a direct call — one identity mechanism, not a test-only one.
+	reg := tools.NewRegistry(p)
+	env := &tools.Env{Effect: tools.EffectIdentity{Session: "s", Entry: "use-1", Ordinal: 0}}
+	j := &directJournal{}
+	env.Journal, env.JournalRequired = j, true
+	call := func(args map[string]any) tools.Result {
+		b, _ := json.Marshal(args)
+		return reg.Run(context.Background(), env, llm.ToolCall{ID: "call_0", Name: "mcp", Input: b})
+	}
+	if r := call(map[string]any{"action": "call", "server": "docs", "tool": "read_doc", "args": map[string]any{"lib": "go"}}); r.IsError {
+		t.Fatalf("read_doc: %s", r.Content)
+	}
+	if got, want := strings.Join(j.effects, ","), "intent:1:mcp,outcome:1:mcp:completed:"; got != want || j.live != 1 {
+		t.Fatalf("journal phases = %q (begins %d), want %q", got, j.live, want)
+	}
+	// An index read is not an effect.
+	j.live, j.effects = 0, nil
+	if r := call(map[string]any{"action": "search", "query": "documentation"}); r.IsError {
+		t.Fatalf("search: %s", r.Content)
+	}
+	if j.live != 0 || len(j.effects) != 0 {
+		t.Fatalf("an index read was journaled: %+v", j)
+	}
+	// A refused call was never admitted: no journal record either.
+	if r := call(map[string]any{"action": "call", "server": "docs", "tool": "create_issue"}); !r.IsError {
+		t.Fatal("create_issue must refuse without an asker")
+	}
+	if j.live != 0 || len(j.effects) != 0 {
+		t.Fatalf("a refused call was journaled: %+v", j)
+	}
+}
+
+// A required journal that cannot record the intent refuses the MCP call
+// before it reaches the server.
+func TestProxyDirectCallRefusesWhenTheJournalCannotRecordIntent(t *testing.T) {
+	p := newProxy(t, nil)
+	reg := tools.NewRegistry(p)
+	env := &tools.Env{Effect: tools.EffectIdentity{Session: "s", Entry: "use-1", Ordinal: 0}}
+	j := &directJournal{failAt: "intent"}
+	env.Journal, env.JournalRequired = j, true
+	b, _ := json.Marshal(map[string]any{"action": "call", "server": "docs", "tool": "read_doc"})
+	r := reg.Run(context.Background(), env, llm.ToolCall{ID: "call_0", Name: "mcp", Input: b})
+	if !r.IsError || !strings.Contains(r.Content, "intent") {
+		t.Fatalf("result = %q, want the journal-intent refusal", r.Content)
 	}
 }

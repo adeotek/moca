@@ -10,6 +10,11 @@ package tools
 // was verified. A failure from any of them is a refusal to continue with this
 // batch, never a reason to write anyway.
 
+// JournalRemedy is the one remedy every mutating call's journal refusal
+// names: exclusive ownership is per session transcript, so a journal
+// another process owns cannot be shared.
+const JournalRemedy = "only one moca process can own a session's journal — close any other moca process using this session (or resume a copy of the transcript) and retry"
+
 // Journal is one outer call's crash journal.
 type Journal interface {
 	Begin(batch JournalBatch) error

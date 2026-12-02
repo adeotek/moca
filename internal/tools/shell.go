@@ -149,8 +149,41 @@ type shellRun struct {
 	Class string
 }
 
+// Run is one direct shell call. A mutating direct call is journaled in every
+// mode (P6b): a content-free effect intent is synced after every policy
+// decision and immediately before the process exists, and the host's outcome
+// after it settles. A journal that could not be opened refuses dispatch —
+// never an unjournaled effect — and a refused call writes no journal.
 func (shellTool) Run(ctx context.Context, env *Env, input json.RawMessage) Result {
-	return shellTool{}.run(ctx, env, input, nil).Result
+	if env.Journal == nil && !env.JournalRequired {
+		return shellTool{}.run(ctx, env, input, nil).Result
+	}
+	if env.Journal == nil {
+		return errorf("refused: the crash journal could not be opened with verified exclusive ownership; the command was not run and nothing changed (%s)", JournalRemedy)
+	}
+	id, ok := env.nextEffect()
+	if !ok {
+		return errorf("refused: this call has no persistence identity (no journal-anchored outer tool_use entry), so the command was refused rather than run unrecorded")
+	}
+	begun := false
+	rep := shellTool{}.run(ctx, env, input, func() error {
+		if err := env.Journal.BeginLive(); err != nil {
+			return fmt.Errorf("the crash journal could not record this command before it ran (%v); the command was not run (%s)", err, JournalRemedy)
+		}
+		if err := env.Journal.EffectIntent(JournalEffect{Seq: id.Seq, Op: "shell"}); err != nil {
+			_ = env.Journal.Abort("the command's journal intent could not be recorded")
+			return fmt.Errorf("the crash journal could not record this command's intent (%v); the command was not run (%s)", err, JournalRemedy)
+		}
+		begun = true
+		return nil
+	})
+	if begun {
+		outcome, cause := settleShell(ctx, rep)
+		if err := env.Journal.EffectOutcome(JournalEffect{Seq: id.Seq, Op: "shell"}, outcome, cause); err != nil {
+			slog.Debug("shell: effect outcome could not be journaled; a resume reports it unknown", "seq", id.Seq, "err", err)
+		}
+	}
+	return rep.Result
 }
 
 // run is the whole ordinary shell tool. before is the live lane's journal

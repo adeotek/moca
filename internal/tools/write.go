@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"strings"
 
@@ -53,8 +54,26 @@ func (writeTool) Run(ctx context.Context, env *Env, input json.RawMessage) Resul
 	if err != nil {
 		return errorf("%v", err)
 	}
+	// The journal's begin and content-free intent are durable before the
+	// commit; a required journal that could not record them refuses here,
+	// when nothing has been written yet (P6b). The manifest derives
+	// create/replace from the same absence marker the commit will see.
+	jt, jbad := beginDirectFile(env, "", journalDisplay(env, abs), abs, w.data)
+	if jbad != nil {
+		return *jbad
+	}
 	if err := w.commit(env); err != nil {
 		return errorf("%v", err)
+	}
+	if jt != nil {
+		// A record only follows a postimage verified on disk: a write that
+		// returned nil but left other bytes is unknown, not confirmed.
+		if err := verifyDirectPost(abs, w.data); err != nil {
+			return errorf("%s was written but its postimage could not be verified (%v); the journal keeps this call's intent, so a resume reports it unknown — read the file before changing it", a.Path, err)
+		}
+		if err := env.Journal.Landed(*jt); err != nil {
+			slog.Debug("write: landed file could not be journaled; a resume reports it unknown", "path", a.Path, "err", err)
+		}
 	}
 	if env.Plan {
 		env.PlanWrote = true

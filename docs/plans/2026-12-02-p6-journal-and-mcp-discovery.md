@@ -80,9 +80,16 @@ exactly as it does today.
 ## 4. Measurement (report, do not gate)
 
 The bulk off-arm cell recorded 348 s and $0.0436 per run with ~95 `edit` calls. Re-run **70 sessions of
-off/v4-bulk with the journal on** and report wall time, tokens and $ against those numbers. Expectation:
-two to three fsyncs per mutating call, sub-millisecond each, lost in the noise. If it is not noise, that
-is a finding for the release notes, not a reason to ship it quietly.
+off/v4-bulk with the journal on** and report wall time, tokens and $ against those numbers:
+
+```bash
+make build
+bash test/evals/run.sh -n 70 -j 4 -l off-journal-bulk -c codemode-off v4-bulk
+go run ./test/evals/evalstats -summary test/evals/results/off-journal-bulk.jsonl
+```
+
+Expectation: two to three fsyncs per mutating call, sub-millisecond each, lost in the noise. If it is
+not noise, that is a finding for the release notes, not a reason to ship it quietly.
 
 ## 5. Order and gates
 

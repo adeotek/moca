@@ -638,6 +638,9 @@ func (l *liveLane) mcpCall(ctx context.Context, raw json.RawMessage) (json.RawMe
 	// call is refused before it reaches the server (§4.2) — the same
 	// after-the-answer rule the shell's question gets.
 	env := *l.env
+	// The live lane journals this effect itself around the proxy call: the
+	// proxy must not journal a second time inside it (P6b's direct path).
+	env.Journal, env.JournalRequired = nil, false
 	invalidated := ""
 	if ask := env.Ask; ask != nil {
 		env.Ask = func(ctx context.Context, q Question) Answer {

@@ -1135,3 +1135,64 @@ func TestLiveShellRefusesWithoutAHostIdentity(t *testing.T) {
 		t.Fatalf("result = %s", r.Content)
 	}
 }
+
+// A direct shell call is journaled in every mode (P6b): a content-free live
+// begin + effect intent after every policy decision and before the process
+// exists, and the host's outcome after it settles. A refused call never
+// reaches the journal (it ran nothing).
+func TestDirectShellJournalsTheEffectAroundDispatch(t *testing.T) {
+	env, root := testEnv(t)
+	env.ShellEnv = os.Environ()
+	env.Commands = &fakeCmds{}
+	env.Effect = EffectIdentity{Session: "s", Entry: "use-1", Ordinal: 0}
+	env.bindEffectCall()
+	j := &recordingJournal{}
+	env.Journal = j
+	env.JournalRequired = true
+	r := run(t, shellTool{}, env, map[string]any{"command": "printf hi > out.txt"})
+	if r.IsError {
+		t.Fatalf("shell: %s", r.Content)
+	}
+	if j.live != 1 {
+		t.Fatalf("live begins = %d, want 1", j.live)
+	}
+	if got, want := strings.Join(j.effects, ","), "intent:1:shell,outcome:1:shell:completed:"; got != want {
+		t.Fatalf("effect phases = %q, want %q", got, want)
+	}
+	if b, err := os.ReadFile(filepath.Join(root, "out.txt")); err != nil || string(b) != "hi" {
+		t.Fatalf("the command did not run: %q / %v", b, err)
+	}
+
+	// A policy refusal writes no journal record at all: nothing was admitted.
+	env2, _ := testEnv(t)
+	env2.ShellEnv = os.Environ()
+	env2.Commands = &fakeCmds{need: []string{"python"}}
+	env2.Effect = EffectIdentity{Session: "s", Entry: "use-2", Ordinal: 1}
+	env2.bindEffectCall()
+	j2 := &recordingJournal{}
+	env2.Journal = j2
+	env2.JournalRequired = true
+	if r := run(t, shellTool{}, env2, map[string]any{"command": "python x"}); !r.IsError {
+		t.Fatal("an unapproved command must refuse")
+	}
+	if j2.live != 0 || len(j2.effects) != 0 {
+		t.Fatalf("a refused command was journaled: %+v", j2)
+	}
+}
+
+// A required journal that is absent refuses the command before dispatch.
+func TestDirectShellRefusesWithoutARequiredJournal(t *testing.T) {
+	env, root := testEnv(t)
+	env.ShellEnv = os.Environ()
+	env.Commands = &fakeCmds{}
+	env.Effect = EffectIdentity{Session: "s", Entry: "use-1", Ordinal: 0}
+	env.bindEffectCall()
+	env.JournalRequired = true
+	r := run(t, shellTool{}, env, map[string]any{"command": "printf hi > out.txt"})
+	if !r.IsError || !strings.Contains(r.Content, "crash journal could not be opened") {
+		t.Fatalf("result = %q, want the fail-closed journal refusal", r.Content)
+	}
+	if _, err := os.Stat(filepath.Join(root, "out.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the command ran unjournaled: %v", err)
+	}
+}
