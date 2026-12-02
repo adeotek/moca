@@ -60,8 +60,9 @@ parity. The round-1 direction held; it did not shrink with 28 more runs per arm 
 the rule keys on the interval's bounds, not on `need n`, and the bounds are unambiguous.
 
 Passes: bulk 70→69, triage 96→95 (of 98). `evalstats` still prints **"Verdict: worse — tokens/solved Lo
-0.73 with passes 166→164"**; the same conflict as round 1, recorded and not resolved by re-reading the
-rule.
+0.73 with passes 166→164"**; the same conflict as round 1. The operator's rule decision
+(2026-12-02, `ROUND1.md` §Rule decision) makes the band rule governing and the verdict line a pass-rate
+alarm, so the triage read stands as an established regression and no number here was re-examined.
 
 **Design consequence, now measured twice:** codemode is a bulk-mutation feature. It saves 26% of the
 tokens per solved task there and costs 25% more on small read tasks. The switch stays opt-in; the

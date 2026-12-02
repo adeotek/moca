@@ -43,6 +43,26 @@ bound and pinning, which gives Band B. **The tool's ship line and the pre-declar
 Both are reported here; neither is dismissed. Resolving it in either direction requires a rule that was
 not pre-declared before the run, which is exactly the move the campaign forbids.
 
+### Rule decision (2026-12-02 — operator)
+
+**The band rule governs. `evalstats`' verdict line is a pass-rate alarm, not a ship gate.**
+
+Rationale: the campaign pre-declared the effect metric, the pinning requirement and the bands. The
+verdict line is the tool's default summary and was never part of the predeclaration, so it cannot
+outrank the rule that was. Reading it as an alarm keeps the signal it carries — a pass drop has to be
+watched, and would block a ship if it approached the 63/70 floor — while refusing to let a two-session
+drop in 168 runs override a pinned, parity-excluding interval.
+
+This is a decision about which rule governs, taken after the run and recorded as such. **No number above
+changed, no row was re-examined, and the intervals are exactly as first printed.** Had the decision gone
+the other way, the ship line would be "nothing ships", and that would have been equally legitimate to
+declare — what is not legitimate is choosing the rule per result.
+
+Consequence now in force: bulk **Band A** (0.74), aggregate **Band B** (0.80, pinned at 168), triage
+**established regression** (1.25). So codemode ships as an **opt-in bulk-mutation surface** with the
+workload qualifier documented — and no general "faster" claim.
+
+
 ## What the data says about the design
 
 1. **Codemode is for bulk work.** It wins where one program replaces many calls (0.74 on bulk) and
