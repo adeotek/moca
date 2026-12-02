@@ -104,3 +104,25 @@ The two releases teach different lessons and the benchmark owns both:
 
 Full per-trial tables, session excerpts and the pre-registration (metrics fixed before the run) live in
 `coding-agent-bench/docs/prereg-2026-10-30-truncation.md` and the two reports there.
+
+## codemode v4 campaign (2026-12)
+
+Two fixtures, both arms identical except the `codemode.mode` switch, `opencode-go/deepseek-v4.1-flash`,
+336 sessions, **$6.66 of a $30 pre-declared ceiling**. Bands and the quality floor (63/70) were fixed
+before the run; round 2 was predeclared before its first session.
+
+| cell | passes | tokens per solved task, on ÷ off | read |
+|---|---|---|---|
+| 97-file bulk change | 70→69 / 70→70 (r1) | **0.74** [0.66, 0.83] | Band A, pinned (need 38) |
+| small read-only join | 69→67 / 70→70 (r1), 96→95 / 98→98 (r2) | **1.25** [1.14, 1.38] | established regression |
+| aggregate | 166→164 over 168 per arm | 0.80 [0.73, 0.88] | Band B, pinned |
+
+Cost per run tracked the tokens (0.75 [0.70, 0.81] aggregate, 0.63 on bulk), so the saving is not a
+token-accounting artifact; steps rose slightly (1.09 [1.04, 1.14]) while tokens fell.
+
+`evalstats`' own verdict line reads "worse" because the pass count fell; the operator decided
+(2026-12-02) that the pre-declared band rule governs and the verdict line is a pass-rate alarm. That
+decision is recorded in the campaign manifest and in `ROUND1.md`, not retrofitted into the numbers.
+
+**Loss included:** codemode is 25% dearer per solved task on small read-only work, and that is why it
+ships experimental and opt-in rather than as a default.

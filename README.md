@@ -104,6 +104,8 @@ Optional TUI knobs: `"tui": { "notify": "osc9" }` (`osc9` · `bell` · `off`) �
 
 Web search is keyless by default; to switch engines or lift tavily's rate limit: `"web": { "search": { "provider": "tavily", "apiKey": "env:TAVILY_API_KEY" } }` — `tavily` (default) or `exa` (a key is required). Fetching pages needs no config.
 
+`"codemode": { "mode": "on" }` — **experimental** (see [codemode](#codemode-experimental)). Swaps the tool surface for one `codemode` tool the model drives with a JavaScript program: read tools inside the script, edits staged and applied only after the program returns. Measured 26% fewer tokens per solved task on a 97-file change and **25% more on small read tasks** — enable it for bulk work, not as a default.
+
 Secrets never appear as literals: `apiKey` is an optional `env:VAR` reference — or drop it and store the credential with `/login` (TUI) / `moca login` below. A stored key wins over the env reference.
 
 **Environment file.** Those variables do not have to be exported in every shell: `~/.config/moca/.env` beside the config holds them — `KEY=VALUE` lines, `#` comments, an optional `export`, bare or quoted values. moca reads it at startup, before anything resolves a credential, so `env:OPENCODE_API_KEY` and an MCP server's `env:` entries find it too. A variable already in your environment wins, and so does a key stored with `/login`; a malformed line is reported with its `file:line` and the rest of the file still loads; `moca config check` validates it on demand. Since it holds keys, keep it yours alone:
@@ -269,6 +271,47 @@ Prompt templates (`~/.config/moca/prompts/<name>.md` becomes `/name`) and skills
 
 **`/plan <request>`** (or `--mode plan`) turns a run into plan mode: the agent reads (shell, web and MCP stay available for investigation under their normal permission rules), writes an implementation plan to `docs/plans/`, and `write`/`edit` reach nothing else — the plan file is the only file those two tools may touch. The shell tool's redirect, `tee` and `time -o` targets are confined to the same zone (a target outside `docs/plans/*.md` is refused before the command runs), while the commands themselves keep their ordinary permission rules: plan mode is a write confinement, not a sandbox — a program that opens files is still only as guarded as the ladder. On Windows the shell analyser is a best-effort word model with no redirect model, so the shell side applies on Unix; there `write`/`edit` alone carry the confinement.
 
+## codemode (experimental)
+
+Off by default. `"codemode": { "mode": "on" }` in the user config (user-level only — a project's
+`.moca/config.jsonc` cannot enable it, and a session saved with it cannot be resumed without it).
+
+The model sees exactly two tools: `codemode` and `web`. Everything else — `read`, `write`, `edit`,
+`shell`, `search`, `ls`, `mcp` — is reachable only from inside the program, which is what makes the
+saving possible: one call replaces a hundred.
+
+```js
+const files = (await tools.search({ pattern: "service.yaml", path: "services" })).map(r => r.path);
+for (const f of files) {
+  const doc = await tools.read({ path: f });
+  tools.stageEdit({ path: f, old_string: "image: v1", new_string: "image: v2" });
+}
+log(`staged ${files.length} services`);   // applied when the program returns
+```
+
+Two lanes, chosen by the program: `stage` (the default) stages writes into an overlay and applies them
+once, after a successful return; `live` runs `tools.shell` and `tools.mcp.call` serially through the
+ordinary tools, with the ordinary approvals. Staged bytes are only written by the ordinary guarded
+write path, so snapshots, `/undo`, plan rules and the skill guard all still apply. A batch of more than
+one target asks **one** question for the whole manifest, and every landed file is journaled before it is
+written, so a crash is a recorded fact rather than a guess.
+
+**Measured** (2026-12, 336 sessions, $6.66, both arms identical except the switch, 70–98 runs per arm
+per scenario):
+
+| task | tokens per solved task, on vs off |
+|---|---|
+| 97-file bulk change | **0.74** [0.66, 0.83] — 26% cheaper, pinned |
+| small read-only join | **1.25** [1.14, 1.38] — 25% dearer, established |
+
+Read that as the design constraint, not a footnote: a program pays for itself when it replaces many
+calls and costs more when it is larger than the work. That is why the switch stays opt-in and why the
+"faster" claim carries a workload.
+
+Known limits: the changeset journal covers codemode's own lane, not direct tool calls made in the same
+session; `tools.mcp.search` is not implemented (call a named tool instead); Windows file locking is
+built and probed at runtime but was not exercised on a native Windows host.
+
 ## Extend
 
 - **Skills** — `SKILL.md` directories in `~/.config/moca/skills/` (global) or `<repo>/.moca/skills/` (trusted projects). Any skill written for pi, Claude Code or OpenCode loads unchanged, and every skill you add is invokable from the TUI as `/name` unless it is an agent-recorded `auto` note (the `/` picker tags skills `skill:`). moca ships six built-in skills that update with the binary: `create-command`, `self-knowledge` (answers questions about moca itself from embedded copies of these docs), `self-configure` (edits your config, commands and skills when you ask — config writes raise the approval prompt, and `auth.json` stays out of reach), and `debt`, `review` and `audit` — the report-only trio ([below](#review-audit-and-debt--the-three-leanness-skills)). Each of the six is invokable as `/name` and none of them reserves the name: your own `review.md` template still wins. It also plants two standard skills, `rtk` and `graphify`, in `~/.config/moca/skills/` on start when they are missing — they are yours from then on: edit or replace them (moca never rewrites an existing one), or keep an empty `~/.config/moca/skills/<name>/` to opt out; `moca update skills` is the on-demand refresh (bundled files follow the binary, files you added are kept). A seeded skill is hidden from the model on a host where its CLI is not installed. See [docs/specs/external-tools.md](docs/specs/external-tools.md).
@@ -395,3 +438,5 @@ make release        # six cross-compiled binaries in dist/ (linux, darwin, windo
 ## Status
 
 Latest release: **[github.com/adeotek/moca/releases/latest](https://github.com/adeotek/moca/releases/latest)** · full history in the [changelog](CHANGELOG.md) · published benchmark numbers, losses included, in [BENCHMARKS.md](docs/BENCHMARKS.md).
+
+**Experimental:** `codemode` (opt-in, bulk-workloads only — measured to lose on small tasks). Everything else in this README is the stable surface.

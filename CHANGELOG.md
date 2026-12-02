@@ -1,5 +1,26 @@
 # Changelog
 
+## v0.9.0 (2026-12-02)
+
+### codemode — experimental, opt-in
+
+`"codemode": { "mode": "on" }` replaces the tool surface with a single `codemode` tool (plus `web`):
+the model writes one JavaScript program per turn that reads through `tools.read`/`search`/`ls`/
+`batchRead`, stages writes into an overlay, and applies them through the ordinary guarded write path
+only after the program returns successfully. A live lane runs `tools.shell` and `tools.mcp.call`
+serially through the ordinary tools and their approvals; steering and cancellation stop new work at
+every admission point without un-running what already happened.
+
+Safety and durability: one aggregate consent question per batch over an immutable manifest, per-target
+revalidation at each effect boundary, `O_EXCL` creates, postimage verification, and a crash journal
+(`<transcript>.changeset.journal`) with verified exclusive ownership that fails closed where the
+platform cannot prove exclusion, occurrence-aware reconciliation before session repair, and exactly one
+factual result per outer call.
+
+Measured (336 sessions, both arms identical except the switch): 0.74 [0.66, 0.83] tokens per solved task
+on a 97-file change, 1.25 [1.14, 1.38] on a small read-only join. Marked **experimental** accordingly:
+enable it for bulk work, not as a default. `off` is unchanged, byte for byte, and remains the default.
+
 ## v0.8.5 (2026-11-21)
 
 ### One-command channel release

@@ -144,6 +144,8 @@
   // ordinary surface. Absent means "off". This build refuses "on" at startup
   // until the surface ships — a switch that silently behaved like "off" would
   // promise the model a tool it cannot call.
+  // EXPERIMENTAL (v0.9.0). Measured 0.74 tokens per solved task on a 97-file change and 1.25 on a
+  // small read-only task: enable it for bulk work, not as a default.
   // "codemode": { "mode": "off" },      // "off" | "on"
 
   // Diagnostic log: ~/.local/state/moca/logs (MOCA_LOG overrides for one run).
