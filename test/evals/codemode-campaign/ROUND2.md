@@ -39,3 +39,32 @@ cd <repo>
 bash test/evals/codemode-campaign/run.sh --arm off --runs 98 --scenario v4-triage
 bash test/evals/codemode-campaign/run.sh --arm on  --runs 98 --scenario v4-triage
 ```
+
+## Result (2026-12-02) — the rule fires its third branch
+
+98/98 on both triage arms, 56 new sessions, $0.485 more (campaign total $6.6604 of $30).
+
+```
+scenario     passes      runs     cv   need n  tokens/solved [lo, hi]   cost/run [lo, hi]
+v4-bulk.1    70→69     70→70    37%   38 ✓    0.74 [0.66, 0.83]          0.63 [0.57, 0.70]
+v4-triage.1  96→95     98→98    37%   99      1.25 [1.14, 1.38]          1.28 [1.18, 1.37]
+∑ all        166→164  168→168  100%   121 ✓   0.80 [0.73, 0.88]          0.75 [0.70, 0.81]
+```
+
+**Lower bound 1.14 ≥ 1.00 — the pre-declared third branch: the regression is established.** On a small
+read-only join codemode costs 25% more tokens per solved task, and the entire interval sits above
+parity. The round-1 direction held; it did not shrink with 28 more runs per arm (1.29 → 1.25, interval
+[1.15, 1.45] → [1.14, 1.38]).
+
+`need n` is 99 against 98 — one run short of the general pinning bar. That does not affect the decision:
+the rule keys on the interval's bounds, not on `need n`, and the bounds are unambiguous.
+
+Passes: bulk 70→69, triage 96→95 (of 98). `evalstats` still prints **"Verdict: worse — tokens/solved Lo
+0.73 with passes 166→164"**; the same conflict as round 1, recorded and not resolved by re-reading the
+rule.
+
+**Design consequence, now measured twice:** codemode is a bulk-mutation feature. It saves 26% of the
+tokens per solved task there and costs 25% more on small read tasks. The switch stays opt-in; the
+workload qualifier is part of the finding, not a footnote. No third round is predeclared, and none
+should be run without a new question.
+
