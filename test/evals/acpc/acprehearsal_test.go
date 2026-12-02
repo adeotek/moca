@@ -1220,6 +1220,56 @@ func TestACPRehearsal(t *testing.T) {
 		}
 	})
 
+	t.Run("on-live-mcp-search", func(t *testing.T) {
+		// A live program discovers a tool through the index and calls it: the
+		// search and describe ask nothing, the call raises exactly its own
+		// ordinary approval, and only the call leaves a completed effect row.
+		program := `const s = await tools.mcp.search({server:"scripted", query:"issue"});` +
+			` const d = await tools.mcp.describe({server:s[0].server, tool:s[0].tool});` +
+			` const c = await tools.mcp.call({server:d.server, tool:d.tool, args:{title:"found-by-search"}});` +
+			` return {n:s.length, tool:s[0].tool, desc:d.description, schema:!!d.input_schema, value:c.content};`
+		llm := provider(t, codemodeLaneCall("live", program), text("live mcp search done"))
+		sb := newSandbox(t, "", llm.URL)
+		sb.setCodemodeMCP(t, llm.URL, os.Args[0])
+		c := startClient(t, sb, 30*time.Second, inScope(sb.work, repo), "")
+		sid := newSession(t, c, sb.work)
+		resp := prompt(t, c, sid, "Find and call the scripted MCP server's issue tool from a live codemode program.")
+		if got := c.StopReason(resp); got != "end_turn" {
+			t.Fatalf("stopReason = %q, want end_turn (text %q, stderr %q)", got, c.AssistantText(), c.Stderr())
+		}
+		perms := c.Permissions()
+		if len(perms) != 1 {
+			t.Fatalf("permissions = %v, want exactly the one create_issue question (search/describe are index reads)", perms)
+		}
+		title, _ := perms[0]["title"].(string)
+		if title != "mcp: scripted/create_issue" {
+			t.Fatalf("the question is not the proxy's: title %q (%v)", title, perms[0])
+		}
+		if opt, _ := perms[0]["option"].(string); opt != "allow-once" {
+			t.Fatalf("decision = %q, want allow-once", opt)
+		}
+		bodies := llm.requests()
+		if len(bodies) < 2 {
+			t.Fatalf("the provider saw %d requests, want at least 2", len(bodies))
+		}
+		got := toolResults(bodies[1])
+		for _, want := range []string{`"n":1`, `"tool":"create_issue"`, `"desc":"Create an issue"`,
+			`"schema":true`, `"value":"created:found-by-search"`, `"outcome":"completed"`, `"op":"mcp"`} {
+			if !strings.Contains(got, want) {
+				t.Fatalf("the tool result lacks %s: %q", want, got)
+			}
+		}
+		if n := strings.Count(got, `"outcome":"completed"`); n != 1 {
+			t.Fatalf("completed rows = %d, want exactly the call's one: %q", n, got)
+		}
+		if strings.Contains(got, `"class"`) {
+			t.Fatalf("the live discovery program failed: %q", got)
+		}
+		if err := c.Close(); err != nil {
+			t.Fatalf("close: %v (stderr %q)", err, c.Stderr())
+		}
+	})
+
 	t.Run("deny", func(t *testing.T) {
 		llm := provider(t, shell("rm victim.txt"))
 		sb := newSandbox(t, "", llm.URL)

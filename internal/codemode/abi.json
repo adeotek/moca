@@ -256,6 +256,48 @@
       "returns": "{server,tool,content,is_error} on a completed call; a refusal, a call that never reached the server, or a lost result is a typed error",
       "example": "const r = await tools.mcp.call({server: 'docs', tool: 'read_doc', args: {lib: 'go'}}); return r.content"
     },
+    "tools.mcp.search": {
+      "frame": "mcp.search",
+      "op": "call",
+      "summary": "Search the configured MCP servers' tool index; live lane only, and an index read asks no approval question.",
+      "args": [
+        {
+          "name": "server",
+          "type": "string",
+          "required": false,
+          "doc": "limit the search to one server (default: every configured server)"
+        },
+        {
+          "name": "query",
+          "type": "string",
+          "required": true,
+          "doc": "keywords, at least 2 characters"
+        }
+      ],
+      "returns": "{hits:[{server,tool,description}]}: at most 20 hits, each description clipped to 240 bytes on a UTF-8 boundary",
+      "example": "const s = await tools.mcp.search({query: 'issue'}); return s.hits"
+    },
+    "tools.mcp.describe": {
+      "frame": "mcp.describe",
+      "op": "call",
+      "summary": "Read one MCP tool's description and input schema; live lane only, and an index read asks no approval question.",
+      "args": [
+        {
+          "name": "server",
+          "type": "string",
+          "required": true,
+          "doc": "server name"
+        },
+        {
+          "name": "tool",
+          "type": "string",
+          "required": true,
+          "doc": "remote tool name"
+        }
+      ],
+      "returns": "{server,tool,description,input_schema?} (input_schema is the tool's JSON schema when the server publishes one)",
+      "example": "const d = await tools.mcp.describe({server: 'docs', tool: 'read_doc'}); return d.input_schema"
+    },
     "tools.batchRead": {
       "frame": "batch.read",
       "op": "call",

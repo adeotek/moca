@@ -3,6 +3,7 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -51,6 +52,41 @@ func TestProxySearchDescribeCall(t *testing.T) {
 	r = runP(p, env, map[string]any{"action": "call", "server": "docs", "tool": "read_doc", "args": map[string]any{"lib": "go"}})
 	if r.IsError || !strings.Contains(r.Content, "read_doc(map[lib:go])") || !strings.Contains(r.Content, "[image omitted]") {
 		t.Fatal(r)
+	}
+}
+
+// The codemode guest's discovery surface is the proxy's own search/describe
+// index read: the same manager, the same miss text, no approval question, and
+// exactly one cold-start pause that a warm hit does not repeat.
+func TestProxyIndexSurfaceServesTheGuest(t *testing.T) {
+	p := newProxy(t, nil)
+	// The index surface takes no env and no asker: an index read cannot ask.
+	clk := &pauseClock{}
+	ctx := tools.WithActiveClock(context.Background(), clk)
+	hits, err := p.SearchIndex(ctx, "", "documentation")
+	if err != nil || len(hits) != 1 || hits[0].Server != "docs" || hits[0].Tool != "read_doc" ||
+		!strings.Contains(hits[0].Description, "library documentation") {
+		t.Fatalf("cold search = %+v / %v", hits, err)
+	}
+	if clk.count() != 1 {
+		t.Fatalf("cold search pauses = %d, want exactly 1", clk.count())
+	}
+	if hits, err := p.SearchIndex(ctx, "", "documentation"); err != nil || len(hits) != 1 || clk.count() != 1 {
+		t.Fatalf("warm search = %+v / %v / pauses %d, want a hit and no second pause", hits, err, clk.count())
+	}
+
+	info, err := p.DescribeIndex(context.Background(), "docs", "read_doc")
+	if err != nil || info.Server != "docs" || info.Tool != "read_doc" || !strings.Contains(string(info.InputSchema), `"lib"`) {
+		t.Fatalf("describe = %+v / %v", info, err)
+	}
+	_, err = p.DescribeIndex(context.Background(), "docs", "nope")
+	var ie *tools.MCPIndexError
+	if !errors.As(err, &ie) || ie.Class != "invalid_args" || ie.Message != `server docs has no tool "nope"; use action=search` {
+		t.Fatalf("unknown tool = %v, want the manager's own invalid_args text", err)
+	}
+	_, err = p.SearchIndex(context.Background(), "zzz", "x")
+	if !errors.As(err, &ie) || ie.Class != "invalid_args" || !strings.Contains(ie.Message, `unknown MCP server "zzz" (configured: docs)`) {
+		t.Fatalf("unknown server = %v, want the manager's configured list", err)
 	}
 }
 

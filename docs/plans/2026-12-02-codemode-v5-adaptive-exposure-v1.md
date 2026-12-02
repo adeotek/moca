@@ -140,7 +140,15 @@ Decision rule, fixed now: A ships if E5's three conditions all hold. If triage l
 seventeen legs with `mixed-declares` and `mixed-both-work`), SPECS mirror byte-identical, and the
 fixture selftests unchanged.
 
-## 10. Cost and time
+## 11. PR gate (blocking)
+
+Before any PR that puts codemode on `main`, **ask the operator explicitly about the Windows file
+locking**: the `LockFileEx` writer lock and `flock.TryLock` are cross-built and probed at runtime but
+were never executed on a native Windows host. The question to ask is whether a native Windows smoke
+(start → stage → apply → resume, plus a second process refused) has been run, and if not, whether the PR
+ships with that gap documented or waits for one. Do not open the PR without that answer.
+
+## 12. Cost and time
 
 | phase | cost | wall time |
 |---|---|---|

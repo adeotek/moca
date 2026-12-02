@@ -28,11 +28,51 @@ type Tool interface {
 	Run(ctx context.Context, env *Env, input json.RawMessage) Result
 }
 
-// MCPProxy is the one operation the codemode live lane needs from the MCP
-// proxy. The proxy tool satisfies it; a test fake implements only this.
+// MCPProxy is the call operation the codemode live lane needs from the MCP
+// proxy. The proxy tool satisfies it; a test fake implements only this plus,
+// when it serves discovery, MCPIndex.
 type MCPProxy interface {
 	Run(ctx context.Context, env *Env, input json.RawMessage) Result
 }
+
+// MCPIndex is the proxy's read-only index surface: the codemode guest's
+// tools.mcp.search and tools.mcp.describe. It is the same index read the
+// proxy's action=search/describe performs, so the two surfaces cannot drift;
+// an index read asks no approval question, and a cold start is the manager's
+// own ensure→start handshake (which pauses the active clock through
+// PauseActiveClock).
+type MCPIndex interface {
+	SearchIndex(ctx context.Context, server, query string) ([]MCPHit, error)
+	DescribeIndex(ctx context.Context, server, tool string) (MCPToolInfo, error)
+}
+
+// MCPHit is one structured search hit: the guest-facing shape of the proxy's
+// index entry, with the model-facing rendering left to the direct tool.
+type MCPHit struct {
+	Server      string `json:"server"`
+	Tool        string `json:"tool"`
+	Description string `json:"description"`
+}
+
+// MCPToolInfo is one structured describe result. InputSchema is the tool's
+// published JSON schema, omitted when the server publishes none.
+type MCPToolInfo struct {
+	Server      string          `json:"server"`
+	Tool        string          `json:"tool"`
+	Description string          `json:"description"`
+	InputSchema json.RawMessage `json:"input_schema,omitempty"`
+}
+
+// MCPIndexError is an index read's typed failure. Class is the codemode class
+// (invalid_args for an unknown server or tool, cancelled/timeout for the run's
+// own context, host otherwise) and Message is the manager's own text, never a
+// second vocabulary.
+type MCPIndexError struct {
+	Class   string
+	Message string
+}
+
+func (e *MCPIndexError) Error() string { return e.Message }
 
 type PathChecker interface {
 	Resolve(path string, write bool) (string, error)
@@ -338,9 +378,9 @@ type Env struct {
 	SpillPrefix string
 	// MCP is the session's MCP proxy — the same instance the off-mode `mcp`
 	// tool delegates to. Mode on does not declare that tool; the live codemode
-	// lane calls this proxy's action=call, so the annotations, approvals and
-	// the manager's own retry policy are the direct tool's. Nil when no server
-	// is configured.
+	// lane reads its index (MCPIndex: tools.mcp.search/describe) and calls
+	// action=call, so the annotations, approvals and the manager's own retry
+	// policy are the direct tool's. Nil when no server is configured.
 	MCP MCPProxy
 	// Trusted, Headless and Mode are the live session view a multi-file stage
 	// reads (never inferred from a non-nil Ask): project trust as the session

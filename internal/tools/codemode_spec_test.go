@@ -16,13 +16,12 @@ import (
 // product-surface decision, not a refactor.
 func TestCodemodeSpecFrozen(t *testing.T) {
 	const wantName = "codemode"
-	const wantDescription = "Run JavaScript in a sandboxed QuickJS reactor: the JSON return becomes this result; text() emits text. " +
-		"Await every host call: calls run in order, never overlap; batch reads: one tools.batchRead (never Promise.all). API: " +
-		"tools.read({path,offset?,limit?}); tools.search({pattern,path?,glob?}); tools.ls({path}); " +
-		"tools.batchRead({requests:[{tool,args}]}) runs 1-16 serially; tools.stageWrite/tools.stageEdit stage in the " +
-		"stage lane (one applies directly, several ask once and apply in order, no cross-file rollback); " +
+	const wantDescription = "Run JavaScript in a sandboxed QuickJS reactor; the JSON return is the result, text() emits text. " +
+		"Await every host call: calls run in order, never overlap; batch reads: one tools.batchRead, never Promise.all. API: " +
+		"tools.read({path,offset?,limit?}); tools.search({pattern,path?,glob?}); tools.ls({path}); tools.batchRead runs 1-16 serially; " +
+		"tools.stageWrite/tools.stageEdit stage in the stage lane (one applies, several ask once and apply in order, no cross-file rollback); " +
 		"tools.shell({command,timeout?}) runs one command in the live lane under the shell policy; " +
-		"tools.mcp.call({server,tool,args?}) calls an MCP tool in the live lane under its approvals. " +
+		"tools.mcp.search/describe find a tool (live lane, no approval), then tools.mcp.call({server,tool,args?}) calls it under its approvals. " +
 		"tools.web.search/fetch use the web authority. log(s) is diagnostics."
 	const wantSchema = `{"type":"object","properties":{` +
 		`"program":{"type":"string","description":"the whole JavaScript program body"},` +
@@ -50,7 +49,7 @@ func TestCodemodeSpecFrozen(t *testing.T) {
 	// model invents overlap and looks for tools this build does not declare.
 	for _, clause := range []string{"sandboxed", "Await every host call", "tools.batchRead", "tools.stageWrite", "tools.stageEdit",
 		"several ask once and apply in order", "no cross-file rollback", "tools.shell", "live lane", "tools.web.search/fetch",
-		"text()", "log(s)", "tools.mcp.call"} {
+		"text()", "log(s)", "tools.mcp.call", "tools.mcp.search/describe", "no approval"} {
 		if !strings.Contains(spec.Description, clause) {
 			t.Errorf("the description does not state %q", clause)
 		}

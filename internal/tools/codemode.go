@@ -22,6 +22,7 @@ import (
 	"log/slog"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/adeotek/moca/internal/codemode"
 	"github.com/adeotek/moca/internal/llm"
@@ -37,15 +38,14 @@ const codemodeVersion = 1
 // codemodeDescription is frozen by internal/tools/codemode_spec_test.go and
 // must stay under 768 UTF-8 bytes (§2). It states the synchronous contract and
 // the whole guest surface this build wires, so the model neither invents
-// Promise.all overlap nor looks for an MCP search/describe method this build
-// does not declare.
-const codemodeDescription = "Run JavaScript in a sandboxed QuickJS reactor: the JSON return becomes this result; text() emits text. " +
-	"Await every host call: calls run in order, never overlap; batch reads: one tools.batchRead (never Promise.all). API: " +
-	"tools.read({path,offset?,limit?}); tools.search({pattern,path?,glob?}); tools.ls({path}); " +
-	"tools.batchRead({requests:[{tool,args}]}) runs 1-16 serially; tools.stageWrite/tools.stageEdit stage in the " +
-	"stage lane (one applies directly, several ask once and apply in order, no cross-file rollback); " +
+// Promise.all overlap nor guesses an MCP tool's name instead of searching for
+// it with tools.mcp.search/describe.
+const codemodeDescription = "Run JavaScript in a sandboxed QuickJS reactor; the JSON return is the result, text() emits text. " +
+	"Await every host call: calls run in order, never overlap; batch reads: one tools.batchRead, never Promise.all. API: " +
+	"tools.read({path,offset?,limit?}); tools.search({pattern,path?,glob?}); tools.ls({path}); tools.batchRead runs 1-16 serially; " +
+	"tools.stageWrite/tools.stageEdit stage in the stage lane (one applies, several ask once and apply in order, no cross-file rollback); " +
 	"tools.shell({command,timeout?}) runs one command in the live lane under the shell policy; " +
-	"tools.mcp.call({server,tool,args?}) calls an MCP tool in the live lane under its approvals. " +
+	"tools.mcp.search/describe find a tool (live lane, no approval), then tools.mcp.call({server,tool,args?}) calls it under its approvals. " +
 	"tools.web.search/fetch use the web authority. log(s) is diagnostics."
 
 // codemodeSchema is the outer tool's input: the whole program, its lane and an
@@ -326,8 +326,9 @@ func codemodeDeny(context.Context, Question) Answer { return Deny }
 // the stage lane has staged sees the overlay, not the disk. stage.write and
 // stage.edit are the stage lane; batch elements arrive here one at a time
 // (op=call, Index >= 0) because the harness runs the batch serially in order.
-// web.fetch/web.search reuse the direct web tool's implementation and env, with
-// the fail-closed asker above.
+// mcp.search/mcp.describe read the proxy's index and mcp.call runs a remote
+// tool — all three live lane only. web.fetch/web.search reuse the direct web
+// tool's implementation and env, with the fail-closed asker above.
 func codemodeDispatcher(env *Env, local *codemode.Local, lane *stageLane, live *liveLane) codemode.DispatchFunc {
 	return func(ctx context.Context, call codemode.Call) (json.RawMessage, *codemode.CallError) {
 		// Every nested admission passes the run's barrier first (§4.2): a
@@ -360,13 +361,17 @@ func codemodeDispatcher(env *Env, local *codemode.Local, lane *stageLane, live *
 			return live.shell(ctx, call.Args)
 		case "mcp.call":
 			return live.mcpCall(ctx, call.Args)
+		case "mcp.search":
+			return live.mcpSearch(ctx, call.Args)
+		case "mcp.describe":
+			return live.mcpDescribe(ctx, call.Args)
 		case "web.fetch":
 			return codemodeWebFetch(ctx, env, call.Args)
 		case "web.search":
 			return codemodeWebSearch(ctx, env, call.Args)
 		}
 		return nil, &codemode.CallError{Class: "invalid_args", Message: fmt.Sprintf(
-			"%q is not served in this build; the script API is tools.read, tools.search, tools.ls, tools.batchRead, tools.stageWrite, tools.stageEdit, tools.shell, tools.mcp.call, tools.web.search and tools.web.fetch", call.Name)}
+			"%q is not served in this build; the script API is tools.read, tools.search, tools.ls, tools.batchRead, tools.stageWrite, tools.stageEdit, tools.shell, tools.mcp.search, tools.mcp.describe, tools.mcp.call, tools.web.search and tools.web.fetch", call.Name)}
 	}
 }
 
@@ -682,6 +687,131 @@ func (l *liveLane) mcpCall(ctx context.Context, raw json.RawMessage) (json.RawMe
 		return nil, &codemode.CallError{Class: "host", Message: fmt.Sprintf(
 			"the %s/%s call did not reach the server: %s", a.Server, a.Tool, res.Content)}
 	}
+}
+
+// mcpIndex is the proxy's read-only index surface for the guest's discovery
+// methods. A hand-built Env or a proxy from an older build may carry only
+// MCPProxy; that is a host fact, not a guest argument error.
+func (l *liveLane) mcpIndex(what string) (MCPIndex, *codemode.CallError) {
+	if l.env.MCP == nil {
+		return nil, &codemode.CallError{Class: "refused", Message: "no MCP servers are configured for this session, so there is nothing to " + what}
+	}
+	idx, ok := l.env.MCP.(MCPIndex)
+	if !ok {
+		return nil, &codemode.CallError{Class: "host", Message: "the MCP proxy in this build does not expose its tool index"}
+	}
+	return idx, nil
+}
+
+// mcpSearch reads the proxy's MCP tool index. An index read asks no approval
+// question, and a cold start is the manager's own ensure→start handshake,
+// which pauses the active clock itself — the live lane adds no second pause
+// and no journal row (nothing was invoked, so there is no effect to reconcile).
+func (l *liveLane) mcpSearch(ctx context.Context, raw json.RawMessage) (json.RawMessage, *codemode.CallError) {
+	if l.lane != "live" {
+		return nil, &codemode.CallError{Class: "refused", Message: "tools.mcp.search is available only in the live lane; run the search in a separate live program"}
+	}
+	var a struct {
+		Server string `json:"server"`
+		Query  string `json:"query"`
+	}
+	if err := json.Unmarshal(raw, &a); err != nil {
+		return nil, &codemode.CallError{Class: "invalid_args", Message: "tools.mcp.search: " + err.Error()}
+	}
+	query := strings.TrimSpace(a.Query)
+	if n := utf8.RuneCountInString(query); n < 2 {
+		return nil, &codemode.CallError{Class: "invalid_args", Message: fmt.Sprintf(
+			"tools.mcp.search needs a query of at least 2 characters, not %d", n)}
+	}
+	idx, cerr := l.mcpIndex("search")
+	if cerr != nil {
+		return nil, cerr
+	}
+	hits, err := idx.SearchIndex(ctx, a.Server, query)
+	if err != nil {
+		return nil, mcpIndexCallError(ctx, err)
+	}
+	if len(hits) > maxMCPHits {
+		hits = hits[:maxMCPHits]
+	}
+	out := make([]MCPHit, 0, len(hits))
+	for _, h := range hits {
+		out = append(out, MCPHit{Server: h.Server, Tool: h.Tool, Description: clipMCPDescription(h.Description)})
+	}
+	return codemodeJSON(out)
+}
+
+// mcpDescribe reads one tool's description and input schema from the same
+// index operation the proxy's action=describe uses. No approval question is
+// asked and no effect is journaled.
+func (l *liveLane) mcpDescribe(ctx context.Context, raw json.RawMessage) (json.RawMessage, *codemode.CallError) {
+	if l.lane != "live" {
+		return nil, &codemode.CallError{Class: "refused", Message: "tools.mcp.describe is available only in the live lane; run the describe in a separate live program"}
+	}
+	var a struct {
+		Server string `json:"server"`
+		Tool   string `json:"tool"`
+	}
+	if err := json.Unmarshal(raw, &a); err != nil {
+		return nil, &codemode.CallError{Class: "invalid_args", Message: "tools.mcp.describe: " + err.Error()}
+	}
+	if a.Server == "" || a.Tool == "" {
+		return nil, &codemode.CallError{Class: "invalid_args", Message: "tools.mcp.describe needs server and tool"}
+	}
+	idx, cerr := l.mcpIndex("describe")
+	if cerr != nil {
+		return nil, cerr
+	}
+	info, err := idx.DescribeIndex(ctx, a.Server, a.Tool)
+	if err != nil {
+		return nil, mcpIndexCallError(ctx, err)
+	}
+	if info.Server == "" {
+		info.Server = a.Server
+	}
+	if info.Tool == "" {
+		info.Tool = a.Tool
+	}
+	return codemodeJSON(info)
+}
+
+// The guest search bounds: at most 20 hits, each description within 240 bytes.
+// The frame carries 320 KB, so a search reply is never near the reply cap even
+// when every server's index is large.
+const (
+	maxMCPHits          = 20
+	mcpDescriptionBytes = 240
+)
+
+// clipMCPDescription keeps a hit's description inside the declared bound on a
+// UTF-8 boundary: a clipped record is still JSON a program will parse.
+func clipMCPDescription(s string) string {
+	if len(s) <= mcpDescriptionBytes {
+		return s
+	}
+	return codemode.ClipUTF8(s, mcpDescriptionBytes)
+}
+
+// mcpIndexCallError carries the proxy's typed index failure to the guest. The
+// manager's text is unchanged, so an unknown server still lists the configured
+// names and an unknown tool still says `use action=search`.
+func mcpIndexCallError(ctx context.Context, err error) *codemode.CallError {
+	var ie *MCPIndexError
+	if errors.As(err, &ie) {
+		class := ie.Class
+		if class == "" {
+			class = "host"
+		}
+		if class == "cancelled" && ActiveClockExpired(ctx) {
+			// The program's own budget, not the user, stopped the read.
+			class = "timeout"
+		}
+		return &codemode.CallError{Class: class, Message: ie.Message}
+	}
+	if c := mcpCancelCause(ctx); c != "" {
+		return &codemode.CallError{Class: unknownClass(c), Message: err.Error()}
+	}
+	return &codemode.CallError{Class: "host", Message: err.Error()}
 }
 
 // mcpReply is the guest-facing MCP result: the proxy's model-facing content

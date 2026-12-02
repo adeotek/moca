@@ -215,3 +215,51 @@ func (p *ProxyTool) Run(ctx context.Context, env *tools.Env, input json.RawMessa
 	}
 	return errResult("action must be search, describe or call")
 }
+
+// SearchIndex answers the codemode guest's tools.mcp.search through the same
+// index read action=search performs: no approval question belongs to an index
+// read, and a cold start is the manager's own ensure→start handshake (which
+// pauses the active clock itself through tools.PauseActiveClock).
+func (p *ProxyTool) SearchIndex(ctx context.Context, server, query string) ([]tools.MCPHit, error) {
+	hits, _, err := p.m.Search(ctx, query, server)
+	if err != nil {
+		return nil, mcpIndexError(err)
+	}
+	out := make([]tools.MCPHit, 0, len(hits))
+	for _, h := range hits {
+		out = append(out, tools.MCPHit{Server: h.Server, Tool: h.Tool, Description: h.Description})
+	}
+	return out, nil
+}
+
+// DescribeIndex answers tools.mcp.describe through the same manager lookup
+// action=describe performs.
+func (p *ProxyTool) DescribeIndex(ctx context.Context, server, tool string) (tools.MCPToolInfo, error) {
+	t, err := p.m.Describe(ctx, server, tool)
+	if err != nil {
+		return tools.MCPToolInfo{}, mcpIndexError(err)
+	}
+	schema := t.InputSchema
+	if len(schema) > 0 && !json.Valid(schema) {
+		schema = nil
+	}
+	return tools.MCPToolInfo{Server: server, Tool: t.Name, Description: t.Description, InputSchema: schema}, nil
+}
+
+// mcpIndexError types an index read's failure for the codemode lane: the two
+// lookup misses are the guest's invalid arguments, the run's own context keeps
+// its cause, and everything else (a start failure, a transport error) is the
+// host's. The manager's text is carried unchanged.
+func mcpIndexError(err error) error {
+	var us *unknownServerError
+	var ut *unknownToolError
+	switch {
+	case errors.As(err, &us), errors.As(err, &ut):
+		return &tools.MCPIndexError{Class: "invalid_args", Message: err.Error()}
+	case errors.Is(err, context.Canceled):
+		return &tools.MCPIndexError{Class: "cancelled", Message: err.Error()}
+	case errors.Is(err, context.DeadlineExceeded):
+		return &tools.MCPIndexError{Class: "timeout", Message: err.Error()}
+	}
+	return &tools.MCPIndexError{Class: "host", Message: err.Error()}
+}

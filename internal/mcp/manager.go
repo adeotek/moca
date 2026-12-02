@@ -102,10 +102,30 @@ func (m *Manager) Servers() []string {
 	return out
 }
 
+// unknownServerError is a lookup of a server that is not configured. Its text
+// is exactly the message the proxy has always shown; the type only lets the
+// codemode index surface classify it as invalid_args without parsing prose.
+type unknownServerError struct {
+	name       string
+	configured []string
+}
+
+func (e *unknownServerError) Error() string {
+	return fmt.Sprintf("unknown MCP server %q (configured: %s)", e.name, strings.Join(e.configured, ", "))
+}
+
+// unknownToolError is a server that answered tools/list without the requested
+// tool; its text ends with the remedy the model is meant to follow.
+type unknownToolError struct{ server, tool string }
+
+func (e *unknownToolError) Error() string {
+	return fmt.Sprintf("server %s has no tool %q; use action=search", e.server, e.tool)
+}
+
 func (m *Manager) get(name string) (*state, error) {
 	st, ok := m.servers[name]
 	if !ok {
-		return nil, fmt.Errorf("unknown MCP server %q (configured: %s)", name, strings.Join(m.Servers(), ", "))
+		return nil, &unknownServerError{name: name, configured: m.Servers()}
 	}
 	return st, nil
 }
@@ -314,7 +334,7 @@ func (m *Manager) Describe(ctx context.Context, server, tool string) (Tool, erro
 			return t, nil
 		}
 	}
-	return Tool{}, fmt.Errorf("server %s has no tool %q; use action=search", server, tool)
+	return Tool{}, &unknownToolError{server: server, tool: tool}
 }
 
 // Call runs one tools/call, bounded by the call timeout. A dead transport
@@ -350,7 +370,7 @@ func (m *Manager) Call(ctx context.Context, server, tool string, args json.RawMe
 		}
 		if t.Name == "" {
 			st.mu.Unlock()
-			return CallResult{}, Tool{}, &notStartedError{err: fmt.Errorf("server %s has no tool %q; use action=search", server, tool)}
+			return CallResult{}, Tool{}, &notStartedError{err: &unknownToolError{server: server, tool: tool}}
 		}
 		st.busy++
 		if st.timer != nil {

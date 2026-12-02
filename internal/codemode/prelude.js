@@ -1,7 +1,8 @@
 // The v4 guest prelude: the only JavaScript the model never wrote. It defines
 // the guest API (`tools.read`, `tools.search`, `tools.ls`, `tools.batchRead`,
 // `tools.stageWrite`, `tools.stageEdit`, `tools.shell`, `tools.mcp.call`,
-// `tools.web.search`, `tools.web.fetch`, `text`, `log`, `searchTools`,
+// `tools.mcp.search`, `tools.mcp.describe`, `tools.web.search`,
+// `tools.web.fetch`, `text`, `log`, `searchTools`,
 // `describeTool`), encodes one ID-bearing host
 // frame per call, invokes the single import (`moca.invoke`) and decodes the
 // typed answer.
@@ -243,12 +244,12 @@
   globalThis.log = function (v) { invoke("log", "", String(v)); return null; };
 
   // searchTools and describeTool answer from the static catalog, in the guest:
-  // a local lookup starts no server and costs no host call. The remote overload
-  // (an object argument) is not part of this build's guest surface, so it
-  // refuses with a typed class rather than pretending to search.
+  // a local lookup starts no server and costs no host call. Remote discovery is
+  // the live lane's tools.mcp.search/describe; an object argument here keeps
+  // the positional contract and points at them instead of pretending to search.
   globalThis.searchTools = function (query) {
     if (query !== undefined && query !== null && typeof query === "object") {
-      fail("invalid_args", "searchTools({server, query}) is not declared in this build: the remote discovery overload is not part of the guest surface, so call tools.mcp.call with an explicit server and tool");
+      fail("invalid_args", "searchTools takes a query string; remote discovery is tools.mcp.search({server?, query})");
     }
     var needle = String(query === undefined ? "" : query).toLowerCase();
     var names = Object.keys(API).sort(), out = [];
@@ -263,7 +264,7 @@
 
   globalThis.describeTool = function (name) {
     if (name !== undefined && name !== null && typeof name === "object") {
-      fail("invalid_args", "describeTool({server, tool}) is not declared in this build: the remote discovery overload is not part of the guest surface, so ask for the tool name outside the program");
+      fail("invalid_args", "describeTool takes a catalog name; remote discovery is tools.mcp.describe({server, tool})");
     }
     var key = String(name === undefined ? "" : name), i, out = [];
     if (!Object.prototype.hasOwnProperty.call(API, key) && Object.prototype.hasOwnProperty.call(API, "tools." + key)) {
