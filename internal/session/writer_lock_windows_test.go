@@ -28,6 +28,13 @@ func TestTranscriptHandleAcceptsTheWriterLock(t *testing.T) {
 		t.Fatalf("the first writer could not lock its own transcript: %v (the handle must carry GENERIC_READ; O_APPEND alone does not)", err)
 	}
 
+	// A mandatory byte-range lock at offset 0 would make this read fail, which is
+	// how the journal's header read and resume's own ReadFile broke: the lock must
+	// sit past EOF, where it excludes writers without covering data.
+	if _, err := os.ReadFile(path); err != nil {
+		t.Fatalf("reading a live transcript: %v (the writer lock must not cover the data region)", err)
+	}
+
 	second, err := os.OpenFile(path, transcriptAppend, 0o600)
 	if err != nil {
 		t.Fatal(err)

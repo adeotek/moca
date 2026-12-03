@@ -34,11 +34,20 @@ const lockSupported = true
 // Delete closes the descriptor (releasing the lock) before removing it.
 const lockRemoveNeedsClose = true
 
+// lockOffset is the 64-bit byte offset the writer lock sits at: 1<<62, far past
+// any byte a transcript will ever hold. Windows byte-range locks are MANDATORY,
+// unlike the advisory flock this mirrors, so a lock at offset 0 makes every read
+// of the file fail with ERROR_LOCK_VIOLATION - including the journal's header
+// read and session.Open's own ReadFile on resume. That surfaced as a refused
+// write on a session nobody else had open. A byte beyond EOF excludes other
+// writers exactly the same and blocks no data.
+var lockOffset = [2]uint32{0, 1 << 30} // low, high: 1<<62
+
 // lockFile takes a non-blocking exclusive lock on f. The kernel drops it when
 // the handle closes or the process dies, so a crashed moca never leaves a
 // stale lock behind.
 func lockFile(f *os.File) error {
-	var ol syscall.Overlapped
+	ol := syscall.Overlapped{Offset: lockOffset[0], OffsetHigh: lockOffset[1]}
 	r, _, e := procLockFileEx.Call(f.Fd(), lockfileExclusiveLock|lockfileFailImmediately, 0, 1, 0, uintptr(unsafe.Pointer(&ol)))
 	if r != 0 {
 		return nil
