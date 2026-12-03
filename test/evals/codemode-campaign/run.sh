@@ -4,7 +4,10 @@
 # cannot be recorded is not allowed to start. No top-ups, no retries of failed
 # sessions (a failure is data), and no changing the plan after results.
 #
-#   bash run.sh --arm on|off [--runs N] [--scenario NAME]... [--smoke]
+#   bash run.sh --arm on|off [--runs N] [--scenario NAME]... [--tag NAME] [--smoke]
+#
+# --tag namespaces the cells (default: campaign), so a later measurement can use
+# fresh cell ids instead of colliding with, or overwriting, a recorded campaign.
 #
 # --smoke records one session per scenario with smoke:true (excluded from
 # analysis) and does not require the manifest's approval flag: it exists to prove
@@ -28,10 +31,12 @@ while [ $# -gt 0 ]; do
     --arm) arm=${2:?}; shift 2 ;;
     --runs) runs=${2:?}; shift 2 ;;
     --scenario) scenarios+=("${2:?}"); shift 2 ;;
+    --tag) tag=${2:?}; shift 2 ;;
     --smoke) smoke=1; shift ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
+tag=${tag:-campaign}
 [ "$arm" = on ] || [ "$arm" = off ] || { echo "usage: run.sh --arm on|off [--runs N] [--scenario NAME]... [--smoke]" >&2; exit 2; }
 
 # The arm is a config, and the config is checked before anything is billed: an
@@ -105,7 +110,14 @@ PY
 # Resume: a session that already has a result line is never re-run. Without this
 # a restart after an interruption would silently duplicate cells and inflate n
 # past the pre-registered 70 — the one thing a funded campaign must never do.
+# A recorded cell is a row file named by its label, so the tag is part of the
+# identity: two measurements of the same arm/scenario/run cannot collide, and a
+# restart skips exactly the cells it already ran.
 has_result() {
+  [ -f "$results/$1.jsonl" ]
+}
+
+has_result_ledger() {
   python3 - "$ledger" "$1" "$2" "$3" <<'PY'
 import json,os,sys
 ledger,arm,scen,run=sys.argv[1],sys.argv[2],sys.argv[3],int(sys.argv[4])
@@ -126,8 +138,9 @@ for scen in "${scenarios[@]}"; do
   n=$runs
   [ "$smoke" -eq 1 ] && n=1
   for ((i=1; i<=n; i++)); do
-    if [ "$smoke" -eq 0 ] && has_result "$arm" "$scen" "$i"; then
-      echo "-- skip $arm/$scen/$i (already recorded)"
+    label="$tag-$arm-$scen-$i$([ "$smoke" -eq 1 ] && echo '-smoke')"
+    if [ "$smoke" -eq 0 ] && has_result "$label"; then
+      echo "-- skip $label (already recorded)"
       continue
     fi
     est=$(reserve); already=$(spent)
@@ -135,7 +148,6 @@ for scen in "${scenarios[@]}"; do
       echo "refusing: spent $already + reserve $est exceeds the $ceiling ceiling — campaign stops here" >&2
       exit 5
     fi
-    label="campaign-$arm-$scen-$i$([ "$smoke" -eq 1 ] && echo '-smoke')"
     printf '{"kind":"reserve","ts":"%s","arm":"%s","scenario":"%s","run":%d,"estimate":%s,"smoke":%s}\n' \
       "$(date -u +%FT%TZ)" "$arm" "$scen" "$i" "$est" "$([ "$smoke" -eq 1 ] && echo true || echo false)" >> "$ledger"
     echo "== $label (reserve \$$est, spent \$$already)"
