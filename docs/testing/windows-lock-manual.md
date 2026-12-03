@@ -173,3 +173,12 @@ covered byte 0, so the journal's own header read and resume's `ReadFile` were re
 itself put `-p` before `--approve`. `.github/workflows/ci.yml` now runs
 `go test ./internal/session ./internal/flock ./internal/permissions` on `windows-latest`, which is
 where the two windows-tagged lock tests actually execute — a cross-build only compiles them.
+
+The CI job deliberately runs one session test, not the package: the rest of that suite still carries
+POSIX fixtures. The dispatch that found this listed them, for the follow-up shakedown: mode-bit
+assertions (`TestTrustStore`, `TestSnapshotUndoEditAndCreate`), workdir roots
+(`TestListPreviewsAndFilters`, `TestListAll`), a lazy writer that leaves a path record
+(`TestCreateLazyLeavesNoFile`), and open handles at cleanup
+(`TestCreateAppendRead`, `TestJournalPathFollowsTheMaterializedTranscript`) that Linux unlinks and
+Windows refuses. None of them are lock defects; all of them are why a cross-build proves nothing.
+

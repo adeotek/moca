@@ -115,8 +115,17 @@ jobs:
 
       # No -race: the race detector on windows/amd64 needs cgo and a C toolchain,
       # which the runner does not guarantee. The ubuntu job keeps -race.
-      - name: go test (session, flock)
-        run: go test ./internal/session ./internal/flock
+      # One test pins both native-only defects: the LockFileEx access right (a
+      # handle that O_APPEND stripped of GENERIC_WRITE) and the mandatory
+      # byte-range lock covering the data (a read while the writer holds it must
+      # still succeed). The rest of the session suite carries POSIX fixtures -
+      # mode bits, workdir roots, open-handle cleanup that Linux allows and
+      # Windows refuses - and is a shakedown of its own, not this gate.
+      - name: go test (session lock contract)
+        run: go test ./internal/session -run 'TestTranscriptHandleAcceptsTheWriterLock'
+
+      - name: go test (flock)
+        run: go test ./internal/flock
 
       # permissions' suite is POSIX-shaped (paths like /etc/x, file modes, shell
       # redirects), so the package is not run whole on Windows; the windows-tagged
