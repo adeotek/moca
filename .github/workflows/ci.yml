@@ -86,3 +86,34 @@ jobs:
 
       - name: go test -race
         run: go test ./... -race
+
+  # The only place //go:build windows files are EXECUTED. The cross-build above
+  # compiles them and cannot see an access right or a kernel contract, which is
+  # how two native-only defects reached a Windows keyboard: LockFileEx refused a
+  # handle that O_APPEND stripped of GENERIC_WRITE, and a mandatory byte-range
+  # lock at offset 0 blocked every read of the transcript. Both were green here.
+  #
+  # Scoped to the packages that own the lock and OS-specific code on purpose: a
+  # job that fails for unrelated POSIX assumptions gets ignored, which is worse
+  # than a narrow one that is believed. Widen it after a green shakedown.
+  windows:
+    name: windows · build · lock packages
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Go (version from go.mod)
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: go build
+        run: go build ./...
+
+      # No -race: the race detector on windows/amd64 needs cgo and a C toolchain,
+      # which the runner does not guarantee. The ubuntu job keeps -race.
+      - name: go test (session, flock, permissions)
+        run: go test ./internal/session ./internal/flock ./internal/permissions
