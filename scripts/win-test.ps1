@@ -1,5 +1,5 @@
 # A manual Windows check of the changeset journal's file locking, mirroring
-# docs/testing/windows-lock-manual.md (steps 1-3) in the moca repo: it builds the
+# docs/testing/windows-lock-manual.md (steps 1-4) in the moca repo: it builds the
 # branch under test, then drives it against this scratch project. Nothing here
 # asserts - the "expect:" lines are for the human reading the output, which is
 # why a check that looks at the wrong file must fail loudly instead of printing.
@@ -121,6 +121,23 @@ if (-not $crash.WaitForExit(10000)) {
   throw "moca was still running 10s after the kill - the resume would find the session in use"
 }
 
+# Containment (the fix this script's first run demanded): a shell call's tree must
+# die with moca. Without a job object the PowerShell child survives the kill and
+# finishes the command minutes later - which is what S4b reported as "crash.txt
+# exists". Observe it here, while an orphan would still be alive, instead of
+# inferring it from a file that may appear long after the check has moved on.
+Start-Sleep -Seconds 5
+$orphans = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe' OR Name='pwsh.exe'" -ErrorAction SilentlyContinue |
+  Where-Object { $_.CommandLine -and $_.CommandLine -match 'Start-Sleep -Seconds 120' })
+Write-Host "----> S4c Containment (no process still running the killed command):"
+if ($orphans.Count -gt 0) {
+  Write-Host "FAIL: $($orphans.Count) child process(es) outlived moca - containment is not working"
+  $orphans | ForEach-Object { Write-Host ("  pid " + $_.ProcessId) }
+  $orphans | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+} else {
+  Write-Host "no orphan: the shell tree died with moca"
+}
+
 # Read the journal after the kill: moca can no longer write, so this is its final
 # state, and the sidecar is gone once the resume retires it.
 $types = @(Get-JournalTypes $journal)
@@ -151,13 +168,15 @@ if (Test-Path $journal) {
   Write-Host "FAIL: the journal sidecar is still there - the recovery result was never retired"
 }
 if (Test-Path (Join-Path $testProj "crash.txt")) {
-  Write-Host "FAIL: crash.txt exists - the command was re-run after the crash"
+  Write-Host "FAIL: crash.txt exists - either the command was re-run, or its child outlived moca (see S4c)"
 }
 if (-not $receipt) {
   Write-Host "FAIL: the resumed transcript in $($t3.FullName) carries no recovery receipt"
 } elseif ($receipt.Line -match 'did not run') {
   Write-Host "FAIL: the receipt claims the command did not run"
-} elseif ($intent -and $receipt.Line -notmatch 'outcome unknown') {
+} elseif ($intent -and $receipt.Line -notmatch 'outcome\s+(is\s+)?unknown') {
+  # The receipt renders the verdict in prose ('the outcome is unknown - it may
+  # have run'), so a literal 'outcome unknown' match failed on a correct receipt.
   Write-Host "FAIL: an effect was admitted but the receipt does not say its outcome is unknown"
 } elseif (-not $intent -and $receipt.Line -notmatch 'no effect intent') {
   Write-Host "FAIL: the receipt does not say that nothing was dispatched"
