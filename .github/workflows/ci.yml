@@ -115,5 +115,11 @@ jobs:
 
       # No -race: the race detector on windows/amd64 needs cgo and a C toolchain,
       # which the runner does not guarantee. The ubuntu job keeps -race.
-      - name: go test (session, flock, permissions)
-        run: go test ./internal/session ./internal/flock ./internal/permissions
+      - name: go test (session, flock)
+        run: go test ./internal/session ./internal/flock
+
+      # permissions' suite is POSIX-shaped (paths like /etc/x, file modes, shell
+      # redirects), so the package is not run whole on Windows; the windows-tagged
+      # parser test is, because that file exists only for this host.
+      - name: go test (permissions, windows parser only)
+        run: go test ./internal/permissions -run 'TestWindowsParseLive'
