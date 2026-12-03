@@ -71,16 +71,29 @@ $fs.Lock(0, 1)          # LockFileEx exclusive on byte 0 — the same mechanism 
 & $env:USERPROFILE\projects\moca\bin\moca.exe --approve --resume last -p "append a line to out.txt"
 ```
 
-**Pass:** the tool result is a refusal of the shape
+**Pass:** the tool result is a refusal that names the lock and says nothing was written. Two
+shapes exist and both count — the direct-tool one, which is what a `write`/`edit`/`shell`/`mcp`
+call produces:
+
+```
+edit refused: the crash journal could not record this edit before it changed anything
+(…jsonl.changeset.lock: the changeset journal is owned by another moca process);
+nothing was written (only one moca process can own a session's journal — close any other
+moca process using this session (or resume a copy of the transcript) and retry)
+```
+
+and the codemode one, for a program's batch:
 
 ```
 refused: the changeset journal could not be opened with verified exclusive ownership
 (the changeset journal is owned by another moca process); the edit call was not dispatched
-and nothing was written. Remedy: only one moca process can own a session's journal — close
-any other moca process using this session (or resume a copy of the transcript) and retry
+and nothing was written. Remedy: only one moca process can own a session's journal — …
 ```
 
 and `out.txt` is **unchanged** (same line count and content as before the run).
+
+A `…has not been read in this session; read it first` refusal before it is the ordinary freshness
+rule, not a failure of this step — the run reads, retries, and then hits the journal.
 
 ```powershell
 $fs.Unlock(0, 1); $fs.Close()
@@ -140,3 +153,23 @@ Paste, verbatim, from the Windows run:
 
 That is enough to convert "cross-built, fails closed" into "verified on a native Windows host", which is
 the open item blocking the PR.
+
+## Verified on a native Windows host
+
+Recorded v0.8.5-37 (`v0.8.5-37-g11e98a5`), PowerShell 7, Windows 11 on
+ASUSSTRIXG. Steps 1–3 passed; step 4 was still outstanding at the time of writing.
+
+| step | result |
+|---|---|
+| 1 (read-only leaves no sidecar) | pass — no `.changeset.journal`, no `.changeset.lock` |
+| 2 (mutating session retires its journal) | pass — `out.txt` written, sidecar gone |
+| 3 (held lock refuses before dispatch) | pass — refusal quoted above, `out.txt` byte-identical |
+| 4 (kill mid-effect, resume reconciles) | outstanding |
+
+Three defects were found and fixed by this run, none of which the Linux gate or a cross-build could
+see: the transcript handle lost `GENERIC_WRITE` to `O_APPEND` so `LockFileEx` answered
+`ERROR_ACCESS_DENIED` (every session failed to materialize); the writer's mandatory byte-range lock
+covered byte 0, so the journal's own header read and resume's `ReadFile` were refused; and the manual
+itself put `-p` before `--approve`. `.github/workflows/ci.yml` now runs
+`go test ./internal/session ./internal/flock ./internal/permissions` on `windows-latest`, which is
+where the two windows-tagged lock tests actually execute — a cross-build only compiles them.
