@@ -172,7 +172,11 @@ if (Test-Path (Join-Path $testProj "crash.txt")) {
 }
 if (-not $receipt) {
   Write-Host "FAIL: the resumed transcript in $($t3.FullName) carries no recovery receipt"
-} elseif ($receipt.Line -match 'did not run') {
+} elseif ($receipt.Line -match 'did not run' -and
+          $receipt.Line -notmatch 'not evidence that a command did not run') {
+  # The receipt ends with a disclaimer containing 'did not run' ('an unknown
+  # outcome is not evidence that a command did not run'), so the plain substring
+  # match fired on a correct receipt - twice, in two different checks.
   Write-Host "FAIL: the receipt claims the command did not run"
 } elseif ($intent -and $receipt.Line -notmatch 'outcome\s+(is\s+)?unknown') {
   # The receipt renders the verdict in prose ('the outcome is unknown - it may
