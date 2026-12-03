@@ -956,7 +956,7 @@ func TestACPRehearsal(t *testing.T) {
 			{Op: "create", Path: "b.txt", Absent: true, Bytes: 5, SHA256: sha("beta\n")},
 			{Op: "create", Path: "c.txt", Absent: true, Bytes: 6, SHA256: sha("gamma\n")},
 		}
-		if err := j.Begin(useID, ordinal, targets); err != nil {
+		if err := j.Begin(useID, ordinal, targets, "codemode"); err != nil {
 			t.Fatalf("begin: %v", err)
 		}
 		if err := j.Intent(targets[0]); err != nil {

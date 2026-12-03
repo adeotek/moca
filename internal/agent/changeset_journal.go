@@ -23,11 +23,15 @@ import (
 // toolsJournal adapts session.Journal to tools.Journal. Begin carries the
 // outer tool_use entry id and ordinal — never the provider call id, which a
 // provider may reuse on two turns — so a record always names the exact
-// occurrence it belongs to.
+// occurrence it belongs to. tool is that occurrence's own registry name
+// ('write', 'edit', 'shell', 'mcp', 'codemode'): the journal records it so a
+// crash receipt names the call the user made, never a codemode construct
+// inferred from the ops.
 type toolsJournal struct {
 	j       *session.Journal
 	entryID string
 	ordinal int
+	tool    string
 }
 
 func (t toolsJournal) Begin(b tools.JournalBatch) error {
@@ -36,7 +40,7 @@ func (t toolsJournal) Begin(b tools.JournalBatch) error {
 		targets = append(targets, session.JournalTarget{Op: tg.Op, Path: tg.Path, Absent: tg.Absent,
 			Bytes: tg.Bytes, SHA256: tg.SHA256, Pre: tg.Pre})
 	}
-	return t.j.Begin(t.entryID, t.ordinal, targets)
+	return t.j.Begin(t.entryID, t.ordinal, targets, t.tool)
 }
 
 func (t toolsJournal) Intent(tg tools.JournalTarget) error {
@@ -50,9 +54,10 @@ func (t toolsJournal) Landed(tg tools.JournalTarget) error {
 
 func (t toolsJournal) Abort(reason string) error { return t.j.Abort(reason) }
 
-// BeginLive starts a live program's effect journal: the same outer occurrence,
-// no file targets. A live command's intent and outcome follow it.
-func (t toolsJournal) BeginLive() error { return t.j.BeginLive(t.entryID, t.ordinal) }
+// BeginLive starts a live program's effect journal: the same outer occurrence
+// and owning tool, no file targets. A live command's intent and outcome follow
+// it.
+func (t toolsJournal) BeginLive() error { return t.j.BeginLive(t.entryID, t.ordinal, t.tool) }
 
 func (t toolsJournal) EffectIntent(e tools.JournalEffect) error {
 	return t.j.EffectIntent(session.JournalEffect{Seq: e.Seq, Op: e.Op})
@@ -132,7 +137,7 @@ func (a *Agent) runTool(ctx context.Context, call llm.ToolCall, use session.Entr
 	// entry id and its ordinal — never the provider call id.
 	a.opts.Env.Effect = tools.EffectIdentity{}
 	if j != nil {
-		a.opts.Env.Journal = toolsJournal{j: j, entryID: use.ID, ordinal: ordinal}
+		a.opts.Env.Journal = toolsJournal{j: j, entryID: use.ID, ordinal: ordinal, tool: call.Name}
 		a.opts.Env.Effect = tools.EffectIdentity{Session: j.Identity().Entry, Entry: use.ID, Ordinal: ordinal}
 	}
 	a.opts.Env.JournalRequired = true
@@ -215,8 +220,8 @@ func recoveredBatchWarning(u session.JournalUse) string {
 				unknown++
 			}
 		}
-		return fmt.Sprintf("recovered an interrupted live program: %d commands completed, %d refused, %d not started, %d outcome unknown — no command was retried",
-			completed, refused, notStarted, unknown)
+		return fmt.Sprintf("recovered %s: %d commands completed, %d refused, %d not started, %d outcome unknown — no command was retried",
+			u.InterruptedCall(), completed, refused, notStarted, unknown)
 	}
 	var confirmed, unknown, notStarted int
 	for _, r := range u.Rows() {
@@ -229,6 +234,6 @@ func recoveredBatchWarning(u session.JournalUse) string {
 			notStarted++
 		}
 	}
-	return fmt.Sprintf("recovered an interrupted file batch: %d confirmed landed, %d unknown, %d not started — no write was retried",
-		confirmed, unknown, notStarted)
+	return fmt.Sprintf("recovered %s: %d confirmed landed, %d unknown, %d not started — no write was retried",
+		u.InterruptedCall(), confirmed, unknown, notStarted)
 }

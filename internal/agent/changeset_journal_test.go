@@ -62,7 +62,7 @@ func crashOnUse(t *testing.T, a *Agent, steps func(*session.Journal)) (string, s
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := j.Begin(u.ID, session.ToolUseOrdinal(entries, u.ID), journalTargetsFor()); err != nil {
+	if err := j.Begin(u.ID, session.ToolUseOrdinal(entries, u.ID), journalTargetsFor(), "codemode"); err != nil {
 		t.Fatal(err)
 	}
 	if steps != nil {
@@ -116,7 +116,7 @@ func TestResumeJournalsABeginOnlyBatchAsNotStarted(t *testing.T) {
 		t.Fatalf("results = %d, want exactly one factual receipt", len(got))
 	}
 	rc := got[0].ToolResult.Content
-	for _, want := range []string{"0 of 3 targets confirmed landed", "3 not started", "No file was re-executed"} {
+	for _, want := range []string{"Its file batch left a journal:", "0 of 3 targets confirmed landed", "3 not started", "No file was re-executed"} {
 		if !strings.Contains(rc, want) {
 			t.Fatalf("receipt lacks %q: %s", want, rc)
 		}
@@ -232,7 +232,7 @@ func crashOnLiveUse(t *testing.T, a *Agent, steps func(*session.Journal)) (strin
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := j.BeginLive(u.ID, session.ToolUseOrdinal(entries, u.ID)); err != nil {
+	if err := j.BeginLive(u.ID, session.ToolUseOrdinal(entries, u.ID), "codemode"); err != nil {
 		t.Fatal(err)
 	}
 	if steps != nil {
@@ -264,7 +264,7 @@ func TestResumeJournalsALiveEffectAsUnknown(t *testing.T) {
 		t.Fatalf("results = %d, want exactly one factual receipt", len(got))
 	}
 	rc := got[0].ToolResult.Content
-	for _, want := range []string{"1 completed", "1 outcome unknown", "may have run", "No command was re-executed"} {
+	for _, want := range []string{"Its live program left a journal:", "1 completed", "1 outcome unknown", "may have run", "No command was re-executed"} {
 		if !strings.Contains(rc, want) {
 			t.Fatalf("receipt lacks %q: %s", want, rc)
 		}
@@ -387,7 +387,7 @@ func TestOnModeResultIsSyncedThenRetired(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := j.Begin(u.ID, session.ToolUseOrdinal(entries, u.ID), journalTargetsFor()); err != nil {
+	if err := j.Begin(u.ID, session.ToolUseOrdinal(entries, u.ID), journalTargetsFor(), "codemode"); err != nil {
 		t.Fatal(err)
 	}
 	if err := a.resultWithJournal(llm.ToolCall{ID: "call_0", Name: "codemode"}, tools.Result{Content: "done"}, j); err != nil {
@@ -451,9 +451,9 @@ func crashOnDirectUse(t *testing.T, a *Agent, name string, live bool, target ses
 		t.Fatal(err)
 	}
 	if live {
-		err = j.BeginLive(u.ID, session.ToolUseOrdinal(entries, u.ID))
+		err = j.BeginLive(u.ID, session.ToolUseOrdinal(entries, u.ID), name)
 	} else {
-		err = j.Begin(u.ID, session.ToolUseOrdinal(entries, u.ID), []session.JournalTarget{target})
+		err = j.Begin(u.ID, session.ToolUseOrdinal(entries, u.ID), []session.JournalTarget{target}, name)
 	}
 	if err != nil {
 		t.Fatal(err)
@@ -525,7 +525,7 @@ func TestResumeJournalsAWriteCrashWindow(t *testing.T) {
 		a := startOff(t, s)
 		note := filepath.Join(a.Workdir(), "a.txt")
 		path, _ := crashOnDirectUse(t, a, "write", false, target, nil, false)
-		resumeDirectCrash(t, a, s, path, "call_0", "0 of 1 targets confirmed landed", "1 not started", "No file was re-executed")
+		resumeDirectCrash(t, a, s, path, "call_0", "Its write left a journal:", "0 of 1 targets confirmed landed", "1 not started", "No file was re-executed")
 		if _, err := os.Stat(note); !errors.Is(err, os.ErrNotExist) {
 			t.Fatal("recovery re-executed the write")
 		}
@@ -580,7 +580,7 @@ func TestResumeJournalsAnEditCrashWindow(t *testing.T) {
 		a := startOff(t, s)
 		p := seed(t, a, "old\n")
 		path, _ := crashOnDirectUse(t, a, "edit", false, target, nil, false)
-		resumeDirectCrash(t, a, s, path, "call_0", "0 of 1 targets confirmed landed", "1 not started")
+		resumeDirectCrash(t, a, s, path, "call_0", "Its edit left a journal:", "0 of 1 targets confirmed landed", "1 not started")
 		if b, _ := os.ReadFile(p); string(b) != "old\n" {
 			t.Fatalf("recovery re-executed the edit: %q", b)
 		}
@@ -621,7 +621,7 @@ func TestResumeJournalsAShellCrashWindow(t *testing.T) {
 		s := newScript(t)
 		a := startOff(t, s)
 		path, _ := crashOnDirectUse(t, a, "shell", true, session.JournalTarget{}, nil, false)
-		resumeDirectCrash(t, a, s, path, "call_0", "no effect intent", "nothing ran", "No command was re-executed")
+		resumeDirectCrash(t, a, s, path, "call_0", "Its shell call left a journal with no effect intent", "no command was dispatched", "no effect intent", "nothing ran", "No command was re-executed")
 		if _, err := os.Stat(victim(t, a)); !errors.Is(err, os.ErrNotExist) {
 			t.Fatal("recovery ran the command")
 		}
@@ -632,7 +632,7 @@ func TestResumeJournalsAShellCrashWindow(t *testing.T) {
 		path, _ := crashOnDirectUse(t, a, "shell", true, session.JournalTarget{}, func(j *session.Journal) {
 			_ = j.EffectIntent(session.JournalEffect{Seq: 1, Op: "shell"})
 		}, true)
-		resumeDirectCrash(t, a, s, path, "call_0", "1 outcome unknown", "may have run", "No command was re-executed")
+		resumeDirectCrash(t, a, s, path, "call_0", "Its shell call left a journal:", "1 outcome unknown", "may have run", "No command was re-executed")
 		if _, err := os.Stat(victim(t, a)); !errors.Is(err, os.ErrNotExist) {
 			t.Fatal("recovery ran the command")
 		}
@@ -656,7 +656,7 @@ func TestResumeJournalsAnMCPCrashWindow(t *testing.T) {
 		s := newScript(t)
 		a := startOff(t, s)
 		path, _ := crashOnDirectUse(t, a, "mcp", true, session.JournalTarget{}, nil, false)
-		resumeDirectCrash(t, a, s, path, "call_0", "no effect intent", "nothing ran")
+		resumeDirectCrash(t, a, s, path, "call_0", "Its MCP call left a journal with no effect intent", "no MCP call was dispatched", "no effect intent", "nothing ran")
 	})
 	t.Run("intent without outcome is unknown and tolerates a torn tail", func(t *testing.T) {
 		s := newScript(t)
@@ -664,7 +664,7 @@ func TestResumeJournalsAnMCPCrashWindow(t *testing.T) {
 		path, _ := crashOnDirectUse(t, a, "mcp", true, session.JournalTarget{}, func(j *session.Journal) {
 			_ = j.EffectIntent(session.JournalEffect{Seq: 1, Op: "mcp"})
 		}, true)
-		resumeDirectCrash(t, a, s, path, "call_0", "1 outcome unknown", "may have run", "No command was re-executed")
+		resumeDirectCrash(t, a, s, path, "call_0", "Its MCP call left a journal:", "1 outcome unknown", "may have run", "No command was re-executed")
 	})
 	t.Run("completed outcome is confirmed", func(t *testing.T) {
 		s := newScript(t)
@@ -675,6 +675,103 @@ func TestResumeJournalsAnMCPCrashWindow(t *testing.T) {
 		}, false)
 		resumeDirectCrash(t, a, s, path, "call_0", "1 completed", "- completed: mcp (effect 1)")
 	})
+}
+
+// The human notice names the interrupted call exactly as the receipt does: a
+// direct shell call is reported as a shell call, never as a live program.
+func TestRecoveredBatchWarningNamesTheInterruptedCall(t *testing.T) {
+	cases := []struct {
+		name string
+		use  session.JournalUse
+		want string
+	}{
+		{"shell", session.JournalUse{Tool: "shell", Live: true},
+			"recovered an interrupted shell call: 0 commands completed, 0 refused, 0 not started, 0 outcome unknown — no command was retried"},
+		{"mcp", session.JournalUse{Tool: "mcp", Live: true},
+			"recovered an interrupted MCP call: 0 commands completed, 0 refused, 0 not started, 0 outcome unknown — no command was retried"},
+		{"write", session.JournalUse{Tool: "write"},
+			"recovered an interrupted write: 0 confirmed landed, 0 unknown, 0 not started — no write was retried"},
+		{"edit", session.JournalUse{Tool: "edit"},
+			"recovered an interrupted edit: 0 confirmed landed, 0 unknown, 0 not started — no write was retried"},
+		{"codemode", session.JournalUse{Tool: "codemode", Live: true},
+			"recovered an interrupted live program: 0 commands completed, 0 refused, 0 not started, 0 outcome unknown — no command was retried"},
+		{"legacy-live", session.JournalUse{Live: true},
+			"recovered an interrupted live program: 0 commands completed, 0 refused, 0 not started, 0 outcome unknown — no command was retried"},
+		{"legacy-batch", session.JournalUse{},
+			"recovered an interrupted file batch: 0 confirmed landed, 0 unknown, 0 not started — no write was retried"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := recoveredBatchWarning(tc.use); got != tc.want {
+				t.Fatalf("warning = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// The begin record's tool comes from the outer call name Agent.runTool was
+// given, never from the ops: a direct write and a direct shell each name
+// themselves, so a crash of either cannot be reported as a codemode construct.
+func TestRunToolJournalNamesTheOuterCall(t *testing.T) {
+	cases := []struct{ name, args string }{
+		{"write", `{"path":"b.txt","content":"beta\n"}`},
+		{"shell", `{"command":"ls"}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newScript(t)
+			a, _, _ := startTest(t, s, 10)
+			defer a.Session().Close()
+			m, err := a.append(session.Entry{Type: session.TypeMessage, Message: &llm.Message{Role: llm.RoleAssistant}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			call := llm.ToolCall{ID: "call_0", Name: tc.name, Input: json.RawMessage(tc.args)}
+			use, err := a.append(session.Entry{Type: session.TypeToolUse,
+				ToolUse: &session.ToolUse{MessageID: m.ID, Call: call}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			r, j := a.runTool(context.Background(), call, use)
+			if r.IsError {
+				t.Fatalf("the %s call failed: %s", tc.name, r.Content)
+			}
+			if j == nil {
+				t.Fatal("the mutating call opened no journal")
+			}
+			if recs := j.Records(); len(recs) == 0 || recs[0].Type != "begin" || recs[0].Tool != tc.name {
+				t.Fatalf("begin record = %+v, want tool %q", recs, tc.name)
+			}
+			if err := a.resultWithJournal(call, r, j); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// A resume of a crashed direct shell call emits the named notice, not the
+// codemode-era "live program" line.
+func TestResumeWarnsWithTheDirectCallName(t *testing.T) {
+	s := newScript(t)
+	a := startOff(t, s)
+	path, _ := crashOnDirectUse(t, a, "shell", true, session.JournalTarget{}, func(j *session.Journal) {
+		_ = j.EffectIntent(session.JournalEffect{Seq: 1, Op: "shell"})
+	}, false)
+	var got []string
+	b, err := Resume(StartOptions{Config: a.opts.Config, Workdir: session.WorkdirOf(path), HTTP: s.srv.Client(),
+		Emit: func(e Event) {
+			if w, ok := e.(Warning); ok && strings.HasPrefix(w.Text, "recovered an interrupted") {
+				got = append(got, w.Text)
+			}
+		}}, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Session().Close()
+	want := "recovered an interrupted shell call: 0 commands completed, 0 refused, 0 not started, 1 outcome unknown — no command was retried"
+	if len(got) != 1 || got[0] != want {
+		t.Fatalf("warnings = %q, want exactly [%q]", got, want)
+	}
 }
 
 // A read-only session — or one that was never prompted — opens no journal and
@@ -736,6 +833,9 @@ func TestOffMutatingCallOpensTheJournalAtTheEffectAndRetiresIt(t *testing.T) {
 	if j == nil || !j.Started() {
 		t.Fatalf("the mutating call was not journaled: %+v", r)
 	}
+	if recs := j.Records(); len(recs) == 0 || recs[0].Type != "begin" || recs[0].Tool != "shell" {
+		t.Fatalf("the begin record does not name the outer call: %+v", recs)
+	}
 	if _, err := os.Stat(journalPath); err != nil {
 		t.Fatalf("the journal was not present during the effect: %v", err)
 	}
@@ -779,7 +879,7 @@ func TestOffMutatingCallRefusesAHeldJournal(t *testing.T) {
 	}
 	defer held.Close()
 	if err := held.Begin(use.ID, session.ToolUseOrdinal(entries, use.ID),
-		[]session.JournalTarget{{Op: "create", Path: "held.txt", Absent: true, Bytes: 1, SHA256: hexDigest("x")}}); err != nil {
+		[]session.JournalTarget{{Op: "create", Path: "held.txt", Absent: true, Bytes: 1, SHA256: hexDigest("x")}}, "write"); err != nil {
 		t.Fatal(err)
 	}
 	before, err := os.Stat(session.ChangesetJournalPath(path))
@@ -853,7 +953,7 @@ func TestOffResultWithJournalRetiresAfterTheDurableEntry(t *testing.T) {
 		t.Fatal(err)
 	}
 	target := session.JournalTarget{Op: "create", Path: "a.txt", Absent: true, Bytes: 4, SHA256: hexDigest("new\n")}
-	if err := j.Begin(use.ID, session.ToolUseOrdinal(entries, use.ID), []session.JournalTarget{target}); err != nil {
+	if err := j.Begin(use.ID, session.ToolUseOrdinal(entries, use.ID), []session.JournalTarget{target}, "write"); err != nil {
 		t.Fatal(err)
 	}
 	if err := j.Intent(session.JournalTarget{Op: "create", Path: "a.txt", Absent: true}); err != nil {

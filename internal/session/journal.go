@@ -18,7 +18,8 @@ package session
 // Every record is fsynced (journalSync) and carries the full session header
 // identity, the persisted outer tool_use entry id and ordinal (never the
 // provider call id: it is reused across turns), the increasing inner sequence,
-// the operation, the path and the phase. A crash between the disk change and
+// the operation, the path, the phase and — on the begin record — the outer
+// tool that owns the batch. A crash between the disk change and
 // its record leaves an intent with no record: recovery reports that target as
 // unknown, never "untouched", and never re-executes it.
 
@@ -136,6 +137,13 @@ type JournalRecord struct {
 	Post    string          `json:"post,omitempty"`
 	Targets []JournalTarget `json:"targets,omitempty"`
 	Reason  string          `json:"reason,omitempty"`
+	// Tool names the outer call that owns this batch — the registry name the
+	// agent dispatched ('write', 'edit', 'shell', 'mcp' or 'codemode') — so a
+	// crash receipt names the call the user made, never a codemode construct
+	// inferred from the ops (a live program records op "shell" too). Written
+	// only on the begin record; absent in a journal from before the field
+	// existed, which then keeps the older wording.
+	Tool string `json:"tool,omitempty"`
 	// P3a live effects. Live marks a begin record for a program whose effects
 	// are commands rather than file targets; Effect is the effect's increasing
 	// inner sequence (never the guest frame id), Outcome is the fact the host
@@ -426,21 +434,23 @@ func (j *Journal) Started() bool {
 
 // Begin claims ownership and syncs the batch's begin record: the manifest in
 // declaration order, each target's operation, path, absence marker and whole
-// image digest. It must return before the first change; a refusal here means
-// nothing was written.
-func (j *Journal) Begin(entryID string, ordinal int, targets []JournalTarget) error {
-	return j.begin(entryID, ordinal, targets, false)
+// image digest, and the outer tool that owns the batch. tool is the registry
+// name the agent dispatched ('write', 'edit', 'shell', 'mcp' or 'codemode');
+// "" is a journal written before the field existed. It must return before the
+// first change; a refusal here means nothing was written.
+func (j *Journal) Begin(entryID string, ordinal int, targets []JournalTarget, tool string) error {
+	return j.begin(entryID, ordinal, targets, false, tool)
 }
 
-// BeginLive syncs the begin record of a live program: the same outer identity,
-// no file targets. It must return before the first effect's intent; a live
-// program with no effects never begins, so a read-only program leaves no
-// sidecar.
-func (j *Journal) BeginLive(entryID string, ordinal int) error {
-	return j.begin(entryID, ordinal, nil, true)
+// BeginLive syncs the begin record of a live program: the same outer identity
+// and owning tool, no file targets. It must return before the first effect's
+// intent; a live program with no effects never begins, so a read-only program
+// leaves no sidecar.
+func (j *Journal) BeginLive(entryID string, ordinal int, tool string) error {
+	return j.begin(entryID, ordinal, nil, true, tool)
 }
 
-func (j *Journal) begin(entryID string, ordinal int, targets []JournalTarget, live bool) error {
+func (j *Journal) begin(entryID string, ordinal int, targets []JournalTarget, live bool, tool string) error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if j.started {
@@ -474,7 +484,7 @@ func (j *Journal) begin(entryID string, ordinal int, targets []JournalTarget, li
 	}
 	j.f = f
 	j.entryID, j.ordinal = entryID, ordinal
-	if err := j.appendLocked(JournalRecord{Type: "begin", Targets: targets, Live: live}); err != nil {
+	if err := j.appendLocked(JournalRecord{Type: "begin", Targets: targets, Live: live, Tool: tool}); err != nil {
 		j.releaseLock()
 		return err
 	}
@@ -646,10 +656,14 @@ type JournalRow struct {
 // JournalUse is the evidence one outer tool_use left behind: the batch's
 // manifest, its confirmed records and the targets that were only attempted.
 type JournalUse struct {
-	Entry    string
-	Ordinal  int
-	Targets  []JournalTarget
-	Live     bool
+	Entry   string
+	Ordinal int
+	Targets []JournalTarget
+	Live    bool
+	// Tool is the outer call that owned the batch as its begin record named
+	// it ('write', 'edit', 'shell', 'mcp', 'codemode'); "" for a journal
+	// written before the field existed.
+	Tool     string
 	rows     []JournalRow
 	effects  []JournalEffectRow
 	Terminal string
@@ -710,6 +724,7 @@ func JournalUses(recs []JournalRecord) ([]JournalUse, error) {
 				return nil, fmt.Errorf("%w: entry %s has a live begin record with file targets", ErrJournalMismatch, r.Entry)
 			}
 			u.Live = r.Live
+			u.Tool = r.Tool
 			u.Targets = append([]JournalTarget(nil), r.Targets...)
 		case "effect_intent":
 			if !u.Live || len(u.Targets) > 0 {
@@ -818,6 +833,34 @@ func (u JournalUse) Effects() []JournalEffectRow {
 	return append([]JournalEffectRow(nil), u.effects...)
 }
 
+// journalSubject names what left the journal in a receipt's first sentence.
+// It comes from the begin record's outer tool, never from the ops — a codemode
+// live program records op "shell" too and is still a live program. A journal
+// written before the field existed, and a codemode call, keep the older
+// wording.
+func (u JournalUse) journalSubject() string {
+	switch u.Tool {
+	case "shell":
+		return "shell call"
+	case "mcp":
+		return "MCP call"
+	case "write":
+		return "write"
+	case "edit":
+		return "edit"
+	}
+	if u.Live {
+		return "live program"
+	}
+	return "file batch"
+}
+
+// InterruptedCall names the call a crashed journal belonged to, for the human
+// notice: "an interrupted shell call", "an interrupted write". The counts and
+// verdicts around it are unchanged; a journal without the tool field and a
+// codemode call keep the codemode-era wording.
+func (u JournalUse) InterruptedCall() string { return "an interrupted " + u.journalSubject() }
+
 // Receipt is the one bounded factual tool_result a crashed batch owes the
 // model: confirmed, unknown and not-started rows, and an explicit statement
 // that nothing was re-executed, retried or reconstructed.
@@ -838,8 +881,8 @@ func (u JournalUse) Receipt() string {
 		}
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "moca restarted before this call's result was recorded. Its file batch left a journal: %d of %d targets confirmed landed, %d unknown, %d not started.\n",
-		confirmed, len(rows), unknown, notStarted)
+	fmt.Fprintf(&b, "moca restarted before this call's result was recorded. Its %s left a journal: %d of %d targets confirmed landed, %d unknown, %d not started.\n",
+		u.journalSubject(), confirmed, len(rows), unknown, notStarted)
 	for _, status := range []string{rowConfirmedJ, rowUnknownJ, rowNotStartedJ} {
 		for _, r := range rows {
 			if r.Status != status {
@@ -870,7 +913,15 @@ func (u JournalUse) liveReceipt() string {
 		// effect intent proves no effect was admitted: the process stopped
 		// before its first dispatch. Say that plainly rather than listing
 		// zero rows the reader would have to interpret.
-		return "moca restarted before this call's result was recorded. Its live program left a journal with no effect intent, so no command or MCP call was dispatched and nothing ran.\nNo command was re-executed or retried."
+		dispatch := "no command or MCP call was dispatched"
+		switch u.Tool {
+		case "shell":
+			dispatch = "no command was dispatched"
+		case "mcp":
+			dispatch = "no MCP call was dispatched"
+		}
+		return fmt.Sprintf("moca restarted before this call's result was recorded. Its %s left a journal with no effect intent, so %s and nothing ran.\nNo command was re-executed or retried.",
+			u.journalSubject(), dispatch)
 	}
 	var completed, refused, notStarted, unknown int
 	for _, r := range u.effects {
@@ -886,8 +937,8 @@ func (u JournalUse) liveReceipt() string {
 		}
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "moca restarted before this call's result was recorded. Its live program left a journal: %d completed, %d refused, %d not started, %d outcome unknown.\n",
-		completed, refused, notStarted, unknown)
+	fmt.Fprintf(&b, "moca restarted before this call's result was recorded. Its %s left a journal: %d completed, %d refused, %d not started, %d outcome unknown.\n",
+		u.journalSubject(), completed, refused, notStarted, unknown)
 	for _, status := range []string{effectCompletedJ, effectRefusedJ, effectNotStartedJ, effectUnknownJ} {
 		for _, r := range u.effects {
 			if r.Status != status {

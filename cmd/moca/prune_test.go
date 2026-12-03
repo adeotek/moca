@@ -138,7 +138,7 @@ func TestPruneKeepsSessionsAndJournals(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := j.Begin("entry-1", 0, []session.JournalTarget{{Op: "create", Path: "a.txt", Absent: true}}); err != nil {
+	if err := j.Begin("entry-1", 0, []session.JournalTarget{{Op: "create", Path: "a.txt", Absent: true}}, ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := j.Close(); err != nil { // a crash: the evidence stays

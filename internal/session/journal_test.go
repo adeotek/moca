@@ -118,7 +118,7 @@ func TestJournalPhasesSyncInOrder(t *testing.T) {
 
 	j := openJournal(t, path)
 	defer j.Close()
-	if err := j.Begin("entry-1", 0, journalTargets()); err != nil {
+	if err := j.Begin("entry-1", 0, journalTargets(), ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := j.Intent(JournalTarget{Op: "create", Path: "a.txt", Absent: true}); err != nil {
@@ -141,7 +141,7 @@ func TestJournalOwnershipIsExclusive(t *testing.T) {
 	w := journalSession(t)
 	path := w.Path()
 	j1 := openJournal(t, path)
-	if err := j1.Begin("entry-1", 0, journalTargets()); err != nil {
+	if err := j1.Begin("entry-1", 0, journalTargets(), ""); err != nil {
 		t.Fatal(err)
 	}
 	before, err := os.Stat(ChangesetJournalPath(path))
@@ -176,7 +176,7 @@ func TestJournalRefusesUnverifiedExclusion(t *testing.T) {
 	journalTryLock = func(string) (func(), error) { return func() {}, nil }
 	defer func() { journalTryLock = old }()
 	j := openJournal(t, path)
-	err := j.Begin("entry-1", 0, journalTargets())
+	err := j.Begin("entry-1", 0, journalTargets(), "")
 	if !errors.Is(err, ErrJournalNoExclusion) {
 		t.Fatalf("Begin = %v, want ErrJournalNoExclusion", err)
 	}
@@ -190,7 +190,7 @@ func TestJournalRefusesUnverifiedExclusion(t *testing.T) {
 func TestJournalRejectsAnotherSessionsRecords(t *testing.T) {
 	a := journalSession(t)
 	j := openJournal(t, a.Path())
-	if err := j.Begin("entry-a", 0, journalTargets()); err != nil {
+	if err := j.Begin("entry-a", 0, journalTargets(), ""); err != nil {
 		t.Fatal(err)
 	}
 	j.Close()
@@ -218,7 +218,7 @@ func TestJournalTornTailIsTolerated(t *testing.T) {
 	w := journalSession(t)
 	path := w.Path()
 	crashJournal(t, path, func(j *Journal) {
-		if err := j.Begin("entry-1", 0, journalTargets()); err != nil {
+		if err := j.Begin("entry-1", 0, journalTargets(), ""); err != nil {
 			t.Fatal(err)
 		}
 		if err := j.Intent(JournalTarget{Op: "create", Path: "a.txt", Absent: true}); err != nil {
@@ -253,7 +253,7 @@ func TestJournalMissingFinalNewlineIsComplete(t *testing.T) {
 	w := journalSession(t)
 	path := w.Path()
 	crashJournal(t, path, func(j *Journal) {
-		if err := j.Begin("entry-1", 0, journalTargets()); err != nil {
+		if err := j.Begin("entry-1", 0, journalTargets(), ""); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -300,7 +300,7 @@ func TestJournalRowsDistinguishUnknownFromNotStarted(t *testing.T) {
 			w := journalSession(t)
 			path := w.Path()
 			crashJournal(t, path, func(j *Journal) {
-				if err := j.Begin("entry-1", 0, journalTargets()); err != nil {
+				if err := j.Begin("entry-1", 0, journalTargets(), ""); err != nil {
 					t.Fatal(err)
 				}
 				tc.steps(j)
@@ -338,7 +338,7 @@ func TestJournalLiveEffectsAndTheirOutcomes(t *testing.T) {
 	w := journalSession(t)
 	path := w.Path()
 	crashJournal(t, path, func(j *Journal) {
-		if err := j.BeginLive("entry-1", 3); err != nil {
+		if err := j.BeginLive("entry-1", 3, ""); err != nil {
 			t.Fatal(err)
 		}
 		if err := j.EffectIntent(JournalEffect{Seq: 1, Op: "shell"}); err != nil {
@@ -393,6 +393,102 @@ func TestJournalLiveEffectsAndTheirOutcomes(t *testing.T) {
 	}
 }
 
+// The crash receipt names the call from the begin record's outer tool — never
+// from the ops (a live program records op "shell" too) — and a journal written
+// before the field existed still produces today's text byte for byte.
+func TestJournalReceiptNamesTheInterruptedCall(t *testing.T) {
+	create := []JournalTarget{{Op: "create", Path: "a.txt", Absent: true, Bytes: 4, SHA256: strings.Repeat("a", 64)}}
+	replace := []JournalTarget{{Op: "replace", Path: "a.txt", Bytes: 4, SHA256: strings.Repeat("b", 64), Pre: strings.Repeat("0", 64)}}
+	effect := func(j *Journal, op string) { _ = j.EffectIntent(JournalEffect{Seq: 1, Op: op}) }
+	cases := []struct {
+		name    string
+		tool    string
+		live    bool
+		targets []JournalTarget
+		steps   func(*Journal)
+		want    []string
+		exact   string
+	}{
+		{"shell", "shell", true, nil, func(j *Journal) { effect(j, "shell") },
+			[]string{"Its shell call left a journal: 0 completed, 0 refused, 0 not started, 1 outcome unknown",
+				"- outcome unknown: shell (effect 1"}, ""},
+		{"mcp", "mcp", true, nil, func(j *Journal) { effect(j, "mcp") },
+			[]string{"Its MCP call left a journal: 0 completed, 0 refused, 0 not started, 1 outcome unknown",
+				"- outcome unknown: mcp (effect 1"}, ""},
+		{"write", "write", false, create, nil,
+			[]string{"Its write left a journal: 0 of 1 targets confirmed landed, 0 unknown, 1 not started",
+				"- not started: create a.txt"}, ""},
+		{"edit", "edit", false, replace, nil,
+			[]string{"Its edit left a journal: 0 of 1 targets confirmed landed, 0 unknown, 1 not started",
+				"- not started: replace a.txt"}, ""},
+		{"codemode", "codemode", true, nil, func(j *Journal) { effect(j, "shell") },
+			[]string{"Its live program left a journal: 0 completed, 0 refused, 0 not started, 1 outcome unknown",
+				"- outcome unknown: shell (effect 1"}, ""},
+		{"legacy-live-no-effect-intent", "", true, nil, nil,
+			[]string{"Its live program left a journal with no effect intent"}, "moca restarted before this call's result was recorded. Its live program left a journal with no effect intent, so no command or MCP call was dispatched and nothing ran.\nNo command was re-executed or retried."},
+		{"legacy-live-effect", "", true, nil, func(j *Journal) { effect(j, "shell") },
+			[]string{"Its live program left a journal: 0 completed"}, "moca restarted before this call's result was recorded. Its live program left a journal: 0 completed, 0 refused, 0 not started, 1 outcome unknown.\n- outcome unknown: shell (effect 1, cause no outcome was recorded before the proce…) — it may have run; check its effects before continuing\nNo command was re-executed or retried: an unknown outcome is not evidence that a command did not run."},
+		{"legacy-file-batch", "", false, create, nil,
+			[]string{"Its file batch left a journal:"}, "moca restarted before this call's result was recorded. Its file batch left a journal: 0 of 1 targets confirmed landed, 0 unknown, 1 not started.\n- not started: create a.txt\nNo file was re-executed, no write was retried and no state was reconstructed. Read the named files before continuing."},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w := journalSession(t)
+			path := w.Path()
+			crashJournal(t, path, func(j *Journal) {
+				var err error
+				if tc.live {
+					err = j.BeginLive("entry-1", 0, tc.tool)
+				} else {
+					err = j.Begin("entry-1", 0, tc.targets, tc.tool)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				if tc.steps != nil {
+					tc.steps(j)
+				}
+			})
+			j := openJournal(t, path)
+			defer j.Close()
+			recs := j.Records()
+			if len(recs) == 0 || recs[0].Type != "begin" || recs[0].Tool != tc.tool {
+				t.Fatalf("begin record = %+v, want tool %q", recs, tc.tool)
+			}
+			// The field is additive: present when known, omitted when not.
+			b, err := json.Marshal(recs[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.tool == "" && strings.Contains(string(b), `"tool"`) {
+				t.Fatalf("a begin without a tool must omit the field: %s", b)
+			}
+			if tc.tool != "" && !strings.Contains(string(b), `"tool":"`+tc.tool+`"`) {
+				t.Fatalf("the begin record does not carry its tool: %s", b)
+			}
+			uses, err := JournalUses(recs)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(uses) != 1 {
+				t.Fatalf("uses = %d", len(uses))
+			}
+			rc := uses[0].Receipt()
+			if tc.exact != "" {
+				if rc != tc.exact {
+					t.Fatalf("a legacy journal's receipt changed:\n got %q\nwant %q", rc, tc.exact)
+				}
+				return
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(rc, want) {
+					t.Fatalf("receipt lacks %q: %s", want, rc)
+				}
+			}
+		})
+	}
+}
+
 // A file batch's begin still needs targets; a live begin does not, and the
 // first record says it is live.
 func TestJournalLiveBeginNeedsNoTargets(t *testing.T) {
@@ -400,10 +496,10 @@ func TestJournalLiveBeginNeedsNoTargets(t *testing.T) {
 	path := w.Path()
 	j := openJournal(t, path)
 	defer j.Close()
-	if err := j.Begin("entry-1", 0, nil); err == nil {
+	if err := j.Begin("entry-1", 0, nil, ""); err == nil {
 		t.Fatal("a file batch begin without targets must refuse")
 	}
-	if err := j.BeginLive("entry-1", 2); err != nil {
+	if err := j.BeginLive("entry-1", 2, ""); err != nil {
 		t.Fatal(err)
 	}
 	recs := j.Records()
@@ -449,7 +545,7 @@ func TestJournalSidecarIsNotASession(t *testing.T) {
 	}
 	defer w.Close()
 	j := openJournal(t, w.Path())
-	if err := j.Begin("entry-1", 0, journalTargets()); err != nil {
+	if err := j.Begin("entry-1", 0, journalTargets(), ""); err != nil {
 		t.Fatal(err)
 	}
 	defer j.Close()
@@ -477,7 +573,7 @@ func TestDeleteRemovesTheJournalIdempotently(t *testing.T) {
 	path := w.Path()
 	w.Close()
 	j := openJournal(t, path)
-	if err := j.Begin("entry-1", 0, journalTargets()); err != nil {
+	if err := j.Begin("entry-1", 0, journalTargets(), ""); err != nil {
 		t.Fatal(err)
 	}
 	j.Close()
@@ -500,7 +596,7 @@ func TestDeleteRefusesAJournalHeldByALiveBatch(t *testing.T) {
 	w := journalSession(t)
 	path := w.Path()
 	j := openJournal(t, path)
-	if err := j.Begin("entry-1", 0, journalTargets()); err != nil {
+	if err := j.Begin("entry-1", 0, journalTargets(), ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := Delete(path); !errors.Is(err, ErrInUse) {
@@ -523,7 +619,7 @@ func TestInterruptedDeleteIsFinishedByTheNextOne(t *testing.T) {
 	w := journalSession(t)
 	path := w.Path()
 	j := openJournal(t, path)
-	if err := j.Begin("entry-1", 0, journalTargets()); err != nil {
+	if err := j.Begin("entry-1", 0, journalTargets(), ""); err != nil {
 		t.Fatal(err)
 	}
 	j.Close()
@@ -560,12 +656,12 @@ func TestTwoSessionsInOneWorkdirNeverMixJournals(t *testing.T) {
 		t.Fatal("two sessions must not share a journal path")
 	}
 	ja := openJournal(t, a.Path())
-	if err := ja.Begin("entry-a", 0, []JournalTarget{{Op: "create", Path: "only-a.txt", Absent: true}}); err != nil {
+	if err := ja.Begin("entry-a", 0, []JournalTarget{{Op: "create", Path: "only-a.txt", Absent: true}}, ""); err != nil {
 		t.Fatal(err)
 	}
 	ja.Close()
 	jb := openJournal(t, b.Path())
-	if err := jb.Begin("entry-b", 0, []JournalTarget{{Op: "create", Path: "only-b.txt", Absent: true}}); err != nil {
+	if err := jb.Begin("entry-b", 0, []JournalTarget{{Op: "create", Path: "only-b.txt", Absent: true}}, ""); err != nil {
 		t.Fatal(err)
 	}
 	jb.Close()
@@ -588,7 +684,7 @@ func TestAppendWithJournalSyncsBeforeRetiring(t *testing.T) {
 	w := journalSession(t)
 	path := w.Path()
 	j := openJournal(t, path)
-	if err := j.Begin("entry-1", 0, journalTargets()); err != nil {
+	if err := j.Begin("entry-1", 0, journalTargets(), ""); err != nil {
 		t.Fatal(err)
 	}
 	jp := ChangesetJournalPath(path)
@@ -649,7 +745,7 @@ func TestAppendWithJournalLeavesEvidenceOnAFailedAppend(t *testing.T) {
 	w := journalSession(t)
 	path := w.Path()
 	j := openJournal(t, path)
-	if err := j.Begin("entry-1", 0, journalTargets()); err != nil {
+	if err := j.Begin("entry-1", 0, journalTargets(), ""); err != nil {
 		t.Fatal(err)
 	}
 	old := writerSync
@@ -697,7 +793,7 @@ func TestJournalRetireAndPendingRefusals(t *testing.T) {
 	w := journalSession(t)
 	path := w.Path()
 	j := openJournal(t, path)
-	if err := j.Begin("entry-1", 0, journalTargets()); err != nil {
+	if err := j.Begin("entry-1", 0, journalTargets(), ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := j.Retire(); err != nil {
@@ -713,7 +809,7 @@ func TestJournalRetireAndPendingRefusals(t *testing.T) {
 	// An unfinished journal (a simulated crash) refuses a new batch: mixing
 	// two manifests would make every row ambiguous.
 	crashJournal(t, path, func(j *Journal) {
-		if err := j.Begin("entry-1", 0, journalTargets()); err != nil {
+		if err := j.Begin("entry-1", 0, journalTargets(), ""); err != nil {
 			t.Fatal(err)
 		}
 		if err := j.Intent(JournalTarget{Op: "create", Path: "a.txt", Absent: true}); err != nil {
@@ -722,7 +818,7 @@ func TestJournalRetireAndPendingRefusals(t *testing.T) {
 	})
 	j2 := openJournal(t, path)
 	defer j2.Close()
-	if err := j2.Begin("entry-2", 1, journalTargets()); !errors.Is(err, ErrJournalPending) {
+	if err := j2.Begin("entry-2", 1, journalTargets(), ""); !errors.Is(err, ErrJournalPending) {
 		t.Fatalf("Begin over unfinished evidence = %v, want ErrJournalPending", err)
 	}
 }
