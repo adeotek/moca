@@ -1,5 +1,11 @@
+//go:build !windows
+
 package tools
 
+// This suite's live lane runs real POSIX shell commands (`rm`, `touch`,
+// `sleep`), so the file is POSIX-shaped; cross-vetting on windows needs it
+// out.
+//
 // The admission barrier inside a codemode program (§4.2, P3b-2): a queued
 // steering message or a cancellation stops every nested admission — before the
 // next capability call, before a command's dispatch once its question is

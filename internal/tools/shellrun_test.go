@@ -4,10 +4,14 @@ package tools
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -31,11 +35,105 @@ func TestRunShellStdinIsDevNull(t *testing.T) {
 }
 
 func TestRunShellTimeoutKillsGroup(t *testing.T) {
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "sleeper.pid")
 	start := time.Now()
-	out, _ := RunShell(context.Background(), t.TempDir(), os.Environ(), "sleep 30 & sleep 30; echo never", 300*time.Millisecond)
+	out, _ := RunShell(context.Background(), dir, os.Environ(), "sleep 30 & echo $! > '"+pidFile+"'; sleep 30; echo never", 500*time.Millisecond)
 	if !out.TimedOut || time.Since(start) > 5*time.Second || strings.Contains(out.Output, "never") {
 		t.Fatalf("%+v after %v", out, time.Since(start))
 	}
+	// The foreground sleep and the background sleeper share the call's process
+	// group: the timeout must take both, not only the one the shell waited on.
+	pid := readSleeperPID(t, pidFile)
+	t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) }) // a failing assertion must not leak the sleeper
+	if !waitSleeperGone(t, pid) {
+		t.Fatalf("the background sleeper (pid %d) survived the timeout — the process group was not killed", pid)
+	}
+}
+
+// TestRunShellCancelKillsTheBackgroundSleeper pins the other arm of the same
+// select: a parent cancellation (esc / Ctrl-C) kills the whole group and is
+// reported as context.Canceled, not as a timeout.
+func TestRunShellCancelKillsTheBackgroundSleeper(t *testing.T) {
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "sleeper.pid")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	// Cancel only once the sleeper exists, so the assertion is about the kill
+	// and not about a race with bash's own start-up.
+	go func() {
+		for range 500 { // up to 10 s; the pid file lands in milliseconds
+			if _, err := os.Stat(pidFile); err == nil {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		cancel()
+	}()
+	start := time.Now()
+	out, err := RunShell(ctx, dir, os.Environ(), "sleep 30 & echo $! > '"+pidFile+"'; sleep 30; echo never", 30*time.Second)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("a cancelled run must report the cancellation: err=%v out=%+v", err, out)
+	}
+	if out.TimedOut || strings.Contains(out.Output, "never") {
+		t.Fatalf("%+v", out)
+	}
+	if time.Since(start) > 5*time.Second {
+		t.Fatalf("RunShell took %v after the cancellation — the kill did not end the call promptly", time.Since(start))
+	}
+	pid := readSleeperPID(t, pidFile)
+	t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) }) // a failing assertion must not leak the sleeper
+	if !waitSleeperGone(t, pid) {
+		t.Fatalf("the background sleeper (pid %d) survived the cancellation — the process group was not killed", pid)
+	}
+}
+
+// readSleeperPID reads the pid a test shell wrote with `echo $!`.
+func readSleeperPID(t *testing.T, path string) int {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("the background sleeper never wrote its pid: %v", err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil {
+		t.Fatalf("pid file %q: %v", b, err)
+	}
+	return pid
+}
+
+// sleeperGone reports whether pid no longer runs. A zombie counts as gone:
+// kill(pid, 0) still succeeds on one, and the shell that would reap it died
+// with the group (procfs gives the state where it exists; elsewhere the poll
+// waits for the reaper).
+func sleeperGone(pid int) bool {
+	err := syscall.Kill(pid, 0)
+	if errors.Is(err, syscall.ESRCH) {
+		return true
+	}
+	if err != nil {
+		return false
+	}
+	b, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "stat"))
+	if err != nil {
+		return false // alive, and no procfs to refine the answer
+	}
+	// "pid (comm) S …" — comm may hold spaces and parentheses, so the state
+	// is the field after the last ')'.
+	i := strings.LastIndexByte(string(b), ')')
+	return i >= 0 && i+2 < len(b) && b[i+2] == 'Z'
+}
+
+func waitSleeperGone(t *testing.T, pid int) bool {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if sleeperGone(pid) {
+			return true
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	return false
 }
 
 func TestRunShellInvalidUTF8(t *testing.T) {

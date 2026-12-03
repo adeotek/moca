@@ -127,9 +127,19 @@ Stop-Process -Name moca -Force
 **Pass, part one:** the journal before the kill contains the `begin` and the `effect_intent` and no
 `effect_outcome` — the process died in the honest window.
 
-**Pass, part two:** after resume the transcript carries **one** factual result for that call saying the
-outcome is unknown (look for `outcome unknown` / `recovered an interrupted`), the command is **not**
-re-run, `crash.txt` reflects only what actually happened, and the journal sidecar is retired.
+**Pass, part two** — three separate facts, and `crash.txt` absent is **not** one of them:
+
+- **Exactly one `shell` dispatch** for the killed call in the transcript. Resume must not dispatch it
+  again; a second `tool_use` for the same command is the failure.
+- **One factual receipt** saying the outcome is unknown (look for `outcome unknown` /
+  `recovered an interrupted`), and the journal sidecar retired.
+- **`crash.txt`'s timestamp**, read against the kill. If the file exists, its timestamp must be
+  consistent with the **orphaned PowerShell child finishing** after moca died — roughly the kill plus
+  the rest of the 120 s sleep. Before the containment fix the child outlived moca and wrote it, so
+  that timestamp is the original dispatch's orphan finishing, not a re-run; a file written just after
+  the resume would instead mean the command was dispatched a second time, which is a journal failure.
+  A build with the job-object containment (§10) kills the child with moca, so absence (or a pre-kill
+  timestamp) is expected there — do not fail this step for it.
 
 If the kill lands before the intent (nothing was dispatched), the receipt must say so and must **not**
 claim an effect row — "never `did not run`" is the rule.
@@ -148,7 +158,8 @@ Paste, verbatim, from the Windows run:
 1. Step 1's two `Test-Path` results.
 2. Step 2's `out.txt` content and journal `Test-Path`.
 3. Step 3's **entire refusal text** and whether `out.txt` changed.
-4. Step 4's journal contents before the kill, and the recovered result line after the resume.
+4. Step 4's journal contents before the kill, the recovered result line after the resume, and
+   `crash.txt`'s timestamp — or its absence, on a build with the containment fix.
 5. `PSVersionTable.PSVersion` and the `moca --version` output.
 
 That is enough to convert "cross-built, fails closed" into "verified on a native Windows host", which is
