@@ -28,10 +28,15 @@ Test-Path $sessions      # must be True after the first run
 The provider key comes from your normal config (`env:VAR` indirection). Every command below runs with
 `--approve` so the scratch project counts as trusted for the run.
 
+**Flag order matters.** `-p` is a string flag: it takes the *next token* as its value, even when that
+token looks like a flag. `-p --approve "do a thing"` therefore sets the prompt to `--approve` and leaves
+`do a thing` as a positional argument, and moca answers `unknown command "do a thing"`. Put `-p` and its
+prompt last, or keep every other flag before it — the commands below already do.
+
 ## 1. A read-only session must leave no sidecar (lazy open)
 
 ```powershell
-& $env:USERPROFILE\projects\moca\bin\moca.exe -p --approve "read readme.md and say what it is"
+& $env:USERPROFILE\projects\moca\bin\moca.exe --approve -p "read readme.md and say what it is"
 $t = Get-ChildItem $sessions\*.jsonl | Sort-Object LastWriteTime | Select-Object -Last 1
 $t.FullName
 Test-Path "$($t.FullName).changeset.journal"   # expect: False
@@ -43,7 +48,7 @@ Test-Path "$($t.FullName).changeset.lock"      # expect: False
 ## 2. A mutating session journals, then retires the evidence
 
 ```powershell
-& $env:USERPROFILE\projects\moca\bin\moca.exe -p --approve "create out.txt containing the word hello"
+& $env:USERPROFILE\projects\moca\bin\moca.exe --approve -p "create out.txt containing the word hello"
 Get-Content out.txt
 $t2 = Get-ChildItem $sessions\*.jsonl | Sort-Object LastWriteTime | Select-Object -Last 1
 Test-Path "$($t2.FullName).changeset.journal"   # expect: False (retired after the durable result)
@@ -63,7 +68,7 @@ $fs = [System.IO.File]::Open($lock, 'OpenOrCreate', 'ReadWrite', 'ReadWrite')
 $fs.Lock(0, 1)          # LockFileEx exclusive on byte 0 — the same mechanism moca uses
 
 # in this same window (the lock is held by this PowerShell process):
-& $env:USERPROFILE\projects\moca\bin\moca.exe -p --approve --resume last "append a line to out.txt"
+& $env:USERPROFILE\projects\moca\bin\moca.exe --approve --resume last -p "append a line to out.txt"
 ```
 
 **Pass:** the tool result is a refusal of the shape
@@ -96,14 +101,14 @@ recorded. Use a shell call that sleeps, and kill the process inside that window.
 
 ```powershell
 Start-Process -FilePath "$env:USERPROFILE\projects\moca\bin\moca.exe" `
-  -ArgumentList '-p','--approve','run: Start-Sleep -Seconds 120; Set-Content crash.txt done' `
+  -ArgumentList '--approve','-p','run: Start-Sleep -Seconds 120; Set-Content crash.txt done' `
   -WorkingDirectory $proj
 Start-Sleep -Seconds 20
 $t3 = Get-ChildItem $sessions\*.jsonl | Sort-Object LastWriteTime | Select-Object -Last 1
 Get-Content "$($t3.FullName).changeset.journal"      # begin + effect_intent, and NO outcome line
 Stop-Process -Name moca -Force
 
-& $env:USERPROFILE\projects\moca\bin\moca.exe -p --approve --resume last "what happened to the previous call?"
+& $env:USERPROFILE\projects\moca\bin\moca.exe --approve --resume last -p "what happened to the previous call?"
 ```
 
 **Pass, part one:** the journal before the kill contains the `begin` and the `effect_intent` and no
