@@ -122,14 +122,14 @@ jobs:
       # mode bits, workdir roots, open-handle cleanup that Linux allows and
       # Windows refuses - and is a shakedown of its own, not this gate.
       - name: go test (session lock contract)
-        run: go test ./internal/session -run 'TestTranscriptHandleAcceptsTheWriterLock'
+        run: go test ./internal/session -run 'TestTranscriptHandleAcceptsTheWriterLock' -v
 
       # The shell tool's containment is a windows-only kernel contract: the
       # job object must take the call's whole tree down when the call returns
       # or when moca dies. A cross-build compiles the file and proves nothing
       # about it, so this is the one place the windows-tagged test executes.
       - name: go test (shell containment)
-        run: go test ./internal/tools -run 'TestShellContain'
+        run: go test ./internal/tools -run 'TestShellContain' -v
 
       - name: go test (flock)
         run: go test ./internal/flock
