@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"strings"
@@ -58,6 +59,16 @@ func RunShell(ctx context.Context, dir string, env []string, command string, tim
 	SetProcessGroup(cmd)
 	if err := cmd.Start(); err != nil {
 		return ShellOutput{}, err
+	}
+	// Contain the call's process tree for its whole life. The release runs on
+	// every return path, after Wait has reaped the child; see the per-platform
+	// files for what it guarantees.
+	if release, cerr := containProcess(cmd); cerr != nil {
+		// Never silent: an uncontained shell call is the exact defect this
+		// path exists to end, and a quiet fallback would hide it again.
+		slog.Warn("containment: unavailable", "reason", cerr)
+	} else {
+		defer release()
 	}
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()

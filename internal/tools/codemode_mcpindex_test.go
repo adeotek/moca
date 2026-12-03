@@ -1,5 +1,11 @@
+//go:build !windows
+
 package tools
 
+// This suite lives on the live lane's real shell calls (liveEnv, shell_test.go),
+// which is POSIX-shaped; the windows-tagged set is the shell containment
+// contract, not the live lane.
+//
 // MCP discovery inside a codemode program (P6a): tools.mcp.search and
 // tools.mcp.describe read the proxy's index in the live lane, ask no approval
 // question, touch no effect journal, and let the manager's own cold-start

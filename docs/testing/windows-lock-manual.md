@@ -71,16 +71,29 @@ $fs.Lock(0, 1)          # LockFileEx exclusive on byte 0 — the same mechanism 
 & $env:USERPROFILE\projects\moca\bin\moca.exe --approve --resume last -p "append a line to out.txt"
 ```
 
-**Pass:** the tool result is a refusal of the shape
+**Pass:** the tool result is a refusal that names the lock and says nothing was written. Two
+shapes exist and both count — the direct-tool one, which is what a `write`/`edit`/`shell`/`mcp`
+call produces:
+
+```
+edit refused: the crash journal could not record this edit before it changed anything
+(…jsonl.changeset.lock: the changeset journal is owned by another moca process);
+nothing was written (only one moca process can own a session's journal — close any other
+moca process using this session (or resume a copy of the transcript) and retry)
+```
+
+and the codemode one, for a program's batch:
 
 ```
 refused: the changeset journal could not be opened with verified exclusive ownership
 (the changeset journal is owned by another moca process); the edit call was not dispatched
-and nothing was written. Remedy: only one moca process can own a session's journal — close
-any other moca process using this session (or resume a copy of the transcript) and retry
+and nothing was written. Remedy: only one moca process can own a session's journal — …
 ```
 
 and `out.txt` is **unchanged** (same line count and content as before the run).
+
+A `…has not been read in this session; read it first` refusal before it is the ordinary freshness
+rule, not a failure of this step — the run reads, retries, and then hits the journal.
 
 ```powershell
 $fs.Unlock(0, 1); $fs.Close()
@@ -114,9 +127,19 @@ Stop-Process -Name moca -Force
 **Pass, part one:** the journal before the kill contains the `begin` and the `effect_intent` and no
 `effect_outcome` — the process died in the honest window.
 
-**Pass, part two:** after resume the transcript carries **one** factual result for that call saying the
-outcome is unknown (look for `outcome unknown` / `recovered an interrupted`), the command is **not**
-re-run, `crash.txt` reflects only what actually happened, and the journal sidecar is retired.
+**Pass, part two** — three separate facts, and `crash.txt` absent is **not** one of them:
+
+- **Exactly one `shell` dispatch** for the killed call in the transcript. Resume must not dispatch it
+  again; a second `tool_use` for the same command is the failure.
+- **One factual receipt** saying the outcome is unknown (look for `outcome unknown` /
+  `recovered an interrupted`), and the journal sidecar retired.
+- **`crash.txt`'s timestamp**, read against the kill. If the file exists, its timestamp must be
+  consistent with the **orphaned PowerShell child finishing** after moca died — roughly the kill plus
+  the rest of the 120 s sleep. Before the containment fix the child outlived moca and wrote it, so
+  that timestamp is the original dispatch's orphan finishing, not a re-run; a file written just after
+  the resume would instead mean the command was dispatched a second time, which is a journal failure.
+  A build with the job-object containment (§10) kills the child with moca, so absence (or a pre-kill
+  timestamp) is expected there — do not fail this step for it.
 
 If the kill lands before the intent (nothing was dispatched), the receipt must say so and must **not**
 claim an effect row — "never `did not run`" is the rule.
@@ -135,8 +158,38 @@ Paste, verbatim, from the Windows run:
 1. Step 1's two `Test-Path` results.
 2. Step 2's `out.txt` content and journal `Test-Path`.
 3. Step 3's **entire refusal text** and whether `out.txt` changed.
-4. Step 4's journal contents before the kill, and the recovered result line after the resume.
+4. Step 4's journal contents before the kill, the recovered result line after the resume, and
+   `crash.txt`'s timestamp — or its absence, on a build with the containment fix.
 5. `PSVersionTable.PSVersion` and the `moca --version` output.
 
 That is enough to convert "cross-built, fails closed" into "verified on a native Windows host", which is
 the open item blocking the PR.
+
+## Verified on a native Windows host
+
+Recorded v0.8.5-37 (`v0.8.5-37-g11e98a5`), PowerShell 7, Windows 11 on
+ASUSSTRIXG. Steps 1–3 passed; step 4 was still outstanding at the time of writing.
+
+| step | result |
+|---|---|
+| 1 (read-only leaves no sidecar) | pass — no `.changeset.journal`, no `.changeset.lock` |
+| 2 (mutating session retires its journal) | pass — `out.txt` written, sidecar gone |
+| 3 (held lock refuses before dispatch) | pass — refusal quoted above, `out.txt` byte-identical |
+| 4 (kill mid-effect, resume reconciles) | outstanding |
+
+Three defects were found and fixed by this run, none of which the Linux gate or a cross-build could
+see: the transcript handle lost `GENERIC_WRITE` to `O_APPEND` so `LockFileEx` answered
+`ERROR_ACCESS_DENIED` (every session failed to materialize); the writer's mandatory byte-range lock
+covered byte 0, so the journal's own header read and resume's `ReadFile` were refused; and the manual
+itself put `-p` before `--approve`. `.github/workflows/ci.yml` now runs
+`go test ./internal/session ./internal/flock ./internal/permissions` on `windows-latest`, which is
+where the two windows-tagged lock tests actually execute — a cross-build only compiles them.
+
+The CI job deliberately runs one session test, not the package: the rest of that suite still carries
+POSIX fixtures. The dispatch that found this listed them, for the follow-up shakedown: mode-bit
+assertions (`TestTrustStore`, `TestSnapshotUndoEditAndCreate`), workdir roots
+(`TestListPreviewsAndFilters`, `TestListAll`), a lazy writer that leaves a path record
+(`TestCreateLazyLeavesNoFile`), and open handles at cleanup
+(`TestCreateAppendRead`, `TestJournalPathFollowsTheMaterializedTranscript`) that Linux unlinks and
+Windows refuses. None of them are lock defects; all of them are why a cross-build proves nothing.
+

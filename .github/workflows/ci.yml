@@ -86,3 +86,56 @@ jobs:
 
       - name: go test -race
         run: go test ./... -race
+
+  # The only place //go:build windows files are EXECUTED. The cross-build above
+  # compiles them and cannot see an access right or a kernel contract, which is
+  # how two native-only defects reached a Windows keyboard: LockFileEx refused a
+  # handle that O_APPEND stripped of GENERIC_WRITE, and a mandatory byte-range
+  # lock at offset 0 blocked every read of the transcript. Both were green here.
+  #
+  # Scoped to the packages that own the lock and OS-specific code on purpose: a
+  # job that fails for unrelated POSIX assumptions gets ignored, which is worse
+  # than a narrow one that is believed. Widen it after a green shakedown.
+  windows:
+    name: windows · build · lock packages
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Go (version from go.mod)
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: go build
+        run: go build ./...
+
+      # No -race: the race detector on windows/amd64 needs cgo and a C toolchain,
+      # which the runner does not guarantee. The ubuntu job keeps -race.
+      # One test pins both native-only defects: the LockFileEx access right (a
+      # handle that O_APPEND stripped of GENERIC_WRITE) and the mandatory
+      # byte-range lock covering the data (a read while the writer holds it must
+      # still succeed). The rest of the session suite carries POSIX fixtures -
+      # mode bits, workdir roots, open-handle cleanup that Linux allows and
+      # Windows refuses - and is a shakedown of its own, not this gate.
+      - name: go test (session lock contract)
+        run: go test ./internal/session -run 'TestTranscriptHandleAcceptsTheWriterLock'
+
+      # The shell tool's containment is a windows-only kernel contract: the
+      # job object must take the call's whole tree down when the call returns
+      # or when moca dies. A cross-build compiles the file and proves nothing
+      # about it, so this is the one place the windows-tagged test executes.
+      - name: go test (shell containment)
+        run: go test ./internal/tools -run 'TestShellContain'
+
+      - name: go test (flock)
+        run: go test ./internal/flock
+
+      # permissions' suite is POSIX-shaped (paths like /etc/x, file modes, shell
+      # redirects), so the package is not run whole on Windows; the windows-tagged
+      # parser test is, because that file exists only for this host.
+      - name: go test (permissions, windows parser only)
+        run: go test ./internal/permissions -run 'TestWindowsParseLive'
