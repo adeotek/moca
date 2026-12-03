@@ -175,15 +175,19 @@ ASUSSTRIXG. Steps 1–3 passed; step 4 was still outstanding at the time of writ
 | 1 (read-only leaves no sidecar) | pass — no `.changeset.journal`, no `.changeset.lock` |
 | 2 (mutating session retires its journal) | pass — `out.txt` written, sidecar gone |
 | 3 (held lock refuses before dispatch) | pass — refusal quoted above, `out.txt` byte-identical |
-| 4 (kill mid-effect, resume reconciles) | outstanding |
+| 4 (kill mid-effect, resume reconciles) | pass — `begin`+`effect_intent`, no outcome; retired on resume; one `outcome unknown` receipt naming the **shell call**; `crash.txt` absent |
+| 4c (containment) | pass — five seconds after the kill, no process still ran the killed command |
 
-Three defects were found and fixed by this run, none of which the Linux gate or a cross-build could
-see: the transcript handle lost `GENERIC_WRITE` to `O_APPEND` so `LockFileEx` answered
-`ERROR_ACCESS_DENIED` (every session failed to materialize); the writer's mandatory byte-range lock
-covered byte 0, so the journal's own header read and resume's `ReadFile` were refused; and the manual
-itself put `-p` before `--approve`. `.github/workflows/ci.yml` now runs
-`go test ./internal/session ./internal/flock ./internal/permissions` on `windows-latest`, which is
-where the two windows-tagged lock tests actually execute — a cross-build only compiles them.
+Four defects were found and fixed by this run, none of which the Linux gate or a cross-build could see:
+the transcript handle lost `GENERIC_WRITE` to `O_APPEND` so `LockFileEx` answered `ERROR_ACCESS_DENIED`
+(every session failed to materialize); the writer's mandatory byte-range lock covered byte 0, so the
+journal's own header read and resume's `ReadFile` were refused; a killed moca left its shell children
+running, which alone kept mutating the workdir after the crash (now a job object with kill-on-close per
+call); and the manual itself put `-p` before `--approve`. The receipt also named a direct shell call an
+"interrupted live program" — the journal's begin record now carries the owning tool, with the old
+wording kept for journals written before the field existed. `.github/workflows/ci.yml` now runs the windows-tagged lock and containment tests plus `flock` and the
+PowerShell parser test on `windows-latest` — the only place those files execute, since a cross-build only
+compiles them. `scripts/win-test.ps1` reproduces this procedure end to end.
 
 The CI job deliberately runs one session test, not the package: the rest of that suite still carries
 POSIX fixtures. The dispatch that found this listed them, for the follow-up shakedown: mode-bit
