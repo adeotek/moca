@@ -308,9 +308,12 @@ Read that as the design constraint, not a footnote: a program pays for itself wh
 calls and costs more when it is larger than the work. That is why the switch stays opt-in and why the
 "faster" claim carries a workload.
 
-Known limits: the changeset journal covers codemode's own lane, not direct tool calls made in the same
-session; Windows file locking is built and probed at runtime but was not exercised on a native Windows
-host.
+Known limits: the journal covers every mutating tool — `write`, `edit`, `shell`, `mcp` — in every
+mode, but it reconciles a crash after the fact rather than making a batch atomic; a shell call's
+process tree is contained on Windows (a job object) and killed on cancel/timeout on Unix, but a
+`kill -9` of moca itself still orphans children there. The full contract — measurement, decisions,
+limitations and the native Windows verification — is
+[docs/specs/codemode.md](docs/specs/codemode.md).
 
 ## Extend
 

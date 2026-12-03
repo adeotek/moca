@@ -19,7 +19,9 @@ factual result per outer call.
 
 Measured (336 sessions, both arms identical except the switch): 0.74 [0.66, 0.83] tokens per solved task
 on a 97-file change, 1.25 [1.14, 1.38] on a small read-only join. Marked **experimental** accordingly:
-enable it for bulk work, not as a default. `off` is unchanged, byte for byte, and remains the default.
+enable it for bulk work, not as a default. The full contract - surface, guest API, consent, journal,
+steering, MCP, process containment, measurement, decisions, limitations and future work - lives in
+`docs/specs/codemode.md`. `off` is unchanged, byte for byte, and remains the default.
 
 ## v0.8.5 (2026-11-21)
 
