@@ -109,11 +109,20 @@ func (w *Writer) reid() {
 	w.path = filepath.Join(w.dir, fmt.Sprintf("%s-%s-%s.jsonl", w.head.Session.StartedAt.Format("2006-01-02"), w.slug, w.id8))
 }
 
+// transcriptAppend is how a transcript is opened for appending, and it must
+// carry READ access as well as append: LockFileEx refuses a handle without
+// GENERIC_READ or GENERIC_WRITE, and on Windows O_APPEND alone maps the handle
+// to FILE_APPEND_DATA (Go's open clears GENERIC_WRITE when O_APPEND is set), so
+// O_WRONLY|O_APPEND took the writer lock and got ERROR_ACCESS_DENIED - every
+// session failed to materialize on Windows. O_RDWR keeps GENERIC_READ on the
+// handle; the file is still only appended to.
+const transcriptAppend = os.O_RDWR | os.O_APPEND
+
 // Open reopens a session file for appending and returns its entries. The
 // writer lock is taken first: trimming a "partial" last line or repairing
 // calls while another process is mid-write would damage its session.
 func Open(path string) (*Writer, []Entry, error) {
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0o600)
+	f, err := os.OpenFile(path, transcriptAppend, 0o600)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -258,7 +267,7 @@ func (w *Writer) materializeLocked() error {
 	}
 	os.Chmod(w.dir, 0o700)
 	for range 10 {
-		f, err := os.OpenFile(w.path, os.O_CREATE|os.O_EXCL|os.O_WRONLY|os.O_APPEND, 0o600)
+		f, err := os.OpenFile(w.path, os.O_CREATE|os.O_EXCL|transcriptAppend, 0o600)
 		if errors.Is(err, fs.ErrExist) {
 			w.reid()
 			continue
