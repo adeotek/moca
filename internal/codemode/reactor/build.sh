@@ -103,4 +103,4 @@ fi
 cp "$work/a/$OUT" "$OUT"
 cp "$work/quickjs/LICENSE" LICENSE.quickjs-ng
 echo "wrote $OUT ($(wc -c < "$OUT") bytes) from quickjs-ng $qjs_rev"
-echo "next: go test ./internal/codemode -run TestReactorIsEmbedded -v"
+echo "next: go test ./internal/codemode -run TestReactorPin -v"

@@ -139,8 +139,10 @@ func Resume(o StartOptions, path string) (*Agent, error) {
 	// The ownership probe takes the real journal lock, and a live session's
 	// tool call needs that same lock: it runs only after session.Open (which
 	// refuses a transcript another process holds), so a second --resume can
-	// never contend with a running session's Begin. session.Open appends
-	// nothing, so a refusal here still writes nothing. A platform (or a live
+	// never contend with a running session's Begin. session.Open makes the
+	// tail whole (it drops a torn final line and terminates the file with a
+	// newline), so a refusal here can leave that repair behind — but it
+	// appends no entry and changes no record. A platform (or a live
 	// peer) that cannot give verified exclusive ownership refuses the resume
 	// — never an unlocked reconciliation.
 	if mode == config.CodemodeOn {

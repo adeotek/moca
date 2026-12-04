@@ -1027,6 +1027,21 @@ func (s *stageLane) landedJournal(t *stagedTarget) error {
 	return s.env.Journal.Landed(journalTarget(t))
 }
 
+// noteLanded records that a target's bytes are on disk and verified, so any
+// receipt rendered after a later failure reports the file as landed instead of
+// discarded. The disk is the fact: it is noted even when the journal record
+// cannot be written.
+func (s *stageLane) noteLanded(t *stagedTarget) {
+	for _, o := range s.landed {
+		if o.Path == t.display {
+			return
+		}
+	}
+	sum := sha256.Sum256(t.post)
+	s.landed = append(s.landed, stageOutcome{Path: t.display, Bytes: len(t.post),
+		SHA256: hex.EncodeToString(sum[:]), Created: t.absent})
+}
+
 // classifyAfterError decides what a failed commit actually did: the postimage
 // verifies (the write landed and a later step failed), the preimage/absence is
 // still there (nothing was written), or it is ambiguous. Ambiguity is
@@ -1269,6 +1284,7 @@ func (s *stageLane) applySingle(ctx context.Context) (*stageOutcome, *codemode.C
 			if jerr := s.landedJournal(t); jerr != nil {
 				slog.Debug("stage: landed file could not be journaled", "path", t.display, "err", jerr)
 			}
+			s.noteLanded(t)
 			return nil, &codemode.CallError{Class: "host",
 				Message: fmt.Sprintf("%s landed (its postimage verifies) but the write reported an error after the bytes were written (%v); no rollback was attempted and no write will be retried", t.display, err)}
 		case rowNotStarted:
@@ -1291,6 +1307,7 @@ func (s *stageLane) applySingle(ctx context.Context) (*stageOutcome, *codemode.C
 		// outcome as unknown instead of replaying the write.
 		slog.Debug("stage: landed file could not be journaled", "path", t.display, "err", err)
 	}
+	s.noteLanded(t)
 	if s.env.Plan {
 		s.env.PlanWrote = true
 	} else if _, ok := skillRel(s.env, abs); !ok {

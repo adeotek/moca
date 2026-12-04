@@ -4,8 +4,11 @@
 # — a modified wasm, a moved quickjs pin or a drifted SDK shows up as a diff.
 #
 # No `if:` may skip the build: the job's whole value is that a reactor change
-# cannot land without a clean rebuild. Make `reactor` a required status check
-# in branch protection so a path-filtered skip cannot pass as green.
+# cannot land without a clean rebuild. The job is path-filtered, so it must NOT
+# be a universally required status check (a PR that never touches the reactor
+# would wait on a check that never runs); require it only where branch
+# protection supports per-path rules, or pair it with an always-running job that
+# reports the same name.
 name: reactor
 
 on:

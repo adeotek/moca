@@ -11,7 +11,13 @@
 # the only thing that proves those, and a procedure written down once goes stale.
 
 param(
-  [string]$TestProject = (Join-Path $env:USERPROFILE "moca-locklab")
+  [string]$TestProject = (Join-Path $env:USERPROFILE "moca-locklab"),
+  # A model config is required: with empty isolated dirs the binary exits
+  # "no model configured" before writing a transcript, which every check below
+  # would then read as a failure. Defaults to the operator's own config, which
+  # is copied into this run's isolated config dir (the provider's API key is
+  # still read from the environment, never from the copy).
+  [string]$Config = $env:MOCA_TEST_CONFIG
 )
 
 $ErrorActionPreference = "Stop"
@@ -19,16 +25,33 @@ $ErrorActionPreference = "Stop"
 $mocaHome = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 $moca     = Join-Path $mocaHome "bin\moca.exe"
 
+# The config this run uses: -Config, else the operator's own, captured BEFORE
+# the isolated dirs replace the paths it is read from. A missing config is a
+# loud stop: an isolated run with no model exits "no model configured" before it
+# writes anything, which every check below would read as a broken moca.
+if (-not $Config) {
+  $candidates = @()
+  if ($env:XDG_CONFIG_HOME) { $candidates += (Join-Path $env:XDG_CONFIG_HOME "moca\config.jsonc") }
+  if ($env:APPDATA)         { $candidates += (Join-Path $env:APPDATA "moca\config.jsonc") }
+  $candidates += (Join-Path $env:USERPROFILE ".config\moca\config.jsonc")
+  $Config = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+}
+if (-not $Config -or -not (Test-Path $Config)) {
+  throw "no model config found - pass -Config <path to a moca config.jsonc> (or set MOCA_TEST_CONFIG)"
+}
+
 # The whole check runs against its own data and config dirs: the real ones hold
 # the operator's sessions and config, and "newest transcript under the user's
 # data dir" is not this script's session — a concurrent moca, or an old run with
 # no journal, can otherwise make a step green (or crash it) without the run
-# under test. Created inside the scratch project and exported, so the child
-# processes this script spawns inherit them.
+# under test. The dir is unique per invocation, so a repeated run cannot read a
+# previous run's transcript as its own. Created inside the scratch project and
+# exported, so the child processes this script spawns inherit them.
 New-Item -ItemType Directory -Force $TestProject | Out-Null
 if (-not $env:MOCA_WINTEST_ISOLATED) {
-  $iso = Join-Path $TestProject "iso"
-  New-Item -ItemType Directory -Force (Join-Path $iso "data"), (Join-Path $iso "config"), (Join-Path $iso "state") | Out-Null
+  $iso = Join-Path $TestProject ("iso-{0}-{1}" -f (Get-Date -Format "yyyyMMddTHHmmss"), $PID)
+  New-Item -ItemType Directory -Force (Join-Path $iso "data"), (Join-Path $iso "config\moca"), (Join-Path $iso "state") | Out-Null
+  Copy-Item -Path $Config -Destination (Join-Path $iso "config\moca\config.jsonc")
   $env:XDG_DATA_HOME   = Join-Path $iso "data"
   $env:XDG_CONFIG_HOME = Join-Path $iso "config"
   $env:XDG_STATE_HOME  = Join-Path $iso "state"
@@ -48,16 +71,22 @@ function Record {
   Write-Host ("[{0}] {1,-6} {2}{3}" -f $(if ($Ok) { "PASS" } else { "FAIL" }), $Id, $What, $(if ($Detail) { " - $Detail" } else { "" }))
 }
 
-# The newest transcript, or a loud stop: with a $null result every Test-Path
-# below would resolve "$($null).changeset.journal" in the current directory and
-# report False while checking nothing at all. The transcript must be non-empty:
-# a zero-byte file is a failed invocation, not a session.
-function Get-LatestSession {
-  $s = Get-ChildItem (Join-Path $sessions "*.jsonl") -ErrorAction SilentlyContinue |
-         Where-Object { $_.Length -gt 0 } |
-         Sort-Object LastWriteTime | Select-Object -Last 1
-  if (-not $s) { throw "no session transcript under $sessions - did the moca run above fail?" }
-  $s
+# A per-run transcript oracle: snapshot the session names before an invocation
+# and require exactly one new non-empty file after it. The newest transcript can
+# be an older run's file (a step that wrote nothing, a repeated invocation, a
+# concurrent moca), and a zero-byte file is a failed invocation, not a session.
+function Get-SessionNames {
+  @(Get-ChildItem (Join-Path $sessions "*.jsonl") -ErrorAction SilentlyContinue |
+      ForEach-Object { $_.Name })
+}
+
+function Get-NewSession([string[]]$Before) {
+  $new = @(Get-ChildItem (Join-Path $sessions "*.jsonl") -ErrorAction SilentlyContinue |
+             Where-Object { $_.Length -gt 0 -and ($Before -notcontains $_.Name) })
+  if ($new.Count -ne 1) {
+    throw "expected exactly one new non-empty transcript, found $($new.Count) - did the moca run above fail?"
+  }
+  $new[0]
 }
 
 # The record types in a changeset journal, tolerating a torn last line: a crash
@@ -86,8 +115,9 @@ try {
 
   ## S1 - a read-only session leaves no journal and takes no lock
   Write-Host "`n== S1 read-only session`n"
+  $before = Get-SessionNames
   & $moca --approve -p "read readme.md and say what it is"
-  $t = Get-LatestSession
+  $t = Get-NewSession $before
   Write-Host "transcript: $($t.FullName)"
   Record "S1.journal" "no .changeset.journal for a read" (-not (Test-Path "$($t.FullName).changeset.journal"))
   Record "S1.lock"    "no .changeset.lock for a read"   (-not (Test-Path "$($t.FullName).changeset.lock"))
@@ -95,8 +125,9 @@ try {
 
   ## S2 - a mutating session journals, then retires the evidence
   Write-Host "`n== S2 mutating session`n"
+  $before = Get-SessionNames
   & $moca --approve -p "create out.txt containing the word hello"
-  $t2 = Get-LatestSession
+  $t2 = Get-NewSession $before
   $outExists = Test-Path (Join-Path $TestProject "out.txt")
   $outText = if ($outExists) { (Get-Content (Join-Path $TestProject "out.txt") -Raw).Trim() } else { "" }
   Write-Host "out.txt: '$outText'"
@@ -105,7 +136,6 @@ try {
 
   ## S3 - a lock held by another process refuses before dispatch
   Write-Host "`n== S3 a held lock refuses before dispatch`n"
-  $t2 = Get-LatestSession
   $lock = "$($t2.FullName).changeset.lock"
   $before = if (Test-Path (Join-Path $TestProject "out.txt")) { (Get-Content (Join-Path $TestProject "out.txt") -Raw) } else { "" }
   $fs = [System.IO.File]::Open($lock, 'OpenOrCreate', 'ReadWrite', 'ReadWrite')
@@ -123,7 +153,7 @@ try {
 
   ## S4 - a crash inside the honest window, then reconcile
   Write-Host "`n== S4 crash mid-effect`n"
-  $resumePath = Get-LatestSession
+  $resumePath = $t2
   Remove-Item (Join-Path $TestProject "crash.txt") -ErrorAction SilentlyContinue
   # The prompt is quoted for Start-Process: -ArgumentList is joined with spaces
   # without quoting, so an unquoted prompt would reach moca as several positional
@@ -177,19 +207,27 @@ try {
   Record "S4a.window" "begin + effect_intent, no effect_outcome" (($types -contains 'begin') -and $intent -and -not ($types -contains 'effect_outcome'))
 
   & $moca --approve --resume last -p "what happened to the previous call?"
-  $receipt = Select-String -Path $t3.FullName -Pattern "moca restarted before this call's result was recorded" |
-               Select-Object -Last 1
+  $receipts = @(Select-String -Path $t3.FullName -Pattern "moca restarted before this call's result was recorded")
+  $receipt = if ($receipts.Count) { $receipts[-1] } else { $null }
   if ($receipt) { Write-Host $receipt.Line }
   Record "S4b.retired"  "the journal sidecar was retired"            (-not (Test-Path $journal))
   Record "S4b.noRerun"  "crash.txt is absent (nothing re-ran)"        (-not (Test-Path (Join-Path $TestProject "crash.txt")))
-  Record "S4b.receipt"  "the transcript carries one recovery receipt" ([bool]$receipt)
+  # Exactly one: Select-Object -Last 1 would hide a duplicate receipt, and one
+  # factual result per unanswered use is the contract.
+  Record "S4b.receipt"  "the transcript carries exactly one recovery receipt" ($receipts.Count -eq 1)
   if ($receipt) {
     $line = $receipt.Line
-    # The receipt ends with a disclaimer containing 'did not run' ("an unknown
-    # outcome is not evidence that a command did not run"), so the lie check
-    # excepts that sentence rather than matching the phrase.
-    $claimsDidNotRun = ($line -match 'did not run') -and ($line -notmatch 'not evidence that a command did not run')
-    $saysUnknown = $line -match 'outcome\s+(is\s+)?unknown'
+    # The disclaimer's own "did not run" is not a claim about this command, so
+    # it cannot be excepted from the whole line: a receipt that both claimed the
+    # command did not run and carried the disclaimer would pass. Split into
+    # statements, drop the disclaimer statement, and check each remaining one.
+    $claimsDidNotRun = $false
+    $saysUnknown = $false
+    foreach ($stmt in ($line -split '(?<=[.;])\s+')) {
+      if ($stmt -match 'not evidence that a command did not run') { continue }
+      if ($stmt -match 'did not run') { $claimsDidNotRun = $true }
+      if ($stmt -match 'outcome\s+(is\s+)?unknown') { $saysUnknown = $true }
+    }
     Record "S4b.honest" "the receipt does not claim the command did not run" (-not $claimsDidNotRun)
     if ($intent) {
       Record "S4b.verdict" "an admitted effect is reported as outcome unknown" $saysUnknown

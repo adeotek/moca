@@ -76,4 +76,40 @@ python3 "$SCEN/oracle.py" --fixture "$SCEN/fixture" --candidate "$SCEN/fixture" 
   && fail "the pristine fixture must fail the oracle"
 pass "negative control: staged-but-not-applied is caught"
 
+# 4. The checker's transcript arm. A solved tree is not evidence by itself: the
+# run must have invoked the shipped verifier and received its PASS. Historic
+# campaign transcripts predate the python3 allowlist (their verify call is a
+# recorded refusal), so only these synthetic shapes are graded here — never an
+# old row.
+mk_transcript() { # path body isError
+  python3 - "$1" "$2" "$3" <<'PY'
+import json, sys
+path, body, iserr = sys.argv[1], sys.argv[2], sys.argv[3] == "true"
+rows = [
+    {"type": "tool_use", "toolUse": {"call": {"id": "call_x", "name": "shell",
+                                              "input": {"command": "python3 verify.py"}}}},
+    {"type": "tool_result", "toolResult": {"callId": "call_x", "content": body, "isError": iserr}},
+    {"type": "message", "message": {"role": "assistant", "content": [{"type": "text",
+     "text": "updated=96 services,96 manifest tags\nuntouched=24 services,1 legacy entries"}]}},
+]
+with open(path, "w") as f:
+    for r in rows:
+        f.write(json.dumps(r) + "\n")
+PY
+}
+mk_transcript "$TMP/verified.jsonl" "PASS: every rollout service is rotated; every other entry is untouched" false
+( cd "$TMP/script" && SESSION="$TMP/verified.jsonl" bash "$SCEN/check.sh" >/dev/null ) \
+  || fail "check.sh must accept a verified run"
+pass "a verified run passes the checker"
+
+mk_transcript "$TMP/unverified.jsonl" "updated services" false
+( cd "$TMP/script" && SESSION="$TMP/unverified.jsonl" bash "$SCEN/check.sh" >/dev/null 2>&1 ) \
+  && fail "check.sh must reject a run that never verified"
+pass "negative control: an unverified run is rejected"
+
+mk_transcript "$TMP/failed.jsonl" "FAIL: services/svc-000 stray" true
+( cd "$TMP/script" && SESSION="$TMP/failed.jsonl" bash "$SCEN/check.sh" >/dev/null 2>&1 ) \
+  && fail "check.sh must reject a run whose verifier reported FAIL"
+pass "negative control: a failed verification is rejected"
+
 echo "v4-bulk selftest: PASS"

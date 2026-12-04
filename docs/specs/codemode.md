@@ -88,7 +88,8 @@ The outer tool takes one program and its lane:
 ```
 
 `program` is the whole script (UTF-8, at most 64 KiB), `lane` is `stage` (default) or `live`, and
-`timeout_ms` is an optional active deadline that can only lower the configured one. No other field
+`timeout_ms` is an optional active deadline, clamped to 1–30 s (default 10 s) — the request sets the
+deadline inside that band, it is not a ceiling on the configured value. No other field
 is accepted. A program is evaluated **once**, never restarted from source; there is no replay, no
 second interpreter and no speculative execution. One execution slot exists per process: a second
 concurrent program is refused as `busy` rather than queued.
@@ -115,7 +116,7 @@ verified against each other before the first guest exists.
 
 | method | lane | contract |
 |---|---|---|
-| `tools.read({path,offset?,limit?})` | both | Numbered rows plus the direct tool's footer metadata; offset defaults to 1, limit to 400 and is capped at 2000 lines, a line over 2000 bytes is clipped on a UTF-8 boundary, the window budget is 50,000 characters and a file over 256 MiB is refused. |
+| `tools.read({path,offset?,limit?})` | both | Numbered rows plus the direct tool's footer metadata; offset defaults to 1, limit to 400 and is capped at 2000 lines, a line over 2000 bytes is clipped on a UTF-8 boundary, the window budget is 50,000 bytes (the same byte count the direct `read` tool charges) and a file over 256 MiB is refused. |
 | `tools.search({pattern,path?,glob?,files_only?})` | both | RE2 search with typed hits; dot-directories and dot-files are skipped, files over 4 MiB are skipped, 100 hits are shown and up to 5000 collected. Unlike the direct `search` it does **not** read `.gitignore`/`.ignore` (a documented limitation: the guest walker is self-contained, the direct tool's ignore parser lives in `internal/tools`). |
 | `tools.ls({path?,hidden?})` | both | One directory level, typed entries, sorted, 1000-entry display cap. |
 | `tools.batchRead([{tool,args}])` or `{requests:[…]}` | both | 1–16 local `read`/`search`/`ls` requests in one host call, serially and in declared order; one typed result per element. |
@@ -160,7 +161,10 @@ The program's JSON-serializable return value is the tool result. A success is
 staged program adds `applied`/`batch`. A failure is
 `{"version":1,"status":"failed","class":…,"message":…}`; a value JSON cannot carry (a cycle, a
 BigInt, a function) is
-`"status":"unserializable"` with a message, never a silent null. The guest's private completion
+`"status":"unserializable"` with a message, never a silent null — the value is walked before it is
+serialized, so a nested function or symbol fails the run instead of becoming an invisible `null`.
+A failed or stopped receipt derives `discarded` from the same facts the journal holds: a staged file
+whose postimage verified is named in `landed` and is never counted discarded. The guest's private completion
 object is accepted only at its current version, with a known status and the declared shape, so a
 program cannot authorize files or publish state by forging one. Failures carry a typed class —
 `invalid_args`, `refused`, `limit`, `timeout`, `cancelled`, `busy`, `mismatch`, `syntax`, `script`,
@@ -485,9 +489,11 @@ answer and is refused as `ineligible` before any effect; the on-arm solves went 
 staged applies and the live shell lane. The aggregate-consent path was demonstrated separately by the
 ACP driver rehearsal (`test/evals/acpc`, `allow-once`), which is a green fixture, **not** a course of
 the billed measurement: no billed session exercised one aggregate consent. **336 sessions, $6.6604 of
-the $30 ceiling.** Each arm metered every
-outbound inference attempt before send against one shared ledger; an attempt whose charge could not
-be reconciled blocked the verdict, and a cap refusal before send was not a free replacement trial.
+the $30 ceiling.** The runner keeps the ledger **estimate-based**: each session is pre-reserved at a
+per-session estimate before it starts, the ceiling is a hard stop over completed cost plus every
+outstanding reservation, and the row's measured cost replaces the estimate when it is recorded.
+There is no per-inference metering — the manifest and the runner say so — so the ceiling is a
+session-budget guard, not a provider-side cap.
 The campaign was predeclared at 70 sessions per arm per scenario; the triage cell was extended to 98 per arm by a
 separate predeclaration after round 1 left it unpinned.
 

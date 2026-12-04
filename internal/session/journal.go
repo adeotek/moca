@@ -203,7 +203,10 @@ func journalIdentity(transcript string) (JournalIdentity, error) {
 	}, nil
 }
 
-// readFirstLine returns the first line of f, up to 1 MiB.
+// readFirstLine returns the first line of f, up to maxHeaderLine — the same
+// limit ReadRawHeader applies. A smaller limit here would let a session open
+// (the header reader accepts it) and then fail every resume and journal open
+// with "header line is too long".
 func readFirstLine(f *os.File) ([]byte, error) {
 	buf := make([]byte, 0, 4096)
 	tmp := make([]byte, 4096)
@@ -213,7 +216,7 @@ func readFirstLine(f *os.File) ([]byte, error) {
 		if i := bytes.IndexByte(buf, '\n'); i >= 0 {
 			return buf[:i], nil
 		}
-		if len(buf) > 1<<20 {
+		if len(buf) > maxHeaderLine {
 			return nil, errors.New("header line is too long")
 		}
 		if err != nil {

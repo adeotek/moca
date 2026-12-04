@@ -12,6 +12,7 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 
@@ -121,16 +122,34 @@ func journalRefusal(toolName string, err error) tools.Result {
 		err, toolName, verb, tools.JournalRemedy)}
 }
 
+// mcpIndexRead reports whether a direct mcp call is one of the proxy's
+// read-only index reads (action=search/describe). They change nothing, so they
+// open no journal: a session that only searched the index must leave no
+// sidecar, exactly like a read.
+func mcpIndexRead(call llm.ToolCall) bool {
+	if call.Name != "mcp" {
+		return false
+	}
+	var a struct {
+		Action string `json:"action"`
+	}
+	if json.Unmarshal(call.Input, &a) != nil {
+		return false
+	}
+	return a.Action == "search" || a.Action == "describe"
+}
+
 // runTool dispatches one outer call with its journal wired in. Every mutating
 // direct call — write, edit, shell, mcp — is journaled in every mode; a
-// read-only direct call (read, search, ls, web) opens nothing and takes no
-// lock. In off mode a mutating call whose journal cannot be opened with
+// read-only direct call (read, search, ls, web, and the mcp tool's
+// action=search/describe index reads) opens nothing and takes no lock. In off
+// mode a mutating call whose journal cannot be opened with
 // verified exclusive ownership refuses before dispatch — never an unjournaled
 // effect. In on mode the outer tool is codemode and the journal is required
 // for the whole call: a stage or effect that cannot record itself refuses
 // before writing or running.
 func (a *Agent) runTool(ctx context.Context, call llm.ToolCall, use session.Entry) (tools.Result, *session.Journal) {
-	if !a.codemode && !tools.IsMutatingTool(call.Name) {
+	if !a.codemode && (!tools.IsMutatingTool(call.Name) || mcpIndexRead(call)) {
 		return a.opts.Tools.Run(ctx, a.opts.Env, call), nil
 	}
 	j, ordinal, jerr := a.openCallJournal(use)

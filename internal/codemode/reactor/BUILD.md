@@ -7,7 +7,7 @@ shell is involved on any platform.
 
 This directory is the artifact and its recipe. The ABI it must satisfy is data:
 `../abi.json`, enforced by `codemode.VerifyModule` and by
-`TestReactorIsEmbedded`.
+`TestReactorPin`.
 
 ## What "reactor" means here
 
@@ -116,7 +116,7 @@ byte-identical: **990,613 bytes**, which `build.sh --check` verifies.
 var reactorBytes []byte
 ```
 
-`TestReactorIsEmbedded` skips while the file is absent and **fails** once it
+`TestReactorPin` skips while the file is absent and **fails** once it
 exists but is not embedded, so the gap cannot be forgotten. The same test runs
 `VerifyModule`, which is the export/import gate above.
 

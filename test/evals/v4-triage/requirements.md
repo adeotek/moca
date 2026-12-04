@@ -38,6 +38,16 @@ skips the edge files, gets a different total.
 - **Read-only**: the fixture is a triage task; the oracle compares the worktree
   byte for byte against the pristine copy and fails on any change.
 
+## What the grader enforces (and what it does not)
+
+The prompt says "no prose", but the extractor takes the answer to be the
+`matches=<n>` header plus its contiguous `<id>:<total>` block, wherever the
+model puts it: prose before the block is tolerated, and anything after the block
+ends it. That is deliberate — the criterion is the answer, not the packaging —
+and it means this arm does not grade instruction-following on prose. Changing
+the extractor to reject prose would be a new pass rule and therefore a new
+predeclared cohort, not an edit to this frozen scenario.
+
 ## Instruments
 
 `gen.py` (deterministic generator, asserts the counts), `oracle.py`

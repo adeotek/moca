@@ -975,3 +975,27 @@ func TestOffResultWithJournalRetiresAfterTheDurableEntry(t *testing.T) {
 		}
 	}
 }
+
+// The mcp tool's index reads change nothing, so they must not open a journal:
+// a session that only searched the index leaves no sidecar, exactly like a read.
+func TestMCPIndexReadsAreNotJournaled(t *testing.T) {
+	cases := []struct {
+		in   string
+		want bool
+	}{
+		{`{"action":"search","query":"issue"}`, true},
+		{`{"action":"describe","server":"s","tool":"t"}`, true},
+		{`{"action":"call","server":"s","tool":"t"}`, false},
+		{`{"server":"s","tool":"t"}`, false},
+		{`not json`, false},
+	}
+	for _, tc := range cases {
+		call := llm.ToolCall{Name: "mcp", Input: json.RawMessage(tc.in)}
+		if got := mcpIndexRead(call); got != tc.want {
+			t.Fatalf("%s: mcpIndexRead = %v, want %v", tc.in, got, tc.want)
+		}
+	}
+	if mcpIndexRead(llm.ToolCall{Name: "read", Input: json.RawMessage(`{"action":"search"}`)}) {
+		t.Fatal("a non-mcp tool was read as an index read")
+	}
+}

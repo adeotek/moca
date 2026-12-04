@@ -282,13 +282,16 @@ program instead of a long ladder of direct calls (the measured saving is on bulk
 read-only join measured slower — see the experiment note below).
 
 ```js
-const files = (await tools.search({ pattern: "service.yaml", path: "services" })).map(r => r.path);
-for (const f of files) {
+const found = await tools.search({ pattern: "image: v1", path: "services", glob: "service.yaml" });
+for (const f of found.hits.map(h => h.path)) {
   const doc = await tools.read({ path: f });
   tools.stageEdit({ path: f, old_string: "image: v1", new_string: "image: v2" });
 }
-log(`staged ${files.length} services`);   // applied when the program returns
+log(`staged ${found.total} matches in ${found.hits.length} files`);   // applied when the program returns
 ```
+
+`tools.search` answers with a `{total, complete, hits:[{path, line?, text?}], reasons?}` record — the
+pattern is a content regex, `glob` is the filename filter, and `hits` is the array to iterate.
 
 Two lanes, chosen by the program: `stage` (the default) stages writes into an overlay and applies them
 once, after a successful return; `live` runs `tools.shell` and `tools.mcp.call` serially through the

@@ -89,6 +89,10 @@ func TestFixtureUnserializableCompletion(t *testing.T) {
 		{"bigint", `return {n: 10n}`},
 		{"root bigint", `return 10n`},
 		{"function", `return function () {}`},
+		// JSON.stringify turns a nested function or symbol into null without
+		// throwing: walking the value is the only way to fail these.
+		{"nested function", `return [1, function () { return 2; }, 3]`},
+		{"nested symbol", `return {ok: 1, deep: {s: Symbol("x")}}`},
 	}
 	for _, tc := range cases {
 		res, cerr := run(t, tc.src, rec, Options{})

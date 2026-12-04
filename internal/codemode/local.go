@@ -35,7 +35,7 @@ import (
 const (
 	readMaxLines     = 2000
 	readDefaultLines = 400
-	readMaxChars     = 50_000
+	readMaxBytes     = 50_000
 	readMaxLineLen   = 2000
 	readMaxFileSize  = 256 << 20
 )
@@ -336,7 +336,7 @@ func readWindow(r io.Reader, offset, limit int) (ReadRecord, *CallError) {
 			line = clipUTF8(line, readMaxLineLen) + " [… line truncated]"
 		}
 		entryBytes := len(line) + len(strconv.Itoa(lineNo)) + 2 // "N|" + "\n"
-		if chars+entryBytes > readMaxChars && lineNo > offset {
+		if chars+entryBytes > readMaxBytes && lineNo > offset {
 			skippedChars = true
 			continue // keep scanning to report the real total
 		}
@@ -357,7 +357,7 @@ func readWindow(r io.Reader, offset, limit int) (ReadRecord, *CallError) {
 			offset, last, total, last+1)
 		rec.Reasons = append(rec.Reasons, fmt.Sprintf("the window is %d of %d lines", last-offset+1, total))
 		if skippedChars {
-			rec.Reasons = append(rec.Reasons, fmt.Sprintf("the %d-byte record budget clipped the window", readMaxChars))
+			rec.Reasons = append(rec.Reasons, fmt.Sprintf("the %d-byte record budget clipped the window", readMaxBytes))
 		}
 	}
 	return rec, nil

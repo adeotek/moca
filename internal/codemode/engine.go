@@ -482,13 +482,30 @@ func (in *instance) close(ctx context.Context) {
 const completionHead = `;return (async () => {` +
 	` const __str = JSON.stringify, __par = JSON.parse, __create = Object.create, __String = String;` +
 	` const __AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;` +
+	` const __bad = (v, seen) => {` +
+	`  const t = typeof v;` +
+	`  if (t === "function" || t === "symbol" || t === "bigint") { return t; }` +
+	`  if (v === null || t !== "object") { return ""; }` +
+	`  if (seen.has(v)) { return "a circular reference"; }` +
+	`  seen.add(v); let r = "";` +
+	`  if (Array.isArray(v)) { for (let i = 0; i < v.length; i++) { r = __bad(v[i], seen); if (r) { return r; } } }` +
+	`  else { const ks = Object.keys(v); for (let i = 0; i < ks.length && !r; i++) { if (ks[i] !== "toJSON") { r = __bad(v[ks[i]], seen); } } }` +
+	`  seen.delete(v); return r;` +
+	` };` +
 	` const __done = (v) => {` +
 	` let status = "ok", value = null, message = "";` +
 	` if (v === undefined) { v = null; }` +
-	` try { const s = __str(v);` +
+	// JSON.stringify silently turns a nested function, symbol or BigInt into
+	// null (or throws on a cycle): walk the value first so a return is never
+	// reported as ok with a member the caller cannot see. A toJSON key is
+	// skipped — JSON.stringify calls it, so its function is not a value in the
+	// result (a Date must stay serializable).
+	` let bad = ""; try { bad = __bad(v, new Set()); } catch (e) { bad = "an unreadable value"; }` +
+	` if (bad) { status = "unserializable"; message = "the program returned a value JSON cannot carry (" + bad + ")"; }` +
+	` else { try { const s = __str(v);` +
 	` if (s === undefined) { status = "unserializable"; message = "the program returned a function or symbol, which JSON cannot carry"; }` +
 	` else { value = __par(s); }` +
-	` } catch (e) { status = "unserializable"; message = "the program returned a value JSON cannot carry: " + (e && e.message ? e.message : __String(e)); }` +
+	` } catch (e) { status = "unserializable"; message = "the program returned a value JSON cannot carry: " + (e && e.message ? e.message : __String(e)); } }` +
 	` const o = __create(null); o.moca = 1; o.status = status; o.value = value; o.message = message; return o;` +
 	` }; const __src = `
 

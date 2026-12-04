@@ -65,6 +65,10 @@ for (a, s), c in cells.items():
 
 print(f"\ntotal {done}/{target} sessions for tag {tag} ({min(100.0, 100.0 * done / target):.1f}%)  "
       f"spend ${spend:.4f} of ${ceiling:.0f} ({100.0 * spend / ceiling:.2f}%)")
+if done > target:
+    print(f"note: the ledger holds more rows than the current plan for tag {tag} ({done} > {target}) — "
+          f"the tag mixes rounds or a cell size changed; this tool does not reinterpret recorded outcomes. "
+          f"Pass a fresh --tag to run.sh for a new measurement.")
 if fallback:
     h = remaining_seconds / 3600.0
     print(f"remaining ~{h:.1f} h at the observed mean ({fallback:.0f} s/session), "

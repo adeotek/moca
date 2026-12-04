@@ -36,15 +36,19 @@ func Delete(path string) error {
 		}
 		return fmt.Errorf("%s: %w", path, err)
 	}
-	if err := deleteSidecars(path); err != nil {
-		return err
-	}
+	// The transcript goes first: a failed unlink (a permission error, a handle
+	// the platform will not let go) must leave the evidence that explains the
+	// session in place. Sidecars first would silently orphan a row whose journal
+	// no longer exists.
 	if lockRemoveNeedsClose {
 		// Windows refuses to unlink a file this very process still holds open
 		// (no FILE_SHARE_DELETE): close it first, releasing the lock.
 		f.Close()
 	}
-	return os.Remove(path)
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return deleteSidecars(path)
 }
 
 // deleteSidecars removes only this session's journal and lock. A journal a

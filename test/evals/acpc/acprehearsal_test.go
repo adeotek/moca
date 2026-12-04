@@ -1225,9 +1225,9 @@ func TestACPRehearsal(t *testing.T) {
 		// search and describe ask nothing, the call raises exactly its own
 		// ordinary approval, and only the call leaves a completed effect row.
 		program := `const s = await tools.mcp.search({server:"scripted", query:"issue"});` +
-			` const d = await tools.mcp.describe({server:s[0].server, tool:s[0].tool});` +
+			` const d = await tools.mcp.describe({server:s.hits[0].server, tool:s.hits[0].tool});` +
 			` const c = await tools.mcp.call({server:d.server, tool:d.tool, args:{title:"found-by-search"}});` +
-			` return {n:s.length, tool:s[0].tool, desc:d.description, schema:!!d.input_schema, value:c.content};`
+			` return {n:s.hits.length, tool:s.hits[0].tool, desc:d.description, schema:!!d.input_schema, value:c.content};`
 		llm := provider(t, codemodeLaneCall("live", program), text("live mcp search done"))
 		sb := newSandbox(t, "", llm.URL)
 		sb.setCodemodeMCP(t, llm.URL, os.Args[0])

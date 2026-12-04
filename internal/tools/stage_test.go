@@ -634,7 +634,8 @@ func TestStageOutsideRootAsksOnApply(t *testing.T) {
 }
 
 // A return JSON cannot carry is the envelope's typed unserializable status,
-// never a null value.
+// never a null value — and it is a status, not a class: the receipt carries no
+// `class` for it (§4).
 func TestStageUnserializableIsTyped(t *testing.T) {
 	env, _ := testEnv(t)
 	r := stageRun(t, env, `const o = {a: 1}; o.self = o; return o;`)
@@ -642,8 +643,11 @@ func TestStageUnserializableIsTyped(t *testing.T) {
 		t.Fatalf("a cycle must fail: %s", r.Content)
 	}
 	out := decodeStageResult(t, r)
-	if out.Status != codemode.StatusUnserializable || out.Class != codemode.StatusUnserializable || out.Message == "" {
+	if out.Status != codemode.StatusUnserializable || out.Class != "" || out.Message == "" {
 		t.Fatalf("result = %+v", out)
+	}
+	if strings.Contains(r.Content, `"class"`) {
+		t.Fatalf("an unserializable receipt carries a class: %s", r.Content)
 	}
 	if len(out.Value) != 0 {
 		t.Fatalf("an unserializable run carried a value: %s", out.Value)
@@ -1529,5 +1533,31 @@ func TestStageBatchRevalidatesAtEveryEffectBoundary(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(filepath.Join(root, "b.txt")); string(b) != "changed\n" {
 		t.Fatalf("the intervening edit was overwritten: %q", b)
+	}
+}
+
+// A singleton that landed and then failed a later step must not be counted
+// discarded: the file, the journal and the structured receipt have to agree.
+// This pinned the books-keeping error that once reported "notes.txt landed"
+// and `"discarded":1` in the same receipt.
+func TestALandedSingletonIsNeverCountedDiscarded(t *testing.T) {
+	tgt := &stagedTarget{path: "/w/notes.txt", display: "notes.txt", post: []byte("hello")}
+	lane := &stageLane{targets: []*stagedTarget{tgt}}
+	lane.noteLanded(tgt)
+	res := codemodeFailed(&codemode.CallError{Class: "host",
+		Message: "notes.txt landed (its postimage verifies) but the write reported an error after the bytes were written"}, codemode.Result{}, lane, &liveLane{}, 3)
+	var got struct {
+		Status    string   `json:"status"`
+		Discarded int      `json:"discarded"`
+		Landed    []string `json:"landed"`
+	}
+	if err := json.Unmarshal([]byte(res.Content), &got); err != nil {
+		t.Fatalf("receipt: %v: %s", err, res.Content)
+	}
+	if got.Discarded != 0 {
+		t.Fatalf("discarded = %d, want 0: the file landed: %s", got.Discarded, res.Content)
+	}
+	if len(got.Landed) != 1 || got.Landed[0] != "notes.txt" {
+		t.Fatalf("landed = %v, want [notes.txt]: %s", got.Landed, res.Content)
 	}
 }

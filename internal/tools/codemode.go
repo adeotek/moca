@@ -91,16 +91,20 @@ type codemodeOutput struct {
 // success envelope carries, so a partial or ambiguous batch is never summarized
 // away.
 type codemodeError struct {
-	Version   int         `json:"version"`
-	Status    string      `json:"status"`
-	Class     string      `json:"class"`
-	Message   string      `json:"message"`
-	Line      int         `json:"line,omitempty"`
-	Calls     int         `json:"calls"`
-	MS        int64       `json:"ms"`
-	Discarded int         `json:"discarded,omitempty"`
-	Batch     *stageBatch `json:"batch,omitempty"`
-	Effects   []effectRow `json:"effects,omitempty"`
+	Version   int    `json:"version"`
+	Status    string `json:"status"`
+	Class     string `json:"class,omitempty"`
+	Message   string `json:"message"`
+	Line      int    `json:"line,omitempty"`
+	Calls     int    `json:"calls"`
+	MS        int64  `json:"ms"`
+	Discarded int    `json:"discarded,omitempty"`
+	// Landed names the staged files whose bytes are on disk and verified. A
+	// failed receipt that names one of them must not also count it discarded:
+	// the disk and the journal are the facts, the count is derived from them.
+	Landed  []string    `json:"landed,omitempty"`
+	Batch   *stageBatch `json:"batch,omitempty"`
+	Effects []effectRow `json:"effects,omitempty"`
 	// Stop names the run's admission cause when it is what ended the program:
 	// "steer" (a queued user message) or "cancel" (a cancelled run). It is
 	// absent for an ordinary failure, and it is never inferred from guest
@@ -271,7 +275,7 @@ func codemodeStopped(cause string, res codemode.Result, lane *stageLane, live *l
 			}
 		} else if len(lane.targets) == 1 {
 			msg += "; the staged file was not applied"
-			discarded = 1
+			discarded = len(lane.targets) - len(lane.landed)
 		}
 	}
 	if cause == InterruptSteer {
@@ -279,7 +283,7 @@ func codemodeStopped(cause string, res codemode.Result, lane *stageLane, live *l
 	}
 	out := codemodeError{
 		Version: codemodeVersion, Status: "stopped", Class: "cancelled", Message: msg,
-		Calls: res.Calls, MS: ms, Discarded: discarded, Batch: batch, Effects: live.effects(), Stop: cause,
+		Calls: res.Calls, MS: ms, Discarded: discarded, Landed: landedPaths(lane), Batch: batch, Effects: live.effects(), Stop: cause,
 	}
 	if v := res.Value; len(v) > 0 && string(v) != "null" {
 		out.Value = v
@@ -297,13 +301,30 @@ func codemodeStopped(cause string, res codemode.Result, lane *stageLane, live *l
 	return Result{Content: string(b), IsError: true, Summary: "codemode: stopped (" + cause + ")"}
 }
 
+// landedPaths is the failed/stopped receipt's landed list: the staged files
+// whose bytes are on disk and verified.
+func landedPaths(lane *stageLane) []string {
+	if lane == nil || len(lane.landed) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(lane.landed))
+	for _, o := range lane.landed {
+		out = append(out, o.Path)
+	}
+	return out
+}
+
 // codemodeFailed renders a failed run: a typed status (unserializable is its
 // own), the class and message, and how many staged images were discarded —
 // nothing is ever written on an error path.
 func codemodeFailed(cerr *codemode.CallError, res codemode.Result, lane *stageLane, live *liveLane, ms int64) Result {
 	status := "failed"
-	if cerr.Class == codemode.StatusUnserializable {
+	class := cerr.Class
+	if class == codemode.StatusUnserializable {
+		// unserializable is a completion status, not a failure class (§4): the
+		// receipt says status:"unserializable" and carries no class.
 		status = codemode.StatusUnserializable
+		class = ""
 	}
 	discarded := 0
 	var batch *stageBatch
@@ -319,11 +340,19 @@ func codemodeFailed(cerr *codemode.CallError, res codemode.Result, lane *stageLa
 		}
 		if batch != nil {
 			discarded = batch.Discarded
+		} else {
+			// A singleton that landed before a later step failed is not
+			// discarded: the disk and the journal say otherwise.
+			discarded = len(lane.targets) - len(lane.landed)
+			if discarded < 0 {
+				discarded = 0
+			}
 		}
 	}
 	b, err := json.Marshal(codemodeError{
-		Version: codemodeVersion, Status: status, Class: cerr.Class, Message: cerr.Message,
-		Line: cerr.Line, Calls: res.Calls, MS: ms, Discarded: discarded, Batch: batch, Effects: live.effects(),
+		Version: codemodeVersion, Status: status, Class: class, Message: cerr.Message,
+		Line: cerr.Line, Calls: res.Calls, MS: ms, Discarded: discarded, Landed: landedPaths(lane),
+		Batch: batch, Effects: live.effects(),
 		Text: res.Texts, Log: res.Logs,
 	})
 	if err != nil {
