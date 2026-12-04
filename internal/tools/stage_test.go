@@ -46,6 +46,8 @@ type stageResult struct {
 	Applied   []stageOutcome  `json:"applied"`
 	Batch     *stageBatch     `json:"batch"`
 	Discarded int             `json:"discarded"`
+	Text      []string        `json:"text"`
+	Log       []string        `json:"log"`
 }
 
 func decodeStageResult(t *testing.T, r Result) stageResult {
@@ -1295,5 +1297,237 @@ func TestStageBatchLandedButRecordFailed(t *testing.T) {
 		if got, err := os.ReadFile(filepath.Join(root, name)); err != nil || string(got) != want {
 			t.Fatalf("%s = %q / %v", name, got, err)
 		}
+	}
+}
+
+// tamperSnap runs the ordinary commit and then replaces the file on disk: the
+// bytes that reached the write are not the bytes that stayed, exactly what a
+// postimage check exists to catch.
+type tamperSnap struct{ content []byte }
+
+func (s tamperSnap) Guard(p string, w func() error) error {
+	if err := w(); err != nil {
+		return err
+	}
+	return os.WriteFile(p, s.content, 0o644)
+}
+
+// A singleton's commit boundary is the batch's: a target another process
+// deleted, or one that appeared where a create was staged, is refused instead
+// of being resurrected or overwritten, and nothing is written.
+func TestStageSingletonRefusesAStaleTarget(t *testing.T) {
+	t.Run("deleted edit target", func(t *testing.T) {
+		env, root := testEnv(t)
+		p := writeAndRead(t, env, root, "a.txt", "old\n")
+		lane := stageLaneFor(env)
+		if _, cerr := lane.stageEdit(laneArgs(t, map[string]any{"path": "a.txt", "old_string": "old", "new_string": "new"})); cerr != nil {
+			t.Fatalf("stage: %+v", cerr)
+		}
+		if err := os.Remove(p); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, cerr := lane.apply(context.Background()); cerr == nil || cerr.Class != "changed" {
+			t.Fatalf("apply = %+v, want a changed refusal", cerr)
+		}
+		if _, err := os.Stat(p); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("the deleted target was resurrected: %v", err)
+		}
+	})
+	t.Run("appeared create target", func(t *testing.T) {
+		env, root := testEnv(t)
+		lane := stageLaneFor(env)
+		if _, cerr := lane.stageWrite(laneArgs(t, map[string]any{"path": "b.txt", "content": "staged\n"})); cerr != nil {
+			t.Fatalf("stage: %+v", cerr)
+		}
+		p := filepath.Join(root, "b.txt")
+		if err := os.WriteFile(p, []byte("intruder\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, cerr := lane.apply(context.Background()); cerr == nil || cerr.Class != "changed" {
+			t.Fatalf("apply = %+v, want a changed refusal", cerr)
+		}
+		if b, _ := os.ReadFile(p); string(b) != "intruder\n" {
+			t.Fatalf("the appeared target was overwritten: %q", b)
+		}
+	})
+}
+
+// A singleton whose commit returns success but whose bytes did not stay is
+// outcome_unknown: the receipt never reports the staged digest as applied, and
+// the journal records no landing.
+func TestStageSingletonVerifiesItsPostimage(t *testing.T) {
+	env, root := testEnv(t)
+	j := journalProbe(t, root)
+	env.Journal = j
+	env.Snap = tamperSnap{content: []byte("tampered\n")}
+	p := writeAndRead(t, env, root, "a.txt", "old\n")
+	lane := stageLaneFor(env)
+	if _, cerr := lane.stageEdit(laneArgs(t, map[string]any{"path": "a.txt", "old_string": "old", "new_string": "new"})); cerr != nil {
+		t.Fatalf("stage: %+v", cerr)
+	}
+	_, _, cerr := lane.apply(context.Background())
+	if cerr == nil || cerr.Class != "outcome_unknown" {
+		t.Fatalf("apply = %+v, want outcome_unknown", cerr)
+	}
+	if b, _ := os.ReadFile(p); string(b) != "tampered\n" {
+		t.Fatalf("disk = %q", b)
+	}
+	for _, c := range j.calls {
+		if strings.HasPrefix(c, "target-landed") {
+			t.Fatalf("a tampered target was journaled as landed: %v", j.calls)
+		}
+	}
+}
+
+// A staged edit passes the failing-test investigation guard exactly as the
+// direct edit tool does: "stage one file per program" is not an escape hatch.
+func TestStageSingletonEditHonoursTheInvestigationGuard(t *testing.T) {
+	env, root := testEnv(t)
+	p := writeAndRead(t, env, root, "a.txt", "old\n")
+	env.TestFailed = true // read and searched, but never looked for the cause
+	env.TestSeen = true
+	env.Searched = false
+	lane := stageLaneFor(env)
+	if _, cerr := lane.stageEdit(laneArgs(t, map[string]any{"path": "a.txt", "old_string": "old", "new_string": "new"})); cerr != nil {
+		t.Fatalf("stage: %+v", cerr)
+	}
+	if _, _, cerr := lane.apply(context.Background()); cerr == nil || cerr.Class != "refused" {
+		t.Fatalf("apply = %+v, want the investigation refusal", cerr)
+	}
+	if b, _ := os.ReadFile(p); string(b) != "old\n" {
+		t.Fatalf("the refused edit landed: %q", b)
+	}
+	if !env.internalRefusal {
+		t.Fatal("moca's own protocol refusal must be marked internal")
+	}
+}
+
+// Diagnostics survive the failure they exist to explain: a program that emits
+// text and log and then throws returns both in the outer receipt.
+func TestStageFailureKeepsTextAndLog(t *testing.T) {
+	env, _ := testEnv(t)
+	r := stageRun(t, env, `await text("before"); await log("diagnostic"); throw new Error("later");`)
+	if !r.IsError {
+		t.Fatalf("the program did not fail: %s", r.Content)
+	}
+	out := decodeStageResult(t, r)
+	if out.Class != "script" || !strings.Contains(out.Message, "later") {
+		t.Fatalf("failure = %+v", out)
+	}
+	if len(out.Text) != 1 || out.Text[0] != "before" {
+		t.Fatalf("text = %v, want the emitted line", out.Text)
+	}
+	if len(out.Log) != 1 || out.Log[0] != "diagnostic" {
+		t.Fatalf("log = %v, want the diagnostic", out.Log)
+	}
+}
+
+// A failing verification arms the investigation protocol, and the steps the
+// model takes inside its program count: a nested read of the failing test and
+// a nested search satisfy the gate the batch enforces, so the repair can land.
+func TestStageNestedInvestigationSatisfiesTheGate(t *testing.T) {
+	env, root, _, _ := batchEnv(t)
+	if err := os.WriteFile(filepath.Join(root, "x_test.go"), []byte("func TestX(t *testing.T) {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	env.TestFailed = true
+	env.FailingTest = "x_test.go"
+	r := stageRun(t, env,
+		`await tools.read({path:"x_test.go"});`+
+			` await tools.search({pattern:"TestX"});`+
+			` await tools.stageWrite({path:"a.txt", content:"a\n"});`+
+			` await tools.stageWrite({path:"b.txt", content:"b\n"});`+
+			` return "ok";`)
+	if r.IsError {
+		t.Fatalf("the investigated batch was refused: %s", r.Content)
+	}
+	if !env.TestSeen || !env.Searched {
+		t.Fatalf("nested steps did not advance the investigation state: seen=%v searched=%v", env.TestSeen, env.Searched)
+	}
+	for _, n := range []string{"a.txt", "b.txt"} {
+		if _, err := os.Stat(filepath.Join(root, n)); err != nil {
+			t.Fatalf("%s did not land: %v", n, err)
+		}
+	}
+}
+
+// A failed nested lookup proves nothing: it must not satisfy the gate.
+func TestStageFailedNestedSearchDoesNotCount(t *testing.T) {
+	env, root, _, _ := batchEnv(t)
+	writeAndRead(t, env, root, "x.txt", "old\n")
+	env.TestFailed = true
+	env.TestSeen = true
+	r := stageRun(t, env,
+		`try { await tools.search({pattern:"(", path: "."}); } catch (e) {}`+
+			` try { await tools.read({path:"nope.txt"}); } catch (e) {}`+
+			` await tools.stageEdit({path:"x.txt", old_string:"old", new_string:"new"});`+
+			` await tools.stageWrite({path:"b.txt", content:"b\n"});`+
+			` return "ok";`)
+	if !r.IsError || !strings.Contains(r.Content, "locate the cause") {
+		t.Fatalf("an uninvestigated batch landed: %s", r.Content)
+	}
+	if env.Searched {
+		t.Fatal("a failed nested search set Searched")
+	}
+	if b, _ := os.ReadFile(filepath.Join(root, "x.txt")); string(b) != "old\n" {
+		t.Fatalf("the refused edit landed: %q", b)
+	}
+}
+
+// midBatchSnap changes a sibling target while another target's commit runs:
+// the per-target revalidation immediately before publication must catch it.
+type midBatchSnap struct{ other string }
+
+func (s midBatchSnap) Guard(p string, w func() error) error {
+	if filepath.Base(p) == "a.txt" {
+		if err := os.WriteFile(s.other, []byte("changed\n"), 0o644); err != nil {
+			return err
+		}
+	}
+	return w()
+}
+
+// Every batch target's postimage is read back: a commit that reports success
+// while the bytes on disk are not the staged image is unknown, and the batch
+// stops instead of booking the target as applied (M6).
+func TestStageBatchVerifiesEachPostimage(t *testing.T) {
+	env, root, _, _ := batchEnv(t)
+	env.Journal = journalProbe(t, root)
+	env.Snap = tamperSnap{content: []byte("tampered\n")}
+	r := stageRun(t, env, `await tools.stageWrite({path:"a.txt", content:"a\n"});`+
+		` await tools.stageWrite({path:"b.txt", content:"b\n"}); return "ok";`)
+	if !r.IsError {
+		t.Fatalf("a tampered batch reported success: %s", r.Content)
+	}
+	out := decodeStageResult(t, r)
+	if out.Class != "outcome_unknown" || out.Batch == nil || out.Batch.Outcome != batchUnknown {
+		t.Fatalf("result = %+v, want outcome_unknown", out)
+	}
+	if out.Batch.Applied != 0 {
+		t.Fatalf("a tampered target was counted as applied: %+v", out.Batch)
+	}
+	if _, err := os.Stat(filepath.Join(root, "b.txt")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("the batch continued past the failed postimage: %v", err)
+	}
+}
+
+// The effect boundary is re-checked for every target: a sibling target edited
+// between the preflight and its own publication refuses the rest of the batch
+// instead of overwriting the change (M7).
+func TestStageBatchRevalidatesAtEveryEffectBoundary(t *testing.T) {
+	env, root, _, _ := batchEnv(t)
+	writeAndRead(t, env, root, "b.txt", "old\n")
+	env.Snap = midBatchSnap{other: filepath.Join(root, "b.txt")}
+	r := stageRun(t, env, `await tools.stageWrite({path:"a.txt", content:"a\n"});`+
+		` await tools.stageEdit({path:"b.txt", old_string:"old", new_string:"new"}); return "ok";`)
+	if !r.IsError {
+		t.Fatalf("a stale second target was overwritten: %s", r.Content)
+	}
+	out := decodeStageResult(t, r)
+	if out.Class != "changed" || out.Batch == nil || out.Batch.Outcome != batchPartial || out.Batch.Applied != 1 {
+		t.Fatalf("result = %+v, want a changed partial batch", out)
+	}
+	if b, _ := os.ReadFile(filepath.Join(root, "b.txt")); string(b) != "changed\n" {
+		t.Fatalf("the intervening edit was overwritten: %q", b)
 	}
 }

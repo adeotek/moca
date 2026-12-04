@@ -1,8 +1,9 @@
 # P4 execution work order (2026-12-01)
 
-Status: **no spend has occurred.** `manifest.json` is still `unapproved-for-spend`; keep it that way
-until step 4 below passes. This file records what was verified and exactly what remains, so the
-implementation starts from facts rather than from the plan.
+Status: **historically superseded — this is the pre-execution record.** The manifest is
+`approved-for-spend` and rounds 1–3 have run; the numbers live in `ROUND1.md`, `ROUND2.md` and
+`ROUND3-JOURNAL.md`. This file is kept because it records what was verified before the first billed
+session, not as current state.
 
 ## Verified instrument contract (read from the harness, not assumed)
 

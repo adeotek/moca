@@ -142,7 +142,19 @@ func Start(o Options) (*Client, error) {
 		stopCh:   make(chan struct{}),
 		cellIdx:  map[string]int{},
 	}
-	c.cmd = exec.Command(o.Bin, args...)
+	// The client runs with Dir set to the session's workdir, and a relative
+	// program path is resolved by the child after that chdir: ./bin/moca would
+	// mean <workdir>/bin/moca. Absolutize here, at the caller's cwd, so the
+	// usage example works.
+	bin := o.Bin
+	if !filepath.IsAbs(bin) {
+		abs, err := filepath.Abs(bin)
+		if err != nil {
+			return nil, fmt.Errorf("acpc: bin: %w", err)
+		}
+		bin = abs
+	}
+	c.cmd = exec.Command(bin, args...)
 	if o.Workdir != "" {
 		abs, err := filepath.Abs(o.Workdir)
 		if err != nil {

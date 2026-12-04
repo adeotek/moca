@@ -1185,8 +1185,14 @@ func (s *stageLane) applyBatch(ctx context.Context) ([]stageOutcome, *stageBatch
 	return s.landed, s.batch, nil
 }
 
-// applySingle is the P2a single-target path, unchanged: the ordinary guarded
-// write with its snapshot, mode preservation and plan/skill authority.
+// applySingle is the single-target path: the ordinary guarded write with its
+// snapshot, mode preservation and plan/skill authority — plus the same commit
+// boundary the batch gets. A singleton is not an escape hatch: an edit target
+// passes the failing-test investigation guard the direct edit tool enforces,
+// the captured identity/absence and the parents are revalidated before the
+// effect, an absent target is created exclusively, and the postimage is
+// verified before the journal records `landed` or the receipt reports the
+// staged digest.
 func (s *stageLane) applySingle(ctx context.Context) (*stageOutcome, *codemode.CallError) {
 	t := s.targets[0]
 	abs := t.path
@@ -1201,6 +1207,26 @@ func (s *stageLane) applySingle(ctx context.Context) (*stageOutcome, *codemode.C
 		s.env.internalRefusal = true
 		return nil, &codemode.CallError{Class: "refused", Message: planWriteRefusal}
 	}
+	// A staged edit is still an edit: the direct edit tool refuses while a
+	// failing test was never investigated, and "stage one file per program"
+	// must not be the way around it.
+	if t.op == "edit" && !t.outside {
+		if msg := investigationRefusal(s.env); msg != "" {
+			s.env.internalRefusal = true
+			return nil, &codemode.CallError{Class: "refused", Message: msg}
+		}
+	}
+	// The captured identity/absence, the parents and the read guard again, as
+	// the batch does before its question and at its effect boundary: a target
+	// another process deleted, replaced or edited after staging must not be
+	// resurrected or overwritten. An outside target was resolved and approved
+	// above; its guard is the write path's own.
+	if !t.outside {
+		if err := s.revalidate(t); err != nil {
+			return nil, &codemode.CallError{Class: "changed",
+				Message: fmt.Sprintf("%s was not applied (%v); nothing was written", t.display, err)}
+		}
+	}
 	// The barrier is checked before the effect: a program that was cancelled
 	// or steered away must not land its target on the way out (§4.2).
 	if cause := Interrupted(ctx, s.env); cause != "" {
@@ -1213,6 +1239,14 @@ func (s *stageLane) applySingle(ctx context.Context) (*stageOutcome, *codemode.C
 	if cause := Interrupted(ctx, s.env); cause != "" {
 		return nil, &codemode.CallError{Class: "cancelled", Message: stageCause(cause) + " before the staged target was written; nothing was applied"}
 	}
+	// The last check before the bytes: the same boundary the batch enforces
+	// immediately before each commit.
+	if !t.outside {
+		if err := s.revalidate(t); err != nil {
+			return nil, &codemode.CallError{Class: "changed",
+				Message: fmt.Sprintf("%s was not applied (%v); nothing was written", t.display, err)}
+		}
+	}
 	// A singleton is journaled too: preserving the ordinary permission and
 	// undo semantics does not remove the need to explain a crash after
 	// publication. Begin and the content-free intent return before the write.
@@ -1222,8 +1256,34 @@ func (s *stageLane) applySingle(ctx context.Context) (*stageOutcome, *codemode.C
 	if cerr := s.intentJournal(t); cerr != nil {
 		return nil, cerr
 	}
-	if err := w.commit(s.env); err != nil {
-		return nil, &codemode.CallError{Class: "host", Message: err.Error()}
+	if t.absent {
+		err = w.commitCreate(s.env) // O_EXCL: a file that appeared is not replaced
+	} else {
+		err = w.commit(s.env)
+	}
+	if err != nil {
+		switch s.classifyAfterError(t) {
+		case rowConfirmed:
+			// The bytes are on disk and verified: record the fact even
+			// though a later step of the write failed.
+			if jerr := s.landedJournal(t); jerr != nil {
+				slog.Debug("stage: landed file could not be journaled", "path", t.display, "err", jerr)
+			}
+			return nil, &codemode.CallError{Class: "host",
+				Message: fmt.Sprintf("%s landed (its postimage verifies) but the write reported an error after the bytes were written (%v); no rollback was attempted and no write will be retried", t.display, err)}
+		case rowNotStarted:
+			return nil, &codemode.CallError{Class: "host",
+				Message: fmt.Sprintf("%s was not started (%v); nothing was written", t.display, err)}
+		default:
+			return nil, &codemode.CallError{Class: "outcome_unknown",
+				Message: fmt.Sprintf("%s may have been written (%v): the outcome is unknown, so check the disk before anything else; no retry", t.display, err)}
+		}
+	}
+	if err := verifyPost(t); err != nil {
+		// The intent stays in the journal: a resume reports the target as
+		// unknown rather than claiming it untouched.
+		return nil, &codemode.CallError{Class: "outcome_unknown",
+			Message: fmt.Sprintf("%s was written but its postimage could not be verified (%v): the outcome is unknown, so check the disk before anything else; no retry", t.display, err)}
 	}
 	if err := s.landedJournal(t); err != nil {
 		// The bytes landed and this result must still say so; the journal keeps

@@ -4,5 +4,7 @@
   // difference cannot be a model difference.
   "model": "opencode-go/deepseek-v4.1-flash",
   "providers": { "opencode-go": { "apiKey": "env:OPENCODE_API_KEY" } },
-  "codemode": { "mode": "off" }
+  "codemode": { "mode": "off" },
+  // Same rule as the ON arm: the arms differ only in the codemode switch.
+  "permissions": { "allow": ["python3 *"] }
 }

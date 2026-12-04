@@ -295,7 +295,14 @@ func webPrivateIP(ip net.IP) bool {
 	return false
 }
 
-type webResult struct{ Title, URL, Snippet string }
+// webResult is the wire shape shared by the direct renderer and the guest
+// reply; the JSON tags are the ABI's (title/url/snippet), so a program reading
+// r.results[0].title sees the field the catalog declares.
+type webResult struct {
+	Title   string `json:"title"`
+	URL     string `json:"url"`
+	Snippet string `json:"snippet"`
+}
 
 func webSearch(ctx context.Context, env *Env, query string, max *int) Result {
 	q := strings.TrimSpace(query)

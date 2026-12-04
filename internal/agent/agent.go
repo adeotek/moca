@@ -911,7 +911,7 @@ func (a *Agent) run(ctx context.Context, prompt string, o RunOpts) (Outcome, err
 				if !nudged {
 					// One bounded retry: a plan run must end with its file.
 					nudged = true
-					if err := a.nudge("plan", planNudge); err != nil {
+					if err := a.nudge("plan", a.planNudgeText()); err != nil {
 						return Outcome{}, err
 					}
 					continue

@@ -177,13 +177,16 @@ func TestABIRejectsPreludeFrameMismatch(t *testing.T) {
 			return strings.Replace(s, "/* __FRAME_FIELDS__ id,op,name,args */", "", 1)
 		}},
 		{"literal reordered", func(s string) string {
-			return strings.Replace(s, "var frame = { id: id, op: op,", "var frame = { op: op, id: id,", 1)
+			return strings.Replace(s, "var frame = { id: next, op: op,", "var frame = { op: op, id: next,", 1)
 		}},
 		{"literal loses a field", func(s string) string {
 			return strings.Replace(s, "name: name, ", "", 1)
 		}},
 		{"global leaked after the capture block", func(s string) string {
 			return s + "\n  globalThis.__moca_alloc = __alloc;\n"
+		}},
+		{"captured alias leaked after the capture block", func(s string) string {
+			return s + "\n  globalThis.leakedAlloc = __alloc;\n"
 		}},
 		{"capture without a delete", func(s string) string {
 			return strings.Replace(s, "delete globalThis.__moca_alloc;", "", 1)

@@ -83,14 +83,6 @@ func Resume(o StartOptions, path string) (*Agent, error) {
 		return nil, fmt.Errorf("%s: this session started with codemode.mode \"off\" (its header freezes no surface), and this build runs mode \"on\" declaring only [codemode, web]. Resume it with codemode.mode \"off\" or start a new session",
 			filepath.Base(path))
 	}
-	if mode == config.CodemodeOn {
-		// Verified exclusive journal ownership before repair, effects or
-		// state access. A platform (or a live peer) that cannot give it
-		// refuses the resume — never an unlocked reconciliation.
-		if err := session.ProbeJournalOwnership(path); err != nil {
-			return nil, fmt.Errorf("%s: codemode mode is on, so resume needs verified exclusive changeset-journal ownership: %w", filepath.Base(path), err)
-		}
-	}
 	stored, storedEffort := h.Model, llm.Effort(h.Effort)
 	for _, e := range head {
 		if e.Type == session.TypeModelChange {
@@ -143,6 +135,19 @@ func Resume(o StartOptions, path string) (*Agent, error) {
 			return nil, &StartError{err}
 		}
 		return nil, err
+	}
+	// The ownership probe takes the real journal lock, and a live session's
+	// tool call needs that same lock: it runs only after session.Open (which
+	// refuses a transcript another process holds), so a second --resume can
+	// never contend with a running session's Begin. session.Open appends
+	// nothing, so a refusal here still writes nothing. A platform (or a live
+	// peer) that cannot give verified exclusive ownership refuses the resume
+	// — never an unlocked reconciliation.
+	if mode == config.CodemodeOn {
+		if perr := session.ProbeJournalOwnership(path); perr != nil {
+			w.Close()
+			return nil, fmt.Errorf("%s: codemode mode is on, so resume needs verified exclusive changeset-journal ownership: %w", filepath.Base(path), perr)
+		}
 	}
 	// Journal reconciliation runs before generic Repair in every mode, under
 	// the same ownership: an unanswered use with journal evidence gets ONE

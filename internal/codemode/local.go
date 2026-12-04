@@ -71,6 +71,13 @@ type ReadStamp struct {
 type Local struct {
 	root  string
 	Reads func(ReadStamp)
+	// ExtraRoots are canonical absolute paths the guest may also read and
+	// list: the session's read-only roots (global/builtin skills, the prompts
+	// dir, this session's overflow dir, the config file). They are never
+	// write targets — stageWrite/stageEdit resolve through the workdir policy
+	// alone — so a programmed read of a listed skill path answers instead of
+	// refusing a path the prompt told the model to open.
+	ExtraRoots []string
 }
 
 // NewLocal roots a backend at dir. The directory must exist; the root is
@@ -537,6 +544,18 @@ func (l *Local) resolve(p string) (string, *CallError) {
 		return "", statError(p, err)
 	}
 	if real != l.root && !strings.HasPrefix(real, l.root+string(filepath.Separator)) {
+		// A read root the session already admits (a builtin skill, the prompt
+		// dir, the overflow dir, the config file) is readable too: the prompt
+		// names those paths, and a refusal here would make its own roster a
+		// dead end. Writes never come through this resolver.
+		for _, r := range l.ExtraRoots {
+			if r == "" {
+				continue
+			}
+			if real == r || strings.HasPrefix(real, r+string(filepath.Separator)) {
+				return real, nil
+			}
+		}
 		return "", &CallError{Class: "refused", Message: fmt.Sprintf("%s is outside the workdir %s (symlinks resolved)", p, l.root)}
 	}
 	return real, nil

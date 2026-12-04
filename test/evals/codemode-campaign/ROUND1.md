@@ -27,8 +27,11 @@ v4-triage.1  69→67     70→70    38%   98      1.29 [1.15, 1.45]          1.3
 ```
 
 - **v4-bulk: Band A.** 26% fewer tokens per solved task, upper bound 0.83 < 0.85, pinned at n=70
-  (need 33). The surface pays for itself on bulk mutation: 97 files through one program and one
-  aggregate consent, versus ~95 separate direct calls.
+  (need 33). The surface pays for itself on bulk mutation: a 97-file change driven by programs that
+  read and stage in bulk, versus ~95 separate direct calls. The billed cohort ran under `-p`, where a
+  multi-target stage is refused as `ineligible` (no approver exists), so the solves landed through
+  singleton staged applies and the live shell lane — the aggregate-consent path was not exercised in
+  this cohort (the ACP rehearsal covers it separately; see codemode.md's Measurement section).
 - **v4-triage: not pinned and a regression.** 29% *more* tokens per solved task; `need n` is 98, so
   n=70 cannot pin this cell in either direction. The read-only join is small, and the fixed cost of
   writing a program exceeds the cost of the handful of reads it replaces.

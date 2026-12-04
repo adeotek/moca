@@ -306,6 +306,10 @@ type liveJournal struct {
 	fail      string
 	onIntent  func()
 	onOutcome func()
+	// intents is the sequences whose intent was written; an outcome for any
+	// other sequence is the mismatch a real journal refuses on resume.
+	intents    map[int]bool
+	violations []string
 }
 
 func (j *liveJournal) err(step string) error {
@@ -341,6 +345,10 @@ func (j *liveJournal) EffectIntent(e JournalEffect) error {
 	if err := j.err("intent"); err != nil {
 		return err
 	}
+	if j.intents == nil {
+		j.intents = map[int]bool{}
+	}
+	j.intents[e.Seq] = true
 	if j.onIntent != nil {
 		j.onIntent()
 	}
@@ -349,6 +357,11 @@ func (j *liveJournal) EffectIntent(e JournalEffect) error {
 func (j *liveJournal) EffectOutcome(e JournalEffect, outcome, cause string) error {
 	j.ops = append(j.ops, e.Op)
 	j.calls = append(j.calls, fmt.Sprintf("outcome:%d:%s:%s", e.Seq, outcome, cause))
+	if !j.intents[e.Seq] {
+		// The real journal refuses a session whose outcome names no intent;
+		// record it so a test can assert the fake's own contract held.
+		j.violations = append(j.violations, fmt.Sprintf("outcome for effect %d has no intent", e.Seq))
+	}
 	if err := j.err("outcome"); err != nil {
 		return err
 	}
@@ -599,6 +612,7 @@ func TestLiveShellCallsAreSerial(t *testing.T) {
 // stays completed and its effect stays on disk.
 func TestLiveShellLaterDenialKeepsTheEarlierEffect(t *testing.T) {
 	env, root := liveEnv(t)
+	j, _ := env.Journal.(*liveJournal)
 	env.Commands = &fakeCmds{need: []string{"echo"}}
 	n := 0
 	env.Ask = func(context.Context, Question) Answer {
@@ -623,6 +637,17 @@ func TestLiveShellLaterDenialKeepsTheEarlierEffect(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(root, "two.txt")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("the denied command ran: %v", err)
+	}
+	// The denial is settled but its intent was never written (the policy
+	// question refuses it before the before-hook), so no outcome may be
+	// journaled for it: a real journal would refuse the session on resume.
+	if len(j.violations) != 0 {
+		t.Fatalf("the journal received an outcome with no intent: %v", j.violations)
+	}
+	for _, c := range j.calls {
+		if strings.HasPrefix(c, "outcome:2:") {
+			t.Fatalf("the denied command wrote a journal outcome: %v", j.calls)
+		}
 	}
 }
 

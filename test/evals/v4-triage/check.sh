@@ -14,12 +14,7 @@ text=$(answer_text "${SESSION:-}") || { echo "FAIL no answer text (SESSION unset
 [ -n "$text" ] || { echo "FAIL empty answer text"; exit 1; }
 tmp=$(mktemp "${TMPDIR:-/tmp}/v4-triage-answer.XXXXXX")
 trap 'rm -f "$tmp"' EXIT
-printf '%s\n' "$text" | awk '
-  !found && /^matches=[0-9]+$/ { found=1 }
-  found {
-    if ($0 ~ /^[A-Za-z0-9_.-]+:[0-9]+$/ || /^matches=[0-9]+$/) { print; next }
-  }
-' > "$tmp"
+printf '%s\n' "$text" | bash "$here/extract.sh" > "$tmp"
 if [ ! -s "$tmp" ]; then
   echo "FAIL no answer block (no line matching matches=<n> followed by <id>:<total> rows)"
   exit 1

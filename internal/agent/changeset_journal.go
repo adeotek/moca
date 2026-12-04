@@ -88,6 +88,14 @@ func (a *Agent) openCallJournal(use session.Entry) (*session.Journal, int, error
 		return nil, -1, fmt.Errorf("%s: the outer tool_use entry is not in the transcript, so the journal has no occurrence to bind",
 			session.ChangesetJournalPath(path))
 	}
+	// The journal's begin record is fsynced and names this tool_use entry, so
+	// the witness must be durable first: a machine crash between the two
+	// writes must never leave a journal naming an entry the transcript lost
+	// (resume cannot join it and would refuse the whole session).
+	if err := a.opts.Session.Sync(); err != nil {
+		return nil, -1, fmt.Errorf("%s: the transcript could not be fsynced before its changeset journal was opened: %w",
+			session.ChangesetJournalPath(path), err)
+	}
 	j, err := session.OpenChangesetJournal(path)
 	if err != nil {
 		return nil, -1, err
@@ -178,7 +186,8 @@ func reconcileJournal(w *session.Writer, entries []session.Entry, emit func(Even
 		use, ok := session.EntryByID(entries, u.Entry)
 		if !ok || use.Type != session.TypeToolUse || use.ToolUse == nil {
 			_ = j.Close()
-			return entries, fmt.Errorf("%w: the journal names tool_use entry %s, which is not in the transcript — refusing to guess which call it meant", session.ErrJournalMismatch, u.Entry)
+			return entries, fmt.Errorf("%w: the journal names tool_use entry %s, which is not in the transcript — refusing to guess which call it meant; the evidence is %s — delete that file to discard it and resume with a generic interrupted result",
+				session.ErrJournalMismatch, u.Entry, session.ChangesetJournalPath(w.Path()))
 		}
 		if answered[u.Entry] {
 			// A committed result wins once: no second receipt for this use.

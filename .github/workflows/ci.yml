@@ -121,21 +121,41 @@ jobs:
       # still succeed). The rest of the session suite carries POSIX fixtures -
       # mode bits, workdir roots, open-handle cleanup that Linux allows and
       # Windows refuses - and is a shakedown of its own, not this gate.
+      #
+      # -run alone is not evidence: it exits 0 when its pattern matches no test,
+      # so a rename or a build tag would turn the step green while running
+      # nothing. Each named step asserts the test's own PASS line.
       - name: go test (session lock contract)
-        run: go test ./internal/session -run 'TestTranscriptHandleAcceptsTheWriterLock' -v
+        shell: bash
+        run: |
+          out=$(go test ./internal/session -run 'TestTranscriptHandleAcceptsTheWriterLock' -v 2>&1) || { printf '%s\n' "$out"; exit 1; }
+          printf '%s\n' "$out"
+          printf '%s\n' "$out" | grep -q -- '--- PASS: TestTranscriptHandleAcceptsTheWriterLock' || { echo 'the named test did not run'; exit 1; }
 
       # The shell tool's containment is a windows-only kernel contract: the
       # job object must take the call's whole tree down when the call returns
       # or when moca dies. A cross-build compiles the file and proves nothing
       # about it, so this is the one place the windows-tagged test executes.
       - name: go test (shell containment)
-        run: go test ./internal/tools -run 'TestShellContain' -v
+        shell: bash
+        run: |
+          out=$(go test ./internal/tools -run 'TestShellContain' -v 2>&1) || { printf '%s\n' "$out"; exit 1; }
+          printf '%s\n' "$out"
+          printf '%s\n' "$out" | grep -q -- '--- PASS: TestShellContain' || { echo 'no TestShellContain test ran'; exit 1; }
 
       - name: go test (flock)
         run: go test ./internal/flock
 
       # permissions' suite is POSIX-shaped (paths like /etc/x, file modes, shell
       # redirects), so the package is not run whole on Windows; the windows-tagged
-      # parser test is, because that file exists only for this host.
+      # parser test is, because that file exists only for this host. It is opt-in
+      # behind MOCA_WINPARSE=1 — without the variable it skips, which is exactly
+      # the no-op this step must not be.
       - name: go test (permissions, windows parser only)
-        run: go test ./internal/permissions -run 'TestWindowsParseLive'
+        shell: bash
+        env:
+          MOCA_WINPARSE: "1"
+        run: |
+          out=$(go test ./internal/permissions -run 'TestWindowsParseLive' -v 2>&1) || { printf '%s\n' "$out"; exit 1; }
+          printf '%s\n' "$out"
+          printf '%s\n' "$out" | grep -q -- '--- PASS: TestWindowsParseLive' || { echo 'the live parser test did not run (MOCA_WINPARSE unset?)'; exit 1; }

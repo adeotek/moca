@@ -55,6 +55,8 @@ def main() -> int:
     want(len(m["failureTaxonomy"]) == 5, "five failure classes")
     want(len(dec["vetoes"]) == 4, "four veto classes")
 
+    for a in arms:
+        want((REPO / a["config"]).is_file(), f"arm {a['id']}: missing config at {a['config']}")
     for s in scenarios:
         for key in ("prompt", "fixture", "oracle"):
             want((REPO / s[key]).exists(), f"{s['id']}: missing {key} at {s[key]}")

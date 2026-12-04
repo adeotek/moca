@@ -1,13 +1,21 @@
 #!/usr/bin/env bash
 # Progress and remaining work for the codemode campaign, computed from the same
 # ledger the runner writes — no separate state, so it cannot drift.
-#   bash test/evals/codemode-campaign/progress.sh
+#   bash test/evals/codemode-campaign/progress.sh [--tag NAME]
+# The ledger is shared across rounds, so progress is per tag: the cells of one
+# measurement are the rows that carry its tag (rows written before tags existed
+# are the default `campaign` tag). A round that reuses another's tag is
+# invisible to this tool and indistinguishable in the ledger — pass a fresh
+# --tag to run.sh for a new measurement.
 set -uo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-python3 - "$here" <<'PY'
+tag=campaign
+[ "${1:-}" = "--tag" ] && tag=${2:?}
+python3 - "$here" "$tag" <<'PY'
 import json, os, sys, datetime, subprocess
 
 here = sys.argv[1]
+tag = sys.argv[2]
 m = json.load(open(os.path.join(here, 'manifest.json')))
 d = m['design']
 n = int(d['sessionsPerArmPerScenario'])
@@ -20,6 +28,7 @@ if os.path.exists(ledger):
     for line in open(ledger):
         try: r = json.loads(line)
         except Exception: continue
+        if (r.get('tag') or 'campaign') != tag: continue
         if r.get('kind') == 'result' and not r.get('smoke'): rows.append(r)
         elif r.get('kind') == 'reserve' and not r.get('smoke'): reserves += 1
 
@@ -42,7 +51,7 @@ done = len(rows)
 spend = sum(float(r.get('cost') or 0) for r in rows)
 ceiling = float(d['ceilingUSD'])
 
-print(f"campaign {m.get('campaign')}  status={m.get('status')}  cell size={n}")
+print(f"campaign {m.get('campaign')}  status={m.get('status')}  tag={tag}  cell size={n}")
 print(f"{'cell':22} {'done':>6} {'of':>4} {'pass':>8} {'s/session':>10} {'spend $':>9}")
 remaining_seconds = 0.0
 seen_secs = [c['secs'] for c in cells.values() if c['secs']]
@@ -54,12 +63,12 @@ for (a, s), c in cells.items():
     print(f"{a + '/' + s:22} {c['done']:>6} {n:>4} {str(c['passed']) + '/' + str(c['done']):>8} "
           f"{(f'{per:.0f}' if per else '-'):>10} {c['cost']:>9.4f}")
 
-print(f"\ntotal {done}/{target} sessions ({100.0 * done / target:.1f}%)  "
+print(f"\ntotal {done}/{target} sessions for tag {tag} ({min(100.0, 100.0 * done / target):.1f}%)  "
       f"spend ${spend:.4f} of ${ceiling:.0f} ({100.0 * spend / ceiling:.2f}%)")
 if fallback:
     h = remaining_seconds / 3600.0
     print(f"remaining ~{h:.1f} h at the observed mean ({fallback:.0f} s/session), "
-          f"~${(spend / done) * (target - done):.2f} more")
+          f"~${(spend / done) * max(0, target - done):.2f} more")
 else:
     print("remaining: unknown (no completed session yet)")
 

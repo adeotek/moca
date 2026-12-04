@@ -88,7 +88,12 @@ func (o Options) norm() Options {
 }
 
 // CallError is a classified guest failure. Class is one of the §Failure ABI
-// classes; Line is the guest line when the runtime reported one.
+// classes; Line is the guest line when the runtime reported one — the reactor
+// reads `lineNumber` from the exception, which QuickJS does not define on error
+// objects, so in practice Line is 0 today. The field and the wire key stay: the
+// ABI carries it, and a guest can raise `{class, message, lineNumber}` itself.
+// A real line needs the reactor's envelope to carry the stack (a reactor
+// change), not a Go-side guess.
 type CallError struct {
 	Class   string `json:"class"`
 	Message string `json:"message"`
@@ -464,26 +469,32 @@ func (in *instance) close(ctx context.Context) {
 }
 
 // completionHead opens the program's own async function inside the trusted
-// completion wrapper. One line on purpose: it continues the prelude's last line
-// so the model's source keeps the line numbering it had before the wrapper.
+// completion wrapper. The model source is not spliced into the wrapper: it is
+// passed as a JSON string literal (encoded by Go) and compiled separately with
+// the AsyncFunction constructor, which runs in the global scope. A `});` in
+// the program therefore cannot close the wrapper, and the wrapper's bindings —
+// __done, __str, __v — are not reachable from model code.
 //
-// __done is a const of the wrapper's own scope, not a global: guest code cannot
-// reach, replace or forge it, and the object it returns is plain JSON. A cycle
-// or a BigInt would make the reactor's own stringify fail silently into null,
-// so the value is stringified here, where the failure is still observable.
-const completionHead = `;return (async () => { const __done = (v) => {` +
+// __done captures the intrinsics it uses before any model source runs, and
+// builds the completion object on a null prototype: a program cannot forge a
+// successful completion by replacing JSON.stringify or defining
+// Object.prototype.toJSON.
+const completionHead = `;return (async () => {` +
+	` const __str = JSON.stringify, __par = JSON.parse, __create = Object.create, __String = String;` +
+	` const __AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;` +
+	` const __done = (v) => {` +
 	` let status = "ok", value = null, message = "";` +
 	` if (v === undefined) { v = null; }` +
-	` try { const s = JSON.stringify(v);` +
+	` try { const s = __str(v);` +
 	` if (s === undefined) { status = "unserializable"; message = "the program returned a function or symbol, which JSON cannot carry"; }` +
-	` else { value = JSON.parse(s); }` +
-	` } catch (e) { status = "unserializable"; message = "the program returned a value JSON cannot carry: " + (e && e.message ? e.message : String(e)); }` +
-	` return { moca: 1, status: status, value: value, message: message };` +
-	` }; const __v = await (async () => {`
+	` else { value = __par(s); }` +
+	` } catch (e) { status = "unserializable"; message = "the program returned a value JSON cannot carry: " + (e && e.message ? e.message : __String(e)); }` +
+	` const o = __create(null); o.moca = 1; o.status = status; o.value = value; o.message = message; return o;` +
+	` }; const __src = `
 
-// completionTail closes the program's function, awaits it and settles with the
-// completion object.
-const completionTail = "\n})(); return __done(__v); })()"
+// completionTail closes the wrapper: compile the program from its string,
+// await it and settle with the trusted completion object.
+const completionTail = `; const __v = await __AsyncFunction(__src)(); return __done(__v); })()`
 
 // run copies the source in, calls qjs_run and decodes the envelope. The host
 // keeps the accepted events, so a trap still returns what the program already
@@ -495,11 +506,14 @@ func (in *instance) run(ctx context.Context, src string, dispatch DispatchFunc, 
 	cctx, st := withHost(ctx, dispatch, opts)
 	cctx = withMemory(cctx, in.mem)
 
-	// The prelude is prepended on the Go side, and the program runs inside its
-	// own async function inside the trusted completion wrapper (§3.2). The
-	// wrapper's first line continues the prelude's last one, so the model's own
-	// source keeps its own line numbering.
-	full := renderedPrelude + completionHead + "\n" + src + completionTail
+	// The prelude is prepended on the Go side, and the program is compiled by
+	// the trusted wrapper from a JSON string, so its text cannot escape the
+	// wrapper's syntax or reach its bindings (§3.2).
+	programLit, jerr := json.Marshal(src)
+	if jerr != nil {
+		return Result{}, &CallError{Class: "invalid_args", Message: "the program could not be encoded: " + jerr.Error()}
+	}
+	full := renderedPrelude + completionHead + string(programLit) + completionTail
 	srcPtr, cerr := in.write(cctx, []byte(full))
 	if cerr != nil {
 		return Result{}, cerr

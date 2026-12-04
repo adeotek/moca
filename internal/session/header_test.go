@@ -2,6 +2,7 @@ package session
 
 import (
 	"encoding/json"
+	"os"
 	"strings"
 	"testing"
 )
@@ -28,6 +29,33 @@ func TestReadRawHeaderReturnsTheStoredObject(t *testing.T) {
 	}
 	if keys := RawHeaderCodemodeKeys(raw); len(keys) != 0 {
 		t.Fatalf("a main-written header carries codemode keys: %v", keys)
+	}
+}
+
+// A header line larger than bufio's 64 KiB default is still a valid session:
+// the first line embeds the whole system prompt, project instructions
+// included, and the raw check must not report it as an empty file.
+func TestReadRawHeaderAcceptsALargePrompt(t *testing.T) {
+	dir := t.TempDir()
+	prompt := strings.Repeat("p", 70_000)
+	w, err := Create(dir, Header{Workdir: "/w", SystemPrompt: prompt}, "bighdr")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.Close()
+	if fi, err := os.Stat(w.Path()); err != nil || fi.Size() <= 64<<10 {
+		t.Fatalf("fixture is not larger than 64 KiB: %v %v", fi, err)
+	}
+	raw, err := ReadRawHeader(w.Path())
+	if err != nil {
+		t.Fatalf("a 70 KiB header must read: %v", err)
+	}
+	var h Header
+	if err := json.Unmarshal(raw, &h); err != nil {
+		t.Fatal(err)
+	}
+	if h.SystemPrompt != prompt {
+		t.Fatal("the raw header lost the prompt")
 	}
 }
 

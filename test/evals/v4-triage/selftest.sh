@@ -10,6 +10,9 @@
 #
 #   bash test/evals/v4-triage/selftest.sh
 set -u
+# gen.py imports oracle.py to assert the frozen counts; a bytecode cache would
+# land beside the fixture and show up as an untracked dir on every run.
+export PYTHONDONTWRITEBYTECODE=1
 SCEN="$(cd "$(dirname "$0")" && pwd)"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
@@ -35,8 +38,13 @@ python3 "$SCEN/oracle.py" --fixture "$SCEN/catalog" --worktree "$TMP/work" || fa
 pass "answer validates and the worktree is untouched"
 
 n="$(head -1 "$TMP/want.txt" | sed 's/^matches=//')"
-[ "$n" -ge 25 ] || fail "want at least 25 matches (beyond one default page), got $n"
-pass "$n matches — more than one page of results"
+[ "$n" -eq 41 ] || fail "want exactly the frozen 41 matches, got $n"
+pass "$n matches — the frozen answer, more than one page of results"
+
+# The answer extractor is the pass rule's front door and carries its own pin:
+# a malformed row must end the block, and a trailing header must not fail a
+# correct answer (M15).
+bash "$SCEN/extract_test.sh" || fail "the answer extractor's own pin"
 
 # Negative controls: each must fail its own clause.
 python3 - "$TMP" <<'PY'

@@ -18,6 +18,12 @@ var donorCodemodeKeys = []string{"codemode", "codemodeNetwork", "codemodeExposur
 // ReadRawHeader returns the raw JSON object of the first `session` entry —
 // the header exactly as the file stores it, keys this build's Header struct
 // does not decode included.
+//
+// The first line is not small: it embeds the whole rendered system prompt,
+// global and project instructions included, so the scanner gets the same
+// headroom as the transcript reader (session.ReadFile) instead of bufio's
+// 64 KiB default — a valid session whose prompt crosses that line must not
+// read as an empty file. A scan failure keeps its own error.
 func ReadRawHeader(path string) (json.RawMessage, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -25,7 +31,11 @@ func ReadRawHeader(path string) (json.RawMessage, error) {
 	}
 	defer f.Close()
 	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 1<<20), 64<<20)
 	if !sc.Scan() {
+		if err := sc.Err(); err != nil {
+			return nil, fmt.Errorf("%s: reading the first line: %w", path, err)
+		}
 		return nil, fmt.Errorf("%s: empty session file", path)
 	}
 	var line struct {

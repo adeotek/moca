@@ -78,7 +78,21 @@ def main():
             f"id: {node_id(i)}\nkind: {kind_node(i)}\nregion: r{i % 4}\n"
             f"timeout_ms: {timeout(i)}\ninputs: [{', '.join(lst)}]\n"
         )
-    print(f"generated {N_NODES} node files, {N_EDGES} edge files")
+    # The counts the campaign was frozen against, asserted at generation: a
+    # formula change that alters the join must fail here instead of leaving
+    # every checker green. oracle.py is the authority and is imported rather
+    # than duplicated.
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+    import oracle  # noqa: E402
+
+    eligible = sum(1 for i in range(N_NODES) if kind_node(i) == "node")
+    assert len(list((out / "nodes").glob("*.yaml"))) == 100, "want 100 node files"
+    assert len(list((out / "edges").glob("*.yaml"))) == 100, "want 100 edge files"
+    assert eligible == 90, f"want 90 eligible nodes, got {eligible}"
+    got = oracle.expected(out)
+    assert len(got) == 41, f"want 41 matches, got {len(got)}"
+    print(f"generated {N_NODES} node files, {N_EDGES} edge files; "
+          f"{eligible} eligible nodes, {len(got)} matches")
 
 
 if __name__ == "__main__":

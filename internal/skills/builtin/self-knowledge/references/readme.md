@@ -277,8 +277,9 @@ Off by default. `"codemode": { "mode": "on" }` in the user config (user-level on
 `.moca/config.jsonc` cannot enable it, and a session saved with it cannot be resumed without it).
 
 The model sees exactly two tools: `codemode` and `web`. Everything else — `read`, `write`, `edit`,
-`shell`, `search`, `ls`, `mcp` — is reachable only from inside the program, which is what makes the
-saving possible: one call replaces a hundred.
+`shell`, `search`, `ls`, `mcp` — is reachable only from inside the program, so one turn's work is one
+program instead of a long ladder of direct calls (the measured saving is on bulk workloads; a small
+read-only join measured slower — see the experiment note below).
 
 ```js
 const files = (await tools.search({ pattern: "service.yaml", path: "services" })).map(r => r.path);

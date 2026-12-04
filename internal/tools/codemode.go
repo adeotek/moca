@@ -111,6 +111,10 @@ type codemodeError struct {
 	// still use. They are never present on an ordinary failure.
 	Value json.RawMessage `json:"value,omitempty"`
 	Text  []string        `json:"text,omitempty"`
+	// Log carries the diagnostics the program emitted before it failed or was
+	// stopped: the output is kept even when the run does not complete, which
+	// is exactly when it is most useful.
+	Log []string `json:"log,omitempty"`
 }
 
 func (codemodeTool) Run(ctx context.Context, env *Env, input json.RawMessage) Result {
@@ -140,6 +144,15 @@ func (codemodeTool) Run(ctx context.Context, env *Env, input json.RawMessage) Re
 	local, err := codemode.NewLocal(env.Root)
 	if err != nil {
 		return errorf("codemode: %v", err)
+	}
+	// The prompt's skills roster names built-in and global skill paths: the
+	// guest read backend gets the session's read-only roots so those reads
+	// answer. Writes stay workdir-only (the stage lane resolves through the
+	// write policy).
+	if env.Paths != nil {
+		if rr, ok := env.Paths.(ReadRoots); ok {
+			local.ExtraRoots = rr.ReadRoots()
+		}
 	}
 	// A nested disk read is a real read: the coordinator records its stamp, so
 	// staging the same file afterwards has the tracked read §4.1 #1 demands.
@@ -274,6 +287,9 @@ func codemodeStopped(cause string, res codemode.Result, lane *stageLane, live *l
 	if len(res.Texts) > 0 {
 		out.Text = res.Texts
 	}
+	if len(res.Logs) > 0 {
+		out.Log = res.Logs
+	}
 	b, err := json.Marshal(out)
 	if err != nil {
 		return errorf("codemode: stopped (%s): the result could not be encoded: %v", cause, err)
@@ -308,11 +324,23 @@ func codemodeFailed(cerr *codemode.CallError, res codemode.Result, lane *stageLa
 	b, err := json.Marshal(codemodeError{
 		Version: codemodeVersion, Status: status, Class: cerr.Class, Message: cerr.Message,
 		Line: cerr.Line, Calls: res.Calls, MS: ms, Discarded: discarded, Batch: batch, Effects: live.effects(),
+		Text: res.Texts, Log: res.Logs,
 	})
 	if err != nil {
 		return errorf("codemode: %s: %s", cerr.Class, cerr.Message)
 	}
 	return Result{Content: string(b), IsError: true, Summary: "codemode: " + cerr.Class}
+}
+
+// guestPathArg reads the guest's `path` argument without validating it: the
+// nested read's typed error is the host's business, this is only the
+// investigation bookkeeping.
+func guestPathArg(args json.RawMessage) string {
+	var a struct {
+		Path string `json:"path"`
+	}
+	_ = json.Unmarshal(args, &a)
+	return a.Path
 }
 
 // codemodeDeny is the asker a script-originated capability call sees: it
@@ -347,11 +375,33 @@ func codemodeDispatcher(env *Env, local *codemode.Local, lane *stageLane, live *
 		}
 		switch call.Name {
 		case "read":
-			if v, ok, cerr := lane.overlayRead(call.Args); ok {
-				return v, cerr
+			var v json.RawMessage
+			var cerr *codemode.CallError
+			if ov, ok, oc := lane.overlayRead(call.Args); ok {
+				v, cerr = ov, oc
+			} else {
+				v, cerr = local.Dispatch(ctx, call)
 			}
-			return local.Dispatch(ctx, call)
-		case "search", "ls":
+			if cerr == nil {
+				// A nested read is a real read: the failing-test
+				// investigation state the direct read tool sets must advance
+				// here too, or the edit gate stays closed over steps the
+				// model already took inside its program.
+				if strings.HasSuffix(guestPathArg(call.Args), "_test.go") {
+					env.TestSeen = true
+					env.FailingTest = ""
+				}
+			}
+			return v, cerr
+		case "search":
+			v, cerr := local.Dispatch(ctx, call)
+			if cerr == nil {
+				// A valid, dispatched search is the "locate the cause" step,
+				// exactly as the direct tool counts it.
+				env.Searched = true
+			}
+			return v, cerr
+		case "ls":
 			return local.Dispatch(ctx, call)
 		case "stage.write":
 			return lane.stageWrite(call.Args)
@@ -407,13 +457,19 @@ type liveLane struct {
 	lane         string
 	rows         []effectRow
 	journalBegun bool
+	// intentSeqs marks the effect sequences whose content-free intent
+	// actually reached the journal. An outcome record for any other
+	// sequence (a refused shell whose before-hook never ran, after an
+	// earlier effect opened the journal) has no intent to match and reads
+	// on resume as a journal mismatch — the session would refuse to open.
+	intentSeqs map[int]bool
 }
 
 func newLiveLane(env *Env, lane string) *liveLane {
 	if lane == "" {
 		lane = "stage"
 	}
-	return &liveLane{env: env, lane: lane}
+	return &liveLane{env: env, lane: lane, intentSeqs: map[int]bool{}}
 }
 
 // effects is the result envelope's per-call ledger (a copy: the envelope must
@@ -481,6 +537,7 @@ func (l *liveLane) shell(ctx context.Context, raw json.RawMessage) (json.RawMess
 			l.rows[idx].Outcome, l.rows[idx].Cause = effectRefused, "journal"
 			return fmt.Errorf("the crash journal could not record this command's intent (%v); the command was not run", err)
 		}
+		l.intentSeqs[id.Seq] = true
 		return nil
 	})
 	if barrier {
@@ -518,8 +575,12 @@ func (l *liveLane) shell(ctx context.Context, raw json.RawMessage) (json.RawMess
 // recordOutcome syncs the settled fact. A journal failure is logged, never
 // allowed to rewrite the fact the host observed: a resume then sees an intent
 // with no outcome and reports it unknown, which is the conservative reading.
+//
+// It writes only for a sequence whose intent actually landed: an outcome with
+// no matching intent is evidence the next resume cannot join, and it refuses
+// the whole session instead of reporting the batch.
 func (l *liveLane) recordOutcome(id EffectIdentity, op, outcome, cause string) {
-	if !l.journalBegun || l.env.Journal == nil {
+	if !l.journalBegun || l.env.Journal == nil || !l.intentSeqs[id.Seq] {
 		return
 	}
 	if err := l.env.Journal.EffectOutcome(JournalEffect{Seq: id.Seq, Op: op}, outcome, cause); err != nil {
@@ -620,6 +681,7 @@ func (l *liveLane) mcpCall(ctx context.Context, raw json.RawMessage) (json.RawMe
 		return nil, &codemode.CallError{Class: "refused", Message: fmt.Sprintf(
 			"the crash journal could not record this MCP call's intent (%v); it was not made", err)}
 	}
+	l.intentSeqs[id.Seq] = true
 	input, err := json.Marshal(map[string]any{"action": "call", "server": a.Server, "tool": a.Tool, "args": a.Args})
 	if err != nil {
 		l.rows[idx].Outcome = effectNotStarted
@@ -741,7 +803,11 @@ func (l *liveLane) mcpSearch(ctx context.Context, raw json.RawMessage) (json.Raw
 	for _, h := range hits {
 		out = append(out, MCPHit{Server: h.Server, Tool: h.Tool, Description: clipMCPDescription(h.Description)})
 	}
-	return codemodeJSON(out)
+	// The ABI (and docs/specs/codemode.md) declare {hits:[…]}: the reply is an
+	// object, so a program written to the catalog reads s.hits, not s[0].
+	return codemodeJSON(struct {
+		Hits []MCPHit `json:"hits"`
+	}{Hits: out})
 }
 
 // mcpDescribe reads one tool's description and input schema from the same
@@ -924,10 +990,16 @@ func codemodeWebSearch(ctx context.Context, env *Env, raw json.RawMessage) (json
 	if bad != nil {
 		return nil, codemodeWebError(*bad)
 	}
+	// The guest reply carries the same bounded snippets the direct renderer
+	// shows: one line, capped at webSnippetMax, never the provider's whole text.
+	mapped := make([]webResult, 0, len(results))
+	for _, r := range results {
+		mapped = append(mapped, webResult{Title: r.Title, URL: r.URL, Snippet: cutWeb(webOneLine(r.Snippet), webSnippetMax)})
+	}
 	return codemodeJSON(struct {
 		Query   string      `json:"query"`
 		Results []webResult `json:"results"`
-	}{Query: strings.TrimSpace(a.Query), Results: results})
+	}{Query: strings.TrimSpace(a.Query), Results: mapped})
 }
 
 // codemodeEnv is the same session env with the fail-closed asker: authority

@@ -692,20 +692,18 @@ func Start(o StartOptions) (*Agent, error) {
 	// The block is added only when a validating guard will be installed for
 	// the same dir (C5): block present ⇒ guard installed.
 	codemodeOn := codemodeEnabled(cfg)
-	// The self-managed block is a write contract and the roster names the mcp
-	// tool: neither exists in mode on, so neither reaches its prompt.
+	// The self-managed block is a write contract and mode on declares no write
+	// tool, so it never reaches the on prompt. The MCP roster does: the live
+	// codemode lane reaches the same servers through tools.mcp.call, and the
+	// roster is how the model learns their names.
 	var selfManaged *SelfManagedInput
 	if st.smOn && !codemodeOn {
 		selfManaged = &SelfManagedInput{Dir: st.skillDir}
 	}
-	promptServers := servers
-	if codemodeOn {
-		promptServers = nil
-	}
 	system := BuildSystemPrompt(PromptInput{Workdir: jail.Root(), OS: osName, Arch: arch, Verify: verify, VerifySource: verifySrc,
 		Date: time.Now().Format("2006-01-02"), Git: GitState(jail.Root()), Version: config.Version,
 		ConfigDir: config.ConfigDir(), PromptsDir: config.PromptsDir(), SkillsDir: filepath.Join(config.ConfigDir(), "skills"),
-		RTK: toolOnPath("rtk"), Skills: st.skills, Servers: promptServers, Instructions: instr, SelfManaged: selfManaged,
+		RTK: toolOnPath("rtk"), Skills: st.skills, Servers: servers, Instructions: instr, SelfManaged: selfManaged,
 		Codemode: codemodeOn})
 
 	session.Prune(filepath.Join(config.DataDir(), "snapshot"), cfg.RetentionDays())

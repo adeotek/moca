@@ -115,18 +115,27 @@
   // call writes exactly one frame and returns its decoded reply. Exactly one
   // program is in flight per process, so the request and response buffers are
   // reused without a lock: the reply is copied out before the next call.
+  //
+  // The id is committed only once the frame has left the guest: an argument
+  // that cannot be encoded, or a frame over REQ_MAX, is a local failure the
+  // host never sees, so it must not consume an id — a burned id desynchronises
+  // the host's "ids start at 1 and increase by one" check for the rest of the
+  // program, and the host never advances past a refused gap.
   function call(op, name, args) {
-    id++;
+    var next = id + 1;
     /* __FRAME_FIELDS__ id,op,name,args */
-    var frame = { id: id, op: op, name: name, args: args === undefined ? null : args };
+    var frame = { id: next, op: op, name: name, args: args === undefined ? null : args };
     var req = utf8encode(JSON.stringify(frame));
     if (req.length > REQ_MAX) { fail("limit", "the request frame is " + req.length + " bytes; the limit is " + REQ_MAX); }
     var reqPtr = __alloc(req.length);
     for (var i = 0; i < req.length; i++) { __store(reqPtr + i, req[i]); }
     var n = __invoke(reqPtr, req.length, resPtr, RES_MAX);
     __free(reqPtr);
-    if (n === -1) { fail("limit", "the reply is larger than " + RES_MAX + " bytes"); }
+    // -1: the host consumed the frame but could not fit a refusal in the reply
+    // buffer; -2: the host never looked at it (malformed frame, bad pointer).
+    if (n === -1) { id = next; fail("limit", "the reply is larger than " + RES_MAX + " bytes"); }
     if (n < 0) { fail("mismatch", "the host refused a malformed frame"); }
+    id = next;
     var reply = JSON.parse(utf8decode(__slice(resPtr, n), n));
     if (reply.id !== id) { fail("mismatch", "the host answered frame " + reply.id + ", not " + id); }
     return reply;

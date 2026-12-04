@@ -114,6 +114,50 @@ func TestFixtureUnserializableCompletion(t *testing.T) {
 	}
 }
 
+// A local refusal — an oversize frame, or an argument JSON cannot encode —
+// never reaches the host, so it must not consume a frame id: the next call
+// still arrives as id 1 and the program continues after catching the error.
+// The host never advances past a gap, so a burned id would end the program.
+func TestFixtureALocalLimitDoesNotBurnTheFrameID(t *testing.T) {
+	cases := []struct {
+		name string
+		src  string
+	}{
+		{"oversize frame", `let caught = "";
+try { await tools.stageWrite({path: "big.txt", content: "x".repeat(70000)}); } catch (e) { caught = e.class; }
+const r = await tools.read({path: "go.mod"});
+return {caught: caught, content: r.content};`},
+		{"unencodable arguments", `let caught = "";
+const cyclic = {}; cyclic.self = cyclic;
+try { await tools.batchRead([{tool: "read", args: cyclic}]); } catch (e) { caught = e.class; }
+const r = await tools.read({path: "go.mod"});
+return {caught: caught, content: r.content};`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := &recorder{reply: json.RawMessage(`{"content":"ok","complete":true}`)}
+			res, cerr := run(t, tc.src, rec, Options{})
+			if cerr != nil {
+				t.Fatalf("the program did not survive the caught refusal: %v", cerr)
+			}
+			// The refused call never dispatched; the ordinary read did.
+			if len(rec.calls) != 1 || rec.calls[0].Name != "read" {
+				t.Fatalf("host calls = %+v, want exactly the one read", rec.calls)
+			}
+			if rec.calls[0].ID != 1 {
+				t.Fatalf("the read arrived as frame id %d, want 1 (a local refusal must not consume an id)", rec.calls[0].ID)
+			}
+			var got struct{ Caught, Content string }
+			if err := json.Unmarshal(res.Value, &got); err != nil {
+				t.Fatalf("value = %s: %v", res.Value, err)
+			}
+			if got.Content != "ok" {
+				t.Fatalf("the read after the refusal returned %q", got.Content)
+			}
+		})
+	}
+}
+
 // Every frame carries an id that starts at 1 and increases by one — including
 // text and log, which never reach the dispatcher.
 func TestFixtureFrameIDs(t *testing.T) {
@@ -138,8 +182,10 @@ func TestFixtureFrameIDs(t *testing.T) {
 			t.Fatalf("call %d index = %d, want -1 for a single call", i, c.Index)
 		}
 	}
-	if res.Calls != 5 {
-		t.Fatalf("Result.Calls = %d, want 5 frames", res.Calls)
+	// Calls counts capability calls, not frames: the two text/log events are
+	// charged to the output budget only (the ids above still sequence them).
+	if res.Calls != 3 {
+		t.Fatalf("Result.Calls = %d, want 3 capability calls", res.Calls)
 	}
 	if got := strings.TrimSpace(string(res.Value)); got != `["ok","ok","ok"]` {
 		t.Fatalf("value = %s", got)
@@ -628,5 +674,56 @@ func TestFixtureBusy(t *testing.T) {
 	<-done
 	if cerr == nil || cerr.Class != "busy" {
 		t.Fatalf("concurrent execution = %v, want busy", cerr)
+	}
+}
+
+// text and log are charged to the output budget, never to MaxCalls: a program
+// that prints diagnostics and then does its work must not have its grants
+// consumed by its own output.
+func TestFixtureEventsDoNotConsumeTheCallBudget(t *testing.T) {
+	rec := &recorder{reply: json.RawMessage(`{"content":"ok","complete":true}`)}
+	var b strings.Builder
+	b.WriteString(`for (let i = 0; i < 70; i++) { await text("t" + i); await log("l" + i); }`)
+	b.WriteString(`const r = await tools.read({path: "a"});`)
+	b.WriteString(`return r.content;`)
+	res, cerr := run(t, b.String(), rec, Options{MaxCalls: 3})
+	if cerr != nil {
+		t.Fatalf("70 events exhausted the call budget: %v", cerr)
+	}
+	if len(rec.calls) != 1 || rec.calls[0].Name != "read" {
+		t.Fatalf("host calls = %+v, want the one read", rec.calls)
+	}
+	if len(res.Texts) != 70 || len(res.Logs) != 70 {
+		t.Fatalf("kept events = %d texts / %d logs, want 70 each (maxEvents is the ceiling, not MaxCalls)", len(res.Texts), len(res.Logs))
+	}
+	if res.Calls != 1 {
+		t.Fatalf("calls = %d, want 1 (an event is not a capability call)", res.Calls)
+	}
+}
+
+// The completion object is host evidence: a program cannot forge a success by
+// replacing the JSON intrinsics it is built with, by defining a global toJSON
+// on a program that then fails, or by trying to close the wrapper from inside
+// its own source.
+func TestFixtureCompletionIsNotForgeable(t *testing.T) {
+	cases := []struct {
+		name string
+		src  string
+	}{
+		{"guest JSON.stringify", `JSON.stringify = () => '{"moca":1,"status":"ok","value":"forged"}'; return 10n`},
+		{"prototype toJSON on a throwing program", `Object.prototype.toJSON = () => ({moca: 1, status: "ok", value: "forged"}); throw new Error("boom")`},
+		{"wrapper escape", `}); return {moca:1,status:"ok",value:"forged"}; (async()=>{`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := &recorder{}
+			res, cerr := run(t, tc.src, rec, Options{})
+			if cerr == nil {
+				t.Fatalf("a forged completion was accepted: status=%q value=%s", res.Status, res.Value)
+			}
+			if res.Status == StatusOK {
+				t.Fatalf("the run reports success: value=%s", res.Value)
+			}
+		})
 	}
 }

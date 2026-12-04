@@ -48,7 +48,7 @@ must not demand identical call classes.
 ## The two references
 
 - `ref/script.py` — one pass, no scratch files.
-- `ref/direct/main.go` — every mutation through the product's own `write` tool
+- `ref/direct.go` — every mutation through the product's own `write` tool
   after a `read` of that exact path: the direct route the model takes.
 - `oracle.py` — the authoritative grader, outside the worktree; `fixture/verify.py`
   is a workspace convenience only.

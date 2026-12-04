@@ -88,7 +88,7 @@ func TestLiveMCPSearchReturnsTheIndexHits(t *testing.T) {
 	proxy := &fakeMCPIndex{hits: []MCPHit{{Server: "docs", Tool: "read_doc", Description: "Read a document"}}}
 	env.MCP = proxy
 	j := env.Journal.(*liveJournal)
-	r := liveRun(t, env, `const r = await tools.mcp.search({query:"doc"}); return {n:r.length, s:r[0].server, t:r[0].tool, d:r[0].description};`)
+	r := liveRun(t, env, `const r = await tools.mcp.search({query:"doc"}); return {n:r.hits.length, s:r.hits[0].server, t:r.hits[0].tool, d:r.hits[0].description};`)
 	if r.IsError {
 		t.Fatalf("live search: %s", r.Content)
 	}
@@ -117,7 +117,7 @@ func TestLiveMCPSearchColdStartPausesOnceAndReturns(t *testing.T) {
 	env.MCP = proxy
 	r := liveRun(t, env, `const a = await tools.mcp.search({query:"doc"});`+
 		` const b = await tools.mcp.search({query:"read"});`+
-		` return {a:a.length, b:b.length, t:a[0].tool};`, map[string]any{"timeout_ms": 1000})
+		` return {a:a.hits.length, b:b.hits.length, t:a.hits[0].tool};`, map[string]any{"timeout_ms": 1000})
 	if r.IsError {
 		t.Fatalf("the paused handshake still tripped the budget: %s", r.Content)
 	}
@@ -147,8 +147,8 @@ func TestLiveMCPDiscoveryAsksNoQuestion(t *testing.T) {
 	}
 	env.MCP = proxy
 	r := liveRun(t, env, `const s = await tools.mcp.search({query:"doc"});`+
-		` const d = await tools.mcp.describe({server:s[0].server, tool:s[0].tool});`+
-		` return {n:s.length, desc:d.description, schema:d.input_schema.type};`)
+		` const d = await tools.mcp.describe({server:s.hits[0].server, tool:s.hits[0].tool});`+
+		` return {n:s.hits.length, desc:d.description, schema:d.input_schema.type};`)
 	if r.IsError {
 		t.Fatalf("live discovery: %s", r.Content)
 	}
@@ -228,14 +228,16 @@ func TestLiveMCPSearchBoundsHitsAndClipsDescriptions(t *testing.T) {
 		t.Fatalf("live search: %s", r.Content)
 	}
 	out := decodeLive(t, r)
-	var got []MCPHit
+	var got struct {
+		Hits []MCPHit `json:"hits"`
+	}
 	if err := json.Unmarshal(out.Value, &got); err != nil {
-		t.Fatalf("value is not an array of hits: %v (%s)", err, out.Value)
+		t.Fatalf("value is not {hits:[…]}: %v (%s)", err, out.Value)
 	}
-	if len(got) != 20 {
-		t.Fatalf("hits = %d, want the 20 cap", len(got))
+	if len(got.Hits) != 20 {
+		t.Fatalf("hits = %d, want the 20 cap", len(got.Hits))
 	}
-	for i, h := range got {
+	for i, h := range got.Hits {
 		if n := len(h.Description); n > 240 || !utf8.ValidString(h.Description) {
 			t.Fatalf("hit %d description is %d bytes, valid=%v", i, n, utf8.ValidString(h.Description))
 		}

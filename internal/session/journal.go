@@ -288,15 +288,22 @@ func (j *Journal) claim() error {
 
 // releaseLock drops ownership and, when no journal file remains, the lock
 // file too: a session that never began a batch leaves nothing behind.
+//
+// The lock file is unlinked only while this handle actually owns the lock, and
+// before the release: an unowned handle (a read-only codemode call, or a
+// mutating call whose Begin was refused) must never remove a peer's lock file,
+// and releasing first would let a peer take the orphaned inode while a third
+// process creates a fresh lock file — two owners of one journal.
 func (j *Journal) releaseLock() {
 	j.closeFile()
-	if j.release != nil {
-		j.release()
-		j.release = nil
+	if j.release == nil {
+		return
 	}
 	if _, err := os.Stat(j.path); errors.Is(err, os.ErrNotExist) {
 		_ = os.Remove(j.lockPath)
 	}
+	j.release()
+	j.release = nil
 }
 
 func (j *Journal) closeFile() {
@@ -605,14 +612,17 @@ func (j *Journal) Retire() error {
 	}
 	j.closeFile()
 	err := removeIfExists(j.path)
-	j.release()
-	j.release = nil
+	// The lock file is unlinked while ownership is still held: a release
+	// first would leave an orphaned inode a peer could take while a third
+	// process creates a fresh lock file.
 	if rerr := removeIfExists(j.path + journalTombstoneSuffix); rerr != nil && err == nil {
 		err = rerr
 	}
 	if rerr := removeIfExists(j.lockPath); rerr != nil && err == nil {
 		err = rerr
 	}
+	j.release()
+	j.release = nil
 	return err
 }
 
@@ -997,9 +1007,15 @@ func DeleteChangesetJournal(transcript string) error {
 		return err
 	}
 	j.closeFile()
+	// Unlink the lock while ownership is held, then release.
+	if err := removeIfExists(lockPath); err != nil {
+		j.release()
+		j.release = nil
+		return err
+	}
 	j.release()
 	j.release = nil
-	return removeIfExists(lockPath)
+	return nil
 }
 
 // ProbeJournalOwnership verifies, without leaving a journal behind, that this
@@ -1015,15 +1031,16 @@ func ProbeJournalOwnership(transcript string) error {
 		return err
 	}
 	// The lock file is not evidence: the probe leaves no sidecar (a journal
-	// that already exists keeps both files untouched).
+	// that already exists keeps both files untouched). The lock is unlinked
+	// while it is still held.
 	_, jerr := os.Stat(j.path)
 	hadJournal := jerr == nil
 	j.closeFile()
-	j.release()
-	j.release = nil
 	if !hadJournal {
 		_ = os.Remove(j.lockPath)
 	}
+	j.release()
+	j.release = nil
 	return nil
 }
 

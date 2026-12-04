@@ -383,3 +383,33 @@ func TestOffSteerSchedulingIsUnchanged(t *testing.T) {
 		t.Fatalf("steering text appears %d times, want once", n)
 	}
 }
+
+// Every ToolStart owes exactly one ToolEnd, including the synthetic
+// "not executed" results a stopped run appends: an event consumer pairs them by
+// call, and a missing end leaves a row spinning forever (M10).
+func TestStoppedRunPairsEveryToolStartWithAnEnd(t *testing.T) {
+	s := newScript(t,
+		toolTurn([2]string{"codemode", `{"program":"return 1;"}`}, [2]string{"codemode", `{"program":"return 2;"}`}),
+		textTurn("done"))
+	var a *Agent
+	steer := &steerOnce{text: "hold on"}
+	var starts, ends int
+	a, _, _ = startWith(t, s, 10, `"codemode":{"mode":"on"}`, "", func(o *StartOptions) {
+		o.Emit = func(e Event) {
+			switch e.(type) {
+			case ToolStart:
+				starts++
+				steer.fire(a)
+			case ToolEnd:
+				ends++
+			}
+		}
+	})
+	defer a.Session().Close()
+	if _, err := a.Run(context.Background(), "two programs"); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if starts != 2 || ends != starts {
+		t.Fatalf("ToolStart=%d ToolEnd=%d, want two of each", starts, ends)
+	}
+}

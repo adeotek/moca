@@ -299,6 +299,11 @@ func VerifyModule(wasm []byte) error {
 // touch linear memory (§6, V6-14).
 var rawGlobals = []string{"__moca_alloc", "__moca_free", "__moca_store", "__moca_slice", "__moca_invoke"}
 
+// preludeLeakRe matches a global assignment whose statement carries one of the
+// captured reactor aliases: the shape a leak takes when an edit hands a raw
+// helper to the guest without naming a `__moca_` global.
+var preludeLeakRe = regexp.MustCompile(`globalThis\.[A-Za-z_$][\w$]*\s*=\s*[^;\n]*\b(__alloc|__free|__store|__slice|__invoke)\b`)
+
 const (
 	frameFieldsMarker = "/* __FRAME_FIELDS__ "
 	frameFieldsClose  = " */"
@@ -362,6 +367,14 @@ func verifyPrelude(a ABI, src string) error {
 	head, tail := src[:end+len(captureEndMarker)], src[end+len(captureEndMarker):]
 	if strings.Contains(tail, "__moca_") {
 		return fmt.Errorf("prelude: a raw reactor global is named after the capture block — guest code could reach linear memory")
+	}
+	// The captured aliases themselves must not be handed to the guest either:
+	// `globalThis.leakedAlloc = __alloc` names no raw global and would sail
+	// past the check above. The cheap gate is a direct global assignment whose
+	// statement carries a captured alias; an indirect two-step leak is a
+	// deliberate edit this text check cannot see.
+	if m := preludeLeakRe.FindString(tail); m != "" {
+		return fmt.Errorf("prelude: %q exposes a captured reactor helper on the global object — guest code could reach linear memory", strings.TrimSpace(m))
 	}
 	for _, g := range rawGlobals {
 		if strings.Count(head, "globalThis."+g) != 2 {

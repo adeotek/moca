@@ -8,15 +8,15 @@
     "arms": [
       {
         "id": "off",
-        "config": "test/evals/codemode-campaign/arms/off.jsonc",
+        "config": "test/evals/config.codemode-off.jsonc",
         "codemode": "off",
-        "status": "to-be-written-in-P1"
+        "status": "written"
       },
       {
         "id": "on",
-        "config": "test/evals/codemode-campaign/arms/on.jsonc",
+        "config": "test/evals/config.codemode-on.jsonc",
         "codemode": "on",
-        "status": "to-be-written-in-P1"
+        "status": "written"
       }
     ],
     "scenarios": [
@@ -100,11 +100,12 @@
     "measurement/infrastructure"
   ],
   "instrumentation": {
-    "transport": "acp over stdio (moca --config <arm> acp --mode ask --approve)",
-    "approvals": "answer real session/request_permission with allow-once only, for predeclared fixture scope; unknown question or unverifiable scope denies",
+    "transport": "the generic corpus runner: moca --config test/evals/config.codemode-<arm>.jsonc --mode ask -p (no approver). The ACP driver (moca --config <arm> acp --mode ask --approve) is rehearsed separately under test/evals/acpc; the billed cohort did not use it.",
+    "approvals": "none in the billed cohort: -p has no approver, so a multi-target stage is refused as ineligible and the on arm solves through singleton staged applies and the live shell lane. The ACP rehearsal answers real session/request_permission events with allow-once and is not what the billed cohort measured.",
     "isolation": "fresh fixture copy per run; empty isolated XDG dirs; same binary for both arms; only the user codemode.mode differs",
+    "requiresMultiTargetCommit": false,
     "metricsSchema": "versioned campaign row validated by the campaign reader before evalstats; one row per independent session",
-    "ledger": "one shared spend ledger across both scenarios and arms; pre-reserve before dispatch; cap refusal is never a replacement trial",
+    "ledger": "one shared ledger across both scenarios and arms; pre-reserve before dispatch; the ceiling counts completed cost plus every outstanding reservation; a cap refusal is never a replacement trial. One reservation covers one session, not one outbound attempt: this is a best-effort session budget, not a provider-side request cap.",
     "transcripts": "retained for every run, failures included, outside the model-accessible worktree",
     "oracleLocation": "outside the worktree; the workspace verify.py is a convenience, never the oracle"
   }

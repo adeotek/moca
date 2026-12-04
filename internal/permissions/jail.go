@@ -196,6 +196,20 @@ func within(base, p string) bool {
 	return p == base || strings.HasPrefix(p, base+string(filepath.Separator))
 }
 
+// ReadRoots names every canonical path this jail admits for reading: the
+// workdir, the extra writable roots and the read-only roots. The codemode
+// guest backend uses it so a programmed read can open the skill/prompt/spill
+// paths the system prompt lists — the same set the direct read tool reaches.
+// It never widens writing: the staged and direct write paths resolve through
+// Resolve(path, true).
+func (j *Jail) ReadRoots() []string {
+	out := make([]string, 0, 2+len(j.writable)+len(j.readOnly))
+	out = append(out, j.root)
+	out = append(out, j.writable...)
+	out = append(out, j.readOnly...)
+	return out
+}
+
 func (j *Jail) Resolve(path string, write bool) (string, error) {
 	res, err := j.resolve(path)
 	if err != nil {

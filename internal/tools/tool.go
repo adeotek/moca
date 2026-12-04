@@ -260,6 +260,14 @@ type ApprovablePaths interface {
 	Approvable(path string) (string, bool)
 }
 
+// ReadRoots is the optional PathChecker capability behind the codemode guest's
+// read backend: the canonical paths this session admits for reading beside the
+// workdir (skills, prompts, the overflow dir, the config file). A checker
+// without it leaves the guest workdir-only.
+type ReadRoots interface {
+	ReadRoots() []string
+}
+
 // LearnableCommands is the optional CommandChecker capability behind the
 // allow-always offer: Learnable reports whether Allow(name) would record
 // the name (permissions.Shell never learns hard-deny or ask-every-time
@@ -662,7 +670,7 @@ func (r *Registry) Run(ctx context.Context, env *Env, call llm.ToolCall) Result 
 	}
 	if res.IsError {
 		rh := trackFailure(env, call.Name, call.Input, res.Content)
-		res.Content += rh
+		res = appendHint(res, call.Name, rh)
 		if env.SkillLearning() && !env.skillRefused && !env.internalRefusal &&
 			(rh != "" || strings.HasPrefix(res.Content, "refused:")) { // both branches guarded (H2)
 			env.SkillHintArmed = true
@@ -684,11 +692,35 @@ func (r *Registry) Run(ctx context.Context, env *Env, call llm.ToolCall) Result 
 		}
 	}
 	if h := investigationHint(env); h != "" {
-		res.Content += h
+		res = appendHint(res, call.Name, h)
 	}
 	if h := skillHint(env, call, res); h != "" {
-		res.Content += h
+		res = appendHint(res, call.Name, h)
 	}
+	return res
+}
+
+// appendHint adds one hint to a tool result. Every ordinary tool renders
+// plain text, so the hint follows as prose; the codemode receipt is JSON by
+// contract — the model parses it — so the hint rides in a "hint" field rather
+// than making the object unparseable.
+func appendHint(res Result, toolName, hint string) Result {
+	if hint == "" {
+		return res
+	}
+	if toolName == "codemode" && strings.HasPrefix(strings.TrimSpace(res.Content), "{") {
+		var obj map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(res.Content), &obj); err == nil {
+			if b, err := json.Marshal(strings.TrimSpace(hint)); err == nil {
+				obj["hint"] = b
+				if out, err := json.Marshal(obj); err == nil {
+					res.Content = string(out)
+					return res
+				}
+			}
+		}
+	}
+	res.Content += hint
 	return res
 }
 

@@ -201,6 +201,20 @@ func lastNewline(f *os.File, size int64) (int64, error) {
 	return 0, nil
 }
 
+// Sync flushes the transcript to disk. The changeset journal's begin record is
+// fsynced and names a persisted tool_use entry, so that entry must be durable
+// before the record that names it exists: a power loss in between must never
+// leave a durable journal pointing at an entry the transcript did not keep
+// (resume would hard-refuse the session as unreconcilable).
+func (w *Writer) Sync() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.f == nil {
+		return nil
+	}
+	return writerSync(w.f)
+}
+
 func (w *Writer) Append(e Entry) (Entry, error) {
 	return w.appendEntry(e, false)
 }

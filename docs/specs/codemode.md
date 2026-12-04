@@ -48,7 +48,9 @@ schemas are untouched.
 own embedded template, which keeps the read-before-write, verification, untrusted-data and command
 rules; states the guest API and the stage/live split in the tool description's terms; and
 mentions MCP only through `tools.mcp.call`, never a direct `mcp` tool; the read-only discovery methods are named in the tool description instead. The
-skills roster remains; the self-managed-skills block and the MCP server roster do not. The
+skills roster remains, and so does the MCP server roster — the live lane reaches those
+servers through `tools.mcp.call`, so the names are what the model needs to search and
+describe them; the self-managed-skills block does not (mode `on` declares no write tool).
 environment block is still the tail, and `agent.SplitSystemPrompt` still lets the anthropic adapter
 cache the head and leave the tail uncached. No remote MCP tool schema enters the prompt or the
 provider tool definitions; discovery is a runtime result.
@@ -114,7 +116,7 @@ verified against each other before the first guest exists.
 | method | lane | contract |
 |---|---|---|
 | `tools.read({path,offset?,limit?})` | both | Numbered rows plus the direct tool's footer metadata; offset defaults to 1, limit to 400 and is capped at 2000 lines, a line over 2000 bytes is clipped on a UTF-8 boundary, the window budget is 50,000 characters and a file over 256 MiB is refused. |
-| `tools.search({pattern,path?,glob?,files_only?})` | both | RE2 search with typed hits, the direct tool's ignore rules; files over 4 MiB are skipped, 100 hits are shown and up to 5000 collected. |
+| `tools.search({pattern,path?,glob?,files_only?})` | both | RE2 search with typed hits; dot-directories and dot-files are skipped, files over 4 MiB are skipped, 100 hits are shown and up to 5000 collected. Unlike the direct `search` it does **not** read `.gitignore`/`.ignore` (a documented limitation: the guest walker is self-contained, the direct tool's ignore parser lives in `internal/tools`). |
 | `tools.ls({path?,hidden?})` | both | One directory level, typed entries, sorted, 1000-entry display cap. |
 | `tools.batchRead([{tool,args}])` or `{requests:[…]}` | both | 1–16 local `read`/`search`/`ls` requests in one host call, serially and in declared order; one typed result per element. |
 | `tools.stageWrite({path,content})` | `stage` | Stage a whole-file create or replace; returns `{staged,path,bytes,sha256,content,truncated}`. |
@@ -161,10 +163,12 @@ BigInt, a function) is
 `"status":"unserializable"` with a message, never a silent null. The guest's private completion
 object is accepted only at its current version, with a known status and the declared shape, so a
 program cannot authorize files or publish state by forging one. Failures carry a typed class —
-`invalid_args`, `refused`, `limit`, `timeout`, `cancelled`, `busy`, `mismatch`, `script`, `crash` or
-`host` — and a safe remedy; a JSON-unserializable return is the `unserializable` status rather than
-a class. `text` and `log` are kept even when the program later throws, and all of them are charged
-before being appended.
+`invalid_args`, `refused`, `limit`, `timeout`, `cancelled`, `busy`, `mismatch`, `syntax`, `script`,
+`crash`, `oom`, `host`, `not_found`, `not_regular`, `outside`, `denied`, `changed`,
+`outcome_unknown`, `ineligible` (a multi-target stage this session cannot consent to) or
+`network_disabled` — and a safe remedy; a JSON-unserializable return is the `unserializable`
+status rather than a class. `text` and `log` are kept even when the program later throws, and all
+of them are charged to the output budget before being appended.
 
 The bounds are build constants, not config keys; only `timeout_ms` can lower the deadline.
 
@@ -175,7 +179,7 @@ The bounds are build constants, not config keys; only `timeout_ms` can lower the
 | linear memory | 32 MiB (512 pages) |
 | JS heap / linear stack / JS stack | 12 MiB / 2 MiB / 1 MiB |
 | active budget | 10 s default, 1–30 s band; a live command has its own 30 s default, 300 s cap |
-| attempted host calls | 64 default, 1–256 band; invalid and refused calls and batch elements are charged; exhaustion is sticky |
+| attempted host calls | 64 default, 1–256 band; invalid and refused calls and batch elements are charged; exhaustion is sticky. `text`/`log` events are **not** counted here — they are charged to the output budget only, so a program's diagnostics cannot exhaust its grants (the per-kind record ceiling is 200). |
 | combined output (`value` + `text` + `log`) | 32 KiB default, 1–65536 bytes; charged before appending |
 | cumulative inspected bytes | 256 MiB per program |
 | staged targets | 32 distinct paths per program |
@@ -475,9 +479,13 @@ unchanged either way; the log line is the only signal, and it is never silent.
 
 The v4 campaign compared two exclusive surfaces on two fixtures with the same binary, model
 (`opencode-go/deepseek-v4.1-flash`), prompts, checkers, policy and fresh fixtures; only the user
-`codemode.mode` differed. The driver spoke ACP over stdio (`moca --config <arm> acp --mode ask
---approve`) and answered every real `session/request_permission` with `allow-once` only for the
-predeclared fixture scope. **336 sessions, $6.6604 of the $30 ceiling.** Each arm metered every
+`codemode.mode` differed. The billed cohort ran through the generic corpus runner (`test/evals/run.sh`,
+`moca --config <arm> --mode ask -p`, no approver), so a multi-target stage asks a question nobody can
+answer and is refused as `ineligible` before any effect; the on-arm solves went through singleton
+staged applies and the live shell lane. The aggregate-consent path was demonstrated separately by the
+ACP driver rehearsal (`test/evals/acpc`, `allow-once`), which is a green fixture, **not** a course of
+the billed measurement: no billed session exercised one aggregate consent. **336 sessions, $6.6604 of
+the $30 ceiling.** Each arm metered every
 outbound inference attempt before send against one shared ledger; an attempt whose charge could not
 be reconciled blocked the verdict, and a cap refusal before send was not a free replacement trial.
 The campaign was predeclared at 70 sessions per arm per scenario; the triage cell was extended to 98 per arm by a

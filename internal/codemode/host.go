@@ -289,12 +289,9 @@ func (st *hostState) handleCall(ctx context.Context, f frame) reply {
 
 // handleEvent admits one text or log frame. Both are host-recorded: they survive
 // a later throw, and both are charged against maxOutputBytes before being kept.
+// An event is not a capability call: it is charged to the output budget only,
+// never to MaxCalls (a program's diagnostics must not exhaust its grants).
 func (st *hostState) handleEvent(f frame) reply {
-	st.calls++
-	if st.calls > int64(st.opts.MaxCalls) {
-		st.exhaust = fmt.Sprintf("the program asked for more than %d host calls", st.opts.MaxCalls)
-		return st.refuse(f.ID, "limit", st.exhaust)
-	}
 	var s string
 	if err := json.Unmarshal(f.Args, &s); err != nil {
 		return st.refuse(f.ID, "invalid_args", "text and log take a JSON string")

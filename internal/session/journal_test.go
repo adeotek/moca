@@ -822,3 +822,35 @@ func TestJournalRetireAndPendingRefusals(t *testing.T) {
 		t.Fatalf("Begin over unfinished evidence = %v, want ErrJournalPending", err)
 	}
 }
+
+// Every read-only codemode call builds a journal handle it never claims, and
+// Close on such a handle must not unlink a peer's lock file: that would let a
+// second process take a "fresh" lock on a new inode while the first still
+// believes it is exclusive.
+func TestUnownedCloseNeverUnlinksAPeersLock(t *testing.T) {
+	w := journalSession(t)
+	path := w.Path()
+	// A peer that holds the lock with no journal file yet — the window a
+	// Begin or an ownership probe occupies.
+	peer := &Journal{transcript: path, path: ChangesetJournalPath(path), lockPath: ChangesetLockPath(path)}
+	if err := peer.claim(); err != nil {
+		t.Fatal(err)
+	}
+	// A handle that never claimed, exactly as a read-only call creates one.
+	unowned := &Journal{transcript: path, path: ChangesetJournalPath(path), lockPath: ChangesetLockPath(path)}
+	if err := unowned.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(ChangesetLockPath(path)); err != nil {
+		t.Fatalf("an unowned Close removed the peer's lock file: %v", err)
+	}
+	// The peer's exclusion still holds.
+	second := &Journal{transcript: path, path: ChangesetJournalPath(path), lockPath: ChangesetLockPath(path)}
+	if err := second.claim(); !errors.Is(err, ErrJournalHeld) {
+		t.Fatalf("after an unowned Close a second claim = %v, want ErrJournalHeld", err)
+	}
+	peer.releaseLock()
+	if _, err := os.Stat(ChangesetLockPath(path)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the owning handle's release must remove the lock it held: %v", err)
+	}
+}

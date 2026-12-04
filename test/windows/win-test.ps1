@@ -19,6 +19,22 @@ $ErrorActionPreference = "Stop"
 $mocaHome = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 $moca     = Join-Path $mocaHome "bin\moca.exe"
 
+# The whole check runs against its own data and config dirs: the real ones hold
+# the operator's sessions and config, and "newest transcript under the user's
+# data dir" is not this script's session — a concurrent moca, or an old run with
+# no journal, can otherwise make a step green (or crash it) without the run
+# under test. Created inside the scratch project and exported, so the child
+# processes this script spawns inherit them.
+New-Item -ItemType Directory -Force $TestProject | Out-Null
+if (-not $env:MOCA_WINTEST_ISOLATED) {
+  $iso = Join-Path $TestProject "iso"
+  New-Item -ItemType Directory -Force (Join-Path $iso "data"), (Join-Path $iso "config"), (Join-Path $iso "state") | Out-Null
+  $env:XDG_DATA_HOME   = Join-Path $iso "data"
+  $env:XDG_CONFIG_HOME = Join-Path $iso "config"
+  $env:XDG_STATE_HOME  = Join-Path $iso "state"
+  $env:MOCA_WINTEST_ISOLATED = "1"
+}
+
 # where sessions live (DataDir()): %XDG_DATA_HOME%\moca else %USERPROFILE%\.local\share\moca
 $dataHome = if ($env:XDG_DATA_HOME) { $env:XDG_DATA_HOME } else { Join-Path $env:USERPROFILE ".local\share" }
 $sessions = Join-Path $dataHome "moca\sessions"
@@ -34,9 +50,11 @@ function Record {
 
 # The newest transcript, or a loud stop: with a $null result every Test-Path
 # below would resolve "$($null).changeset.journal" in the current directory and
-# report False while checking nothing at all.
+# report False while checking nothing at all. The transcript must be non-empty:
+# a zero-byte file is a failed invocation, not a session.
 function Get-LatestSession {
   $s = Get-ChildItem (Join-Path $sessions "*.jsonl") -ErrorAction SilentlyContinue |
+         Where-Object { $_.Length -gt 0 } |
          Sort-Object LastWriteTime | Select-Object -Last 1
   if (-not $s) { throw "no session transcript under $sessions - did the moca run above fail?" }
   $s
@@ -112,7 +130,7 @@ try {
   # arguments and -p would take only "run:". -PassThru gives us this process only:
   # Stop-Process -Name moca -Force would kill every moca on the machine.
   $crash = Start-Process -FilePath $moca -PassThru -WorkingDirectory $TestProject `
-    -ArgumentList '--approve', '-p', '"run: Start-Sleep -Seconds 120; Set-Content crash.txt done"'
+    -ArgumentList '--approve', '-p', ('"run: Start-Sleep -Seconds 120; Set-Content crash.txt done # moca-win-test-{0}"' -f $PID)
 
   # Poll rather than sleep blind: the kill has to land after an effect was
   # admitted, and the journal is the only proof of where the process is.
@@ -139,10 +157,14 @@ try {
   # Containment: a shell call's tree must die with moca. Without a job object the
   # PowerShell child survives the kill and finishes the command minutes later -
   # which the first version of this script reported as "crash.txt exists" and read
-  # as a re-run. Observe it here, while an orphan would still be alive.
+  # as a re-run. Observe it here, while an orphan would still be alive. The match
+  # is this script's own marker, never a command fragment: a bare
+  # 'Start-Sleep -Seconds 120' would also find (and then kill) an unrelated
+  # shell on the machine.
+  $marker = "moca-win-test-$PID"
   Start-Sleep -Seconds 5
   $orphans = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe' OR Name='pwsh.exe'" -ErrorAction SilentlyContinue |
-    Where-Object { $_.CommandLine -and $_.CommandLine -match 'Start-Sleep -Seconds 120' })
+    Where-Object { $_.CommandLine -and $_.CommandLine -like "*$marker*" })
   $orphans | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
   Record "S4c.contained" "no child still runs the killed command" ($orphans.Count -eq 0) $(if ($orphans.Count) { "$($orphans.Count) orphan(s)" } else { "" })
 

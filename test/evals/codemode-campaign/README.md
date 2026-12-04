@@ -1,9 +1,10 @@
 # codemode-v4 campaign — frozen manifest (P0)
 
-Shape only. **`status: unapproved-for-spend`**: no billed request may run
-against this manifest until P5's separate approval names this exact file and its
-hash (v4 plan §7). P1 produces the two `on` arm files; P0b produces the driver
-that reads this shape.
+`status: approved-for-spend` (approved 2026-12-01; the note in `manifest.json`
+records who, when and the measured basis). Rounds 1–3 have run — `ROUND1.md`,
+`ROUND2.md`, `ROUND3-JOURNAL.md` — under the generic corpus runner
+(`test/evals/run.sh`, `-p`, no approver); the ACP driver is rehearsed separately
+under `test/evals/acpc`. The two arm configs are `test/evals/config.codemode-{off,on}.jsonc`.
 
 ```
 python3 test/evals/codemode-campaign/validate.py

@@ -23,6 +23,13 @@ does not become a claim that fsync is free.
 
 ## Results (2026-12-03, 70/70 cells, $3.0116)
 
+**Record and tag.** The invocation was `bash run.sh --arm off --scenario v4-bulk --runs 70` with the
+default tag (`campaign`), run before the ledger carried tags. The round-3 rows are therefore not
+separable from the round-1/2 off/bulk cells in `campaign-ledger.jsonl` and are not archived under
+`records/`; this journal's summary is the record of that round. The runner now writes a `tag` on every
+reservation and result and refuses to treat another tag's cells as its own — use a fresh `--tag` for a
+new measurement (`bash run.sh --arm off --scenario v4-bulk --runs 70 --tag round4`).
+
 Baseline is the 70 recorded off/bulk cells (deduplicated; the earlier "140" was the same cells counted
 twice across `records/` files). Both sides 70/70 passes, zero non-zero exits, zero runner failures.
 
