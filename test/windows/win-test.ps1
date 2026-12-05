@@ -44,7 +44,7 @@ if ($Config -and -not (Test-Path $Config)) {
 # fixed, using the old version's wording — and the first version of this script
 # shipped without any way to tell. Bump Rev on every change; the repo commit is
 # printed beside it so the file and the branch can be compared at a glance.
-$script:Rev = "9"
+$script:Rev = "10"
 $repoRev = try { (& git -C $mocaHome rev-parse --short HEAD 2>$null) } catch { "unknown" }
 $configNote = if ($Config) { $Config } else { "moca's own" }
 Write-Host ("win-test.ps1 rev {0} · repo {1} · config {2}" -f $script:Rev, $repoRev, $configNote)
@@ -56,6 +56,16 @@ Write-Host ("win-test.ps1 rev {0} · repo {1} · config {2}" -f $script:Rev, $re
 # "no model configured", naming a path from an hour earlier. Nothing here is
 # allowed to rely on inherited state, and everything is put back in the finally.
 $savedXdg = @{ data = $env:XDG_DATA_HOME; config = $env:XDG_CONFIG_HOME; state = $env:XDG_STATE_HOME }
+# Put an XDG triple in place: a null value means "unset", anything else is set.
+# Used for the caller's values and for this run's isolated ones, so the restore
+# source is never implicit.
+function Set-XdgEnv([hashtable]$Values) {
+  foreach ($name in @("XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME")) {
+    $key = ($name -replace '^XDG_', '' -replace '_HOME$', '').ToLower()
+    if ($null -eq $Values[$key]) { Remove-Item ("Env:" + $name) -ErrorAction SilentlyContinue }
+    else { Set-Item -Path ("Env:" + $name) -Value $Values[$key] }
+  }
+}
 $isoPattern = '[\\/]iso-\d{8}T\d{6}-\d+([\\/]|$)'
 foreach ($name in @("XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME")) {
   $value = [Environment]::GetEnvironmentVariable($name)
@@ -197,11 +207,17 @@ try {
   # minutes slower and the scratch dir enormous.
   Push-Location $mocaHome
   try {
-    $xdg = @{ data = $env:XDG_DATA_HOME; config = $env:XDG_CONFIG_HOME; state = $env:XDG_STATE_HOME }
-    Remove-Item Env:XDG_DATA_HOME, Env:XDG_CONFIG_HOME, Env:XDG_STATE_HOME -ErrorAction SilentlyContinue
-    try { mise run build } finally {
-      $env:XDG_DATA_HOME = $xdg.data; $env:XDG_CONFIG_HOME = $xdg.config; $env:XDG_STATE_HOME = $xdg.state
-    }
+    # The build runs OUTSIDE the isolated XDG dirs, with the CALLER's values -
+    # not with all three unset. "Unset" is not "the operator's": mise keeps its
+    # trust store under the state dir ($XDG_STATE_HOME/mise, else
+    # ~/.local/state/mise), so dropping a variable the caller had points mise at
+    # a different store. Measured on Windows: `mise trust --show` in the
+    # operator's shell said "trusted" while the build printed "mise.toml is not
+    # trusted" for every mise invocation and silently skipped the config's
+    # [settings] - the two processes were reading different trust stores.
+    $isoXdg = @{ data = $env:XDG_DATA_HOME; config = $env:XDG_CONFIG_HOME; state = $env:XDG_STATE_HOME }
+    Set-XdgEnv $savedXdg
+    try { mise run build } finally { Set-XdgEnv $isoXdg }
   } finally { Pop-Location }
   if ($LASTEXITCODE -ne 0) { throw "mise run build failed - the checks below would test a stale binary" }
 
@@ -425,12 +441,12 @@ finally {
   # stops it on the normal path, this covers an abort before that.
   if ($scriptedProvider) { Stop-Process -Id $scriptedProvider.Id -Force -ErrorAction SilentlyContinue }
   if ($crashProvider) { Stop-Process -Id $crashProvider.Id -Force -ErrorAction SilentlyContinue }
+  # Only this script sets it; a value here is always ours, so drop it rather than
+  # leave a credential-shaped variable in the caller's console.
+  Remove-Item Env:MOCA_WINTEST_SCRIPTED_KEY -ErrorAction SilentlyContinue
   # Put the caller's environment back: this script runs in their process, so a
   # redirect left behind poisons every later run in the same console — which is
   # how the XDG_CONFIG_HOME leak produced "no model configured" an hour later.
-  foreach ($pair in @(@("XDG_DATA_HOME", $savedXdg.data), @("XDG_CONFIG_HOME", $savedXdg.config), @("XDG_STATE_HOME", $savedXdg.state))) {
-    if ($null -eq $pair[1]) { Remove-Item ("Env:" + $pair[0]) -ErrorAction SilentlyContinue }
-    else { Set-Item -Path ("Env:" + $pair[0]) -Value $pair[1] }
-  }
+  Set-XdgEnv $savedXdg
   exit $code
 }

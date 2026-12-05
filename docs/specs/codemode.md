@@ -599,6 +599,14 @@ RST, which the client reports as `wsarecv: An existing connection was forcibly c
 crash leg runs `--mode yolo` so a risk classifier never sits between the script and the journal
 (`--approve` is project trust, a different flag).
 
+The build runs with the **caller's** XDG variables, not with them unset. mise resolves its state
+directory as `$XDG_STATE_HOME/mise`, else `$HOME/.local/state/mise` — with no Windows special case —
+and keeps trust records there, so a harness that cleared the variable made the build read a different
+trust store than the operator's shell: `mise trust --show` said *trusted* in the console while every
+mise call inside the build printed `mise.toml is not trusted` and silently skipped the config's
+`[settings]`. Unsetting is not the same as restoring, and the two look identical only when the
+operator has nothing set.
+
 The native run found four defects, none visible to the Linux gate or a cross-build:
 
 | defect | cause | now pinned by |
