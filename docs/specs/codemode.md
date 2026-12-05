@@ -587,6 +587,18 @@ mid-effect followed by resume (`begin` + `effect_intent`, no outcome; one `outco
 the journal retired; no second dispatch). A fifth check looks for surviving children five seconds
 after the kill.
 
+The lock and crash legs run against **`test/windows/scripted-provider.ps1`**, a local
+openai-completions server the harness starts itself: it answers a fixed sequence (read → edit →
+answer; or one `shell` call → answer), so the two legs measure the engine rather than a model's
+judgement. Measured why: driving the same three S3 steps with a live model cost 30k–180k prompt
+tokens and still depended on the model choosing to edit at all, and S4's "run a two-minute sleep"
+could end as a clean exit because the model declined — a fact about the model, not about moca. The
+scripted runs are zero-token and invariant. Two provider details are load-bearing: the request body
+is drained before the socket closes (Windows answers a close with unread inbound bytes by sending
+RST, which the client reports as `wsarecv: An existing connection was forcibly closed`), and the
+crash leg runs `--mode yolo` so a risk classifier never sits between the script and the journal
+(`--approve` is project trust, a different flag).
+
 The native run found four defects, none visible to the Linux gate or a cross-build:
 
 | defect | cause | now pinned by |

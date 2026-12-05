@@ -44,7 +44,7 @@ if ($Config -and -not (Test-Path $Config)) {
 # fixed, using the old version's wording — and the first version of this script
 # shipped without any way to tell. Bump Rev on every change; the repo commit is
 # printed beside it so the file and the branch can be compared at a glance.
-$script:Rev = "8"
+$script:Rev = "9"
 $repoRev = try { (& git -C $mocaHome rev-parse --short HEAD 2>$null) } catch { "unknown" }
 $configNote = if ($Config) { $Config } else { "moca's own" }
 Write-Host ("win-test.ps1 rev {0} · repo {1} · config {2}" -f $script:Rev, $repoRev, $configNote)
@@ -107,6 +107,7 @@ $configArgs = if ($Config) { @("--config", $Config) } else { @() }
 $scriptedProvider = $null
 $scriptedConfig = Join-Path $iso "scripted.jsonc"
 function Start-ScriptedProvider {
+  param([string]$Scenario = "s3", [string]$Command = "")
   $probe = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, 0)
   $probe.Start(); $port = $probe.LocalEndpoint.Port; $probe.Stop()
   # UTF8 without a BOM: a BOM would make moca's strict config decode fail.
@@ -129,7 +130,8 @@ function Start-ScriptedProvider {
   $spArgs = @{
     FilePath     = $exe
     PassThru     = $true
-    ArgumentList = @("-NoProfile", "-File", (Join-Path $PSScriptRoot "scripted-provider.ps1"), "-Port", "$port")
+    ArgumentList = @("-NoProfile", "-File", (Join-Path $PSScriptRoot "scripted-provider.ps1"), "-Port", "$port", "-Scenario", $Scenario) +
+                   $(if ($Command) { @("-CommandB64", [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($Command))) } else { @() })
   }
   # -WindowStyle is Windows-only; the harness still smoke-runs elsewhere.
   if ($env:OS -eq "Windows_NT") { $spArgs["WindowStyle"] = "Hidden" }
@@ -262,12 +264,30 @@ try {
   Write-Host "`n== S4 crash mid-effect`n"
   $resumePath = $t2
   Remove-Item (Join-Path $TestProject "crash.txt") -ErrorAction SilentlyContinue
-  # The prompt is quoted for Start-Process: -ArgumentList is joined with spaces
-  # without quoting, so an unquoted prompt would reach moca as several positional
-  # arguments and -p would take only "run:". -PassThru gives us this process only:
-  # Stop-Process -Name moca -Force would kill every moca on the machine.
+  # Scripted, like S3 and for the same reason: whether a live model agrees to
+  # run a two-minute Start-Sleep is its judgement, and a run that declines ends
+  # with "the crashing run exited by itself (0) - there was nothing to kill" —
+  # a fact about the model, not about moca. The provider emits exactly one
+  # shell call, so the kill always lands after an admitted effect.
+  # -PassThru gives us this process only: Stop-Process -Name moca -Force would
+  # kill every moca on the machine. The -p prompt is quoted because
+  # -ArgumentList is joined with spaces without quoting.
+  # The command has to be one this host's shell runs: the harness also smoke-runs
+  # off Windows for the wiring, and a bash host would fail `Start-Sleep` instantly
+  # (no window to crash inside).
+  $crashCmd = if ($IsWindows -or $env:OS -eq "Windows_NT") {
+    'Start-Sleep -Seconds 120; Set-Content crash.txt done # moca-win-test-{0}' -f $PID
+  } else {
+    'sleep 120; echo done > crash.txt # moca-win-test-{0}' -f $PID
+  }
+  $crashProvider = Start-ScriptedProvider -Scenario crash -Command $crashCmd
+  $crashArgs = @("--config", $scriptedConfig, "--model", "scripted/scripted")
+  # --mode yolo is the run's permission mode: the crash window is what this leg
+  # tests, and a risk classifier deciding whether `sleep`/`Start-Sleep` may run
+  # would put a second judgement between the script and the journal. --approve
+  # (project trust) is a different thing and stays.
   $crash = Start-Process -FilePath $moca -PassThru -WorkingDirectory $TestProject `
-    -ArgumentList ($configArgs + @('--approve', '-p', ('"run: Start-Sleep -Seconds 120; Set-Content crash.txt done # moca-win-test-{0}"' -f $PID)))
+    -ArgumentList ($crashArgs + @('--mode', 'yolo', '--approve', '-p', '"write crash.txt when the wait ends"'))
 
   # Poll rather than sleep blind: the kill has to land after an effect was
   # admitted, and the journal is the only proof of where the process is.
@@ -300,10 +320,16 @@ try {
   # shell on the machine.
   $marker = "moca-win-test-$PID"
   Start-Sleep -Seconds 5
-  $orphans = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe' OR Name='pwsh.exe'" -ErrorAction SilentlyContinue |
-    Where-Object { $_.CommandLine -and $_.CommandLine -like "*$marker*" })
-  $orphans | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-  Record "S4c.contained" "no child still runs the killed command" ($orphans.Count -eq 0) $(if ($orphans.Count) { "$($orphans.Count) orphan(s)" } else { "" })
+  # Get-CimInstance is Windows-only: off Windows this leg proves nothing and the
+  # harness is a wiring smoke, not a containment proof (said so in the header).
+  $cim = Get-Command Get-CimInstance -ErrorAction SilentlyContinue
+  $orphans = @()
+  if ($cim) {
+    $orphans = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe' OR Name='pwsh.exe'" -ErrorAction SilentlyContinue |
+      Where-Object { $_.CommandLine -and $_.CommandLine -like "*$marker*" })
+    $orphans | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+  }
+  Record "S4c.contained" "no child still runs the killed command" ($orphans.Count -eq 0) $(if ($orphans.Count) { "$($orphans.Count) orphan(s)" } elseif (-not $cim) { "not a native host: not evaluated" } else { "" })
 
   # Read the journal after the kill: moca can no longer write, so this is its
   # final state, and the sidecar is gone once the resume retires it.
@@ -313,7 +339,8 @@ try {
   Get-Content $journal | Write-Host
   Record "S4a.window" "begin + effect_intent, no effect_outcome" (($types -contains 'begin') -and $intent -and -not ($types -contains 'effect_outcome'))
 
-  & $moca @configArgs --approve --resume last -p "what happened to the previous call?"
+  & $moca @crashArgs --approve --resume last -p "what happened to the previous call?"
+  if ($crashProvider) { Stop-Process -Id $crashProvider.Id -Force -ErrorAction SilentlyContinue; $crashProvider = $null }
   # Count receipts as structured entries, not text matches. The transcript is a
   # file the model can read, and in the first full Windows run it did: the
   # receipt sentence came back a second time inside that read's tool result, so
@@ -397,6 +424,7 @@ finally {
   # A provider left running would hold a port and a process; S3's own finally
   # stops it on the normal path, this covers an abort before that.
   if ($scriptedProvider) { Stop-Process -Id $scriptedProvider.Id -Force -ErrorAction SilentlyContinue }
+  if ($crashProvider) { Stop-Process -Id $crashProvider.Id -Force -ErrorAction SilentlyContinue }
   # Put the caller's environment back: this script runs in their process, so a
   # redirect left behind poisons every later run in the same console — which is
   # how the XDG_CONFIG_HOME leak produced "no model configured" an hour later.
