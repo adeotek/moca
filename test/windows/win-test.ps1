@@ -46,6 +46,15 @@ if (-not $Config) {
 if (-not $Config -or -not (Test-Path $Config)) {
   throw "no model config found - pass -Config <path to a moca config.jsonc> (or set MOCA_TEST_CONFIG)"
 }
+
+# Which copy of this file is running, before anything else: a stale checkout
+# looks exactly like a regression — the checks fail on a defect that was already
+# fixed, using the old version's wording — and the first version of this script
+# shipped without any way to tell. Bump Rev on every change; the repo commit is
+# printed beside it so the file and the branch can be compared at a glance.
+$script:Rev = "4"
+$repoRev = try { (& git -C $mocaHome rev-parse --short HEAD 2>$null) } catch { "unknown" }
+Write-Host ("win-test.ps1 rev {0} · repo {1} · config {2}" -f $script:Rev, $repoRev, $Config)
 # The whole check runs against its own data and config dirs: the real ones hold
 # the operator's sessions and config, and "newest transcript under the user's
 # data dir" is not this script's session — a concurrent moca, or an old run with
@@ -79,8 +88,20 @@ if (-not $env:MOCA_WINTEST_ISOLATED) {
   # the secret stays in one place, and moca's shell tool already strips these
   # names from the model's environment. An existing environment variable wins,
   # exactly as moca's own dotenv loader behaves.
-  $dotenv = Join-Path (Split-Path -Parent $Config) ".env"
-  if (Test-Path $dotenv) {
+  # Beside the config first, then the standard config dirs: a box where the
+  # config and the .env were written by different installs — or where -Config
+  # points outside the profile — still finds its keys, and the path that was
+  # used is printed below so a miss is visible.
+  $dotenvCandidates = @()
+  $configDirs = @(Split-Path -Parent $Config)
+  if ($env:XDG_CONFIG_HOME) { $configDirs += (Join-Path $env:XDG_CONFIG_HOME "moca") }
+  if ($env:APPDATA)         { $configDirs += (Join-Path $env:APPDATA "moca") }
+  if ($env:USERPROFILE)     { $configDirs += (Join-Path $env:USERPROFILE ".config\moca") }
+  foreach ($dir in $configDirs) { $dotenvCandidates += (Join-Path $dir ".env") }
+  $dotenvCandidates = @($dotenvCandidates | Select-Object -Unique)
+  $dotenv = $dotenvCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+  $fromDotenv = @()
+  if ($dotenv) {
     foreach ($line in Get-Content $dotenv) {
       $l = $line.Trim()
       if (-not $l -or $l.StartsWith("#")) { continue }
@@ -100,6 +121,7 @@ if (-not $env:MOCA_WINTEST_ISOLATED) {
       }
       if (-not [Environment]::GetEnvironmentVariable($name)) {
         Set-Item -Path "env:$name" -Value $value
+        $fromDotenv += $name
       }
     }
   }
@@ -110,12 +132,21 @@ if (-not $env:MOCA_WINTEST_ISOLATED) {
   # which one instead of letting the run die mid-start — unless the operator
   # says these checks, which exercise no web or MCP endpoint, may use an inert
   # value.
-  $missing = @([regex]::Matches((Get-Content -Raw $configCopy), 'env:([A-Za-z_][A-Za-z0-9_]*)') |
-                ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique |
-                Where-Object { -not [Environment]::GetEnvironmentVariable($_) })
+  # Every reference is reported before the run: the failure this guards against
+  # ("web.search.apiKey: *** is not set") is otherwise visible only as a moca
+  # error after the machine has already paid for a build, with no sign of where
+  # the script looked.
+  $refs = @([regex]::Matches((Get-Content -Raw $configCopy), 'env:([A-Za-z_][A-Za-z0-9_]*)') |
+             ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)
+  $missing = @($refs | Where-Object { -not [Environment]::GetEnvironmentVariable($_) })
+  foreach ($name in $refs) {
+    if ($fromDotenv -contains $name) { Write-Host ("env: {0} from {1}" -f $name, $dotenv) }
+    elseif ($missing -contains $name) { Write-Host ("env: {0} UNRESOLVED - searched {1}" -f $name, ($dotenvCandidates -join ", ")) }
+    else { Write-Host ("env: {0} from the shell" -f $name) }
+  }
   if ($missing.Count -gt 0) {
     if (-not $AllowPlaceholders) {
-      throw ("the config references {0}, which neither this shell nor {1} sets; moca resolves these at startup and exits 2 without them. Export them, add them to {1}, or pass -AllowPlaceholders (these checks use no web or MCP endpoint)." -f ($missing -join ", "), $dotenv)
+      throw ("the config references {0}, which neither this shell nor any of these files sets: {1}. moca resolves them at startup and exits 2 without them. Export them, add them to one of those files, or pass -AllowPlaceholders (these checks use no web or MCP endpoint)." -f ($missing -join ", "), ($dotenvCandidates -join ", "))
     }
     foreach ($name in $missing) {
       Set-Item -Path "env:$name" -Value "win-test-placeholder"
