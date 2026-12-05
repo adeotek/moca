@@ -12,18 +12,13 @@
 
 param(
   [string]$TestProject = (Join-Path $env:USERPROFILE "moca-locklab"),
-  # A model config is required: with empty isolated dirs the binary exits
-  # "no model configured" before writing a transcript, which every check below
-  # would then read as a failure. Defaults to the operator's own config, which
-  # is copied into this run's isolated config dir (the provider's API key is
-  # still read from the environment, never from the copy).
+  # Passed through as moca's own --config flag (dev/test): the run reads that
+  # file where it lies, never a copy. Unset means moca resolves its own config
+  # exactly as an interactive run does, so the model, auth.json and the .env
+  # that `env:` references resolve from all come from the profile.
   [string]$Config = $env:MOCA_TEST_CONFIG,
-  # The config's `env:` references are resolved at startup (an unset one is exit
-  # 2). This switch lets the checks run with an inert value for endpoints they
-  # never touch — web search, MCP servers — instead of demanding every key.
-  [switch]$AllowPlaceholders,
-  # Keep this run's isolated dir (transcripts, journals, the copied config) even
-  # on success. A failed run keeps it anyway: the evidence is the point.
+  # Keep this run's isolated dir (transcripts, journals) even on success. A
+  # failed run keeps it anyway: the evidence is the point.
   [switch]$KeepScratch
 )
 
@@ -32,19 +27,12 @@ $ErrorActionPreference = "Stop"
 $mocaHome = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 $moca     = Join-Path $mocaHome "bin\moca.exe"
 
-# The config this run uses: -Config, else the operator's own, captured BEFORE
-# the isolated dirs replace the paths it is read from. A missing config is a
-# loud stop: an isolated run with no model exits "no model configured" before it
-# writes anything, which every check below would read as a broken moca.
-if (-not $Config) {
-  $candidates = @()
-  if ($env:XDG_CONFIG_HOME) { $candidates += (Join-Path $env:XDG_CONFIG_HOME "moca\config.jsonc") }
-  if ($env:APPDATA)         { $candidates += (Join-Path $env:APPDATA "moca\config.jsonc") }
-  $candidates += (Join-Path $env:USERPROFILE ".config\moca\config.jsonc")
-  $Config = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
-}
-if (-not $Config -or -not (Test-Path $Config)) {
-  throw "no model config found - pass -Config <path to a moca config.jsonc> (or set MOCA_TEST_CONFIG)"
+# No config discovery: moca resolves its own config (and the .env beside it)
+# exactly as an interactive run does, which is the point — a guessed path is how
+# an earlier version ended up handing moca a file with no model in it. -Config
+# exists only to point the run at a different file explicitly.
+if ($Config -and -not (Test-Path $Config)) {
+  throw "the -Config file does not exist: $Config"
 }
 
 # Which copy of this file is running, before anything else: a stale checkout
@@ -52,112 +40,38 @@ if (-not $Config -or -not (Test-Path $Config)) {
 # fixed, using the old version's wording — and the first version of this script
 # shipped without any way to tell. Bump Rev on every change; the repo commit is
 # printed beside it so the file and the branch can be compared at a glance.
-$script:Rev = "4"
+$script:Rev = "5"
 $repoRev = try { (& git -C $mocaHome rev-parse --short HEAD 2>$null) } catch { "unknown" }
-Write-Host ("win-test.ps1 rev {0} · repo {1} · config {2}" -f $script:Rev, $repoRev, $Config)
-# The whole check runs against its own data and config dirs: the real ones hold
-# the operator's sessions and config, and "newest transcript under the user's
-# data dir" is not this script's session — a concurrent moca, or an old run with
-# no journal, can otherwise make a step green (or crash it) without the run
-# under test. The dir is unique per invocation, so a repeated run cannot read a
-# previous run's transcript as its own. Created inside the scratch project and
-# exported, so the child processes this script spawns inherit them.
+$configNote = if ($Config) { $Config } else { "moca's own" }
+Write-Host ("win-test.ps1 rev {0} · repo {1} · config {2}" -f $script:Rev, $repoRev, $configNote)
+# The checks need moca's SESSIONS to belong to this run, and nothing else.
+# Redirecting the data and state dirs does that: transcripts and the journals
+# beside them land here, so a concurrent moca or an older run cannot satisfy a
+# check (the first version read "newest transcript under the user's data dir",
+# which was often not this run's at all). The dir is unique per invocation, so
+# a repeated run cannot read a previous run's transcript as its own, and it is
+# exported so the child processes this script spawns inherit it.
 #
-# The config is COPIED rather than read from the profile because the redirect is
-# what makes the run isolated: with XDG_CONFIG_HOME pointed here, moca reads its
-# config — and its global AGENTS.md instructions — from this dir, so without the
-# copy the run exits "no model configured" before writing a transcript. Only
-# `env:` references travel, never key material: the provider key still comes
-# from the environment.
+# The CONFIG dir is deliberately left alone. It is where moca reads the model,
+# the credential store (auth.json), the `.env` that `env:` references resolve
+# from and the global AGENTS.md. An earlier version redirected it and copied a
+# config in so the run would "own" its settings — which made the run read
+# whichever file the copy came from, and failed as "no model configured" (or
+# with no auth.json, or with an env reference nothing could resolve) for
+# reasons that have nothing to do with these checks.
 New-Item -ItemType Directory -Force $TestProject | Out-Null
 if (-not $env:MOCA_WINTEST_ISOLATED) {
   $iso = Join-Path $TestProject ("iso-{0}-{1}" -f (Get-Date -Format "yyyyMMddTHHmmss"), $PID)
-  New-Item -ItemType Directory -Force (Join-Path $iso "data"), (Join-Path $iso "config\moca"), (Join-Path $iso "state") | Out-Null
-  $configCopy = Join-Path $iso "config\moca\config.jsonc"
-  Copy-Item -Path $Config -Destination $configCopy
-  # The isolated config dir is where moca reads <config>/AGENTS.md; losing it
-  # would silently change the system prompt the run under test sees.
-  $globalAgents = Join-Path (Split-Path -Parent $Config) "AGENTS.md"
-  if (Test-Path $globalAgents) {
-    Copy-Item -Path $globalAgents -Destination (Join-Path $iso "config\moca\AGENTS.md")
-  }
-  # The isolated config dir is a copy, but the operator's `.env` beside the
-  # original is not: that is where an `env:` reference normally resolves from,
-  # and moca only reads the `.env` that sits beside ITS config dir — now the
-  # copy. Load it into this process's environment instead of copying the file:
-  # the secret stays in one place, and moca's shell tool already strips these
-  # names from the model's environment. An existing environment variable wins,
-  # exactly as moca's own dotenv loader behaves.
-  # Beside the config first, then the standard config dirs: a box where the
-  # config and the .env were written by different installs — or where -Config
-  # points outside the profile — still finds its keys, and the path that was
-  # used is printed below so a miss is visible.
-  $dotenvCandidates = @()
-  $configDirs = @(Split-Path -Parent $Config)
-  if ($env:XDG_CONFIG_HOME) { $configDirs += (Join-Path $env:XDG_CONFIG_HOME "moca") }
-  if ($env:APPDATA)         { $configDirs += (Join-Path $env:APPDATA "moca") }
-  if ($env:USERPROFILE)     { $configDirs += (Join-Path $env:USERPROFILE ".config\moca") }
-  foreach ($dir in $configDirs) { $dotenvCandidates += (Join-Path $dir ".env") }
-  $dotenvCandidates = @($dotenvCandidates | Select-Object -Unique)
-  $dotenv = $dotenvCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
-  $fromDotenv = @()
-  if ($dotenv) {
-    foreach ($line in Get-Content $dotenv) {
-      $l = $line.Trim()
-      if (-not $l -or $l.StartsWith("#")) { continue }
-      if ($l -match '^export\s+') { $l = $l -replace '^export\s+', '' }
-      $i = $l.IndexOf("=")
-      if ($i -lt 1) { continue }
-      $name = $l.Substring(0, $i).Trim()
-      if ($name -notmatch '^[A-Za-z_][A-Za-z0-9_]*$') { continue }
-      $value = $l.Substring($i + 1).Trim()
-      if ($value.Length -ge 2 -and $value[0] -eq '"' -and $value[-1] -eq '"') {
-        # moca's own dotenv parser unescapes \n, \r, \t, \\ and \" inside double
-        # quotes (a multi-line PEM key depends on it); a stripped-but-still-
-        # escaped value would arrive corrupted, so unescape here too.
-        $value = [regex]::Unescape($value.Substring(1, $value.Length - 2))
-      } elseif ($value.Length -ge 2 -and $value[0] -eq "'" -and $value[-1] -eq "'") {
-        $value = $value.Substring(1, $value.Length - 2)   # single quotes are literal
-      }
-      if (-not [Environment]::GetEnvironmentVariable($name)) {
-        Set-Item -Path "env:$name" -Value $value
-        $fromDotenv += $name
-      }
-    }
-  }
-  # moca resolves every `env:` reference in its config at startup and an unset
-  # one is exit 2 before a transcript exists (`web.search.apiKey` is the one
-  # that blocks: "EXA_API_KEY is not set"). After the .env load, a reference
-  # that still does not resolve is a real configuration gap, so say exactly
-  # which one instead of letting the run die mid-start — unless the operator
-  # says these checks, which exercise no web or MCP endpoint, may use an inert
-  # value.
-  # Every reference is reported before the run: the failure this guards against
-  # ("web.search.apiKey: *** is not set") is otherwise visible only as a moca
-  # error after the machine has already paid for a build, with no sign of where
-  # the script looked.
-  $refs = @([regex]::Matches((Get-Content -Raw $configCopy), 'env:([A-Za-z_][A-Za-z0-9_]*)') |
-             ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)
-  $missing = @($refs | Where-Object { -not [Environment]::GetEnvironmentVariable($_) })
-  foreach ($name in $refs) {
-    if ($fromDotenv -contains $name) { Write-Host ("env: {0} from {1}" -f $name, $dotenv) }
-    elseif ($missing -contains $name) { Write-Host ("env: {0} UNRESOLVED - searched {1}" -f $name, ($dotenvCandidates -join ", ")) }
-    else { Write-Host ("env: {0} from the shell" -f $name) }
-  }
-  if ($missing.Count -gt 0) {
-    if (-not $AllowPlaceholders) {
-      throw ("the config references {0}, which neither this shell nor any of these files sets: {1}. moca resolves them at startup and exits 2 without them. Export them, add them to one of those files, or pass -AllowPlaceholders (these checks use no web or MCP endpoint)." -f ($missing -join ", "), ($dotenvCandidates -join ", "))
-    }
-    foreach ($name in $missing) {
-      Set-Item -Path "env:$name" -Value "win-test-placeholder"
-      Write-Host "note: $name is unset; -AllowPlaceholders gave it an inert value (these checks do not use it)"
-    }
-  }
-  $env:XDG_DATA_HOME   = Join-Path $iso "data"
-  $env:XDG_CONFIG_HOME = Join-Path $iso "config"
-  $env:XDG_STATE_HOME  = Join-Path $iso "state"
+  New-Item -ItemType Directory -Force (Join-Path $iso "data"), (Join-Path $iso "state") | Out-Null
+  $env:XDG_DATA_HOME  = Join-Path $iso "data"
+  $env:XDG_STATE_HOME = Join-Path $iso "state"
   $env:MOCA_WINTEST_ISOLATED = "1"
 }
+
+# -Config is moca's own --config flag, passed through: the file is read where it
+# lies, never copied, so the model and credentials are what moca resolves for a
+# normal run. Unset means moca picks its config itself.
+$configArgs = if ($Config) { @("--config", $Config) } else { @() }
 
 # where sessions live (DataDir()): %XDG_DATA_HOME%\moca else %USERPROFILE%\.local\share\moca
 $dataHome = if ($env:XDG_DATA_HOME) { $env:XDG_DATA_HOME } else { Join-Path $env:USERPROFILE ".local\share" }
@@ -228,7 +142,7 @@ try {
   ## S1 - a read-only session leaves no journal and takes no lock
   Write-Host "`n== S1 read-only session`n"
   $before = Get-SessionNames
-  & $moca --approve -p "read readme.md and say what it is"
+  & $moca @configArgs --approve -p "read readme.md and say what it is"
   $t = Get-NewSession $before
   Write-Host "transcript: $($t.FullName)"
   Record "S1.journal" "no .changeset.journal for a read" (-not (Test-Path "$($t.FullName).changeset.journal"))
@@ -238,7 +152,7 @@ try {
   ## S2 - a mutating session journals, then retires the evidence
   Write-Host "`n== S2 mutating session`n"
   $before = Get-SessionNames
-  & $moca --approve -p "create out.txt containing the word hello"
+  & $moca @configArgs --approve -p "create out.txt containing the word hello"
   $t2 = Get-NewSession $before
   $outExists = Test-Path (Join-Path $TestProject "out.txt")
   $outText = if ($outExists) { (Get-Content (Join-Path $TestProject "out.txt") -Raw).Trim() } else { "" }
@@ -253,7 +167,7 @@ try {
   $fs = [System.IO.File]::Open($lock, 'OpenOrCreate', 'ReadWrite', 'ReadWrite')
   try {
     $fs.Lock(0, 1)   # LockFileEx exclusive on byte 0 - the same mechanism moca uses
-    $out3 = (& $moca --approve --resume last -p "append a line to out.txt" 2>&1 | Out-String)
+    $out3 = (& $moca @configArgs --approve --resume last -p "append a line to out.txt" 2>&1 | Out-String)
   } finally {
     try { $fs.Unlock(0, 1) } finally { $fs.Close() }
   }
@@ -272,7 +186,7 @@ try {
   # arguments and -p would take only "run:". -PassThru gives us this process only:
   # Stop-Process -Name moca -Force would kill every moca on the machine.
   $crash = Start-Process -FilePath $moca -PassThru -WorkingDirectory $TestProject `
-    -ArgumentList '--approve', '-p', ('"run: Start-Sleep -Seconds 120; Set-Content crash.txt done # moca-win-test-{0}"' -f $PID)
+    -ArgumentList ($configArgs + @('--approve', '-p', ('"run: Start-Sleep -Seconds 120; Set-Content crash.txt done # moca-win-test-{0}"' -f $PID)))
 
   # Poll rather than sleep blind: the kill has to land after an effect was
   # admitted, and the journal is the only proof of where the process is.
@@ -318,7 +232,7 @@ try {
   Get-Content $journal | Write-Host
   Record "S4a.window" "begin + effect_intent, no effect_outcome" (($types -contains 'begin') -and $intent -and -not ($types -contains 'effect_outcome'))
 
-  & $moca --approve --resume last -p "what happened to the previous call?"
+  & $moca @configArgs --approve --resume last -p "what happened to the previous call?"
   $receipts = @(Select-String -Path $t3.FullName -Pattern "moca restarted before this call's result was recorded")
   $receipt = if ($receipts.Count) { $receipts[-1] } else { $null }
   if ($receipt) { Write-Host $receipt.Line }
