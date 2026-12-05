@@ -287,6 +287,36 @@ func ValidateStored(skillDir, dirName string) error {
 	return nil
 }
 
+// problems collects every independent reason a write is refused, so one
+// refusal can name them all. The validator used to return at the first one,
+// which cost the model a full round trip per defect: the Windows harness
+// watched a single write refused six times in a row (a prose line, an
+// over-long rule, an over-long <when>, …), each fix revealing the next.
+type problems []string
+
+func (p *problems) add(format string, args ...any) {
+	*p = append(*p, fmt.Sprintf(format, args...))
+}
+
+// err renders what was collected. One problem keeps the exact wording (and the
+// "refused: " prefix) every single-issue refusal has always had, so existing
+// messages do not change; several are numbered under one count, because the
+// model can fix them in one rewrite and each round trip re-sends the context.
+func (p problems) err() error {
+	switch len(p) {
+	case 0:
+		return nil
+	case 1:
+		return fmt.Errorf("refused: %s", p[0])
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "refused: %d problems — fix all of them in one write:", len(p))
+	for i, s := range p {
+		fmt.Fprintf(&b, "\n%d. %s", i+1, s)
+	}
+	return errors.New(b.String())
+}
+
 // validate is ValidateSkill; stored skips every per-change rule (the checks
 // that need a previous version, the run's signals and the per-run cap).
 func validate(data []byte, wc WriteContext, stored bool) error {
@@ -311,12 +341,12 @@ func validate(data []byte, wc WriteContext, stored bool) error {
 		}
 	}
 
+	var probs problems
 	if desc == "" {
-		return fmt.Errorf("refused: %s has no description — it is the line every later session sees; write one short sentence", name)
-	}
-	if auto && (!havePrev || desc != prev.Description) {
+		probs.add("%s has no description — it is the line every later session sees; write one short sentence", name)
+	} else if auto && (!havePrev || desc != prev.Description) {
 		if n := utf8.RuneCountInString(desc); n > SkillDescriptionCap {
-			return fmt.Errorf("refused: %s's description is %d chars (cap %d) — make it one short sentence", name, n, SkillDescriptionCap)
+			probs.add("%s's description is %d chars (cap %d) — make it one short sentence", name, n, SkillDescriptionCap)
 		}
 	}
 	// The description is the one line a later session sees before choosing to
@@ -331,7 +361,7 @@ func validate(data []byte, wc WriteContext, stored bool) error {
 	// dropping it would silently blank every existing listing — but a write
 	// that keeps a description that hides the body's command is refused, and
 	// fixing both in one write is the way out.
-	if auto && !stored {
+	if auto && !stored && desc != "" {
 		if cmds := citedCommands(string(body)); len(cmds) > 0 {
 			named := false
 			for _, c := range cmds {
@@ -354,7 +384,7 @@ func validate(data []byte, wc WriteContext, stored bool) error {
 				if len(cmds) > 1 {
 					why = "names none of them"
 				}
-				return fmt.Errorf("refused: %s's body cites %s and the description %s — the description is the only line the next session sees. Fix whichever is wrong: if %s is not how this repo is checked, correct that body rule; otherwise name it in the description (e.g. \"... with %s\")", name, quoted, why, cmds[0], cmds[0])
+				probs.add("%s's body cites %s and the description %s — the description is the only line the next session sees. Fix whichever is wrong: if %s is not how this repo is checked, correct that body rule; otherwise name it in the description (e.g. \"... with %s\")", name, quoted, why, cmds[0], cmds[0])
 			}
 		}
 	}
@@ -362,12 +392,23 @@ func validate(data []byte, wc WriteContext, stored bool) error {
 		return fmt.Errorf("refused: the content looks like a credential (%s) — never record secrets, tokens or URLs with credentials in a skill; name the environment variable instead; the file is plain text in the repository", class)
 	}
 
+	// The body's own problems are collected, not returned one at a time: a
+	// write that names a 109-char <when> and a 703-char rule is one rewrite,
+	// and each separate refusal costs a full round trip with the whole
+	// conversation re-sent. strictBody keeps its place in the order (before
+	// the size caps, as it always was); the per-line caps are collected where
+	// they were — after the body cap — so a body over its own cap still
+	// reports that first.
+	if err := probs.err(); err != nil {
+		return err
+	}
 	if auto {
 		baseLine := 1
 		if off, oerr := BodyOffset(data); oerr == nil {
 			baseLine = strings.Count(string(data[:off]), "\n") + 1
 		}
-		if err := strictBody(body, baseLine); err != nil {
+		strictBody(body, baseLine, &probs)
+		if err := probs.err(); err != nil {
 			return err
 		}
 	}
@@ -416,6 +457,16 @@ func validate(data []byte, wc WriteContext, stored bool) error {
 	}
 
 	rules := parseRules(body)
+	if auto && !stored {
+		// The per-line caps, collected: a write with three over-long rules is
+		// one refusal naming all three. This sits exactly where the caps used
+		// to be checked — after the body cap — so the precedence a test can
+		// observe is unchanged.
+		ruleFormatProblems(body, newLines(data, wc.Prev), &probs)
+		if err := probs.err(); err != nil {
+			return err
+		}
+	}
 	if stored {
 		// The load-time re-validation is the state check: a hand edit or an
 		// interpreter write can leave a contentless rule or ×N outside {1,2}
@@ -460,15 +511,12 @@ func validate(data []byte, wc WriteContext, stored bool) error {
 		for _, r := range rules {
 			old, known := prevRules[ruleKey(r)]
 			if lineIn(added, r.Line) {
-				if r.Text == "" {
-					return fmt.Errorf("refused: a rule line needs text besides its provenance — write \"- **<when>**: <rule> (×N, YYYY-MM-DD)\"")
-				}
-				if n := utf8.RuneCountInString(r.Line); n > SkillRuleLineCap {
-					return fmt.Errorf("refused: a rule line is %d chars (cap %d) — a rule is one line: \"- **<when>**: <rule> (×N, YYYY-MM-DD)\"", n, SkillRuleLineCap)
-				}
-				if n := utf8.RuneCountInString(r.When); n > SkillWhenCap {
-					return fmt.Errorf("refused: a rule's <when> is %d chars (cap %d) — name the situation in a few words and put the detail in the rule", n, SkillWhenCap)
-				}
+				// The line-level format checks (text after the provenance,
+				// the rule line cap, the <when> cap) ran in
+				// ruleFormatProblems above, so every problem reaches the
+				// model in one refusal. What remains here is state: this
+				// write's claims and provenance deltas, which depend on
+				// each other and stay first-error.
 				// Clause (c): a rule may only cite a command this session ran.
 				// A `/remember` rule is the user's own words — the user may
 				// assert a command nobody ran here, and refusing it would make
@@ -547,8 +595,9 @@ func validate(data []byte, wc WriteContext, stored bool) error {
 }
 
 // strictBody enforces the rule-only body of an auto skill (C2). baseLine is
-// the file line number of the body's first line.
-func strictBody(body []byte, baseLine int) error {
+// the file line number of the body's first line. Every offending line is
+// reported, not just the first: a body with three prose lines is one refusal.
+func strictBody(body []byte, baseLine int, probs *problems) {
 	for i, l := range strings.Split(string(body), "\n") {
 		t := strings.TrimSpace(l)
 		if t == "" || strings.HasPrefix(t, "#") {
@@ -557,9 +606,32 @@ func strictBody(body []byte, baseLine int) error {
 		if _, ok := ParseRule(l); ok {
 			continue
 		}
-		return fmt.Errorf("refused: line %d is not a rule — an auto skill body holds only headings and rule lines \"- **<when>**: <rule> (×1, YYYY-MM-DD)\"; put explanation inside the rule", baseLine+i)
+		probs.add("line %d is not a rule — an auto skill body holds only headings and rule lines \"- **<when>**: <rule> (×1, YYYY-MM-DD)\"; put explanation inside the rule", baseLine+i)
 	}
-	return nil
+}
+
+// ruleFormatProblems collects the per-line format problems of the lines a
+// write adds: no rule text after the provenance, the line cap, the <when>
+// cap. Only added lines are checked (H6: a stored file over a cap stays
+// editable), and they are collected rather than returned one at a time — a
+// rule that is 703 chars long because its <when> is 109 has two problems and
+// needs one rewrite, not two round trips.
+func ruleFormatProblems(body []byte, added []string, probs *problems) {
+	for _, l := range strings.Split(string(body), "\n") {
+		r, ok := ParseRule(l)
+		if !ok || !lineIn(added, l) {
+			continue
+		}
+		if r.Text == "" {
+			probs.add("a rule line needs text besides its provenance — write \"- **<when>**: <rule> (×N, YYYY-MM-DD)\"")
+		}
+		if n := utf8.RuneCountInString(r.Line); n > SkillRuleLineCap {
+			probs.add("a rule line is %d chars (cap %d) — a rule is one line: \"- **<when>**: <rule> (×N, YYYY-MM-DD)\"", n, SkillRuleLineCap)
+		}
+		if n := utf8.RuneCountInString(r.When); n > SkillWhenCap {
+			probs.add("a rule's <when> is %d chars (cap %d) — name the situation in a few words and put the detail in the rule", n, SkillWhenCap)
+		}
+	}
 }
 
 // parseRules returns every well-formed rule line of a body.
