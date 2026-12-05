@@ -12,6 +12,10 @@
 
 param(
   [string]$TestProject = (Join-Path $env:USERPROFILE "moca-locklab"),
+  # The binary under test. Defaults to the Windows build; overriding it lets the
+  # harness itself be smoke-run off Windows (the job, CIM and job-object checks
+  # still need a native host — this only proves the wiring).
+  [string]$Moca = "",
   # Passed through as moca's own --config flag (dev/test): the run reads that
   # file where it lies, never a copy. Unset means moca resolves its own config
   # exactly as an interactive run does, so the model, auth.json and the .env
@@ -25,7 +29,7 @@ param(
 $ErrorActionPreference = "Stop"
 
 $mocaHome = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
-$moca     = Join-Path $mocaHome "bin\moca.exe"
+$moca     = if ($Moca) { $Moca } else { Join-Path $mocaHome "bin\moca.exe" }
 
 # No config discovery: moca resolves its own config (and the .env beside it)
 # exactly as an interactive run does, which is the point — a guessed path is how
@@ -40,7 +44,7 @@ if ($Config -and -not (Test-Path $Config)) {
 # fixed, using the old version's wording — and the first version of this script
 # shipped without any way to tell. Bump Rev on every change; the repo commit is
 # printed beside it so the file and the branch can be compared at a glance.
-$script:Rev = "6"
+$script:Rev = "8"
 $repoRev = try { (& git -C $mocaHome rev-parse --short HEAD 2>$null) } catch { "unknown" }
 $configNote = if ($Config) { $Config } else { "moca's own" }
 Write-Host ("win-test.ps1 rev {0} · repo {1} · config {2}" -f $script:Rev, $repoRev, $configNote)
@@ -80,7 +84,13 @@ Remove-Item Env:MOCA_WINTEST_ISOLATED -ErrorAction SilentlyContinue
 # with no auth.json, or with an env reference nothing could resolve) for
 # reasons that have nothing to do with these checks.
 New-Item -ItemType Directory -Force $TestProject | Out-Null
-$iso = Join-Path $TestProject ("iso-{0}-{1}" -f (Get-Date -Format "yyyyMMddTHHmmss"), $PID)
+# The scratch tree lives OUTSIDE the workdir. Inside it, the model can see the
+# run's own transcripts and data dirs — in the first full Windows run it read
+# them, quoted the recovery receipt back into the transcript, and spent tokens
+# reasoning about directories that are test scaffolding, not project content.
+$isoRoot = Join-Path ([IO.Path]::GetTempPath()) "moca-win-test"
+New-Item -ItemType Directory -Force $isoRoot | Out-Null
+$iso = Join-Path $isoRoot ("iso-{0}-{1}" -f (Get-Date -Format "yyyyMMddTHHmmss"), $PID)
 New-Item -ItemType Directory -Force (Join-Path $iso "data"), (Join-Path $iso "state") | Out-Null
 $env:XDG_DATA_HOME  = Join-Path $iso "data"
 $env:XDG_STATE_HOME = Join-Path $iso "state"
@@ -89,6 +99,51 @@ $env:XDG_STATE_HOME = Join-Path $iso "state"
 # lies, never copied, so the model and credentials are what moca resolves for a
 # normal run. Unset means moca picks its config itself.
 $configArgs = if ($Config) { @("--config", $Config) } else { @() }
+
+# S3's scripted provider: a local openai-completions server that answers with a
+# fixed read → edit → answer sequence (test/windows/scripted-provider.ps1). It
+# exists so that the lock check measures the engine instead of the model — see
+# the S3 comment below for the measurement that motivated it.
+$scriptedProvider = $null
+$scriptedConfig = Join-Path $iso "scripted.jsonc"
+function Start-ScriptedProvider {
+  $probe = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, 0)
+  $probe.Start(); $port = $probe.LocalEndpoint.Port; $probe.Stop()
+  # UTF8 without a BOM: a BOM would make moca's strict config decode fail.
+  [IO.File]::WriteAllText($scriptedConfig, @"
+{
+  "model": "scripted/scripted",
+  "providers": {
+    "scripted": {
+      "baseUrl": "http://127.0.0.1:$port/v1",
+      "protocol": "openai-completions",
+      "auth": "api_key",
+      "apiKey": "env:MOCA_WINTEST_SCRIPTED_KEY",
+      "models": { "scripted": { "contextWindow": 131072 } }
+    }
+  }
+}
+"@)
+  $env:MOCA_WINTEST_SCRIPTED_KEY = "scripted"
+  $exe = (Get-Process -Id $PID).Path
+  $spArgs = @{
+    FilePath     = $exe
+    PassThru     = $true
+    ArgumentList = @("-NoProfile", "-File", (Join-Path $PSScriptRoot "scripted-provider.ps1"), "-Port", "$port")
+  }
+  # -WindowStyle is Windows-only; the harness still smoke-runs elsewhere.
+  if ($env:OS -eq "Windows_NT") { $spArgs["WindowStyle"] = "Hidden" }
+  $p = Start-Process @spArgs
+  # Readiness is a real connection, not a sleep: the first request arrives
+  # immediately and would otherwise race the listener.
+  $deadline = (Get-Date).AddSeconds(20)
+  while ((Get-Date) -lt $deadline) {
+    $c = New-Object System.Net.Sockets.TcpClient
+    try { $c.Connect("127.0.0.1", $port); $c.Close(); return $p } catch { $c.Close(); Start-Sleep -Milliseconds 200 }
+  }
+  Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+  throw "the scripted provider did not start on 127.0.0.1:$port"
+}
 
 # where sessions live (DataDir()): %XDG_DATA_HOME%\moca else %USERPROFILE%\.local\share\moca
 $dataHome = if ($env:XDG_DATA_HOME) { $env:XDG_DATA_HOME } else { Join-Path $env:USERPROFILE ".local\share" }
@@ -179,14 +234,23 @@ try {
 
   ## S3 - a lock held by another process refuses before dispatch
   Write-Host "`n== S3 a held lock refuses before dispatch`n"
+  # This step asks for a specific three-call sequence (read, edit, answer),
+  # which is engine behaviour, not model judgement — so it runs against a
+  # scripted provider. With a live model the same steps measured 30k-180k
+  # prompt tokens (the model retries a refusal that cannot succeed and then
+  # writes an essay about it), and the check's outcome depended on it deciding
+  # to edit at all. Scripted: one request per step, no tokens, no variance.
+  $scriptedProvider = Start-ScriptedProvider
+  $scriptedArgs = @("--config", $scriptedConfig, "--model", "scripted/scripted")
   $lock = "$($t2.FullName).changeset.lock"
   $before = if (Test-Path (Join-Path $TestProject "out.txt")) { (Get-Content (Join-Path $TestProject "out.txt") -Raw) } else { "" }
   $fs = [System.IO.File]::Open($lock, 'OpenOrCreate', 'ReadWrite', 'ReadWrite')
   try {
     $fs.Lock(0, 1)   # LockFileEx exclusive on byte 0 - the same mechanism moca uses
-    $out3 = (& $moca @configArgs --approve --resume last -p "append a line to out.txt" 2>&1 | Out-String)
+    $out3 = (& $moca @scriptedArgs --approve --resume last -p "append a line to out.txt" 2>&1 | Out-String)
   } finally {
     try { $fs.Unlock(0, 1) } finally { $fs.Close() }
+    if ($scriptedProvider) { Stop-Process -Id $scriptedProvider.Id -Force -ErrorAction SilentlyContinue; $scriptedProvider = $null }
   }
   Remove-Item $lock -ErrorAction SilentlyContinue
   Write-Host $out3
@@ -250,16 +314,29 @@ try {
   Record "S4a.window" "begin + effect_intent, no effect_outcome" (($types -contains 'begin') -and $intent -and -not ($types -contains 'effect_outcome'))
 
   & $moca @configArgs --approve --resume last -p "what happened to the previous call?"
-  $receipts = @(Select-String -Path $t3.FullName -Pattern "moca restarted before this call's result was recorded")
+  # Count receipts as structured entries, not text matches. The transcript is a
+  # file the model can read, and in the first full Windows run it did: the
+  # receipt sentence came back a second time inside that read's tool result, so
+  # Select-String saw two and the check failed on a transcript that was correct.
+  # A receipt is a tool_result whose content BEGINS with the sentence moca
+  # writes; a quoted copy never does, because it starts mid-line with the file's
+  # own numbering.
+  $receiptText = "moca restarted before this call's result was recorded"
+  $receipts = @(Get-Content $t3.FullName | ForEach-Object {
+      $entry = try { $_ | ConvertFrom-Json } catch { $null }
+      if ($entry -and $entry.type -eq 'tool_result' -and $entry.toolResult -and
+          $entry.toolResult.content -and
+          $entry.toolResult.content.TrimStart().StartsWith($receiptText)) { $entry }
+    })
   $receipt = if ($receipts.Count) { $receipts[-1] } else { $null }
-  if ($receipt) { Write-Host $receipt.Line }
+  if ($receipt) { Write-Host $receipt.toolResult.content }
   Record "S4b.retired"  "the journal sidecar was retired"            (-not (Test-Path $journal))
   Record "S4b.noRerun"  "crash.txt is absent (nothing re-ran)"        (-not (Test-Path (Join-Path $TestProject "crash.txt")))
-  # Exactly one: Select-Object -Last 1 would hide a duplicate receipt, and one
-  # factual result per unanswered use is the contract.
+  # Exactly one: a duplicate receipt must not be hidden behind "take the last",
+  # and one factual result per unanswered use is the contract.
   Record "S4b.receipt"  "the transcript carries exactly one recovery receipt" ($receipts.Count -eq 1)
   if ($receipt) {
-    $line = $receipt.Line
+    $line = $receipt.toolResult.content
     # The disclaimer's own "did not run" is not a claim about this command, so
     # it cannot be excepted from the whole line: a receipt that both claimed the
     # command did not run and carried the disclaimer would pass. Split into
@@ -317,6 +394,9 @@ finally {
       else { Write-Host "could not remove $iso - something still holds a file; delete it by hand" }
     }
   }
+  # A provider left running would hold a port and a process; S3's own finally
+  # stops it on the normal path, this covers an abort before that.
+  if ($scriptedProvider) { Stop-Process -Id $scriptedProvider.Id -Force -ErrorAction SilentlyContinue }
   # Put the caller's environment back: this script runs in their process, so a
   # redirect left behind poisons every later run in the same console — which is
   # how the XDG_CONFIG_HOME leak produced "no model configured" an hour later.

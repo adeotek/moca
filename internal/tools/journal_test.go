@@ -260,3 +260,18 @@ func TestStageJournalRecordFailureKeepsTheConfirmedRow(t *testing.T) {
 		t.Fatal("b must not be written after the journal stopped the batch")
 	}
 }
+
+// TestJournalRemedyNeverInvitesARetry pins the refusal's wording. It used to
+// end in "and retry", which a model reads as an instruction: in the S3 scenario
+// of test/windows/win-test.ps1 it retried a journal it could never take, one
+// full round trip per attempt (30k-180k prompt tokens for a three-call check).
+// A held lock is unbreakable from inside the session, so the remedy must say so.
+func TestJournalRemedyNeverInvitesARetry(t *testing.T) {
+	lower := strings.ToLower(JournalRemedy)
+	if !strings.Contains(lower, "retrying here cannot succeed") {
+		t.Fatalf("the remedy must say a retry cannot succeed from this session: %q", JournalRemedy)
+	}
+	if strings.Contains(lower, "and retry") {
+		t.Fatalf("the remedy invites a retry it cannot grant: %q", JournalRemedy)
+	}
+}

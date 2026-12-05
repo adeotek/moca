@@ -12,8 +12,12 @@ package tools
 
 // JournalRemedy is the one remedy every mutating call's journal refusal
 // names: exclusive ownership is per session transcript, so a journal
-// another process owns cannot be shared.
-const JournalRemedy = "only one moca process can own a session's journal — close any other moca process using this session (or resume a copy of the transcript) and retry"
+// another process owns cannot be shared. It says outright that retrying in
+// this session cannot succeed: the old wording ended in "and retry", which a
+// model reads as an instruction and follows — a held lock is unbreakable from
+// inside, so each retry bought another full round trip and nothing else (the
+// S3 scenario in test/windows/win-test.ps1 spun on it for 115k tokens).
+const JournalRemedy = "only one moca process can own a session's journal — another process holds this one, so retrying here cannot succeed; tell the user to close the other moca process (or resume a copy of the transcript) before trying again"
 
 // Journal is one outer call's crash journal.
 type Journal interface {
