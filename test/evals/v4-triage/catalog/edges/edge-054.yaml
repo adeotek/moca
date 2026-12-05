@@ -1,0 +1,5 @@
+id: edge-054
+kind: retired
+from: node-081
+to: node-054
+budget_ms: 762

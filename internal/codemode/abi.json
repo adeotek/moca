@@ -1,0 +1,365 @@
+{
+  "comment": "The reactor ABI and the v4 guest surface (codemode plan v10, §3/§6). abi.go embeds this file; VerifyModule checks a built reactor against the exports/imports/limits, VerifyPrelude checks the rendered prelude against `frame` and `guest`, and the engine renders the guest API from `guest` so the catalog cannot drift from the methods. Limits are bytes unless the name says pages.",
+  "exports": [
+    "memory",
+    "qjs_init",
+    "qjs_run",
+    "qjs_destroy",
+    "moca_alloc",
+    "moca_free"
+  ],
+  "required_imports": [
+    "moca.invoke"
+  ],
+  "allowed_imports": [
+    "wasi_snapshot_preview1.clock_time_get",
+    "wasi_snapshot_preview1.environ_get",
+    "wasi_snapshot_preview1.environ_sizes_get",
+    "wasi_snapshot_preview1.fd_close",
+    "wasi_snapshot_preview1.fd_fdstat_get",
+    "wasi_snapshot_preview1.fd_seek",
+    "wasi_snapshot_preview1.fd_write",
+    "wasi_snapshot_preview1.proc_exit",
+    "wasi_snapshot_preview1.random_get"
+  ],
+  "forbidden_imports": [
+    "wasi_snapshot_preview1.path_open",
+    "wasi_snapshot_preview1.path_create_directory",
+    "wasi_snapshot_preview1.path_filestat_get",
+    "wasi_snapshot_preview1.path_readlink",
+    "wasi_snapshot_preview1.path_remove_directory",
+    "wasi_snapshot_preview1.path_rename",
+    "wasi_snapshot_preview1.path_symlink",
+    "wasi_snapshot_preview1.path_unlink_file",
+    "wasi_snapshot_preview1.fd_prestat_get",
+    "wasi_snapshot_preview1.fd_prestat_dir_name",
+    "wasi_snapshot_preview1.sock_accept",
+    "wasi_snapshot_preview1.sock_open",
+    "wasi_snapshot_preview1.sock_recv",
+    "wasi_snapshot_preview1.sock_send",
+    "wasi_snapshot_preview1.sock_shutdown",
+    "wasi_snapshot_preview1.poll_oneoff"
+  ],
+  "limits": {
+    "linear_memory_bytes": 33554432,
+    "linear_memory_pages": 512,
+    "js_heap_bytes": 12582912,
+    "linear_stack_bytes": 2097152,
+    "js_stack_bytes": 1048576,
+    "request_bytes": 65536,
+    "response_bytes": 327680
+  },
+  "run_status": {
+    "0": "ok",
+    "1": "syntax",
+    "2": "script",
+    "3": "oom",
+    "4": "limit",
+    "5": "limit",
+    "6": "crash"
+  },
+  "frame": {
+    "comment": "One guest->host frame, written by the prelude and read by hostInvoke. `id` starts at 1 and increases by exactly 1 per frame inside one program execution; the host transports it (and echoes it in the reply) but never uses it for authority, recovery or ordering. `op` is one of `ops`; `name` is a `guest` frame name for op=call and empty for text/log; `args` is the object that guest entry declares. VerifyPrelude requires the prelude's frame literal, this field list and the Go frame struct to agree, so a frame-shape edit that forgets the contract fails at startup instead of shipping.",
+    "fields": [
+      "id",
+      "op",
+      "name",
+      "args"
+    ],
+    "ops": [
+      "call",
+      "text",
+      "log"
+    ]
+  },
+  "guest": {
+    "tools.read": {
+      "frame": "read",
+      "op": "call",
+      "summary": "Read a text file as numbered rows with the direct tool's footer metadata.",
+      "args": [
+        {
+          "name": "path",
+          "type": "string",
+          "required": true,
+          "doc": "file path, relative to the workdir or absolute"
+        },
+        {
+          "name": "offset",
+          "type": "integer",
+          "required": false,
+          "doc": "1-based first line (default 1)"
+        },
+        {
+          "name": "limit",
+          "type": "integer",
+          "required": false,
+          "doc": "max lines to return (default 400, max 2000)"
+        }
+      ],
+      "returns": "{lines:[{n,text,clipped}],offset,limit,total,complete,reasons,footer,staged?}",
+      "example": "const r = await tools.read({path: 'go.mod', limit: 40}); return r.lines"
+    },
+    "tools.search": {
+      "frame": "search",
+      "op": "call",
+      "summary": "Search file contents recursively with a RE2 regular expression; returns typed hits.",
+      "args": [
+        {
+          "name": "pattern",
+          "type": "string",
+          "required": true,
+          "doc": "RE2 regular expression"
+        },
+        {
+          "name": "path",
+          "type": "string",
+          "required": false,
+          "doc": "directory or file to search (default: workdir)"
+        },
+        {
+          "name": "glob",
+          "type": "string",
+          "required": false,
+          "doc": "filename filter, e.g. *.go"
+        },
+        {
+          "name": "files_only",
+          "type": "boolean",
+          "required": false,
+          "doc": "list matching files only"
+        }
+      ],
+      "returns": "{hits:[{path,line,text}],total,complete,reasons}",
+      "example": "const s = await tools.search({pattern: 'func Test', glob: '*_test.go'}); return s.hits.length"
+    },
+    "tools.ls": {
+      "frame": "ls",
+      "op": "call",
+      "summary": "List one directory level as typed entries, sorted.",
+      "args": [
+        {
+          "name": "path",
+          "type": "string",
+          "required": false,
+          "doc": "directory (default: workdir)"
+        },
+        {
+          "name": "hidden",
+          "type": "boolean",
+          "required": false,
+          "doc": "include dotfiles (default false)"
+        }
+      ],
+      "returns": "{path,entries:[{name,type,display}],total,shown,complete,reasons}",
+      "example": "const d = await tools.ls({path: 'internal'}); return d.entries.map(e => e.name)"
+    },
+    "tools.stageWrite": {
+      "frame": "stage.write",
+      "op": "call",
+      "summary": "Stage a whole-file create or replace; it lands only if the whole program returns successfully.",
+      "args": [
+        {
+          "name": "path",
+          "type": "string",
+          "required": true,
+          "doc": "file path, relative to the workdir"
+        },
+        {
+          "name": "content",
+          "type": "string",
+          "required": true,
+          "doc": "the complete proposed file content"
+        }
+      ],
+      "returns": "{staged:true,path,bytes,sha256,content,truncated}",
+      "example": "await tools.stageWrite({path: 'notes.txt', content: 'hello\\n'})"
+    },
+    "tools.stageEdit": {
+      "frame": "stage.edit",
+      "op": "call",
+      "summary": "Stage one exact edit against a read file or an earlier staged image; applied on successful return.",
+      "args": [
+        {
+          "name": "path",
+          "type": "string",
+          "required": true,
+          "doc": "file path, relative to the workdir"
+        },
+        {
+          "name": "old_string",
+          "type": "string",
+          "required": true,
+          "doc": "exact text to replace (non-empty)"
+        },
+        {
+          "name": "new_string",
+          "type": "string",
+          "required": true,
+          "doc": "replacement text"
+        },
+        {
+          "name": "replace_all",
+          "type": "boolean",
+          "required": false,
+          "doc": "replace every exact occurrence (default false)"
+        }
+      ],
+      "returns": "{staged:true,path,bytes,sha256,content,truncated}",
+      "example": "await tools.stageEdit({path: 'notes.txt', old_string: 'hello', new_string: 'hi'})"
+    },
+    "tools.shell": {
+      "frame": "shell",
+      "op": "call",
+      "summary": "Run one command serially through the session's ordinary shell tool and policy; live lane only.",
+      "args": [
+        {
+          "name": "command",
+          "type": "string",
+          "required": true,
+          "doc": "the command line (the same rules, approvals and guards as the direct shell tool)"
+        },
+        {
+          "name": "timeout",
+          "type": "integer",
+          "required": false,
+          "doc": "seconds (default 30, max 300)"
+        }
+      ],
+      "returns": "{exit_code,output,timed_out}",
+      "example": "const r = await tools.shell({command: 'go test ./...'}); return r.output"
+    },
+    "tools.mcp.call": {
+      "frame": "mcp.call",
+      "op": "call",
+      "summary": "Call one MCP server's tool serially in the live lane under the same read-only/destructive annotations, approvals and manager as the direct mcp tool.",
+      "args": [
+        {
+          "name": "server",
+          "type": "string",
+          "required": true,
+          "doc": "server name"
+        },
+        {
+          "name": "tool",
+          "type": "string",
+          "required": true,
+          "doc": "remote tool name"
+        },
+        {
+          "name": "args",
+          "type": "object",
+          "required": false,
+          "doc": "the remote tool's arguments"
+        }
+      ],
+      "returns": "{server,tool,content,is_error} on a completed call; a refusal, a call that never reached the server, or a lost result is a typed error",
+      "example": "const r = await tools.mcp.call({server: 'docs', tool: 'read_doc', args: {lib: 'go'}}); return r.content"
+    },
+    "tools.mcp.search": {
+      "frame": "mcp.search",
+      "op": "call",
+      "summary": "Search the configured MCP servers' tool index; live lane only, and an index read asks no approval question.",
+      "args": [
+        {
+          "name": "server",
+          "type": "string",
+          "required": false,
+          "doc": "limit the search to one server (default: every configured server)"
+        },
+        {
+          "name": "query",
+          "type": "string",
+          "required": true,
+          "doc": "keywords, at least 2 characters"
+        }
+      ],
+      "returns": "{hits:[{server,tool,description}]}: at most 20 hits, each description clipped to 240 bytes on a UTF-8 boundary",
+      "example": "const s = await tools.mcp.search({query: 'issue'}); return s.hits"
+    },
+    "tools.mcp.describe": {
+      "frame": "mcp.describe",
+      "op": "call",
+      "summary": "Read one MCP tool's description and input schema; live lane only, and an index read asks no approval question.",
+      "args": [
+        {
+          "name": "server",
+          "type": "string",
+          "required": true,
+          "doc": "server name"
+        },
+        {
+          "name": "tool",
+          "type": "string",
+          "required": true,
+          "doc": "remote tool name"
+        }
+      ],
+      "returns": "{server,tool,description,input_schema?} (input_schema is the tool's JSON schema when the server publishes one)",
+      "example": "const d = await tools.mcp.describe({server: 'docs', tool: 'read_doc'}); return d.input_schema"
+    },
+    "tools.batchRead": {
+      "frame": "batch.read",
+      "op": "call",
+      "summary": "Run 1-16 local read/search/ls requests in one host call, serially and in order.",
+      "args": [
+        {
+          "name": "requests",
+          "type": "array",
+          "required": true,
+          "doc": "1-16 {tool:'read'|'search'|'ls', args:{...}} objects"
+        }
+      ],
+      "returns": "{results:[{ok:true,value}|{ok:false,error}|{not_started:true,reason}],complete,not_started,bytes}",
+      "example": "const b = await tools.batchRead([{tool: 'read', args: {path: 'go.mod'}}, {tool: 'ls', args: {path: 'docs'}}]); return b.results"
+    },
+    "tools.web.fetch": {
+      "frame": "web.fetch",
+      "op": "call",
+      "summary": "Fetch one http(s) URL through the session's web authority (the method supplies op).",
+      "args": [
+        {
+          "name": "url",
+          "type": "string",
+          "required": true,
+          "doc": "absolute http(s) URL"
+        },
+        {
+          "name": "format",
+          "type": "string",
+          "required": false,
+          "doc": "markdown (default), text or html"
+        },
+        {
+          "name": "timeout",
+          "type": "integer",
+          "required": false,
+          "doc": "seconds (default 30)"
+        }
+      ],
+      "returns": "{url,format,content,bytes,truncated}",
+      "example": "const p = await tools.web.fetch({url: 'https://example.com'}); return p.content.length"
+    },
+    "tools.web.search": {
+      "frame": "web.search",
+      "op": "call",
+      "summary": "Run a web search through the session's web authority (the method supplies op).",
+      "args": [
+        {
+          "name": "query",
+          "type": "string",
+          "required": true,
+          "doc": "the search query"
+        },
+        {
+          "name": "maxResults",
+          "type": "integer",
+          "required": false,
+          "doc": "results to return (default 5, max 10)"
+        }
+      ],
+      "returns": "{query,results:[{title,url,snippet}]}",
+      "example": "const w = await tools.web.search({query: 'quickjs-ng wasi'}); return w.results"
+    }
+  }
+}

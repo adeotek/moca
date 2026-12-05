@@ -77,7 +77,9 @@ func (s *Snapshots) Guard(abs string, write func() error) error {
 		if err := os.WriteFile(filepath.Join(s.dir, rec.Blob), prev, 0o600); err != nil {
 			return err
 		}
-	case !errors.Is(err, fs.ErrNotExist):
+	case errors.Is(err, fs.ErrNotExist):
+		rec.Absent = true // explicit: a created file is not an empty preimage
+	default:
 		return err
 	}
 	if err := write(); err != nil {
@@ -124,7 +126,7 @@ func (s *Snapshots) Undo() (string, error) {
 	if sum(cur) != rec.After {
 		return "", fmt.Errorf("%s changed since moca wrote it; undo refused", rec.Path)
 	}
-	if rec.Blob == "" {
+	if rec.Absent || rec.Blob == "" {
 		if err := os.Remove(rec.Path); err != nil {
 			return "", err
 		}

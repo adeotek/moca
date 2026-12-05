@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/adeotek/moca/internal/config"
+	"github.com/adeotek/moca/internal/tools"
 )
 
 // defaultHTTPTimeout bounds a whole HTTP MCP request (connect + body). The
@@ -101,10 +102,30 @@ func (m *Manager) Servers() []string {
 	return out
 }
 
+// unknownServerError is a lookup of a server that is not configured. Its text
+// is exactly the message the proxy has always shown; the type only lets the
+// codemode index surface classify it as invalid_args without parsing prose.
+type unknownServerError struct {
+	name       string
+	configured []string
+}
+
+func (e *unknownServerError) Error() string {
+	return fmt.Sprintf("unknown MCP server %q (configured: %s)", e.name, strings.Join(e.configured, ", "))
+}
+
+// unknownToolError is a server that answered tools/list without the requested
+// tool; its text ends with the remedy the model is meant to follow.
+type unknownToolError struct{ server, tool string }
+
+func (e *unknownToolError) Error() string {
+	return fmt.Sprintf("server %s has no tool %q; use action=search", e.server, e.tool)
+}
+
 func (m *Manager) get(name string) (*state, error) {
 	st, ok := m.servers[name]
 	if !ok {
-		return nil, fmt.Errorf("unknown MCP server %q (configured: %s)", name, strings.Join(m.Servers(), ", "))
+		return nil, &unknownServerError{name: name, configured: m.Servers()}
 	}
 	return st, nil
 }
@@ -122,7 +143,15 @@ func (m *Manager) ensure(ctx context.Context, name string, st *state) error {
 	hctx, cancel := context.WithTimeout(ctx, m.o.HandshakeTimeout)
 	defer cancel()
 	t0 := time.Now()
+	// The cold start handshake is one of exactly two waits §3 lets suspend the
+	// codemode active budget (V6-04): the clock is stopped for start +
+	// initialize + tools/list only — after the warm return above, so a cache
+	// hit never pauses, and after the server lock was taken, so lock
+	// contention runs on the budget like every other non-wait. Outside a
+	// codemode program there is no clock in the context and this is a no-op.
+	resume := tools.PauseActiveClock(ctx)
 	err := m.start(hctx, name, st)
+	resume()
 	if err == nil {
 		slog.Info("mcp server ready", "server", name, "tools", len(st.tools), "duration", time.Since(t0).Round(time.Millisecond))
 	} else if ctx.Err() == nil {
@@ -151,6 +180,30 @@ func startFailClass(err error) string {
 		return "timeout"
 	}
 	return "error"
+}
+
+// notStartedError tags a Call that failed before tools/call was sent — an
+// unknown server or tool, or a server that could not be started or readied —
+// so the invocation never happened. Its text and unwrap are the cause's, so the
+// proxy's message and every errors.Is keep behaving exactly as before; the tag
+// only carries the host fact.
+type notStartedError struct{ err error }
+
+func (e *notStartedError) Error() string { return e.err.Error() }
+func (e *notStartedError) Unwrap() error { return e.err }
+
+// callTimeoutError is a tools/call stopped on the manager's own call timeout:
+// the request was sent and may have executed. The text is the message the
+// direct proxy has always shown.
+type callTimeoutError struct {
+	server  string
+	tool    string
+	timeout time.Duration
+}
+
+func (e *callTimeoutError) Error() string {
+	return fmt.Sprintf("mcp server %s: %s did not answer within %s; the server was stopped and may have executed the call",
+		e.server, e.tool, e.timeout)
 }
 
 func (m *Manager) start(ctx context.Context, name string, st *state) error {
@@ -281,7 +334,7 @@ func (m *Manager) Describe(ctx context.Context, server, tool string) (Tool, erro
 			return t, nil
 		}
 	}
-	return Tool{}, fmt.Errorf("server %s has no tool %q; use action=search", server, tool)
+	return Tool{}, &unknownToolError{server: server, tool: tool}
 }
 
 // Call runs one tools/call, bounded by the call timeout. A dead transport
@@ -299,12 +352,14 @@ func (m *Manager) Call(ctx context.Context, server, tool string, args json.RawMe
 		// exactly at idle expiry then panicked on the nil client.
 		st, err := m.get(server)
 		if err != nil {
-			return CallResult{}, Tool{}, err
+			return CallResult{}, Tool{}, &notStartedError{err: err}
 		}
 		st.mu.Lock()
 		if err := m.ensure(ctx, server, st); err != nil {
 			st.mu.Unlock()
-			return CallResult{}, Tool{}, err
+			// Tag the failure so the proxy can report a not_started host fact
+			// without parsing text: tools/call was never sent.
+			return CallResult{}, Tool{}, &notStartedError{err: err}
 		}
 		var t Tool
 		for _, x := range st.tools {
@@ -315,7 +370,7 @@ func (m *Manager) Call(ctx context.Context, server, tool string, args json.RawMe
 		}
 		if t.Name == "" {
 			st.mu.Unlock()
-			return CallResult{}, Tool{}, fmt.Errorf("server %s has no tool %q; use action=search", server, tool)
+			return CallResult{}, Tool{}, &notStartedError{err: &unknownToolError{server: server, tool: tool}}
 		}
 		st.busy++
 		if st.timer != nil {
@@ -360,7 +415,10 @@ func (m *Manager) Call(ctx context.Context, server, tool string, args json.RawMe
 		}
 		switch {
 		case timedOut:
-			err = fmt.Errorf("mcp server %s: %s did not answer within %s; the server was stopped and may have executed the call", server, tool, m.o.CallTimeout)
+			// A typed error with the exact message: the text is the direct
+			// tool's, and the type is the host fact a nested caller needs
+			// (the call was sent and may have executed).
+			err = &callTimeoutError{server: server, tool: tool, timeout: m.o.CallTimeout}
 		case dead && !replaySafe:
 			err = fmt.Errorf("%w (the call may have executed before the connection failed; check before retrying)", err)
 		}

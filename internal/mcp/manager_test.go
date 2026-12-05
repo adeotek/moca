@@ -3,6 +3,7 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/adeotek/moca/internal/config"
+	"github.com/adeotek/moca/internal/tools"
 )
 
 func countingServer(t *testing.T) (config.MCPServer, func() int) {
@@ -211,5 +213,151 @@ func TestClosedManagerDoesNotRespawn(t *testing.T) {
 	}
 	if starts() != 1 {
 		t.Fatalf("no server may start after Close (%d starts)", starts())
+	}
+}
+
+// pauseClock is the structural hook a codemode program installs: Pause is the
+// scoped suspension the manager must take for a cold start handshake only.
+type pauseClock struct {
+	mu     sync.Mutex
+	pauses int
+	first  chan struct{}
+	once   sync.Once
+}
+
+func (c *pauseClock) Pause() func() {
+	c.mu.Lock()
+	c.pauses++
+	c.mu.Unlock()
+	if c.first != nil {
+		c.once.Do(func() { close(c.first) })
+	}
+	return func() {}
+}
+
+func (c *pauseClock) Expired() bool { return false }
+
+func (c *pauseClock) count() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.pauses
+}
+
+// The cold start handshake pauses the active clock exactly once; a cache hit,
+// a warm-index search, a warm describe and a warm call all return before the
+// seam, so none of them pauses.
+func TestColdStartPausesTheActiveClockOnlyForTheHandshake(t *testing.T) {
+	s, starts := countingServer(t)
+	ix, _ := LoadIndex(filepath.Join(t.TempDir(), "ix.json"))
+	m := NewManager(map[string]config.MCPServer{"docs": s}, time.Minute, ix, Options{BaseEnv: os.Environ()})
+	defer m.Close()
+	clk := &pauseClock{}
+	ctx := tools.WithActiveClock(context.Background(), clk)
+
+	// No index entry: search starts the server once, and that handshake is the
+	// one suspension.
+	if hits, _, err := m.Search(ctx, "documentation", ""); err != nil || len(hits) != 1 {
+		t.Fatal(hits, err)
+	}
+	if clk.count() != 1 || starts() != 1 {
+		t.Fatalf("cold search: pauses=%d starts=%d, want 1/1", clk.count(), starts())
+	}
+	// The index is warm now: search answers without ensure, so no pause and no
+	// process.
+	if hits, _, err := m.Search(ctx, "issue", ""); err != nil || len(hits) != 1 {
+		t.Fatal(hits, err)
+	}
+	if clk.count() != 1 || starts() != 1 {
+		t.Fatalf("warm-index search: pauses=%d starts=%d, want 1/1", clk.count(), starts())
+	}
+	// A warm call: the client is live, so ensure returns before the seam. The
+	// remote invocation itself never pauses.
+	if _, _, err := m.Call(ctx, "docs", "read_doc", nil); err != nil {
+		t.Fatal(err)
+	}
+	if clk.count() != 1 {
+		t.Fatalf("warm call paused %d times, want 0 more", clk.count()-1)
+	}
+	if _, err := m.Describe(ctx, "docs", "read_doc"); err != nil {
+		t.Fatal(err)
+	}
+	if clk.count() != 1 {
+		t.Fatalf("warm describe paused: %d", clk.count())
+	}
+}
+
+// The pause is a clock seam, not a retry seam: a read-only call on a server
+// that dies mid-call still gets exactly ONE manager retry (two starts), each
+// cold start taking its own handshake pause, and the final host fact says the
+// request may have executed.
+func TestColdStartPauseLeavesTheManagersSingleRetryAlone(t *testing.T) {
+	skipWindows(t)
+	s, starts := crashingServer(t, "crashcall")
+	ix, _ := LoadIndex(filepath.Join(t.TempDir(), "ix.json"))
+	m := NewManager(map[string]config.MCPServer{"docs": s}, time.Minute, ix, Options{BaseEnv: os.Environ()})
+	defer m.Close()
+	clk := &pauseClock{}
+	_, _, err := m.Call(tools.WithActiveClock(context.Background(), clk), "docs", "read_doc", nil)
+	if err == nil {
+		t.Fatal("the crashing server must surface its error")
+	}
+	if starts() != 2 {
+		t.Fatalf("starts = %d, want the manager's single retry (2)", starts())
+	}
+	if clk.count() != 2 {
+		t.Fatalf("pauses = %d, want one per cold start (2), never doubled", clk.count())
+	}
+	if f := mcpCallFact(err); f.Outcome != tools.EffectUnknown || f.Cause != "transport" {
+		t.Fatalf("fact = %+v, want outcome_unknown + transport", f)
+	}
+}
+
+// A parent cancellation during a cold start handshake abandons it: the
+// error is the caller's cancellation, tools/call was never sent, the server is
+// not remembered as failed, and the next call may start it again.
+func TestColdStartCancellationAbandonsTheHandshake(t *testing.T) {
+	skipWindows(t)
+	s, starts := crashingServer(t, "hanginit")
+	ix, _ := LoadIndex(filepath.Join(t.TempDir(), "ix.json"))
+	m := NewManager(map[string]config.MCPServer{"docs": s}, time.Minute, ix, Options{BaseEnv: os.Environ()})
+	defer m.Close()
+	clk := &pauseClock{first: make(chan struct{})}
+	ctx, cancel := context.WithCancel(tools.WithActiveClock(context.Background(), clk))
+	defer cancel()
+	go func() {
+		select {
+		case <-clk.first:
+			// Let the spawned server reach its (hanging) initialize before
+			// cancelling, so this is a cancellation mid-handshake rather
+			// than before the process exists.
+			time.Sleep(150 * time.Millisecond)
+			cancel()
+		case <-time.After(5 * time.Second):
+		}
+	}()
+	_, _, err := m.Call(ctx, "docs", "read_doc", nil)
+	if err == nil {
+		t.Fatal("a cancelled handshake must fail the call")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want the caller's cancellation (not a timeout)", err)
+	}
+	if f := mcpCallFact(err); f.Outcome != tools.EffectNotStarted {
+		t.Fatalf("fact = %+v, want not_started", f)
+	}
+	if starts() != 1 {
+		t.Fatalf("starts = %d, want 1 (no retry)", starts())
+	}
+	if clk.count() != 1 {
+		t.Fatalf("pauses = %d, want the one handshake", clk.count())
+	}
+	// A cancellation is not a failed start: the manager did not record a
+	// backoff error for this server.
+	st := m.servers["docs"]
+	st.mu.Lock()
+	failed := st.failErr
+	st.mu.Unlock()
+	if failed != nil {
+		t.Fatalf("a cancelled start was remembered as a failure: %v", failed)
 	}
 }

@@ -1,0 +1,5 @@
+id: edge-004
+kind: edge
+from: node-031
+to: node-004
+budget_ms: 512

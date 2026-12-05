@@ -328,7 +328,11 @@ func TestResumeStoredModelNoLongerConfigured(t *testing.T) {
 // results for one call.
 func TestResumeRefusesSessionHeldByAnotherProcess(t *testing.T) {
 	if runtime.GOOS == "windows" {
-		t.Skip("no advisory file locks on windows")
+		// internal/session now has a real LockFileEx writer lock there, but a
+		// Linux CI run cannot prove its exclusion; the journal's runtime
+		// self-probe is the cross-platform guard, and this pin is exercised on
+		// a native Windows host.
+		t.Skip("native Windows lock behaviour is not exercised by this host")
 	}
 	s := newScript(t)
 	a, _, _ := startTestWith(t, s, "", "")

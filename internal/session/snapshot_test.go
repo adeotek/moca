@@ -99,3 +99,33 @@ func TestPrune(t *testing.T) {
 		t.Fatal("fresh blob kept")
 	}
 }
+
+// A created file and an existing empty file are different preimages: undo of
+// the first removes it, undo of the second restores a zero-byte file. The
+// explicit absent marker is what tells them apart.
+func TestUndoCreatedFileVersusEmptyPreimage(t *testing.T) {
+	s, base := newSnap(t)
+	created := filepath.Join(base, "created.txt")
+	if err := s.Guard(created, func() error { return os.WriteFile(created, []byte("x"), 0o644) }); err != nil {
+		t.Fatal(err)
+	}
+	empty := filepath.Join(base, "empty.txt")
+	if err := os.WriteFile(empty, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Guard(empty, func() error { return os.WriteFile(empty, []byte("filled"), 0o600) }); err != nil {
+		t.Fatal(err)
+	}
+	if msg, err := s.Undo(); err != nil || !strings.Contains(msg, "restored") {
+		t.Fatalf("undo of an empty preimage = %q / %v", msg, err)
+	}
+	if fi, err := os.Stat(empty); err != nil || fi.Size() != 0 {
+		t.Fatalf("an empty file must come back empty: %v / %v", fi, err)
+	}
+	if msg, err := s.Undo(); err != nil || !strings.Contains(msg, "created") {
+		t.Fatalf("undo of a create = %q / %v", msg, err)
+	}
+	if _, err := os.Stat(created); !os.IsNotExist(err) {
+		t.Fatalf("undo of a created file must remove it: %v", err)
+	}
+}

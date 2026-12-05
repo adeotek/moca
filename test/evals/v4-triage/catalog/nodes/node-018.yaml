@@ -1,0 +1,5 @@
+id: node-018
+kind: node
+region: r2
+timeout_ms: 546
+inputs: [edge-018]

@@ -1,0 +1,5 @@
+id: node-033
+kind: retired
+region: r1
+timeout_ms: 641
+inputs: [edge-033]

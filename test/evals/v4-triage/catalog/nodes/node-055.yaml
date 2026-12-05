@@ -1,0 +1,5 @@
+id: node-055
+kind: retired
+region: r3
+timeout_ms: 535
+inputs: [edge-055]

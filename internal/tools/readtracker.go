@@ -51,9 +51,34 @@ func (t *ReadTracker) Record(abs string) error {
 	if err != nil {
 		return err
 	}
+	t.RecordStamp(abs, s.mod, s.size, s.sum)
+	return nil
+}
+
+// RecordStamp records a read whose bytes and identity came from one admitted
+// descriptor (the nested codemode read): no pathname reopen and no second
+// open, so what is stamped is what was actually read.
+func (t *ReadTracker) RecordStamp(abs string, mod time.Time, size int64, sum [32]byte) {
 	t.mu.Lock()
-	t.m[abs] = s
+	t.m[abs] = stamp{mod: mod, size: size, sum: sum}
 	t.mu.Unlock()
+}
+
+// CheckBytes is the stage lane's freshness test: the admitted bytes must be
+// exactly the version a successful read recorded. It compares size and digest
+// against the tracked stamp, so it needs no pathname reopen and the staging
+// preimage read can never grant freshness by itself. It records nothing.
+func (t *ReadTracker) CheckBytes(abs string, b []byte) error {
+	sum := sha256.Sum256(b)
+	t.mu.Lock()
+	prev, ok := t.m[abs]
+	t.mu.Unlock()
+	if !ok {
+		return fmt.Errorf("%s exists and has not been read in this session; read it first", abs)
+	}
+	if prev.size != int64(len(b)) || prev.sum != sum {
+		return fmt.Errorf("%s changed on disk since you read it; re-read it before writing", abs)
+	}
 	return nil
 }
 

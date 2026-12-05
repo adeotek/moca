@@ -82,6 +82,10 @@ func (a *Agent) Yolo() bool { return a.mode == ModeYolo }
 // /mode must refuse while running too).
 func (a *Agent) applyMode(m PermMode) {
 	env := a.opts.Env
+	// The stage lane's live view of the mode (tools.Env.Mode): a multi-file
+	// batch asks under ask/auto and never under yolo, and it must read the
+	// mode actually installed here, not guess from Env.Ask.
+	env.Mode = string(m)
 	switch m {
 	case ModeYolo:
 		env.Paths, env.Commands, env.Ask, env.Judge = permissions.NewUnjailed(env.Root), permissions.AllowAll{}, tools.AutoAllow, nil

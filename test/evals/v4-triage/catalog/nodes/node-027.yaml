@@ -1,0 +1,5 @@
+id: node-027
+kind: node
+region: r3
+timeout_ms: 419
+inputs: [edge-027]

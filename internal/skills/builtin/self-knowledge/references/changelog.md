@@ -1,5 +1,53 @@
 # Changelog
 
+## v0.9.0 (2026-12-02)
+
+### codemode — experimental, opt-in
+
+`"codemode": { "mode": "on" }` replaces the tool surface with a single `codemode` tool (plus `web`):
+the model writes one JavaScript program per turn that reads through `tools.read`/`search`/`ls`/
+`batchRead`, stages writes into an overlay, and applies them through the ordinary guarded write path
+only after the program returns successfully. A live lane runs `tools.shell` and `tools.mcp.call`
+serially through the ordinary tools and their approvals; steering and cancellation stop new work at
+every admission point without un-running what already happened.
+
+Safety and durability: one aggregate consent question per batch over an immutable manifest, per-target
+revalidation at each effect boundary, `O_EXCL` creates, postimage verification, and a crash journal
+(`<transcript>.changeset.journal`) with verified exclusive ownership that fails closed where the
+platform cannot prove exclusion, occurrence-aware reconciliation before session repair, and exactly one
+factual result per outer call.
+
+Measured (336 sessions, both arms identical except the switch): 0.74 [0.66, 0.83] tokens per solved task
+on a 97-file change, 1.25 [1.14, 1.38] on a small read-only join. Marked **experimental** accordingly:
+enable it for bulk work, not as a default. The full contract - surface, guest API, consent, journal,
+steering, MCP, process containment, measurement, decisions, limitations and future work - lives in
+`docs/specs/codemode.md`. `off`'s declared surface — prompt, registry, header, tool schemas, `/undo`,
+exit codes — is unchanged, byte for byte, and remains the default; one runtime change is shared
+deliberately, because a crash after an effect must not be a guess: the changeset journal now covers
+every mutating direct call in **both** modes (an off `write`/`edit`/`shell`/`mcp` fsyncs its result
+and leaves a sidecar that resume reconciles), which is the accepted off-mode durability change
+recorded in SPECS §4.
+
+### Windows: three defects the cross-build could not see
+
+A native run of the lock manual on Windows failed every session at the first prompt with a bare
+`Access is denied`: the transcript was opened `O_WRONLY|O_APPEND`, Go clears `GENERIC_WRITE` when
+`O_APPEND` is set, and `LockFileEx` refuses a handle without it. Both writer paths now use one
+constant, `O_RDWR|O_APPEND` — read access carried so the lock is legal, the file still append-only.
+The lock's byte range also moved past EOF (`1<<62`): Windows locks are mandatory, so a lock at byte 0
+made the journal's own header read and resume's read of its own transcript fail with "another process
+has locked a portion of the file". Both are pinned by windows-tagged tests that open with the
+production constant and prove a reader still succeeds.
+
+A shell call's process tree now dies with the call on Windows: each call owns a job object limited by
+`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, assigned immediately after start and closed on every return
+path, so a killed moca no longer leaves the PowerShell child finishing its command after the journal
+has reported `outcome_unknown`. `taskkill /T` remains the prompt cancel path; the job is the crash
+backstop, and a call that cannot be contained logs `containment: unavailable` rather than failing
+silently. Unix is unchanged (`Setpgid` plus kill-on-cancel already cover it; nothing portable
+survives a `SIGKILL` of the parent). CI now runs the lock packages and the containment test on
+windows-latest, and a named test step fails unless the named test actually ran.
+
 ## v0.8.5 (2026-11-21)
 
 ### One-command channel release

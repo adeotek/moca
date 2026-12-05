@@ -1,0 +1,5 @@
+id: edge-036
+kind: retired
+from: node-055
+to: node-036
+budget_ms: 408

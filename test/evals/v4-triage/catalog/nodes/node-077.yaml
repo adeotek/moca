@@ -1,0 +1,5 @@
+id: node-077
+kind: retired
+region: r1
+timeout_ms: 429
+inputs: [edge-077]

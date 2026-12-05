@@ -1,0 +1,273 @@
+package codemode
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"unicode/utf8"
+)
+
+func newLocal(t *testing.T) (*Local, string) {
+	t.Helper()
+	dir := t.TempDir()
+	loc, err := NewLocal(dir)
+	if err != nil {
+		t.Fatalf("NewLocal: %v", err)
+	}
+	return loc, dir
+}
+
+func call(t *testing.T, loc *Local, name string, args string) (json.RawMessage, *CallError) {
+	t.Helper()
+	return loc.Dispatch(context.Background(), Call{Name: name, Args: json.RawMessage(args)})
+}
+
+func readRecord(t *testing.T, loc *Local, args string) ReadRecord {
+	t.Helper()
+	v, cerr := call(t, loc, "read", args)
+	if cerr != nil {
+		t.Fatalf("read %s: %v", args, cerr)
+	}
+	var rec ReadRecord
+	if err := json.Unmarshal(v, &rec); err != nil {
+		t.Fatalf("read %s: %v", args, err)
+	}
+	return rec
+}
+
+// read mirrors internal/tools/read.go: 1-based offset, 400-line default, the
+// 2000-line cap, the direct footer text and an out-of-range offset as a typed
+// error rather than a program abort.
+func TestLocalReadMirrorsTheDirectTool(t *testing.T) {
+	loc, dir := newLocal(t)
+	if err := os.WriteFile(filepath.Join(dir, "f.txt"), []byte("alpha\nbeta\ngamma\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rec := readRecord(t, loc, `{"path":"f.txt"}`)
+	if rec.Offset != 1 || rec.Limit != readDefaultLines || rec.Total != 3 || !rec.Complete {
+		t.Fatalf("default window = %+v", rec)
+	}
+	if len(rec.Lines) != 3 || rec.Lines[0].N != 1 || rec.Lines[0].Text != "alpha" || rec.Lines[2].Text != "gamma" {
+		t.Fatalf("rows = %+v", rec.Lines)
+	}
+	if rec.Footer != "[lines 1-3 of 3]" {
+		t.Fatalf("footer = %q, want the direct tool's", rec.Footer)
+	}
+
+	rec = readRecord(t, loc, `{"path":"f.txt","offset":2,"limit":1}`)
+	if len(rec.Lines) != 1 || rec.Lines[0].N != 2 || rec.Offset != 2 || rec.Total != 3 || rec.Complete {
+		t.Fatalf("windowed read = %+v", rec)
+	}
+	want := "[lines 2-2 of 3 — use offset=3 to continue, or search for what you need]"
+	if rec.Footer != want {
+		t.Fatalf("footer = %q, want %q", rec.Footer, want)
+	}
+	if len(rec.Reasons) == 0 {
+		t.Fatal("an incomplete window must say why it is incomplete")
+	}
+
+	rec = readRecord(t, loc, `{"path":"f.txt","limit":5000}`)
+	if rec.Limit != readMaxLines {
+		t.Fatalf("limit = %d, want the %d cap", rec.Limit, readMaxLines)
+	}
+
+	if _, cerr := call(t, loc, "read", `{"path":"f.txt","offset":4}`); cerr == nil || cerr.Class != "invalid_args" {
+		t.Fatalf("offset past the end = %v", cerr)
+	}
+	if _, cerr := call(t, loc, "read", `{"path":"nope.txt"}`); cerr == nil || cerr.Class != "not_found" {
+		t.Fatalf("missing file = %v", cerr)
+	}
+	if _, cerr := call(t, loc, "read", `{"path":"."}`); cerr == nil || cerr.Class != "invalid_args" {
+		t.Fatalf("a directory = %v", cerr)
+	}
+	if _, cerr := call(t, loc, "read", `{"path":"f.txt","next":"c1"}`); cerr == nil || cerr.Class != "invalid_args" {
+		t.Fatalf("a next cursor = %v, want invalid_args", cerr)
+	}
+
+	if err := os.WriteFile(filepath.Join(dir, "empty.txt"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rec = readRecord(t, loc, `{"path":"empty.txt"}`)
+	if rec.Total != 0 || !rec.Complete || len(rec.Lines) != 0 || rec.Footer != "[empty file]" {
+		t.Fatalf("empty file = %+v", rec)
+	}
+}
+
+// A clipped line is JSON the program will parse, so the clip lands on a UTF-8
+// boundary instead of splitting a rune the way a raw byte cap would.
+func TestLocalReadClipsOnAUTF8Boundary(t *testing.T) {
+	loc, dir := newLocal(t)
+	long := strings.Repeat("€", 1000) // 3-byte runes: 2000 is not a boundary
+	if err := os.WriteFile(filepath.Join(dir, "long.txt"), []byte("short\n"+long+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rec := readRecord(t, loc, `{"path":"long.txt"}`)
+	if len(rec.Lines) != 2 {
+		t.Fatalf("rows = %d", len(rec.Lines))
+	}
+	row := rec.Lines[1]
+	if !row.Clipped {
+		t.Fatal("the long line is not marked clipped")
+	}
+	if !utf8.ValidString(row.Text) || strings.ContainsRune(row.Text, utf8.RuneError) {
+		t.Fatalf("the clipped text is not valid UTF-8: %q", row.Text)
+	}
+	if !strings.HasSuffix(row.Text, "[… line truncated]") {
+		t.Fatalf("the direct tool's truncation marker is missing: %q", row.Text)
+	}
+	body := strings.TrimSuffix(row.Text, " [… line truncated]")
+	if len(body) > readMaxLineLen || len(body)%3 != 0 {
+		t.Fatalf("the clip is %d bytes, want a 3-byte-aligned prefix of %d", len(body), readMaxLineLen)
+	}
+}
+
+// Nothing outside the root is readable, by relative path, absolute path or a
+// symlink that points out.
+func TestLocalRefusesOutsideTheRoot(t *testing.T) {
+	loc, dir := newLocal(t)
+	outside := filepath.Join(filepath.Dir(dir), "outside-secret.txt")
+	if err := os.WriteFile(outside, []byte("secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Remove(outside) })
+	if err := os.Symlink(outside, filepath.Join(dir, "link.txt")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	for _, args := range []string{
+		`{"path":"../outside-secret.txt"}`,
+		`{"path":"` + outside + `"}`,
+		`{"path":"link.txt"}`,
+	} {
+		if _, cerr := call(t, loc, "read", args); cerr == nil || cerr.Class != "refused" {
+			t.Fatalf("%s = %v, want refused", args, cerr)
+		}
+	}
+}
+
+// search and ls mirror the direct tools' matching and rendering, as typed data.
+func TestLocalSearchAndLS(t *testing.T) {
+	loc, dir := newLocal(t)
+	files := map[string]string{
+		"a.go":     "package a\nfunc One() {}\n",
+		"sub/b.go": "package sub\nfunc Two() {}\n",
+		"c.md":     "# no code\n",
+		".hidden":  "func Hidden() {}\n",
+	}
+	for name, body := range files {
+		p := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	v, cerr := call(t, loc, "search", `{"pattern":"func "}`)
+	if cerr != nil {
+		t.Fatalf("search: %v", cerr)
+	}
+	var sr SearchRecord
+	if err := json.Unmarshal(v, &sr); err != nil {
+		t.Fatal(err)
+	}
+	if sr.Total != 2 || !sr.Complete || sr.Shown != 2 {
+		t.Fatalf("search = %+v, want the two non-hidden hits", sr)
+	}
+	if sr.Hits[0].Path != "a.go" || sr.Hits[0].Line != 2 || sr.Hits[0].Text != "func One() {}" {
+		t.Fatalf("hit 0 = %+v", sr.Hits[0])
+	}
+	if sr.Hits[1].Path != "sub/b.go" || sr.Hits[1].Line != 2 {
+		t.Fatalf("hit 1 = %+v", sr.Hits[1])
+	}
+
+	v, cerr = call(t, loc, "search", `{"pattern":"func ","glob":"*.go","files_only":true}`)
+	if cerr != nil {
+		t.Fatalf("search files_only: %v", cerr)
+	}
+	var fs SearchRecord
+	if err := json.Unmarshal(v, &fs); err != nil {
+		t.Fatal(err)
+	}
+	if len(fs.Hits) != 2 || fs.Hits[0].Line != 0 || fs.Hits[0].Text != "" || fs.Hits[0].Path != "a.go" {
+		t.Fatalf("files_only = %+v", fs.Hits)
+	}
+
+	if _, cerr = call(t, loc, "search", `{"pattern":"(","glob":"*.go"}`); cerr == nil || cerr.Class != "invalid_args" {
+		t.Fatalf("an invalid pattern = %v", cerr)
+	}
+
+	v, cerr = call(t, loc, "ls", `{"path":"."}`)
+	if cerr != nil {
+		t.Fatalf("ls: %v", cerr)
+	}
+	var lr LSRecord
+	if err := json.Unmarshal(v, &lr); err != nil {
+		t.Fatal(err)
+	}
+	names := make([]string, 0, len(lr.Entries))
+	for _, e := range lr.Entries {
+		names = append(names, e.Display)
+	}
+	if got := strings.Join(names, ","); got != "a.go,c.md,sub/" {
+		t.Fatalf("ls = %q, want sorted with a dir suffix and no dotfiles", got)
+	}
+	if !lr.Complete || lr.Total != 3 {
+		t.Fatalf("ls record = %+v", lr)
+	}
+	v, cerr = call(t, loc, "ls", `{"path":".","hidden":true}`)
+	if cerr != nil {
+		t.Fatalf("ls hidden: %v", cerr)
+	}
+	if err := json.Unmarshal(v, &lr); err != nil {
+		t.Fatal(err)
+	}
+	if lr.Total != 4 {
+		t.Fatalf("hidden ls total = %d, want 4", lr.Total)
+	}
+	if empty, cerr := call(t, loc, "ls", `{"path":"sub"}`); cerr != nil || !strings.Contains(string(empty), `"total":1`) {
+		t.Fatalf("sub = %s / %v", empty, cerr)
+	}
+}
+
+// The descriptor decides, not the path: a target that changed between the stat
+// and the open is `changed`, and a non-regular one is `not_regular`. The seam is
+// injected, so both cases are proved without a race.
+func TestLocalReadChecksTheDescriptor(t *testing.T) {
+	loc, dir := newLocal(t)
+	other := filepath.Join(dir, "b.txt")
+	for name, body := range map[string]string{"a.txt": "alpha\n", "b.txt": "beta\n"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	saved := openReadFile
+	t.Cleanup(func() { openReadFile = saved })
+
+	openReadFile = func(string) (*os.File, error) { return os.Open(other) }
+	if _, cerr := call(t, loc, "read", `{"path":"a.txt"}`); cerr == nil || cerr.Class != "changed" {
+		t.Fatalf("a swapped target = %v, want changed", cerr)
+	}
+
+	openReadFile = func(string) (*os.File, error) { return os.Open(dir) }
+	if _, cerr := call(t, loc, "read", `{"path":"a.txt"}`); cerr == nil || cerr.Class != "not_regular" {
+		t.Fatalf("a directory descriptor = %v, want not_regular", cerr)
+	}
+}
+
+// An unknown frame name — or a tool this backend does not serve — is a typed
+// refusal, not a panic and not a silent null.
+func TestLocalUnknownTool(t *testing.T) {
+	loc, _ := newLocal(t)
+	for _, name := range []string{"write", "shell", "web.fetch", ""} {
+		_, cerr := call(t, loc, name, `{}`)
+		if cerr == nil || cerr.Class != "invalid_args" {
+			t.Fatalf("%q = %v, want invalid_args", name, cerr)
+		}
+	}
+	if _, err := NewLocal(filepath.Join(t.TempDir(), "missing")); err == nil {
+		t.Fatal("NewLocal accepted a directory that does not exist")
+	}
+}

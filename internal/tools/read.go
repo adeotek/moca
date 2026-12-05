@@ -17,7 +17,7 @@ import (
 const (
 	readMaxLines     = 2000
 	readDefaultLines = 400 // the window when no limit is given
-	readMaxChars     = 50_000
+	readMaxBytes     = 50_000
 	readMaxLineLen   = 2000
 	readMaxFileSize  = 256 << 20
 )
@@ -116,7 +116,7 @@ func (readTool) Run(_ context.Context, env *Env, input json.RawMessage) Result {
 			line += "[… line truncated]"
 		}
 		entry := fmt.Sprintf("%d|%s\n", lineNo, line)
-		if sb.Len()+len(entry) > readMaxChars && lineNo > offset {
+		if sb.Len()+len(entry) > readMaxBytes && lineNo > offset {
 			continue // keep scanning to report the real total
 		}
 		sb.WriteString(entry)

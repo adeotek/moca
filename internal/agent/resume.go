@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/adeotek/moca/internal/config"
 	"github.com/adeotek/moca/internal/llm"
@@ -52,6 +53,35 @@ func Resume(o StartOptions, path string) (*Agent, error) {
 			err = errors.New("not a directory")
 		}
 		return nil, fmt.Errorf("session workdir %s is not available: %w", h.Workdir, err)
+	}
+	// Surface mismatch is refused before prepare opens a registry or writes a
+	// repair entry (§10.6): a session this build cannot honor must not be
+	// "successfully" resumed into a run whose stored prompt promises a surface
+	// it does not declare. The typed decode below drops the donor keys, so the
+	// raw header is the only place they are visible.
+	raw, err := session.ReadRawHeader(path)
+	if err != nil {
+		return nil, err
+	}
+	// A donor-marked header is incompatible with both modes: its stored prompt
+	// describes a surface neither this build's off nor its on defines.
+	if keys := session.RawHeaderCodemodeKeys(raw); len(keys) > 0 {
+		return nil, fmt.Errorf("%s: a codemode-enabled session (header keys: %s); this build has no codemode surface, so its stored prompt would promise tools it cannot run. Restore the build that wrote it or start a new session",
+			filepath.Base(path), strings.Join(keys, ", "))
+	}
+	// The frozen surface must match the mode this process runs, in both
+	// directions, and an unknown revision is refused in both (§2).
+	mode := o.Config.CodemodeMode()
+	switch {
+	case h.CodemodeSurface != "" && h.CodemodeSurface != codemodeSurfaceV1:
+		return nil, fmt.Errorf("%s: session froze codemode surface %q; this build declares %q. Restore the build that wrote it or start a new session",
+			filepath.Base(path), h.CodemodeSurface, codemodeSurfaceV1)
+	case h.CodemodeSurface != "" && mode != config.CodemodeOn:
+		return nil, fmt.Errorf("%s: session froze codemode surface %q; this build is mode \"off\" and declares no codemode tool. Restore the build that wrote it or start a new session",
+			filepath.Base(path), h.CodemodeSurface)
+	case h.CodemodeSurface == "" && mode == config.CodemodeOn:
+		return nil, fmt.Errorf("%s: this session started with codemode.mode \"off\" (its header freezes no surface), and this build runs mode \"on\" declaring only [codemode, web]. Resume it with codemode.mode \"off\" or start a new session",
+			filepath.Base(path))
 	}
 	stored, storedEffort := h.Model, llm.Effort(h.Effort)
 	for _, e := range head {
@@ -106,11 +136,40 @@ func Resume(o StartOptions, path string) (*Agent, error) {
 		}
 		return nil, err
 	}
-	for _, fix := range session.Repair(entries, session.Interrupted) {
-		e, err := w.Append(fix)
-		if err != nil {
+	// The ownership probe takes the real journal lock, and a live session's
+	// tool call needs that same lock: it runs only after session.Open (which
+	// refuses a transcript another process holds), so a second --resume can
+	// never contend with a running session's Begin. session.Open makes the
+	// tail whole (it drops a torn final line and terminates the file with a
+	// newline), so a refusal here can leave that repair behind — but it
+	// appends no entry and changes no record. A platform (or a live
+	// peer) that cannot give verified exclusive ownership refuses the resume
+	// — never an unlocked reconciliation.
+	if mode == config.CodemodeOn {
+		if perr := session.ProbeJournalOwnership(path); perr != nil {
 			w.Close()
-			return nil, err
+			return nil, fmt.Errorf("%s: codemode mode is on, so resume needs verified exclusive changeset-journal ownership: %w", filepath.Base(path), perr)
+		}
+	}
+	// Journal reconciliation runs before generic Repair in every mode, under
+	// the same ownership: an unanswered use with journal evidence gets ONE
+	// factual result (confirmed/unknown/not-started rows), a committed result
+	// wins once, and occurrence-aware RepairPairs then handles the genuinely
+	// unanswered siblings. Nothing is re-executed. A journal this process
+	// cannot own refuses the resume before anything is appended.
+	if entries, err = reconcileJournal(w, entries, o.Emit); err != nil {
+		w.Close()
+		var se *StartError
+		if errors.Is(err, session.ErrJournalHeld) && !errors.As(err, &se) {
+			return nil, &StartError{err}
+		}
+		return nil, err
+	}
+	for _, p := range session.RepairPairs(entries, session.Interrupted) {
+		e, aerr := w.Append(p.Result)
+		if aerr != nil {
+			w.Close()
+			return nil, aerr
 		}
 		entries = append(entries, e)
 	}
