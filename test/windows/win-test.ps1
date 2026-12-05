@@ -21,7 +21,10 @@ param(
   # The config's `env:` references are resolved at startup (an unset one is exit
   # 2). This switch lets the checks run with an inert value for endpoints they
   # never touch — web search, MCP servers — instead of demanding every key.
-  [switch]$AllowPlaceholders
+  [switch]$AllowPlaceholders,
+  # Keep this run's isolated dir (transcripts, journals, the copied config) even
+  # on success. A failed run keeps it anyway: the evidence is the point.
+  [switch]$KeepScratch
 )
 
 $ErrorActionPreference = "Stop"
@@ -323,14 +326,34 @@ finally {
   Write-Host "`n== Summary =="
   $results | Format-Table -AutoSize | Out-String | Write-Host
   $failed = @($results | Where-Object { $_.Result -ne "PASS" })
+  $code = 0
   if ($fatal) {
     Write-Host "VERDICT: FAIL - aborted: $fatal"
-    exit 1
-  }
-  if ($failed.Count -gt 0) {
+    $code = 1
+  } elseif ($failed.Count -gt 0) {
     Write-Host ("VERDICT: FAIL - {0} of {1} checks failed: {2}" -f $failed.Count, $results.Count, (($failed | ForEach-Object { $_.Id }) -join ', '))
-    exit 1
+    $code = 1
+  } else {
+    Write-Host ("VERDICT: PASS - {0}/{0} checks on {1} with {2}" -f $results.Count, $env:COMPUTERNAME, (& $moca --version 2>$null))
   }
-  Write-Host ("VERDICT: PASS - {0}/{0} checks on {1} with {2}" -f $results.Count, $env:COMPUTERNAME, (& $moca --version 2>$null))
-  exit 0
+
+  # Scratch cleanliness, in a finally so an aborted run tidies up too. A failed
+  # run keeps its dir even without -KeepScratch: the transcripts and journals are
+  # the evidence, and deleting them would leave a red verdict with nothing to
+  # read. Removal retries once - a straggler the containment leg missed can hold
+  # a file for a moment - and never throws, because a cleanup failure must not
+  # replace the verdict.
+  if ($iso) {
+    if ($KeepScratch -or $code -ne 0) {
+      Write-Host ("kept the isolated scratch dir: {0}{1}" -f $iso, $(if ($code -ne 0 -and -not $KeepScratch) { " (a failed run keeps its evidence; delete it when done)" } else { "" }))
+    } else {
+      $removed = $false
+      foreach ($attempt in 1..2) {
+        try { Remove-Item -Recurse -Force $iso -ErrorAction Stop; $removed = $true; break } catch { Start-Sleep -Milliseconds 500 }
+      }
+      if ($removed) { Write-Host "removed the isolated scratch dir: $iso" }
+      else { Write-Host "could not remove $iso - something still holds a file; delete it by hand" }
+    }
+  }
+  exit $code
 }
