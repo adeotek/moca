@@ -612,7 +612,11 @@ the load-time check: a record can list as trusted and the config still be refuse
 therefore runs `mise trust` unconditionally before building — idempotent when the record is current, a
 refresh when it is not — and prints the mise binary and `trust --show`'s verdict, because an untrusted
 config silently drops its `[settings]` and the alternative is a build that is quietly not the one you
-asked for.
+asked for. Trusting alone did not silence it: on the native host, with a fresh `mise trust` and the
+hook still on, the warnings came one per mise call exactly as before. So the build also **removes
+`MISE_SHELL`**, which is what makes `_mise_hook` a no-op — the hook exists to refresh an interactive
+shell's environment, and a script has none to refresh. Both are restored in the `finally`, because the
+script runs in the caller's process.
 
 The native run found four defects, none visible to the Linux gate or a cross-build:
 

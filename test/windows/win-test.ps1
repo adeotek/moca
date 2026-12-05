@@ -44,7 +44,7 @@ if ($Config -and -not (Test-Path $Config)) {
 # fixed, using the old version's wording — and the first version of this script
 # shipped without any way to tell. Bump Rev on every change; the repo commit is
 # printed beside it so the file and the branch can be compared at a glance.
-$script:Rev = "12"
+$script:Rev = "13"
 $repoRev = try { (& git -C $mocaHome rev-parse --short HEAD 2>$null) } catch { "unknown" }
 $configNote = if ($Config) { $Config } else { "moca's own" }
 Write-Host ("win-test.ps1 rev {0} · repo {1} · config {2}" -f $script:Rev, $repoRev, $configNote)
@@ -217,17 +217,21 @@ try {
     # [settings] - the two processes were reading different trust stores.
     $isoXdg = @{ data = $env:XDG_DATA_HOME; config = $env:XDG_CONFIG_HOME; state = $env:XDG_STATE_HOME }
     Set-XdgEnv $savedXdg
-    # Refresh the trust record FIRST, unconditionally. The warnings come from
-    # `mise hook-env`, which the `mise` function that `mise activate pwsh` puts
-    # in a profile runs after every mise command (that is why one run prints one
-    # per mise call, and why an interactive shell shows none: the hook marks the
-    # warning as seen, and a captured/non-interactive call does not).
-    # `trust --show` lists records and can call one trusted while the load-time
-    # check refuses it - a record bound to older content, or a check stricter
-    # than the listing - and it is the load-time check that decides whether the
-    # config's [settings] apply. `mise trust` is idempotent when the record is
-    # current and a refresh when it is not, which is the one action that covers
-    # both without depending on the listing being right.
+    # Turn the shell hook off for this process. `mise activate pwsh` wraps mise in
+    # a function that runs `mise hook-env` after every call (and a chpwd handler
+    # does the same on every Set-Location), and hook-env is the only mise path
+    # that *warns* about an untrusted config: it skips such a config instead of
+    # failing (explicit commands) or trusting it (task-running commands). The hook
+    # exists to refresh an interactive shell's environment; a script has nothing
+    # to refresh, and `_mise_hook` is a no-op unless MISE_SHELL is pwsh. Measured:
+    # with the hook on, one run printed one warning per mise call while
+    # `mise trust --show` in the same process said trusted.
+    $savedMiseShell = $env:MISE_SHELL
+    Remove-Item Env:MISE_SHELL -ErrorAction SilentlyContinue
+    # Refresh the trust record anyway: `trust --show` lists records, while the
+    # load-time check decides whether the config's [settings] apply, and an
+    # untrusted config silently drops them. Idempotent when the record is
+    # current, a refresh when it is not.
     $trustOut = try { (& mise trust 2>&1 | Out-String).Trim() } catch { "$_" }
     if ($LASTEXITCODE -ne 0) {
       Write-Host "[build] mise trust exited $LASTEXITCODE - continuing; the build may run without the config's [settings]: $trustOut"
@@ -241,7 +245,10 @@ try {
     $miseVer = try { (& mise --version 2>$null | Select-Object -First 1) } catch { "unknown" }
     $trustShow = try { ((& mise trust --show 2>&1) -join " ").Trim() } catch { "unknown" }
     Write-Host ("[build] {0} at {1}`n[build] trust: {2}" -f $miseVer, $miseExe, $trustShow)
-    try { mise run build } finally { Set-XdgEnv $isoXdg }
+    try { mise run build } finally {
+      if ($null -ne $savedMiseShell) { $env:MISE_SHELL = $savedMiseShell }
+      Set-XdgEnv $isoXdg
+    }
   } finally { Pop-Location }
   if ($LASTEXITCODE -ne 0) { throw "mise run build failed - the checks below would test a stale binary" }
 
@@ -472,5 +479,6 @@ finally {
   # redirect left behind poisons every later run in the same console — which is
   # how the XDG_CONFIG_HOME leak produced "no model configured" an hour later.
   Set-XdgEnv $savedXdg
+  if ($null -ne $savedMiseShell) { $env:MISE_SHELL = $savedMiseShell }
   exit $code
 }
