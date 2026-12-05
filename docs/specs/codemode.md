@@ -603,12 +603,16 @@ The build runs with the **caller's** XDG variables, not with them unset: mise re
 directory as `$XDG_STATE_HOME/mise`, else `$HOME/.local/state/mise` — with no Windows special case —
 so unsetting a variable the operator had points mise at another store, and "unset" and "the
 operator's" look identical only when the operator has nothing set. Restoring them was one measured
-difference between a manual run and the harness's, but not the whole story: the warning survived it
-on the native host. The harness therefore prints what mise sees before it builds — the binary and
-`mise trust --show`'s own verdict for the checkout — and trusts the checkout when that verdict is
-untrusted, because the script is about to execute that tree's build anyway, and an untrusted config
-silently loses its `[settings]`: the alternative is a build that is quietly not the one you asked
-for.
+difference between a manual run and the harness's, but not the whole story. The warning itself is
+`mise hook-env`'s: `mise activate pwsh` installs a `mise` **function** that runs `hook-env` after
+every mise command, which is why one script run prints one warning per mise call while an interactive
+shell prints none — the hook marks the warning as seen, and the mark lives in the shell, not on disk.
+And `trust --show` **lists records**, while what decides whether the config's `[settings]` apply is
+the load-time check: a record can list as trusted and the config still be refused. The harness
+therefore runs `mise trust` unconditionally before building — idempotent when the record is current, a
+refresh when it is not — and prints the mise binary and `trust --show`'s verdict, because an untrusted
+config silently drops its `[settings]` and the alternative is a build that is quietly not the one you
+asked for.
 
 The native run found four defects, none visible to the Linux gate or a cross-build:
 

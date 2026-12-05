@@ -44,7 +44,7 @@ if ($Config -and -not (Test-Path $Config)) {
 # fixed, using the old version's wording — and the first version of this script
 # shipped without any way to tell. Bump Rev on every change; the repo commit is
 # printed beside it so the file and the branch can be compared at a glance.
-$script:Rev = "11"
+$script:Rev = "12"
 $repoRev = try { (& git -C $mocaHome rev-parse --short HEAD 2>$null) } catch { "unknown" }
 $configNote = if ($Config) { $Config } else { "moca's own" }
 Write-Host ("win-test.ps1 rev {0} · repo {1} · config {2}" -f $script:Rev, $repoRev, $configNote)
@@ -217,24 +217,30 @@ try {
     # [settings] - the two processes were reading different trust stores.
     $isoXdg = @{ data = $env:XDG_DATA_HOME; config = $env:XDG_CONFIG_HOME; state = $env:XDG_STATE_HOME }
     Set-XdgEnv $savedXdg
-    # Say what mise sees before it runs, and trust this checkout if it does not
-    # see it trusted. Rev 10 restored the caller's XDG values and the warning
-    # survived, so the state-dir theory alone does not explain it - this line
-    # answers the question on the next run instead of guessing: it prints the
-    # mise binary, and `mise trust --show`'s own verdict for this directory.
-    # The trust call is scoped and honest: the script is about to execute this
-    # tree's build, so the decision is already made; an untrusted config also
-    # silently loses its [settings], which is a real difference from a manual
-    # run.
+    # Refresh the trust record FIRST, unconditionally. The warnings come from
+    # `mise hook-env`, which the `mise` function that `mise activate pwsh` puts
+    # in a profile runs after every mise command (that is why one run prints one
+    # per mise call, and why an interactive shell shows none: the hook marks the
+    # warning as seen, and a captured/non-interactive call does not).
+    # `trust --show` lists records and can call one trusted while the load-time
+    # check refuses it - a record bound to older content, or a check stricter
+    # than the listing - and it is the load-time check that decides whether the
+    # config's [settings] apply. `mise trust` is idempotent when the record is
+    # current and a refresh when it is not, which is the one action that covers
+    # both without depending on the listing being right.
+    $trustOut = try { (& mise trust 2>&1 | Out-String).Trim() } catch { "$_" }
+    if ($LASTEXITCODE -ne 0) {
+      Write-Host "[build] mise trust exited $LASTEXITCODE - continuing; the build may run without the config's [settings]: $trustOut"
+    } elseif ($trustOut -and $trustOut -notmatch 'No untrusted config') {
+      Write-Host ("[build] {0}" -f ($trustOut -replace "`r?`n", " | "))
+    }
+    # Then say what mise sees, so a recurrence is explained rather than guessed:
+    # the binary (a profile function prints an empty path) and trust --show's
+    # verdict for this directory.
     $miseExe = (Get-Command mise -ErrorAction SilentlyContinue).Source
     $miseVer = try { (& mise --version 2>$null | Select-Object -First 1) } catch { "unknown" }
     $trustShow = try { ((& mise trust --show 2>&1) -join " ").Trim() } catch { "unknown" }
     Write-Host ("[build] {0} at {1}`n[build] trust: {2}" -f $miseVer, $miseExe, $trustShow)
-    if ($trustShow -notmatch ': trusted') {
-      Write-Host "[build] mise does not trust this checkout here; trusting it for the build"
-      & mise trust | Out-Host
-      if ($LASTEXITCODE -ne 0) { Write-Host "[build] mise trust exited $LASTEXITCODE - continuing; the build may run without the config's [settings]" }
-    }
     try { mise run build } finally { Set-XdgEnv $isoXdg }
   } finally { Pop-Location }
   if ($LASTEXITCODE -ne 0) { throw "mise run build failed - the checks below would test a stale binary" }
