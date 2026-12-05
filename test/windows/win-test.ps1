@@ -40,10 +40,30 @@ if ($Config -and -not (Test-Path $Config)) {
 # fixed, using the old version's wording — and the first version of this script
 # shipped without any way to tell. Bump Rev on every change; the repo commit is
 # printed beside it so the file and the branch can be compared at a glance.
-$script:Rev = "5"
+$script:Rev = "6"
 $repoRev = try { (& git -C $mocaHome rev-parse --short HEAD 2>$null) } catch { "unknown" }
 $configNote = if ($Config) { $Config } else { "moca's own" }
 Write-Host ("win-test.ps1 rev {0} · repo {1} · config {2}" -f $script:Rev, $repoRev, $configNote)
+# This script runs in the CALLER's process, so every $env: write outlives it.
+# An earlier revision both redirected XDG_CONFIG_HOME and used
+# MOCA_WINTEST_ISOLATED as a "someone above me already isolated" guard: the two
+# together leaked out of a console, so every later run saw the guard set and
+# read a config dir that had already been deleted with the scratch tree -
+# "no model configured", naming a path from an hour earlier. Nothing here is
+# allowed to rely on inherited state, and everything is put back in the finally.
+$savedXdg = @{ data = $env:XDG_DATA_HOME; config = $env:XDG_CONFIG_HOME; state = $env:XDG_STATE_HOME }
+$isoPattern = '[\\/]iso-\d{8}T\d{6}-\d+([\\/]|$)'
+foreach ($name in @("XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME")) {
+  $value = [Environment]::GetEnvironmentVariable($name)
+  if ($value -and $value -match $isoPattern) {
+    Write-Host ("note: dropping {0} left behind by an earlier run: {1}" -f $name, $value)
+    Remove-Item ("Env:" + $name) -ErrorAction SilentlyContinue
+    $savedXdg[($name -replace '^XDG_', '' -replace '_HOME$', '').ToLower()] = $null
+  }
+}
+# Only this script ever set it, so a value here is always a leftover.
+Remove-Item Env:MOCA_WINTEST_ISOLATED -ErrorAction SilentlyContinue
+
 # The checks need moca's SESSIONS to belong to this run, and nothing else.
 # Redirecting the data and state dirs does that: transcripts and the journals
 # beside them land here, so a concurrent moca or an older run cannot satisfy a
@@ -60,13 +80,10 @@ Write-Host ("win-test.ps1 rev {0} · repo {1} · config {2}" -f $script:Rev, $re
 # with no auth.json, or with an env reference nothing could resolve) for
 # reasons that have nothing to do with these checks.
 New-Item -ItemType Directory -Force $TestProject | Out-Null
-if (-not $env:MOCA_WINTEST_ISOLATED) {
-  $iso = Join-Path $TestProject ("iso-{0}-{1}" -f (Get-Date -Format "yyyyMMddTHHmmss"), $PID)
-  New-Item -ItemType Directory -Force (Join-Path $iso "data"), (Join-Path $iso "state") | Out-Null
-  $env:XDG_DATA_HOME  = Join-Path $iso "data"
-  $env:XDG_STATE_HOME = Join-Path $iso "state"
-  $env:MOCA_WINTEST_ISOLATED = "1"
-}
+$iso = Join-Path $TestProject ("iso-{0}-{1}" -f (Get-Date -Format "yyyyMMddTHHmmss"), $PID)
+New-Item -ItemType Directory -Force (Join-Path $iso "data"), (Join-Path $iso "state") | Out-Null
+$env:XDG_DATA_HOME  = Join-Path $iso "data"
+$env:XDG_STATE_HOME = Join-Path $iso "state"
 
 # -Config is moca's own --config flag, passed through: the file is read where it
 # lies, never copied, so the model and credentials are what moca resolves for a
@@ -299,6 +316,13 @@ finally {
       if ($removed) { Write-Host "removed the isolated scratch dir: $iso" }
       else { Write-Host "could not remove $iso - something still holds a file; delete it by hand" }
     }
+  }
+  # Put the caller's environment back: this script runs in their process, so a
+  # redirect left behind poisons every later run in the same console — which is
+  # how the XDG_CONFIG_HOME leak produced "no model configured" an hour later.
+  foreach ($pair in @(@("XDG_DATA_HOME", $savedXdg.data), @("XDG_CONFIG_HOME", $savedXdg.config), @("XDG_STATE_HOME", $savedXdg.state))) {
+    if ($null -eq $pair[1]) { Remove-Item ("Env:" + $pair[0]) -ErrorAction SilentlyContinue }
+    else { Set-Item -Path ("Env:" + $pair[0]) -Value $pair[1] }
   }
   exit $code
 }
