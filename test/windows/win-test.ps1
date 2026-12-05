@@ -17,7 +17,11 @@ param(
   # would then read as a failure. Defaults to the operator's own config, which
   # is copied into this run's isolated config dir (the provider's API key is
   # still read from the environment, never from the copy).
-  [string]$Config = $env:MOCA_TEST_CONFIG
+  [string]$Config = $env:MOCA_TEST_CONFIG,
+  # The config's `env:` references are resolved at startup (an unset one is exit
+  # 2). This switch lets the checks run with an inert value for endpoints they
+  # never touch — web search, MCP servers — instead of demanding every key.
+  [switch]$AllowPlaceholders
 )
 
 $ErrorActionPreference = "Stop"
@@ -39,7 +43,6 @@ if (-not $Config) {
 if (-not $Config -or -not (Test-Path $Config)) {
   throw "no model config found - pass -Config <path to a moca config.jsonc> (or set MOCA_TEST_CONFIG)"
 }
-
 # The whole check runs against its own data and config dirs: the real ones hold
 # the operator's sessions and config, and "newest transcript under the user's
 # data dir" is not this script's session — a concurrent moca, or an old run with
@@ -47,11 +50,75 @@ if (-not $Config -or -not (Test-Path $Config)) {
 # under test. The dir is unique per invocation, so a repeated run cannot read a
 # previous run's transcript as its own. Created inside the scratch project and
 # exported, so the child processes this script spawns inherit them.
+#
+# The config is COPIED rather than read from the profile because the redirect is
+# what makes the run isolated: with XDG_CONFIG_HOME pointed here, moca reads its
+# config — and its global AGENTS.md instructions — from this dir, so without the
+# copy the run exits "no model configured" before writing a transcript. Only
+# `env:` references travel, never key material: the provider key still comes
+# from the environment.
 New-Item -ItemType Directory -Force $TestProject | Out-Null
 if (-not $env:MOCA_WINTEST_ISOLATED) {
   $iso = Join-Path $TestProject ("iso-{0}-{1}" -f (Get-Date -Format "yyyyMMddTHHmmss"), $PID)
   New-Item -ItemType Directory -Force (Join-Path $iso "data"), (Join-Path $iso "config\moca"), (Join-Path $iso "state") | Out-Null
-  Copy-Item -Path $Config -Destination (Join-Path $iso "config\moca\config.jsonc")
+  $configCopy = Join-Path $iso "config\moca\config.jsonc"
+  Copy-Item -Path $Config -Destination $configCopy
+  # The isolated config dir is where moca reads <config>/AGENTS.md; losing it
+  # would silently change the system prompt the run under test sees.
+  $globalAgents = Join-Path (Split-Path -Parent $Config) "AGENTS.md"
+  if (Test-Path $globalAgents) {
+    Copy-Item -Path $globalAgents -Destination (Join-Path $iso "config\moca\AGENTS.md")
+  }
+  # The isolated config dir is a copy, but the operator's `.env` beside the
+  # original is not: that is where an `env:` reference normally resolves from,
+  # and moca only reads the `.env` that sits beside ITS config dir — now the
+  # copy. Load it into this process's environment instead of copying the file:
+  # the secret stays in one place, and moca's shell tool already strips these
+  # names from the model's environment. An existing environment variable wins,
+  # exactly as moca's own dotenv loader behaves.
+  $dotenv = Join-Path (Split-Path -Parent $Config) ".env"
+  if (Test-Path $dotenv) {
+    foreach ($line in Get-Content $dotenv) {
+      $l = $line.Trim()
+      if (-not $l -or $l.StartsWith("#")) { continue }
+      if ($l -match '^export\s+') { $l = $l -replace '^export\s+', '' }
+      $i = $l.IndexOf("=")
+      if ($i -lt 1) { continue }
+      $name = $l.Substring(0, $i).Trim()
+      if ($name -notmatch '^[A-Za-z_][A-Za-z0-9_]*$') { continue }
+      $value = $l.Substring($i + 1).Trim()
+      if ($value.Length -ge 2 -and $value[0] -eq '"' -and $value[-1] -eq '"') {
+        # moca's own dotenv parser unescapes \n, \r, \t, \\ and \" inside double
+        # quotes (a multi-line PEM key depends on it); a stripped-but-still-
+        # escaped value would arrive corrupted, so unescape here too.
+        $value = [regex]::Unescape($value.Substring(1, $value.Length - 2))
+      } elseif ($value.Length -ge 2 -and $value[0] -eq "'" -and $value[-1] -eq "'") {
+        $value = $value.Substring(1, $value.Length - 2)   # single quotes are literal
+      }
+      if (-not [Environment]::GetEnvironmentVariable($name)) {
+        Set-Item -Path "env:$name" -Value $value
+      }
+    }
+  }
+  # moca resolves every `env:` reference in its config at startup and an unset
+  # one is exit 2 before a transcript exists (`web.search.apiKey` is the one
+  # that blocks: "EXA_API_KEY is not set"). After the .env load, a reference
+  # that still does not resolve is a real configuration gap, so say exactly
+  # which one instead of letting the run die mid-start — unless the operator
+  # says these checks, which exercise no web or MCP endpoint, may use an inert
+  # value.
+  $missing = @([regex]::Matches((Get-Content -Raw $configCopy), 'env:([A-Za-z_][A-Za-z0-9_]*)') |
+                ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique |
+                Where-Object { -not [Environment]::GetEnvironmentVariable($_) })
+  if ($missing.Count -gt 0) {
+    if (-not $AllowPlaceholders) {
+      throw ("the config references {0}, which neither this shell nor {1} sets; moca resolves these at startup and exits 2 without them. Export them, add them to {1}, or pass -AllowPlaceholders (these checks use no web or MCP endpoint)." -f ($missing -join ", "), $dotenv)
+    }
+    foreach ($name in $missing) {
+      Set-Item -Path "env:$name" -Value "win-test-placeholder"
+      Write-Host "note: $name is unset; -AllowPlaceholders gave it an inert value (these checks do not use it)"
+    }
+  }
   $env:XDG_DATA_HOME   = Join-Path $iso "data"
   $env:XDG_CONFIG_HOME = Join-Path $iso "config"
   $env:XDG_STATE_HOME  = Join-Path $iso "state"
@@ -101,8 +168,19 @@ function Get-JournalTypes([string]$Path) {
 
 try {
   ## Build moca
+  # The build runs OUTSIDE the isolated XDG dirs. With them set, mise installs
+  # its toolchain into the scratch project (a fresh Go download on every run)
+  # and go writes its telemetry config there: the isolation exists for moca's
+  # sessions, not for the build, and a sandboxed toolchain makes the first run
+  # minutes slower and the scratch dir enormous.
   Push-Location $mocaHome
-  try { mise run build } finally { Pop-Location }
+  try {
+    $xdg = @{ data = $env:XDG_DATA_HOME; config = $env:XDG_CONFIG_HOME; state = $env:XDG_STATE_HOME }
+    Remove-Item Env:XDG_DATA_HOME, Env:XDG_CONFIG_HOME, Env:XDG_STATE_HOME -ErrorAction SilentlyContinue
+    try { mise run build } finally {
+      $env:XDG_DATA_HOME = $xdg.data; $env:XDG_CONFIG_HOME = $xdg.config; $env:XDG_STATE_HOME = $xdg.state
+    }
+  } finally { Pop-Location }
   if ($LASTEXITCODE -ne 0) { throw "mise run build failed - the checks below would test a stale binary" }
 
   ## Prepare a clean scratch project: S2 must prove creation, not find a file a
