@@ -44,7 +44,7 @@ if ($Config -and -not (Test-Path $Config)) {
 # fixed, using the old version's wording — and the first version of this script
 # shipped without any way to tell. Bump Rev on every change; the repo commit is
 # printed beside it so the file and the branch can be compared at a glance.
-$script:Rev = "13"
+$script:Rev = "14"
 $repoRev = try { (& git -C $mocaHome rev-parse --short HEAD 2>$null) } catch { "unknown" }
 $configNote = if ($Config) { $Config } else { "moca's own" }
 Write-Host ("win-test.ps1 rev {0} · repo {1} · config {2}" -f $script:Rev, $repoRev, $configNote)
@@ -77,6 +77,18 @@ foreach ($name in @("XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME")) {
 }
 # Only this script ever set it, so a value here is always a leftover.
 Remove-Item Env:MOCA_WINTEST_ISOLATED -ErrorAction SilentlyContinue
+# Turn mise's shell hook off for this process, for the whole run. `mise activate
+# pwsh` defines a `mise` function (that is why `(Get-Command mise).Source` is
+# empty) and a chpwd handler; both run `mise hook-env` - after every mise call
+# and on every Set-Location - and hook-env is the only mise path that *warns*
+# about an untrusted config: it skips one instead of failing (explicit commands)
+# or trusting it (task-running commands). The hook exists to refresh an
+# interactive shell's environment and a script has nothing to refresh it with;
+# `_mise_hook` is a no-op unless MISE_SHELL is pwsh. Measured on the native host:
+# with it on, one run printed a warning per mise call plus one per Push-Location/
+# Pop-Location, all naming a config `mise trust --show` called trusted.
+$savedMiseShell = $env:MISE_SHELL
+Remove-Item Env:MISE_SHELL -ErrorAction SilentlyContinue
 
 # The checks need moca's SESSIONS to belong to this run, and nothing else.
 # Redirecting the data and state dirs does that: transcripts and the journals
@@ -217,21 +229,11 @@ try {
     # [settings] - the two processes were reading different trust stores.
     $isoXdg = @{ data = $env:XDG_DATA_HOME; config = $env:XDG_CONFIG_HOME; state = $env:XDG_STATE_HOME }
     Set-XdgEnv $savedXdg
-    # Turn the shell hook off for this process. `mise activate pwsh` wraps mise in
-    # a function that runs `mise hook-env` after every call (and a chpwd handler
-    # does the same on every Set-Location), and hook-env is the only mise path
-    # that *warns* about an untrusted config: it skips such a config instead of
-    # failing (explicit commands) or trusting it (task-running commands). The hook
-    # exists to refresh an interactive shell's environment; a script has nothing
-    # to refresh, and `_mise_hook` is a no-op unless MISE_SHELL is pwsh. Measured:
-    # with the hook on, one run printed one warning per mise call while
-    # `mise trust --show` in the same process said trusted.
-    $savedMiseShell = $env:MISE_SHELL
-    Remove-Item Env:MISE_SHELL -ErrorAction SilentlyContinue
-    # Refresh the trust record anyway: `trust --show` lists records, while the
-    # load-time check decides whether the config's [settings] apply, and an
-    # untrusted config silently drops them. Idempotent when the record is
-    # current, a refresh when it is not.
+    # Refresh the trust record: `trust --show` lists records, while the load-time
+    # check decides whether the config's [settings] apply, and an untrusted config
+    # silently drops them. Idempotent when the record is current, a refresh when
+    # it is not. (The shell hook that prints the warning is already off - see the
+    # top of the script - so nothing here re-triggers it.)
     $trustOut = try { (& mise trust 2>&1 | Out-String).Trim() } catch { "$_" }
     if ($LASTEXITCODE -ne 0) {
       Write-Host "[build] mise trust exited $LASTEXITCODE - continuing; the build may run without the config's [settings]: $trustOut"
@@ -245,10 +247,7 @@ try {
     $miseVer = try { (& mise --version 2>$null | Select-Object -First 1) } catch { "unknown" }
     $trustShow = try { ((& mise trust --show 2>&1) -join " ").Trim() } catch { "unknown" }
     Write-Host ("[build] {0} at {1}`n[build] trust: {2}" -f $miseVer, $miseExe, $trustShow)
-    try { mise run build } finally {
-      if ($null -ne $savedMiseShell) { $env:MISE_SHELL = $savedMiseShell }
-      Set-XdgEnv $isoXdg
-    }
+    try { mise run build } finally { Set-XdgEnv $isoXdg }
   } finally { Pop-Location }
   if ($LASTEXITCODE -ne 0) { throw "mise run build failed - the checks below would test a stale binary" }
 
