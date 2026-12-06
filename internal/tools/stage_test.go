@@ -27,13 +27,7 @@ import (
 // into the tool input (e.g. an explicit timeout_ms).
 func stageRun(t *testing.T, env *Env, program string, extra ...map[string]any) Result {
 	t.Helper()
-	in := map[string]any{"program": program}
-	for _, e := range extra {
-		for k, v := range e {
-			in[k] = v
-		}
-	}
-	return run(t, codemodeTool{}, env, in)
+	return run(t, codemodeTool{}, env, runArgs(map[string]any{"program": program}, extra...))
 }
 
 // stageRunLane is the same with an explicit lane.

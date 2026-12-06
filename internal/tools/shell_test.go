@@ -388,12 +388,7 @@ func liveRun(t *testing.T, env *Env, program string, extra ...map[string]any) Re
 
 func liveRunCtx(t *testing.T, ctx context.Context, env *Env, program string, extra ...map[string]any) Result {
 	t.Helper()
-	in := map[string]any{"program": program, "lane": "live"}
-	for _, e := range extra {
-		for k, v := range e {
-			in[k] = v
-		}
-	}
+	in := runArgs(map[string]any{"program": program, "lane": "live"}, extra...)
 	b, err := json.Marshal(in)
 	if err != nil {
 		t.Fatal(err)

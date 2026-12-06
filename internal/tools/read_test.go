@@ -35,6 +35,17 @@ func run(t *testing.T, tool Tool, env *Env, args any) Result {
 	return tool.Run(context.Background(), env, b)
 }
 
+// runArgs builds a codemode tool input: base, with every extra map merged
+// over it in order (one caller per lane).
+func runArgs(base map[string]any, extra ...map[string]any) map[string]any {
+	for _, e := range extra {
+		for k, v := range e {
+			base[k] = v
+		}
+	}
+	return base
+}
+
 func TestReadWindowAndFooter(t *testing.T) {
 	env, root := testEnv(t)
 	var sb strings.Builder
