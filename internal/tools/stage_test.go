@@ -23,10 +23,17 @@ import (
 	"github.com/adeotek/moca/internal/codemode"
 )
 
-// stageRun runs one codemode program through the real reactor.
-func stageRun(t *testing.T, env *Env, program string) Result {
+// stageRun runs one codemode program through the real reactor; extra merges
+// into the tool input (e.g. an explicit timeout_ms).
+func stageRun(t *testing.T, env *Env, program string, extra ...map[string]any) Result {
 	t.Helper()
-	return run(t, codemodeTool{}, env, map[string]any{"program": program})
+	in := map[string]any{"program": program}
+	for _, e := range extra {
+		for k, v := range e {
+			in[k] = v
+		}
+	}
+	return run(t, codemodeTool{}, env, in)
 }
 
 // stageRunLane is the same with an explicit lane.
@@ -707,6 +714,9 @@ func TestStageUnserializableIsTyped(t *testing.T) {
 // API, but not in one stageWrite: the guest request frame is 64 KiB, so a large
 // image is built as a first stage plus ≤32 KiB stageEdit chunks. This pins both
 // sides — one oversize call is a typed `limit`, and the chained build lands.
+// The chained build copies a near-bound overlay sixteen times, which runs close
+// to the 10 s default under -race in the full parallel suite, so it asks for
+// the schema's 30 s ceiling; the assertions are unchanged.
 func TestStageWholeFileImageIsBuiltInFrameSizedChunks(t *testing.T) {
 	env, root := testEnv(t)
 	r := stageRun(t, env, `
@@ -731,7 +741,7 @@ func TestStageWholeFileImageIsBuiltInFrameSizedChunks(t *testing.T) {
 			await tools.stageEdit({path:"big.txt", old_string:marker,
 				new_string:String.fromCharCode(98 + (i % 3)).repeat(30000) + marker});
 		}
-		return "ok";`)
+		return "ok";`, map[string]any{"timeout_ms": 30000})
 	if r.IsError {
 		t.Fatalf("the chained build failed: %s", r.Content)
 	}
