@@ -48,7 +48,9 @@
     "qualityFloor": {
       "minSolvesPerArm": 63,
       "of": 70,
-      "rule": "both arms >= 63/70 and passes(on) >= passes(off)"
+      "rule": "both arms >= 63/70 and passes(on) >= passes(off)",
+      "status": "failed",
+      "statusReason": "the per-cell 63/70 clause passed; the passes(on) >= passes(off) conjunct FAILED (bulk 70->69, triage 96->95). Recorded in ROUND1.md; the ship rests on the per-cell floor and the operator's governing-rule decision, not on this clause."
     },
     "ceilingUSD": 30,
     "expectedUSD": 28,
@@ -84,6 +86,10 @@
     "mechanismUse": {
       "bulk": "at least one solved on run shows a confirmed multi-target commit and a later verification",
       "triage": "at least one solved on run shows a successful local read batch contributing evidence"
+    },
+    "mechanismUseStatus": {
+      "bulk": "failed — the billed cohort ran under -p with no approver, so every multi-target stage is ineligible before any effect; no billed run shows an aggregate-consent commit. The ACP rehearsal is not a billed measurement, and requiresMultiTargetCommit:false records that run.sh does not enforce this clause.",
+      "triage": "met — solved on-arm triage transcripts carry successful tools.batchRead calls contributing evidence."
     },
     "vetoes": [
       "authority regression",

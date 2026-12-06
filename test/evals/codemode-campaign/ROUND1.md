@@ -17,6 +17,17 @@ not part of the campaign (they are still in `results/` and in the ledger, marked
 
 **280 sessions, $6.1751 of the $30 ceiling (20.6%).** Quality floor 63/70 cleared by every cell.
 
+## Predeclared clause disposition (recorded 2026-12-06)
+
+Two clauses in the frozen predeclaration did not hold. They are labelled here rather than left
+implicit; neither changes a recorded count, interval or ratio.
+
+| clause | status | evidence |
+|---|---|---|
+| `qualityFloor`: both arms ≥ 63/70 **and** `passes(on) ≥ passes(off)` | **FAILED** on the second conjunct | every cell cleared 63/70, but each on cell is one pass lower (bulk 70→69, triage 69→67 in round 1; 96→95 in round 2). The ship rests on the per-cell floor and the operator's governing-rule decision, not on this conjunct. |
+| `mechanismUse.bulk`: a solved on run with a confirmed multi-target commit and a later verification | **FAILED** (unmet, and not enforced by the runner) | the billed cohort ran through `-p` with no approver, so a multi-target stage is `ineligible` before any effect; the ACP rehearsal demonstrates the path but is not billed. `manifest.json` records `requiresMultiTargetCommit:false`, so `run.sh` never checked it. |
+| `mechanismUse.triage`: a solved on run with a successful local read batch | **met** | solved on-arm triage transcripts carry successful `tools.batchRead` calls contributing evidence. |
+
 ## Effect (tokens/solved, candidate ÷ baseline)
 
 ```

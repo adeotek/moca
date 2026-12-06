@@ -8,6 +8,7 @@ package session
 // sidecar is invisible to session discovery.
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"os"
@@ -246,6 +247,49 @@ func TestJournalTornTailIsTolerated(t *testing.T) {
 		t.Fatalf("the torn tail was not repaired: %q", after)
 	}
 	j.Close() // unfinished evidence: a resume would reconcile it
+}
+
+// A newline-terminated record that does not parse is damage, not a torn tail:
+// valid records may follow it, so recovery refuses and preserves every byte
+// rather than truncating the file at the damaged line.
+func TestJournalInteriorCorruptionIsRefusedAndPreserved(t *testing.T) {
+	w := journalSession(t)
+	path := w.Path()
+	crashJournal(t, path, func(j *Journal) {
+		if err := j.Begin("entry-1", 0, journalTargets(), ""); err != nil {
+			t.Fatal(err)
+		}
+		if err := j.Intent(JournalTarget{Op: "create", Path: "a.txt", Absent: true}); err != nil {
+			t.Fatal(err)
+		}
+		if err := j.Landed(journalTargets()[0]); err != nil {
+			t.Fatal(err)
+		}
+	})
+	jp := ChangesetJournalPath(path)
+	good, err := os.ReadFile(jp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSuffix(string(good), "\n"), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("journal lines = %d, want begin, intent, record", len(lines))
+	}
+	lines[1] = `{"type":"intent",` // a newline-terminated, damaged middle record
+	damaged := []byte(strings.Join(lines, "\n") + "\n")
+	if err := os.WriteFile(jp, damaged, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenChangesetJournal(path); !errors.Is(err, ErrJournalCorrupt) {
+		t.Fatalf("OpenChangesetJournal = %v, want ErrJournalCorrupt", err)
+	}
+	after, err := os.ReadFile(jp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(after, damaged) {
+		t.Fatalf("the damaged journal was rewritten: got %q, want the original bytes", after)
+	}
 }
 
 // A complete final line without its newline is a whole record, not a torn one.
@@ -614,6 +658,33 @@ func TestDeleteRefusesAJournalHeldByALiveBatch(t *testing.T) {
 	}
 }
 
+// The transcript lock and the journal lock are two separate decisions. With
+// the writer closed but a batch holding the journal, the delete must refuse
+// before its first unlink: the earlier order removed the transcript and only
+// then discovered ErrInUse, leaving a refused delete that had destroyed the
+// session.
+func TestDeleteRefusesAHeldJournalBeforeRemovingTheTranscript(t *testing.T) {
+	w := journalSession(t)
+	path := w.Path()
+	j := openJournal(t, path)
+	if err := j.Begin("entry-1", 0, journalTargets(), ""); err != nil {
+		t.Fatal(err)
+	}
+	w.Close() // the transcript is free; only the journal is held
+	if err := Delete(path); !errors.Is(err, ErrInUse) {
+		t.Fatalf("Delete = %v, want ErrInUse", err)
+	}
+	for _, p := range []string{path, ChangesetJournalPath(path)} {
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("%s must survive a refused delete: %v", p, err)
+		}
+	}
+	j.Close()
+	if err := Delete(path); err != nil {
+		t.Fatalf("after the journal is released, delete succeeds: %v", err)
+	}
+}
+
 // An interrupted deletion leaves the tombstone; the next delete finishes it.
 func TestInterruptedDeleteIsFinishedByTheNextOne(t *testing.T) {
 	w := journalSession(t)
@@ -736,6 +807,38 @@ func TestAppendWithJournalSyncsBeforeRetiring(t *testing.T) {
 	}
 	if results != 1 {
 		t.Fatalf("tool results = %d, want exactly the one receipt", results)
+	}
+}
+
+// A journal that cannot write its terminal record after the outer result is
+// durable must be retired, not left non-terminal: otherwise the next mutating
+// call's Begin refuses it as unfinished evidence and names a process that does
+// not exist. One failed sync must cost one call, not every later call.
+func TestAppendWithJournalRetiresWhenTheTerminalRecordFails(t *testing.T) {
+	w := journalSession(t)
+	path := w.Path()
+	j := openJournal(t, path)
+	if err := j.Begin("entry-1", 0, journalTargets(), ""); err != nil {
+		t.Fatal(err)
+	}
+	old := journalSync
+	journalSync = func(*os.File) error { return errors.New("injected sync failure") }
+	defer func() { journalSync = old }()
+	if err := j.Landed(journalTargets()[0]); err == nil {
+		t.Fatal("the injected sync failure must surface from Landed")
+	}
+	if _, err := AppendWithJournal(w, Entry{Type: TypeToolResult,
+		ToolResult: &llm.ToolResult{CallID: "c1", Content: "receipt"}}, j); err != nil {
+		t.Fatalf("the durable result must still be reported as appended: %v", err)
+	}
+	if _, err := os.Stat(ChangesetJournalPath(path)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a non-terminal journal survived a durable result: %v", err)
+	}
+	journalSync = old
+	next := openJournal(t, path)
+	defer next.Close()
+	if err := next.Begin("entry-2", 1, journalTargets(), ""); err != nil {
+		t.Fatalf("the next mutating call must not be wedged by the failed sync: %v", err)
 	}
 }
 

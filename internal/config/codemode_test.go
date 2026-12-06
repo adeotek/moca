@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -58,6 +59,9 @@ func TestCodemodeBlockRejectsUnknownKeys(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), `unknown field "exposure"`) {
 		t.Fatalf("wrong error: %v", err)
+	}
+	if !regexp.MustCompile(`^1:\d+: `).MatchString(err.Error()) {
+		t.Fatalf("the unknown key's error carries no line:col: %v", err)
 	}
 }
 

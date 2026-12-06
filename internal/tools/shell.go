@@ -168,7 +168,7 @@ func (shellTool) Run(ctx context.Context, env *Env, input json.RawMessage) Resul
 	begun := false
 	rep := shellTool{}.run(ctx, env, input, func() error {
 		if err := env.Journal.BeginLive(); err != nil {
-			return fmt.Errorf("the crash journal could not record this command before it ran (%v); the command was not run (%s)", err, JournalRemedy)
+			return fmt.Errorf("the crash journal could not record this command before it ran (%v); the command was not run (%s)", err, journalRefusalRemedy(err))
 		}
 		if err := env.Journal.EffectIntent(JournalEffect{Seq: id.Seq, Op: "shell"}); err != nil {
 			_ = env.Journal.Abort("the command's journal intent could not be recorded")

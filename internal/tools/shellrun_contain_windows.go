@@ -77,10 +77,12 @@ type jobObjectExtendedLimitInformation struct {
 // returns the release that closes it. Call it immediately after a successful
 // Start and defer the release.
 //
-// The semantic, in one sentence: the shell call's process tree never outlives
-// the call on Windows — not when the call returns, and not when moca is
-// killed. See the package-level comment above for why a grandchild that
-// outlived a normally-exiting command is killed on purpose.
+// The semantic, in one sentence: every process assigned to the job dies with
+// the call — not when the call returns, and not when moca is killed. A
+// descendant created in the Start→assignment interval is outside the job;
+// docs/specs/codemode.md records that gap rather than claiming it away.
+// See the package-level comment above for why a grandchild that outlived a
+// normally-exiting command is killed on purpose.
 //
 // Assignment needs a process handle with PROCESS_SET_QUOTA and
 // PROCESS_TERMINATE, which os.Process does not expose, so the handle is

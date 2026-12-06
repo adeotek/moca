@@ -318,7 +318,8 @@ func readWindow(r io.Reader, offset, limit int) (ReadRecord, *CallError) {
 	rows := make([]ReadRow, 0, min(limit, 64))
 	br := bufio.NewReaderSize(r, 64<<10)
 	lineNo, last, total, chars := 0, offset-1, 0, 0
-	skippedChars := false
+	stoppedChars := false
+	clippedLine, clippedAt := false, 0
 	for {
 		line, more, rerr := readLine(br, readMaxLineLen)
 		if rerr != nil {
@@ -334,11 +335,21 @@ func readWindow(r io.Reader, offset, limit int) (ReadRecord, *CallError) {
 		}
 		if more {
 			line = clipUTF8(line, readMaxLineLen) + " [… line truncated]"
+			if !clippedLine {
+				clippedLine, clippedAt = true, lineNo
+			}
+		}
+		if stoppedChars {
+			continue // keep scanning only to report the real total
 		}
 		entryBytes := len(line) + len(strconv.Itoa(lineNo)) + 2 // "N|" + "\n"
 		if chars+entryBytes > readMaxBytes && lineNo > offset {
-			skippedChars = true
-			continue // keep scanning to report the real total
+			// The page ends at the first row that cannot fit. Accepting a
+			// later, shorter row would leave an interior gap while the last
+			// row reached EOF, and a reader trusting complete:true would
+			// never ask for the skipped line.
+			stoppedChars = true
+			continue
 		}
 		chars += entryBytes
 		rows = append(rows, ReadRow{N: lineNo, Text: line, Clipped: more})
@@ -350,15 +361,20 @@ func readWindow(r io.Reader, offset, limit int) (ReadRecord, *CallError) {
 	if offset > total {
 		return ReadRecord{}, &CallError{Class: "invalid_args", Message: fmt.Sprintf("offset %d is past the end (%d lines)", offset, total)}
 	}
-	rec := ReadRecord{Lines: rows, Offset: offset, Limit: limit, Total: total, Complete: last == total}
+	rec := ReadRecord{Lines: rows, Offset: offset, Limit: limit, Total: total, Complete: last == total && !clippedLine}
 	rec.Footer = fmt.Sprintf("[lines %d-%d of %d]", offset, last, total)
 	if last < total {
 		rec.Footer = fmt.Sprintf("[lines %d-%d of %d — use offset=%d to continue, or search for what you need]",
 			offset, last, total, last+1)
 		rec.Reasons = append(rec.Reasons, fmt.Sprintf("the window is %d of %d lines", last-offset+1, total))
-		if skippedChars {
-			rec.Reasons = append(rec.Reasons, fmt.Sprintf("the %d-byte record budget clipped the window", readMaxBytes))
+		if stoppedChars {
+			rec.Reasons = append(rec.Reasons, fmt.Sprintf("the %d-byte record budget clipped the window at line %d; use offset=%d to continue", readMaxBytes, last+1, last+1))
 		}
+	}
+	if clippedLine {
+		// A returned row whose text was cut is not complete content coverage:
+		// the reader must not read complete:true as "these bytes are the file".
+		rec.Reasons = append(rec.Reasons, fmt.Sprintf("line %d was clipped at %d bytes", clippedAt, readMaxLineLen))
 	}
 	return rec, nil
 }
@@ -455,7 +471,12 @@ func (l *Local) search(ctx context.Context, raw json.RawMessage) (json.RawMessag
 	})
 	if err != nil {
 		if ctx.Err() != nil {
-			return nil, &CallError{Class: "timeout", Message: "the program exceeded its deadline"}
+			// A cancelled run is not a deadline: the class tells the caller
+			// which fact ended the work.
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return nil, &CallError{Class: "timeout", Message: "the program exceeded its deadline"}
+			}
+			return nil, &CallError{Class: "cancelled", Message: "the program was cancelled"}
 		}
 		return nil, statError(a.Path, err)
 	}

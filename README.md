@@ -276,10 +276,13 @@ Prompt templates (`~/.config/moca/prompts/<name>.md` becomes `/name`) and skills
 Off by default. `"codemode": { "mode": "on" }` in the user config (user-level only — a project's
 `.moca/config.jsonc` cannot enable it, and a session saved with it cannot be resumed without it).
 
-The model sees exactly two tools: `codemode` and `web`. Everything else — `read`, `write`, `edit`,
-`shell`, `search`, `ls`, `mcp` — is reachable only from inside the program, so one turn's work is one
-program instead of a long ladder of direct calls (the measured saving is on bulk workloads; a small
-read-only join measured slower — see the experiment note below).
+The model sees exactly two tools: `codemode` and `web`. Everything else — `read`, `search`, `ls`,
+`shell`, `mcp` and the staged `tools.stageWrite`/`tools.stageEdit` methods — is reachable only from
+inside the program, so one turn's work is one program instead of a long ladder of direct calls (the
+measured saving is on bulk workloads; a small read-only join measured slower — see the experiment
+note below). `write` and `edit` are not guest methods: a program stages bytes with `stageWrite` and
+`stageEdit`, and the host applies them through the ordinary guarded write path after the program
+returns.
 
 ```js
 const found = await tools.search({ pattern: "image: v1", path: "services", glob: "service.yaml" });

@@ -44,6 +44,10 @@ bash test/evals/codemode-campaign/run.sh --arm on  --runs 98 --scenario v4-triag
 
 98/98 on both triage arms, 56 new sessions, $0.485 more (campaign total $6.6604 of $30).
 
+The two unmet predeclared clauses (the pass-count conjunct and the bulk mechanism check) are
+labelled **FAILED** in round 1's disposition table; this round changes no clause's status and no
+recorded number.
+
 ```
 scenario     passes      runs     cv   need n  tokens/solved [lo, hi]   cost/run [lo, hi]
 v4-bulk.1    70→69     70→70    37%   38 ✓    0.74 [0.66, 0.83]          0.63 [0.57, 0.70]

@@ -99,6 +99,11 @@ type codemodeError struct {
 	Calls     int    `json:"calls"`
 	MS        int64  `json:"ms"`
 	Discarded int    `json:"discarded,omitempty"`
+	// Unknown counts staged files whose effect is ambiguous (may have landed).
+	// It is separate from Discarded on purpose: "not applied" and "we cannot
+	// tell" are different facts, and a singleton derives both from its one
+	// recorded outcome.
+	Unknown int `json:"unknown,omitempty"`
 	// Landed names the staged files whose bytes are on disk and verified. A
 	// failed receipt that names one of them must not also count it discarded:
 	// the disk and the journal are the facts, the count is derived from them.
@@ -253,7 +258,7 @@ func stoppedText(cause string) string {
 // queued user text follows it (§4.2).
 func codemodeStopped(cause string, res codemode.Result, lane *stageLane, live *liveLane, ms int64) Result {
 	msg := stoppedText(cause)
-	discarded := 0
+	discarded, unknown := 0, 0
 	var batch *stageBatch
 	if lane != nil {
 		batch = lane.batch
@@ -264,18 +269,31 @@ func codemodeStopped(cause string, res codemode.Result, lane *stageLane, live *l
 		}
 		if batch != nil {
 			batch.sync()
-			discarded = batch.Discarded
+			discarded, unknown = batch.Discarded, batch.Unknown
 			switch batch.Outcome {
 			case batchPartial:
 				msg += fmt.Sprintf("; %d of %d staged files had already landed and stay in place (no rollback, no retry)", batch.Applied, batch.Staged)
 			case batchApplied:
 				msg += fmt.Sprintf("; all %d staged files had already landed (no rollback, no retry)", batch.Applied)
+			case batchUnknown:
+				msg += fmt.Sprintf("; %d of %d staged files landed and %d may have landed (outcome unknown — check the disk; no rollback, no retry)", batch.Applied, batch.Staged, batch.Unknown)
 			default:
 				msg += "; no staged file was applied"
 			}
 		} else if len(lane.targets) == 1 {
-			msg += "; the staged file was not applied"
-			discarded = len(lane.targets) - len(lane.landed)
+			switch lane.singleStatus {
+			case rowConfirmed:
+				msg += "; the staged file had already landed (its postimage verifies; no rollback, no retry)"
+			case rowUnknown:
+				msg += "; the staged file's outcome is unknown — it may have been written; check the disk (no retry)"
+				unknown = 1
+			default:
+				msg += "; the staged file was not applied"
+			}
+			discarded = len(lane.targets) - len(lane.landed) - unknown
+			if discarded < 0 {
+				discarded = 0
+			}
 		}
 	}
 	if cause == InterruptSteer {
@@ -283,7 +301,7 @@ func codemodeStopped(cause string, res codemode.Result, lane *stageLane, live *l
 	}
 	out := codemodeError{
 		Version: codemodeVersion, Status: "stopped", Class: "cancelled", Message: msg,
-		Calls: res.Calls, MS: ms, Discarded: discarded, Landed: landedPaths(lane), Batch: batch, Effects: live.effects(), Stop: cause,
+		Calls: res.Calls, MS: ms, Discarded: discarded, Unknown: unknown, Landed: landedPaths(lane), Batch: batch, Effects: live.effects(), Stop: cause,
 	}
 	if v := res.Value; len(v) > 0 && string(v) != "null" {
 		out.Value = v
@@ -326,7 +344,7 @@ func codemodeFailed(cerr *codemode.CallError, res codemode.Result, lane *stageLa
 		status = codemode.StatusUnserializable
 		class = ""
 	}
-	discarded := 0
+	discarded, unknown := 0, 0
 	var batch *stageBatch
 	if lane != nil {
 		discarded = len(lane.targets)
@@ -339,11 +357,19 @@ func codemodeFailed(cerr *codemode.CallError, res codemode.Result, lane *stageLa
 			batch.sync()
 		}
 		if batch != nil {
-			discarded = batch.Discarded
+			discarded, unknown = batch.Discarded, batch.Unknown
 		} else {
-			// A singleton that landed before a later step failed is not
-			// discarded: the disk and the journal say otherwise.
-			discarded = len(lane.targets) - len(lane.landed)
+			// A singleton derives its count from the one recorded outcome: a
+			// landed file is not discarded, and an ambiguous one is unknown,
+			// never claimed discarded.
+			switch lane.singleStatus {
+			case rowConfirmed:
+				discarded = 0
+			case rowUnknown:
+				discarded, unknown = 0, 1
+			default:
+				discarded = len(lane.targets) - len(lane.landed)
+			}
 			if discarded < 0 {
 				discarded = 0
 			}
@@ -351,7 +377,7 @@ func codemodeFailed(cerr *codemode.CallError, res codemode.Result, lane *stageLa
 	}
 	b, err := json.Marshal(codemodeError{
 		Version: codemodeVersion, Status: status, Class: class, Message: cerr.Message,
-		Line: cerr.Line, Calls: res.Calls, MS: ms, Discarded: discarded, Landed: landedPaths(lane),
+		Line: cerr.Line, Calls: res.Calls, MS: ms, Discarded: discarded, Unknown: unknown, Landed: landedPaths(lane),
 		Batch: batch, Effects: live.effects(),
 		Text: res.Texts, Log: res.Logs,
 	})
@@ -519,10 +545,10 @@ func (l *liveLane) beginJournal(what string) error {
 		return nil
 	}
 	if l.env.Journal == nil {
-		return fmt.Errorf("the crash journal could not be opened (verified exclusive ownership was not available); the %s was not run", what)
+		return fmt.Errorf("the crash journal could not be opened (verified exclusive ownership was not available); the %s was not run (%s)", what, JournalRemedy)
 	}
 	if err := l.env.Journal.BeginLive(); err != nil {
-		return fmt.Errorf("the crash journal could not record this program before its first effect (%v); the %s was not run", err, what)
+		return fmt.Errorf("the crash journal could not record this program before its first effect (%v); the %s was not run (%s)", err, what, journalRefusalRemedy(err))
 	}
 	l.journalBegun = true
 	return nil

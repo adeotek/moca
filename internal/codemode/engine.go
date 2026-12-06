@@ -480,32 +480,28 @@ func (in *instance) close(ctx context.Context) {
 // successful completion by replacing JSON.stringify or defining
 // Object.prototype.toJSON.
 const completionHead = `;return (async () => {` +
-	` const __str = JSON.stringify, __par = JSON.parse, __create = Object.create, __String = String;` +
+	` const __str = JSON.stringify, __par = JSON.parse, __create = Object.create, __String = String, __isFinite = isFinite;` +
 	` const __AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;` +
-	` const __bad = (v, seen) => {` +
+	// One observation of the returned value: JSON.stringify walks it once and
+	// the replacer sees exactly the data that will be serialized. toJSON runs
+	// before the replacer (ordinary stringify semantics, so a Date or a
+	// deliberate decimal string still serializes), while an unconverted nested
+	// function, symbol, BigInt or a non-finite number is rejected here instead
+	// of becoming null or silently losing precision. A getter is therefore
+	// called once, and a cycle is stringify's own TypeError.
+	` const __rep = (k, v) => {` +
 	`  const t = typeof v;` +
-	`  if (t === "function" || t === "symbol" || t === "bigint") { return t; }` +
-	`  if (v === null || t !== "object") { return ""; }` +
-	`  if (seen.has(v)) { return "a circular reference"; }` +
-	`  seen.add(v); let r = "";` +
-	`  if (Array.isArray(v)) { for (let i = 0; i < v.length; i++) { r = __bad(v[i], seen); if (r) { return r; } } }` +
-	`  else { const ks = Object.keys(v); for (let i = 0; i < ks.length && !r; i++) { if (ks[i] !== "toJSON") { r = __bad(v[ks[i]], seen); } } }` +
-	`  seen.delete(v); return r;` +
+	`  if (t === "function" || t === "symbol" || t === "bigint") { throw new TypeError("a " + t + " value"); }` +
+	`  if (t === "number" && !__isFinite(v)) { throw new TypeError("a non-finite number"); }` +
+	`  return v;` +
 	` };` +
 	` const __done = (v) => {` +
 	` let status = "ok", value = null, message = "";` +
 	` if (v === undefined) { v = null; }` +
-	// JSON.stringify silently turns a nested function, symbol or BigInt into
-	// null (or throws on a cycle): walk the value first so a return is never
-	// reported as ok with a member the caller cannot see. A toJSON key is
-	// skipped — JSON.stringify calls it, so its function is not a value in the
-	// result (a Date must stay serializable).
-	` let bad = ""; try { bad = __bad(v, new Set()); } catch (e) { bad = "an unreadable value"; }` +
-	` if (bad) { status = "unserializable"; message = "the program returned a value JSON cannot carry (" + bad + ")"; }` +
-	` else { try { const s = __str(v);` +
-	` if (s === undefined) { status = "unserializable"; message = "the program returned a function or symbol, which JSON cannot carry"; }` +
+	` try { const s = __str(v, __rep);` +
+	` if (s === undefined) { status = "unserializable"; message = "the program's return has no JSON representation"; }` +
 	` else { value = __par(s); }` +
-	` } catch (e) { status = "unserializable"; message = "the program returned a value JSON cannot carry: " + (e && e.message ? e.message : __String(e)); } }` +
+	` } catch (e) { status = "unserializable"; message = "the program returned a value JSON cannot carry: " + (e && e.message ? e.message : __String(e)); }` +
 	` const o = __create(null); o.moca = 1; o.status = status; o.value = value; o.message = message; return o;` +
 	` }; const __src = `
 
@@ -583,9 +579,6 @@ func (in *instance) run(ctx context.Context, src string, dispatch DispatchFunc, 
 	decoded, cerr := decodeEnvelope(st, status, raw)
 	decoded.Texts, decoded.Logs = out.Texts, out.Logs
 	decoded.Calls, decoded.Bytes = out.Calls, out.Bytes
-	if cerr != nil {
-		return decoded, cerr
-	}
 	// A latched host fact is not cleared by a successful return: the program
 	// overran a resource even if it caught the refusal.
 	if latched := st.latched(); latched != "" {
@@ -593,10 +586,15 @@ func (in *instance) run(ctx context.Context, src string, dispatch DispatchFunc, 
 	}
 	// A latched admission stop is a host fact the guest cannot clear by
 	// catching the refusal (§4.2): it is the program's cause, reported with
-	// the output the program had already produced.
+	// the output the program had already produced. It outranks a malformed
+	// completion — a stopped program that catches the stop and returns
+	// something JSON cannot carry was stopped, not failed.
 	if stop := st.stop(); stop != "" {
 		decoded.Stop = stop
 		return decoded, &CallError{Class: "cancelled", Message: stopMessage(stop)}
+	}
+	if cerr != nil {
+		return decoded, cerr
 	}
 	// maxOutputBytes covers the explicit return together with text and log.
 	if emitted := st.outputBytes(); len(decoded.Value)+emitted > opts.MaxOutputBytes {

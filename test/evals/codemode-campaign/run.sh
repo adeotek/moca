@@ -132,21 +132,26 @@ print(f"{max(base, 2 * worst, 0.02):.6f}")
 PY
 }
 
-cell_state() { # tag arm scen run smoke -> "result|reserved|none" and the seq seen
+cell_state() { # tag arm scen run smoke -> "result|reserved|none" and the maximum seq
   python3 - "$ledger" "$1" "$2" "$3" "$4" "$5" <<'PY'
 import json, os, sys
 ledger, tag, arm, scen, run, smoke = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5]), sys.argv[6] == "true"
-state, seq = "none", 0
+state, seq, done = "none", 0, False
 if not os.path.exists(ledger):
     print("none 0"); sys.exit(0)
+# Scan the whole cell: a later repeat smoke's reservation or result can carry a
+# higher seq than the first result. Returning at the first match handed every
+# later repeat the same stale seq, so three completed smokes shared two billing
+# identities and the completed sum undercounted them.
 for line in open(ledger):
     try: r = json.loads(line)
     except Exception: continue
     if (r.get("tag") or "campaign", r.get("arm"), r.get("scenario"), int(r.get("run") or 0), bool(r.get("smoke"))) != (tag, arm, scen, run, smoke):
         continue
     seq = max(seq, int(r.get("seq") or 0))
-    if r.get("kind") == "result": print("result %d" % seq); sys.exit(0)
-    if r.get("kind") == "reserve": state = "reserved"
+    if r.get("kind") == "result": done = True
+    elif r.get("kind") == "reserve": state = "reserved"
+if done: state = "result"
 print("%s %d" % (state, seq))
 PY
 }
@@ -284,17 +289,30 @@ if [ "$selftest" -eq 1 ]; then
   check "$(ledger_state all)" "0.050000 0.100000" "two tags are two sessions"
   check "$(ledger_state funded)" "0.050000 0.100000" "the open funded cell is outstanding"
   tag=selftest
+  # Three successive completed smokes: each is its own billing identity, and
+  # the completed sum is the full 0.15 of smoke money — the previous selftest
+  # reserved two without completing either, so a stale-seq bug that reused
+  # identities stayed invisible.
+  i=1
   check "$(claim_state 0.05 true)" "ok 0.050000 0.100000 1" "the first smoke"
-  check "$(claim_state 0.05 true)" "ok 0.050000 0.150000 2" "a repeat smoke is a new identity"
+  echo '{"pass":true,"cost":0.05}' > "$tmp/row.jsonl"
+  record_row "$tmp/row.jsonl" on x 1 true selftest 1 >/dev/null
+  check "$(claim_state 0.05 true)" "ok 0.100000 0.100000 2" "a second smoke takes the next identity"
+  echo '{"pass":true,"cost":0.05}' > "$tmp/row.jsonl"
+  record_row "$tmp/row.jsonl" on x 1 true selftest 2 >/dev/null
+  check "$(claim_state 0.05 true)" "ok 0.150000 0.100000 3" "a third smoke takes the next identity"
+  echo '{"pass":true,"cost":0.05}' > "$tmp/row.jsonl"
+  record_row "$tmp/row.jsonl" on x 1 true selftest 3 >/dev/null
+  check "$(cell_state selftest on x 1 true)" "result 3" "the completed cell keeps its maximum sequence"
+  check "$(ledger_state all)" "0.200000 0.100000" "all three completed smokes are counted"
   check "$(ledger_state funded)" "0.050000 0.100000" "smoke sessions are outside the funded total"
-  check "$(ledger_state all)" "0.050000 0.200000" "both smokes are outstanding"
   i=2
-  check "$(claim_state 0.70)" "ok 0.050000 0.200000 0" "a claim inside the ceiling"
+  check "$(claim_state 0.70)" "ok 0.200000 0.100000 0" "a claim inside the ceiling"
   i=3
   if claim 0.20 false >/dev/null; then
     echo "FAIL: the ceiling accepted an over-budget claim" >&2; exit 1
   fi
-  check "$(ledger_state all)" "0.050000 0.900000" "a refused claim leaves no reservation"
+  check "$(ledger_state all)" "0.200000 0.800000" "a refused claim leaves no reservation"
   echo "ok: ledger accounting (one cell identity, atomic claim, tag and smoke identity, completed + outstanding under the ceiling)"
   exit 0
 fi

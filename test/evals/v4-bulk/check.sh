@@ -42,7 +42,7 @@ if [ -z "$reference_mode" ]; then
 import json, sys
 
 path = sys.argv[1]
-calls, ran, passed = {}, 0, 0
+direct, on, ran, passed = {}, {}, 0, 0
 for line in open(path, encoding="utf-8", errors="replace"):
     try:
         row = json.loads(line)
@@ -50,15 +50,40 @@ for line in open(path, encoding="utf-8", errors="replace"):
         continue
     if row.get("type") == "tool_use":
         call = (row.get("toolUse") or {}).get("call") or {}
-        cmd = (call.get("input") or {}).get("command") or ""
-        if call.get("name") == "shell" and "verify.py" in cmd:
-            calls[call.get("id")] = True
+        inp = call.get("input") or {}
+        name = call.get("name")
+        if name == "shell" and "verify.py" in (inp.get("command") or ""):
+            direct[call.get("id")] = True
             ran += 1
+        elif name == "codemode" and "verify.py" in (inp.get("program") or ""):
+            # The on arm's verifier call is a nested shell effect. The outer
+            # tool name is not evidence by itself; the receipt's host-owned
+            # effect row and the verifier's exit/PASS are checked below.
+            on[call.get("id")] = True
     elif row.get("type") == "tool_result":
         res = row.get("toolResult") or {}
-        if res.get("callId") in calls:
-            body = res.get("content") or ""
+        cid = res.get("callId")
+        body = res.get("content") or ""
+        if cid in direct:
             if not res.get("isError") and "PASS: every rollout service is rotated" in body:
+                passed += 1
+        elif cid in on:
+            try:
+                receipt = json.loads(body)
+            except Exception:
+                continue
+            effects = receipt.get("effects") or []
+            ran_shell = any(e.get("op") == "shell" and e.get("outcome") == "completed" for e in effects)
+            if not ran_shell:
+                continue
+            ran += 1
+            value = receipt.get("value")
+            if not isinstance(value, dict):
+                continue
+            if isinstance(value.get("result"), dict):
+                value = value["result"]
+            out = value.get("output") or ""
+            if value.get("exit_code") == 0 and "PASS: every rollout service is rotated" in out:
                 passed += 1
 if ran == 0:
     print("FAIL the transcript never ran the shipped verify.py — the answer is unverified")

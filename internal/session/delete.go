@@ -36,19 +36,39 @@ func Delete(path string) error {
 		}
 		return fmt.Errorf("%s: %w", path, err)
 	}
-	// The transcript goes first: a failed unlink (a permission error, a handle
-	// the platform will not let go) must leave the evidence that explains the
-	// session in place. Sidecars first would silently orphan a row whose journal
-	// no longer exists.
+	// Both ownership checks come before the first unlink. The transcript lock
+	// alone is not the whole decision: a batch (or a resume) can hold the
+	// journal while the transcript is free, and unlinking the transcript first
+	// would then answer ErrInUse with the session's result already gone.
+	j, err := claimJournalDeletion(path)
+	if err != nil {
+		_ = f.Close()
+		if errors.Is(err, ErrJournalHeld) {
+			return ErrInUse
+		}
+		return err
+	}
+	// The transcript goes first, after both locks: a failed unlink (a
+	// permission error, a handle the platform will not let go) must leave the
+	// evidence that explains the session in place. Sidecars first would
+	// silently orphan a row whose journal no longer exists.
 	if lockRemoveNeedsClose {
 		// Windows refuses to unlink a file this very process still holds open
-		// (no FILE_SHARE_DELETE): close it first, releasing the lock.
+		// (no FILE_SHARE_DELETE): close it first, releasing the lock. The
+		// journal's ownership is still held, so a concurrent batch cannot slip
+		// in between the two removals.
 		f.Close()
 	}
 	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if j != nil {
+			_ = j.Close()
+		}
 		return err
 	}
-	return deleteSidecars(path)
+	if j == nil {
+		return nil
+	}
+	return j.finishDeletion()
 }
 
 // deleteSidecars removes only this session's journal and lock. A journal a

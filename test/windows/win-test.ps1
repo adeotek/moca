@@ -44,7 +44,7 @@ if ($Config -and -not (Test-Path $Config)) {
 # fixed, using the old version's wording — and the first version of this script
 # shipped without any way to tell. Bump Rev on every change; the repo commit is
 # printed beside it so the file and the branch can be compared at a glance.
-$script:Rev = "14"
+$script:Rev = "16"
 $repoRev = try { (& git -C $mocaHome rev-parse --short HEAD 2>$null) } catch { "unknown" }
 $configNote = if ($Config) { $Config } else { "moca's own" }
 Write-Host ("win-test.ps1 rev {0} · repo {1} · config {2}" -f $script:Rev, $repoRev, $configNote)
@@ -127,6 +127,7 @@ $configArgs = if ($Config) { @("--config", $Config) } else { @() }
 # exists so that the lock check measures the engine instead of the model — see
 # the S3 comment below for the measurement that motivated it.
 $scriptedProvider = $null
+$fullProvider = $null
 $scriptedConfig = Join-Path $iso "scripted.jsonc"
 function Start-ScriptedProvider {
   param([string]$Scenario = "s3", [string]$Command = "")
@@ -177,9 +178,44 @@ $results = [System.Collections.Generic.List[object]]::new()
 $fatal   = $null
 
 function Record {
-  param([string]$Id, [string]$What, [bool]$Ok, [string]$Detail = "")
+  param([string]$Id, [string]$What, [bool]$Ok, [string]$Detail = "", [switch]$Skip)
+  if ($Skip) {
+    $results.Add([pscustomobject]@{ Id = $Id; Check = $What; Result = "SKIP" })
+    Write-Host ("[SKIP] {0,-6} {1}{2}" -f $Id, $What, $(if ($Detail) { " - $Detail" } else { "" }))
+    return
+  }
   $results.Add([pscustomobject]@{ Id = $Id; Check = $What; Result = $(if ($Ok) { "PASS" } else { "FAIL" }) })
   Write-Host ("[{0}] {1,-6} {2}{3}" -f $(if ($Ok) { "PASS" } else { "FAIL" }), $Id, $What, $(if ($Detail) { " - $Detail" } else { "" }))
+}
+
+# File identity for the byte-identity checks: a hash over the raw bytes, never a
+# decoded string. PowerShell's -eq is case-insensitive, so comparing file text
+# with it accepted `hello` before `HELLO` after.
+function Get-FileSHA256([string]$Path) {
+  if (-not (Test-Path -LiteralPath $Path)) { return "<absent>" }
+  (Get-FileHash -Algorithm SHA256 -LiteralPath $Path).Hash
+}
+
+# One transcript's parsed rows: every check below reads structure, not text.
+function Get-TranscriptRows([string]$Path) {
+  @(Get-Content -LiteralPath $Path -ErrorAction SilentlyContinue | ForEach-Object {
+      try { $_ | ConvertFrom-Json } catch { $null }
+    }) | Where-Object { $_ }
+}
+
+# The call ids of one tool's uses whose input matches a predicate.
+function Get-ToolUseIds($Rows, [string]$Name, [scriptblock]$Match) {
+  @($Rows | Where-Object {
+      $_.type -eq 'tool_use' -and $_.toolUse -and $_.toolUse.call -and
+      $_.toolUse.call.name -eq $Name -and (& $Match $_.toolUse.call.input)
+    } | ForEach-Object { $_.toolUse.call.id })
+}
+
+# The successful results answering those call ids.
+function Get-OkResults($Rows, [string[]]$Ids) {
+  @($Rows | Where-Object {
+      $_.type -eq 'tool_result' -and $_.toolResult -and ($Ids -contains $_.toolResult.callId) -and -not $_.toolResult.isError
+    })
 }
 
 # A per-run transcript oracle: snapshot the session names before an invocation
@@ -219,37 +255,47 @@ try {
   # minutes slower and the scratch dir enormous.
   Push-Location $mocaHome
   try {
-    # The build runs OUTSIDE the isolated XDG dirs, with the CALLER's values -
-    # not with all three unset. "Unset" is not "the operator's": mise keeps its
-    # trust store under the state dir ($XDG_STATE_HOME/mise, else
-    # ~/.local/state/mise), so dropping a variable the caller had points mise at
-    # a different store. Measured on Windows: `mise trust --show` in the
-    # operator's shell said "trusted" while the build printed "mise.toml is not
-    # trusted" for every mise invocation and silently skipped the config's
-    # [settings] - the two processes were reading different trust stores.
-    $isoXdg = @{ data = $env:XDG_DATA_HOME; config = $env:XDG_CONFIG_HOME; state = $env:XDG_STATE_HOME }
-    Set-XdgEnv $savedXdg
-    # Refresh the trust record: `trust --show` lists records, while the load-time
-    # check decides whether the config's [settings] apply, and an untrusted config
-    # silently drops them. Idempotent when the record is current, a refresh when
-    # it is not. (The shell hook that prints the warning is already off - see the
-    # top of the script - so nothing here re-triggers it.)
-    $trustOut = try { (& mise trust 2>&1 | Out-String).Trim() } catch { "$_" }
-    if ($LASTEXITCODE -ne 0) {
-      Write-Host "[build] mise trust exited $LASTEXITCODE - continuing; the build may run without the config's [settings]: $trustOut"
-    } elseif ($trustOut -and $trustOut -notmatch 'No untrusted config') {
-      Write-Host ("[build] {0}" -f ($trustOut -replace "`r?`n", " | "))
+    if (-not (Get-Command mise -ErrorAction SilentlyContinue)) {
+      # The Makefile falls back to `go` when mise is absent; this harness used
+      # to hard-require mise and abort a perfectly buildable checkout.
+      Write-Host "[build] mise is not installed; building bin/$(Split-Path -Leaf $moca) with go directly"
+      Set-XdgEnv $savedXdg
+      $version = try { ((& git describe --tags --always --dirty 2>$null) | Select-Object -First 1) } catch { "dev" }
+      & go build -trimpath -ldflags "-s -w -X github.com/adeotek/moca/internal/config.Version=$version" -o $moca ./cmd/moca
+      if ($LASTEXITCODE -ne 0) { throw "go build failed - the checks below would test a stale binary" }
+    } else {
+      # The build runs OUTSIDE the isolated XDG dirs, with the CALLER's values -
+      # not with all three unset. "Unset" is not "the operator's": mise keeps its
+      # trust store under the state dir ($XDG_STATE_HOME/mise, else
+      # ~/.local/state/mise), so dropping a variable the caller had points mise at
+      # a different store. Measured on Windows: `mise trust --show` in the
+      # operator's shell said "trusted" while the build printed "mise.toml is not
+      # trusted" for every mise invocation and silently skipped the config's
+      # [settings] - the two processes were reading different trust stores.
+      $isoXdg = @{ data = $env:XDG_DATA_HOME; config = $env:XDG_CONFIG_HOME; state = $env:XDG_STATE_HOME }
+      Set-XdgEnv $savedXdg
+      # Refresh the trust record: `trust --show` lists records, while the load-time
+      # check decides whether the config's [settings] apply, and an untrusted config
+      # silently drops them. Idempotent when the record is current, a refresh when
+      # it is not. (The shell hook that prints the warning is already off - see the
+      # top of the script - so nothing here re-triggers it.)
+      $trustOut = try { (& mise trust 2>&1 | Out-String).Trim() } catch { "$_" }
+      if ($LASTEXITCODE -ne 0) {
+        Write-Host "[build] mise trust exited $LASTEXITCODE - continuing; the build may run without the config's [settings]: $trustOut"
+      } elseif ($trustOut -and $trustOut -notmatch 'No untrusted config') {
+        Write-Host ("[build] {0}" -f ($trustOut -replace "`r?`n", " | "))
+      }
+      # Then say what mise sees, so a recurrence is explained rather than guessed:
+      # the binary (a profile function prints an empty path) and trust --show's
+      # verdict for this directory.
+      $miseExe = (Get-Command mise -ErrorAction SilentlyContinue).Source
+      $miseVer = try { (& mise --version 2>$null | Select-Object -First 1) } catch { "unknown" }
+      $trustShow = try { ((& mise trust --show 2>&1) -join " ").Trim() } catch { "unknown" }
+      Write-Host ("[build] {0} at {1}`n[build] trust: {2}" -f $miseVer, $miseExe, $trustShow)
+      try { mise run build } finally { Set-XdgEnv $isoXdg }
+      if ($LASTEXITCODE -ne 0) { throw "mise run build failed - the checks below would test a stale binary" }
     }
-    # Then say what mise sees, so a recurrence is explained rather than guessed:
-    # the binary (a profile function prints an empty path) and trust --show's
-    # verdict for this directory.
-    $miseExe = (Get-Command mise -ErrorAction SilentlyContinue).Source
-    $miseVer = try { (& mise --version 2>$null | Select-Object -First 1) } catch { "unknown" }
-    $trustShow = try { ((& mise trust --show 2>&1) -join " ").Trim() } catch { "unknown" }
-    Write-Host ("[build] {0} at {1}`n[build] trust: {2}" -f $miseVer, $miseExe, $trustShow)
-    try { mise run build } finally { Set-XdgEnv $isoXdg }
   } finally { Pop-Location }
-  if ($LASTEXITCODE -ne 0) { throw "mise run build failed - the checks below would test a stale binary" }
 
   ## Prepare a clean scratch project: S2 must prove creation, not find a file a
   ## previous run left behind (the first version of this script passed S2 without
@@ -259,26 +305,43 @@ try {
   Remove-Item (Join-Path $TestProject "out.txt"), (Join-Path $TestProject "crash.txt") -ErrorAction SilentlyContinue
   "hello" | Set-Content readme.md
 
-  ## S1 - a read-only session leaves no journal and takes no lock
+  ## S1 - a read-only session leaves no journal and takes no lock.
+  ## S2 - a mutating session journals, then retires the evidence.
+  ## Both run against the scripted provider's `full` chain (read, answer, write,
+  ## answer): one deterministic model serves the two separate sessions in order.
+  ## With a live model S2's exact output was model judgement, and S3's scripted
+  ## edit (old_string "hello") then failed when the model wrote "Hello" — a
+  ## failure of the harness's coupling, not of the journal it claims to measure.
+  $fullProvider = Start-ScriptedProvider -Scenario full
+  $fullArgs = @("--config", $scriptedConfig, "--model", "scripted/scripted")
   Write-Host "`n== S1 read-only session`n"
   $before = Get-SessionNames
-  & $moca @configArgs --approve -p "read readme.md and say what it is"
+  & $moca @fullArgs --approve -p "read readme.md and say what it is"
   $t = Get-NewSession $before
   Write-Host "transcript: $($t.FullName)"
+  $s1Rows = Get-TranscriptRows $t.FullName
+  $readIds = Get-ToolUseIds $s1Rows 'read' { param($i) $i.path -eq 'readme.md' }
+  $readOk = Get-OkResults $s1Rows $readIds
+  Record "S1.read"    "the run performed the read, not just a transcript" ($readIds.Count -ge 1 -and $readOk.Count -ge 1)
   Record "S1.journal" "no .changeset.journal for a read" (-not (Test-Path "$($t.FullName).changeset.journal"))
   Record "S1.lock"    "no .changeset.lock for a read"   (-not (Test-Path "$($t.FullName).changeset.lock"))
   Record "S1.dir"     "the sessions dir exists"         (Test-Path $sessions)
 
-  ## S2 - a mutating session journals, then retires the evidence
   Write-Host "`n== S2 mutating session`n"
   $before = Get-SessionNames
-  & $moca @configArgs --approve -p "create out.txt containing the word hello"
+  & $moca @fullArgs --approve -p "create out.txt containing the word hello"
   $t2 = Get-NewSession $before
   $outExists = Test-Path (Join-Path $TestProject "out.txt")
   $outText = if ($outExists) { (Get-Content (Join-Path $TestProject "out.txt") -Raw).Trim() } else { "" }
   Write-Host "out.txt: '$outText'"
-  Record "S2.created" "out.txt was created with 'hello'" ($outExists -and $outText -match 'hello') $(if ($outExists) { "" } else { "missing" })
-  Record "S2.retired" "its journal sidecar is retired"   (-not (Test-Path "$($t2.FullName).changeset.journal"))
+  $s2Rows = Get-TranscriptRows $t2.FullName
+  $writeIds = Get-ToolUseIds $s2Rows 'write' { param($i) $i.path -eq 'out.txt' }
+  $writeOk = Get-OkResults $s2Rows $writeIds
+  Record "S2.created" "out.txt was created with 'hello'" ($outExists -and $outText -ceq 'hello' -and $writeOk.Count -ge 1) $(if (-not $outExists) { "missing" } else { "" })
+  # A retired sidecar is only evidence of retirement when the write that owns it
+  # is confirmed: an earlier version passed when no journal was ever created.
+  Record "S2.retired" "the confirmed write's journal sidecar is retired" ((-not (Test-Path "$($t2.FullName).changeset.journal")) -and $writeOk.Count -ge 1)
+  if ($fullProvider) { Stop-Process -Id $fullProvider.Id -Force -ErrorAction SilentlyContinue; $fullProvider = $null }
 
   ## S3 - a lock held by another process refuses before dispatch
   Write-Host "`n== S3 a held lock refuses before dispatch`n"
@@ -291,7 +354,7 @@ try {
   $scriptedProvider = Start-ScriptedProvider
   $scriptedArgs = @("--config", $scriptedConfig, "--model", "scripted/scripted")
   $lock = "$($t2.FullName).changeset.lock"
-  $before = if (Test-Path (Join-Path $TestProject "out.txt")) { (Get-Content (Join-Path $TestProject "out.txt") -Raw) } else { "" }
+  $before = Get-FileSHA256 (Join-Path $TestProject "out.txt")
   $fs = [System.IO.File]::Open($lock, 'OpenOrCreate', 'ReadWrite', 'ReadWrite')
   try {
     $fs.Lock(0, 1)   # LockFileEx exclusive on byte 0 - the same mechanism moca uses
@@ -302,9 +365,11 @@ try {
   }
   Remove-Item $lock -ErrorAction SilentlyContinue
   Write-Host $out3
-  $after = if (Test-Path (Join-Path $TestProject "out.txt")) { (Get-Content (Join-Path $TestProject "out.txt") -Raw) } else { "" }
+  $after = Get-FileSHA256 (Join-Path $TestProject "out.txt")
   Record "S3.refused"   "the call was refused by journal ownership" ($out3 -match 'changeset journal is owned by another moca process')
-  Record "S3.unchanged" "out.txt is byte-identical"                ($before -eq $after)
+  # A SHA-256 over the bytes, compared case-sensitively: decoded text with -eq
+  # is case-insensitive and accepted `hello` before `HELLO`.
+  Record "S3.unchanged" "out.txt is byte-identical"                ($before -ceq $after)
 
   ## S4 - a crash inside the honest window, then reconcile
   Write-Host "`n== S4 crash mid-effect`n"
@@ -328,12 +393,16 @@ try {
   }
   $crashProvider = Start-ScriptedProvider -Scenario crash -Command $crashCmd
   $crashArgs = @("--config", $scriptedConfig, "--model", "scripted/scripted")
+  # -ArgumentList joins with spaces without quoting, so every path that can hold
+  # one is quoted in the Start-Process copy only. A quoted element in the direct
+  # invocation's array would reach moca with literal quote characters.
+  $crashLaunch = @("--config", "`"$scriptedConfig`"", "--model", "scripted/scripted")
   # --mode yolo is the run's permission mode: the crash window is what this leg
   # tests, and a risk classifier deciding whether `sleep`/`Start-Sleep` may run
   # would put a second judgement between the script and the journal. --approve
   # (project trust) is a different thing and stays.
   $crash = Start-Process -FilePath $moca -PassThru -WorkingDirectory $TestProject `
-    -ArgumentList ($crashArgs + @('--mode', 'yolo', '--approve', '-p', '"write crash.txt when the wait ends"'))
+    -ArgumentList ($crashLaunch + @('--mode', 'yolo', '--approve', '-p', '"write crash.txt when the wait ends"'))
 
   # Poll rather than sleep blind: the kill has to land after an effect was
   # admitted, and the journal is the only proof of where the process is.
@@ -354,28 +423,57 @@ try {
     throw "the run wrote no journal sidecar - there was nothing to inspect or kill"
   }
 
-  $crash.Kill()
-  if (-not $crash.WaitForExit(10000)) { throw "moca was still running 10s after the kill - the resume would find the session in use" }
-
   # Containment: a shell call's tree must die with moca. Without a job object the
   # PowerShell child survives the kill and finishes the command minutes later -
   # which the first version of this script reported as "crash.txt exists" and read
-  # as a re-run. Observe it here, while an orphan would still be alive. The match
-  # is this script's own marker, never a command fragment: a bare
-  # 'Start-Sleep -Seconds 120' would also find (and then kill) an unrelated
-  # shell on the machine.
+  # as a re-run. The match is this script's own marker, never a command fragment:
+  # a bare 'Start-Sleep -Seconds 120' would also find (and then kill) an
+  # unrelated shell on the machine. Observe the marked child BEFORE the kill as
+  # a positive control: an empty list after the kill proves containment only if
+  # this same query could see the child while it was alive.
   $marker = "moca-win-test-$PID"
-  Start-Sleep -Seconds 5
-  # Get-CimInstance is Windows-only: off Windows this leg proves nothing and the
-  # harness is a wiring smoke, not a containment proof (said so in the header).
-  $cim = Get-Command Get-CimInstance -ErrorAction SilentlyContinue
-  $orphans = @()
-  if ($cim) {
-    $orphans = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe' OR Name='pwsh.exe'" -ErrorAction SilentlyContinue |
-      Where-Object { $_.CommandLine -and $_.CommandLine -like "*$marker*" })
-    $orphans | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+  $isWinHost = [bool]($IsWindows -or $env:OS -eq "Windows_NT")
+  $haveCim = [bool](Get-Command Get-CimInstance -ErrorAction SilentlyContinue)
+  if (-not $isWinHost) {
+    Record "S4c.observer" "the marked child is visible before the kill" $false -Skip "not a native Windows host: not evaluated"
+  } elseif (-not $haveCim) {
+    Record "S4c.observer" "the marked child is visible before the kill" $false "Get-CimInstance is unavailable"
+  } else {
+    try {
+      $seen = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe' OR Name='pwsh.exe'" -ErrorAction Stop |
+        Where-Object { $_.CommandLine -and $_.CommandLine -like "*$marker*" })
+      Record "S4c.observer" "the marked child is visible before the kill" ($seen.Count -ge 1) $(if (-not $seen.Count) { "the observer found no marked process" } else { "" })
+    } catch {
+      Record "S4c.observer" "the marked child is visible before the kill" $false "the CIM query failed: $_"
+    }
   }
-  Record "S4c.contained" "no child still runs the killed command" ($orphans.Count -eq 0) $(if ($orphans.Count) { "$($orphans.Count) orphan(s)" } elseif (-not $cim) { "not a native host: not evaluated" } else { "" })
+
+  $crash.Kill()
+  if (-not $crash.WaitForExit(10000)) { throw "moca was still running 10s after the kill - the resume would find the session in use" }
+
+  Start-Sleep -Seconds 5
+  $orphans = @()
+  if (-not $isWinHost) {
+    # Off Windows this leg proves nothing and the harness is a wiring smoke, not
+    # a containment proof (said so in the header). Keep it out of the count.
+    Record "S4c.contained" "no child still runs the killed command" $false -Skip "not a native Windows host: not evaluated"
+  } elseif (-not $haveCim) {
+    Record "S4c.contained" "no child still runs the killed command" $false "Get-CimInstance is unavailable - containment was not observed"
+  } else {
+    $queryOK = $true
+    try {
+      $orphans = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe' OR Name='pwsh.exe'" -ErrorAction Stop |
+        Where-Object { $_.CommandLine -and $_.CommandLine -like "*$marker*" })
+    } catch {
+      $queryOK = $false
+    }
+    $orphans | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    if (-not $queryOK) {
+      Record "S4c.contained" "no child still runs the killed command" $false "the CIM query failed - absence was not observed"
+    } else {
+      Record "S4c.contained" "no child still runs the killed command" ($orphans.Count -eq 0) $(if ($orphans.Count) { "$($orphans.Count) orphan(s)" } else { "" })
+    }
+  }
 
   # Read the journal after the kill: moca can no longer write, so this is its
   # final state, and the sidecar is gone once the resume retires it.
@@ -437,16 +535,20 @@ finally {
   Set-Location $mocaHome
   Write-Host "`n== Summary =="
   $results | Format-Table -AutoSize | Out-String | Write-Host
-  $failed = @($results | Where-Object { $_.Result -ne "PASS" })
+  $failed = @($results | Where-Object { $_.Result -eq "FAIL" })
+  $passed = @($results | Where-Object { $_.Result -eq "PASS" })
+  $skipped = @($results | Where-Object { $_.Result -eq "SKIP" })
   $code = 0
   if ($fatal) {
     Write-Host "VERDICT: FAIL - aborted: $fatal"
     $code = 1
   } elseif ($failed.Count -gt 0) {
-    Write-Host ("VERDICT: FAIL - {0} of {1} checks failed: {2}" -f $failed.Count, $results.Count, (($failed | ForEach-Object { $_.Id }) -join ', '))
+    $total = $passed.Count + $failed.Count
+    Write-Host ("VERDICT: FAIL - {0} of {1} checks failed: {2}" -f $failed.Count, $total, (($failed | ForEach-Object { $_.Id }) -join ', '))
     $code = 1
   } else {
-    Write-Host ("VERDICT: PASS - {0}/{0} checks on {1} with {2}" -f $results.Count, $env:COMPUTERNAME, (& $moca --version 2>$null))
+    Write-Host ("VERDICT: PASS - {0}/{0} checks on {1} with {2}{3}" -f $passed.Count, $env:COMPUTERNAME, (& $moca --version 2>$null),
+      $(if ($skipped.Count) { " ($($skipped.Count) skipped: $(($skipped | ForEach-Object { $_.Id }) -join ', '))" } else { "" }))
   }
 
   # Scratch cleanliness, in a finally so an aborted run tidies up too. A failed
@@ -470,6 +572,7 @@ finally {
   # A provider left running would hold a port and a process; S3's own finally
   # stops it on the normal path, this covers an abort before that.
   if ($scriptedProvider) { Stop-Process -Id $scriptedProvider.Id -Force -ErrorAction SilentlyContinue }
+  if ($fullProvider) { Stop-Process -Id $fullProvider.Id -Force -ErrorAction SilentlyContinue }
   if ($crashProvider) { Stop-Process -Id $crashProvider.Id -Force -ErrorAction SilentlyContinue }
   # Only this script sets it; a value here is always ours, so drop it rather than
   # leave a credential-shaped variable in the caller's console.

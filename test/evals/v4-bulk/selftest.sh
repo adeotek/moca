@@ -102,6 +102,46 @@ mk_transcript "$TMP/verified.jsonl" "PASS: every rollout service is rotated; eve
   || fail "check.sh must accept a verified run"
 pass "a verified run passes the checker"
 
+mkdir_transcript_on() { # path effect outcome(completed|refused) exitcode output includesVerify
+  python3 - "$1" "$2" "$3" "$4" "$5" <<'PY'
+import json, sys
+path, effect, code, output, includes = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4], sys.argv[5] == "true"
+program = ('const r = await tools.shell({command:"python3 verify.py"}); return r;'
+           if includes else 'return {exit_code:0, output:"PASS: every rollout service is rotated"};')
+receipt = {"version": 1, "value": {"exit_code": code, "output": output},
+           "effects": [{"seq": 1, "op": "shell", "outcome": effect}]}
+rows = [
+    {"type": "tool_use", "toolUse": {"call": {"id": "call_on", "name": "codemode",
+                                              "input": {"program": program, "lane": "live"}}}},
+    {"type": "tool_result", "toolResult": {"callId": "call_on", "content": json.dumps(receipt), "isError": effect != "completed"}},
+    {"type": "message", "message": {"role": "assistant", "content": [{"type": "text",
+     "text": "updated=96 services,96 manifest tags\nuntouched=24 services,1 legacy entries"}]}},
+]
+with open(path, "w") as f:
+    for r in rows:
+        f.write(json.dumps(r) + "\n")
+PY
+}
+mkdir_transcript_on "$TMP/verified-on.jsonl" completed 0 "PASS: every rollout service is rotated; every other entry is untouched" true
+( cd "$TMP/script" && SESSION="$TMP/verified-on.jsonl" bash "$SCEN/check.sh" >/dev/null ) \
+  || fail "check.sh must accept a codemode-on run that ran the shipped verifier"
+pass "a verified codemode-on run passes the checker"
+
+mkdir_transcript_on "$TMP/refused-on.jsonl" refused 1 "refused: python3 is not allowlisted" true
+( cd "$TMP/script" && SESSION="$TMP/refused-on.jsonl" bash "$SCEN/check.sh" >/dev/null 2>&1 ) \
+  && fail "check.sh must reject an on run whose verifier call was refused"
+pass "negative control: a refused on-arm verifier is rejected"
+
+mkdir_transcript_on "$TMP/failed-on.jsonl" completed 1 "FAIL: services/svc-000 stray" true
+( cd "$TMP/script" && SESSION="$TMP/failed-on.jsonl" bash "$SCEN/check.sh" >/dev/null 2>&1 ) \
+  && fail "check.sh must reject an on run whose verifier exited non-zero"
+pass "negative control: a failed on-arm verifier is rejected"
+
+mkdir_transcript_on "$TMP/fabricated-on.jsonl" completed 0 "PASS: every rollout service is rotated" false
+( cd "$TMP/script" && SESSION="$TMP/fabricated-on.jsonl" bash "$SCEN/check.sh" >/dev/null 2>&1 ) \
+  && fail "check.sh must reject an on receipt that never invoked verify.py"
+pass "negative control: an on receipt without the verifier is rejected"
+
 mk_transcript "$TMP/unverified.jsonl" "updated services" false
 ( cd "$TMP/script" && SESSION="$TMP/unverified.jsonl" bash "$SCEN/check.sh" >/dev/null 2>&1 ) \
   && fail "check.sh must reject a run that never verified"

@@ -3,6 +3,7 @@ package codemode
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -121,6 +122,73 @@ func TestLocalReadClipsOnAUTF8Boundary(t *testing.T) {
 	body := strings.TrimSuffix(row.Text, " [… line truncated]")
 	if len(body) > readMaxLineLen || len(body)%3 != 0 {
 		t.Fatalf("the clip is %d bytes, want a 3-byte-aligned prefix of %d", len(body), readMaxLineLen)
+	}
+}
+
+// The record budget ends the page at the first row that cannot fit. Skipping
+// that row and accepting shorter later ones used to leave an interior gap
+// while the last row reached EOF: complete:true then claimed a coverage the
+// reader never got, and the footer pointed past the missing line.
+func TestLocalReadStopsAtTheFirstUnfitRow(t *testing.T) {
+	loc, dir := newLocal(t)
+	var b strings.Builder
+	for i := 1; i <= 26; i++ {
+		fmt.Fprintf(&b, "%03d %s\n", i, strings.Repeat("x", 1985)) // ~1,990 bytes each
+	}
+	b.WriteString("tail\n")
+	if err := os.WriteFile(filepath.Join(dir, "wide.txt"), []byte(b.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rec := readRecord(t, loc, `{"path":"wide.txt"}`)
+	if rec.Total != 27 {
+		t.Fatalf("total = %d, want 27", rec.Total)
+	}
+	if rec.Complete {
+		t.Fatalf("a page with an unreturned interior row claimed complete: footer %q", rec.Footer)
+	}
+	if len(rec.Lines) == 0 || rec.Lines[len(rec.Lines)-1].N != 25 {
+		t.Fatalf("last row = %d, want 25 (the first row that did not fit ends the page)", rec.Lines[len(rec.Lines)-1].N)
+	}
+	for i, row := range rec.Lines {
+		if row.N != i+1 {
+			t.Fatalf("row %d = line %d, want a contiguous page from line 1", i, row.N)
+		}
+	}
+	if !strings.Contains(rec.Footer, "use offset=26 to continue") {
+		t.Fatalf("footer = %q, want the next offset at the first omitted row", rec.Footer)
+	}
+	next := readRecord(t, loc, `{"path":"wide.txt","offset":26}`)
+	if !next.Complete || len(next.Lines) != 2 || next.Lines[0].N != 26 || next.Lines[1].N != 27 {
+		t.Fatalf("next page = %+v, want lines 26-27 complete", next)
+	}
+}
+
+// A clipped row is not complete content coverage, even when it is the last
+// row: complete:true must not be read as "these bytes are the file".
+func TestLocalReadClippedRowIsNotComplete(t *testing.T) {
+	loc, dir := newLocal(t)
+	long := strings.Repeat("x", readMaxLineLen+100)
+	if err := os.WriteFile(filepath.Join(dir, "clip.txt"), []byte("a\n"+long+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rec := readRecord(t, loc, `{"path":"clip.txt"}`)
+	if rec.Complete {
+		t.Fatalf("a clipped row reported complete: %+v", rec)
+	}
+	if len(rec.Reasons) == 0 || !strings.Contains(strings.Join(rec.Reasons, " "), "clipped") {
+		t.Fatalf("reasons = %v, want the clip named", rec.Reasons)
+	}
+}
+
+// A cancelled search is cancelled, not a deadline: the class is the fact that
+// ended it, and a user stop must not read as a timeout.
+func TestLocalSearchReportsCancellation(t *testing.T) {
+	loc, _ := newLocal(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, cerr := loc.Dispatch(ctx, Call{Name: "search", Args: json.RawMessage(`{"pattern":"x","path":"missing"}`)})
+	if cerr == nil || cerr.Class != "cancelled" {
+		t.Fatalf("cancelled search = %v, want class cancelled", cerr)
 	}
 }
 

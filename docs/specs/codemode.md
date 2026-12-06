@@ -120,7 +120,7 @@ verified against each other before the first guest exists.
 | `tools.search({pattern,path?,glob?,files_only?})` | both | RE2 search with typed hits; dot-directories and dot-files are skipped, files over 4 MiB are skipped, 100 hits are shown and up to 5000 collected. Unlike the direct `search` it does **not** read `.gitignore`/`.ignore` (a documented limitation: the guest walker is self-contained, the direct tool's ignore parser lives in `internal/tools`). |
 | `tools.ls({path?,hidden?})` | both | One directory level, typed entries, sorted, 1000-entry display cap. |
 | `tools.batchRead([{tool,args}])` or `{requests:[…]}` | both | 1–16 local `read`/`search`/`ls` requests in one host call, serially and in declared order; one typed result per element. |
-| `tools.stageWrite({path,content})` | `stage` | Stage a whole-file create or replace; returns `{staged,path,bytes,sha256,content,truncated}`. |
+| `tools.stageWrite({path,content})` | `stage` | Stage a whole-file create or replace; returns `{staged,path,bytes,sha256,content,truncated}`. The content must fit one 64 KiB request frame after JSON escaping, so a larger whole-file image is built in ≤32 KiB `stageEdit` chunks (the postimage may grow to the 512 KiB bound). |
 | `tools.stageEdit({path,old_string,new_string,replace_all?})` | `stage` | Stage one exact edit under the direct matcher's rules against a read file or an earlier staged image. |
 | `tools.shell({command,timeout?})` | `live` | One command through the full ordinary shell tool; returns `{exit_code,output,timed_out}`; timeout defaults to 30 s and caps at 300 s. |
 | `tools.mcp.call({server,tool,args?})` | `live` | One MCP tool through the same lazy proxy, annotations, approvals and manager as the direct `mcp` tool; returns `{server,tool,content,is_error}` on a completed call. |
@@ -167,14 +167,16 @@ A failed or stopped receipt derives `discarded` from the same facts the journal 
 whose postimage verified is named in `landed` and is never counted discarded. The guest's private completion
 object is accepted only at its current version, with a known status and the declared shape, so a
 program cannot authorize files or publish state by forging one. Failures carry a typed class —
-`invalid_args`, `refused`, `limit`, `timeout`, `cancelled`, `busy`, `mismatch`, `syntax`, `script`,
+`invalid_args`, `refused`, `limit`, `budget` (a per-file or per-batch size/quota bound), `timeout`,
+`cancelled`, `busy`, `mismatch`, `syntax`, `script`,
 `crash`, `oom`, `host`, `not_found`, `not_regular`, `outside`, `denied`, `changed`,
 `outcome_unknown`, `ineligible` (a multi-target stage this session cannot consent to) or
 `network_disabled` — and a safe remedy; a JSON-unserializable return is the `unserializable`
 status rather than a class. `text` and `log` are kept even when the program later throws, and all
 of them are charged to the output budget before being appended.
 
-The bounds are build constants, not config keys; only `timeout_ms` can lower the deadline.
+The bounds are build constants, not config keys; only `timeout_ms` changes the deadline (the 1–30 s
+band; the default is 10 s, so a supplied value can lower or raise it).
 
 | bound | value |
 |---|---|
@@ -187,7 +189,7 @@ The bounds are build constants, not config keys; only `timeout_ms` can lower the
 | combined output (`value` + `text` + `log`) | 32 KiB default, 1–65536 bytes; charged before appending |
 | cumulative inspected bytes | 256 MiB per program |
 | staged targets | 32 distinct paths per program |
-| per-file image | 512 KiB, both the existing preimage and the desired image |
+| per-file image | 512 KiB, both the existing preimage and the desired image. A `stageWrite` call's content must fit one 64 KiB request frame after JSON escaping; a larger image is built as a first `stageWrite` plus ≤32 KiB `stageEdit` chunks (each chunk's old+new text is capped at 32 KiB), and the postimage may grow to this bound. |
 | edit text | 32 KiB per target, 256 KiB per program |
 | retained images | 2 MiB of combined pre- and post-images |
 | proposed content per stage reply | 64 KiB, clipped on a UTF-8 boundary and to the encoded reply |
@@ -326,8 +328,11 @@ appended and fsynced (`session.AppendWithJournal`). Retirement happens after tha
 write marks the handle broken — appending after a partial line would hide evidence — and an
 ambiguous append leaves the journal in place for the next resume. That is not a clean rollback and
 must never be described as one. On read, a torn final line is dropped and the file truncated to the
-complete prefix; a complete-but-unterminated last line gets its newline. A read-only result in `off`
-still uses the ordinary unsynced append; only a journaled call syncs before its evidence is retired.
+complete prefix; a complete-but-unterminated last line gets its newline. A newline-terminated record
+that does not parse is corruption, not a torn append: recovery refuses with `ErrJournalCorrupt`,
+preserves every byte and reports the offset, so valid records after the damaged one are never
+discarded. A read-only result in `off` still uses the ordinary unsynced append; only a journaled call
+syncs before its evidence is retired.
 
 **Ownership.** A non-blocking exclusive `flock.TryLock` (a `LockFileEx` byte-range lock on Windows)
 is taken, and a **second descriptor must then be refused the same lock**. A platform whose lock is a
@@ -341,7 +346,9 @@ effect** — a direct `write`/`edit` says nothing was written, a `shell` says th
 dispatched, an `mcp` call says nothing was made — and an on-mode program refuses its batch or effect
 rather than run unrecorded. The refusal names the sidecar and the remedy. Mode `on` also probes
 ownership at start and before a resume's repair, so an unsupported platform refuses the mode rather
-than discovering the problem after the first write.
+than discovering the problem after the first write. A deferred TUI session has no materialized
+transcript when it starts, so that start-time probe is skipped; its first `Begin` performs the same
+verified-ownership check and refuses before any change if it fails.
 
 **Identity.** A journal record names one occurrence by the session header entry, the persisted outer
 `tool_use` entry id and its ordinal, and an increasing inner sequence bound in `Registry.Run`. It
@@ -389,10 +396,12 @@ call, so a session that was never prompted or only read creates no sidecar and t
 deferred, untouched session creates none.
 
 **Delete and prune.** `session.Delete` removes only this session's journal and lock, under
-ownership, idempotently: it renames the journal to its tombstone and removes both, so an interrupted
-delete is finishable by the next one. A journal a live batch holds is refused as `ErrInUse`; a
-repeated delete of an absent session is a no-op. `moca prune` extracts built-ins and never touches
-sessions, and snapshot-blob aging is not session deletion; neither may drop a recoverable journal.
+ownership, idempotently: both the transcript's lock and the journal's ownership are acquired before
+the first unlink, so a refused delete leaves both files intact; it renames the journal to its
+tombstone and removes both, so an interrupted delete is finishable by the next one. A journal a live
+batch holds is refused as `ErrInUse`; a repeated delete of an absent session is a no-op. `moca
+prune` extracts built-ins and never touches sessions, and snapshot-blob aging is not session
+deletion; neither may drop a recoverable journal.
 
 ## Steering and cancellation
 
@@ -470,6 +479,11 @@ is intended — a background process graduated from a tool call has no owner in 
 daemon belongs to a service manager. `taskkill /T /F` remains the immediate cancel path because it
 makes `cmd.Wait` return promptly; the job close is the crash backstop.
 
+The assignment happens after `Start`, so a descendant the child creates in the brief interval between
+`Start` and `AssignProcessToJobObject` is not in the job and is not covered by this guarantee. The
+window is small and is the price of the portable `os/exec` start; closing it would need a
+`CREATE_SUSPENDED` start, an assignment and a `ResumeThread` call, which is not implemented.
+
 **Unix.** `Setpgid` puts the call in its own process group, and `kill(-pgid, SIGKILL)` on
 cancellation or timeout kills the tree. A `SIGKILL` of moca itself orphans the group: nothing
 portable prevents that, and no cgroup-like guarantee is claimed. The contain hook is a no-op on
@@ -529,12 +543,18 @@ and rounding may never promote a row. Both scenarios had to reach A or B indepen
 mode to be eligible for release review as a general surface. The recorded outcome is A on bulk
 and an established regression on triage, so the mode ships only as an opt-in **bulk-mutation**
 surface with the workload qualifier documented; the triage penalty is part of the finding, not a
-footnote. The quality floor was 63 solves of 70 per cell, and every cell cleared it. The predeclared list also carried `passes(on) ≥ passes(off)`; the recorded counts are
-one pass lower in each cell (70→69 and 96→95), so the ship rests on the quality floor and the
-operator's governing-rule decision below, not on that clause. The mode-use check required at least
-one solved on-arm bulk run with a confirmed multi-target commit and a later verification, and at
-least one solved on-arm triage run with a successful local read batch contributing evidence;
-authority, integrity, private-data projection or off-identity regressions were vetoes regardless of
+footnote. The quality floor was 63 solves of 70 per cell, and every cell cleared it. The predeclared
+list also carried `passes(on) ≥ passes(off)`; that conjunct **FAILED** — the recorded counts are one
+pass lower in each cell (70→69 and 96→95), so the ship rests on the per-cell floor and the operator's
+governing-rule decision below, not on that clause. The mode-use check required at least one solved
+on-arm bulk run with a confirmed multi-target commit and a later verification, and at least one
+solved on-arm triage run with a successful local read batch contributing evidence. The triage clause
+was met; the bulk clause **FAILED** and was not enforced by `run.sh` (`requiresMultiTargetCommit`
+is `false`): the billed cohort ran under `-p` with no approver, so every multi-target stage is
+`ineligible` before any effect, and the ACP rehearsal is not a billed measurement. Both dispositions
+are labelled in `test/evals/codemode-campaign/ROUND1.md` and in `manifest.json`'s
+`qualityFloor.status` / `mechanismUseStatus`.
+Authority, integrity, private-data projection or off-identity regressions were vetoes regardless of
 tokens. Failures were classified pre-run as task/content, policy/consent, runtime/cap,
 crash/unknown-effect or measurement/infrastructure.
 

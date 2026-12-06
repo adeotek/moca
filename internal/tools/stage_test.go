@@ -46,6 +46,8 @@ type stageResult struct {
 	Applied   []stageOutcome  `json:"applied"`
 	Batch     *stageBatch     `json:"batch"`
 	Discarded int             `json:"discarded"`
+	Unknown   int             `json:"unknown"`
+	Landed    []string        `json:"landed"`
 	Text      []string        `json:"text"`
 	Log       []string        `json:"log"`
 }
@@ -631,6 +633,53 @@ func TestStageOutsideRootAsksOnApply(t *testing.T) {
 	if _, err := os.Stat(dst2); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("a denied write landed: %v", err)
 	}
+
+	// An existing ask-write target is the same ordinary edit the direct tool
+	// allows: one tracked read of these bytes, then one approval. The old
+	// preimage refused every existing outside file before the read guard, so
+	// stageEdit could not reach a prompt template that edit could.
+	existing := filepath.Join(prompts, "existing.md")
+	if err := os.WriteFile(existing, []byte("one\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rr := (readTool{}).Run(context.Background(), env, json.RawMessage(fmt.Sprintf(`{"path":%q}`, existing)))
+	if rr.IsError {
+		t.Fatalf("the direct read must reach the ask-write root: %s", rr.Content)
+	}
+	asked = 0
+	env.Ask = func(_ context.Context, q Question) Answer {
+		asked++
+		if q.Kind != "write" || q.Subject != existing {
+			t.Fatalf("question = %+v", q)
+		}
+		return AllowOnce
+	}
+	r = stageRun(t, env, `return await tools.stageEdit({path:`+fmt.Sprintf("%q", existing)+`, old_string:"one", new_string:"two"});`)
+	if r.IsError {
+		t.Fatalf("existing outside-root stage edit: %s", r.Content)
+	}
+	if asked != 1 {
+		t.Fatalf("questions = %d, want exactly one at apply", asked)
+	}
+	if b, _ := os.ReadFile(existing); string(b) != "two\n" {
+		t.Fatalf("landed = %q", b)
+	}
+	// Without the tracked read the same stage refuses before asking.
+	unread := filepath.Join(prompts, "unread.md")
+	if err := os.WriteFile(unread, []byte("one\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	asked = 0
+	r = stageRun(t, env, `return await tools.stageEdit({path:`+fmt.Sprintf("%q", unread)+`, old_string:"one", new_string:"two"});`)
+	if !r.IsError {
+		t.Fatalf("an unread existing outside target must refuse: %s", r.Content)
+	}
+	if asked != 0 {
+		t.Fatalf("an unread target prompted %d times, want 0", asked)
+	}
+	if b, _ := os.ReadFile(unread); string(b) != "one\n" {
+		t.Fatalf("an unread target changed: %q", b)
+	}
 }
 
 // A return JSON cannot carry is the envelope's typed unserializable status,
@@ -651,6 +700,76 @@ func TestStageUnserializableIsTyped(t *testing.T) {
 	}
 	if len(out.Value) != 0 {
 		t.Fatalf("an unserializable run carried a value: %s", out.Value)
+	}
+}
+
+// The advertised 512 KiB whole-file bound is reachable through the documented
+// API, but not in one stageWrite: the guest request frame is 64 KiB, so a large
+// image is built as a first stage plus ≤32 KiB stageEdit chunks. This pins both
+// sides — one oversize call is a typed `limit`, and the chained build lands.
+func TestStageWholeFileImageIsBuiltInFrameSizedChunks(t *testing.T) {
+	env, root := testEnv(t)
+	r := stageRun(t, env, `
+		try { await tools.stageWrite({path:"too-big.txt", content:"x".repeat(70000)}); return "staged"; }
+		catch (e) { return {class: e.class, message: e.message}; }`)
+	if r.IsError {
+		t.Fatalf("the guest caught the frame refusal; the program must succeed: %s", r.Content)
+	}
+	out := decodeStageResult(t, r)
+	if !strings.Contains(string(out.Value), `"class":"limit"`) {
+		t.Fatalf("a 70,000-byte frame did not report limit: %s", out.Value)
+	}
+	if _, err := os.Stat(filepath.Join(root, "too-big.txt")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("an over-frame stageWrite staged a target: %v", err)
+	}
+
+	env2, root2 := testEnv(t)
+	r = stageRun(t, env2, `
+		const marker = "\n<<END>>\n";
+		await tools.stageWrite({path:"big.txt", content:"a".repeat(40000) + marker});
+		for (let i = 0; i < 15; i++) {
+			await tools.stageEdit({path:"big.txt", old_string:marker,
+				new_string:String.fromCharCode(98 + (i % 3)).repeat(30000) + marker});
+		}
+		return "ok";`)
+	if r.IsError {
+		t.Fatalf("the chained build failed: %s", r.Content)
+	}
+	// Each edit replaces the marker with chunk+marker, so the marker is not
+	// duplicated: the final image is the first chunk plus the marker's last
+	// placement plus the fifteen edit chunks.
+	want := 40000 + 15*30000 + len("\n<<END>>\n")
+	b, err := os.ReadFile(filepath.Join(root2, "big.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(b) != want {
+		t.Fatalf("chained image = %d bytes, want %d", len(b), want)
+	}
+	if want <= 64<<10 || want > maxStageFile {
+		t.Fatalf("the test image (%d) is outside the frame/whole-file bounds", want)
+	}
+}
+
+// A non-finite number is not a JSON value, and a successful-looking null must
+// not commit a staged batch: the completion is unserializable, so nothing
+// lands.
+func TestStageNonFiniteReturnCommitsNothing(t *testing.T) {
+	for _, expr := range []string{"0/0", "1/0", "-1/0", "NaN", "Infinity"} {
+		t.Run(expr, func(t *testing.T) {
+			env, root := testEnv(t)
+			r := stageRun(t, env, `await tools.stageWrite({path:"nan.txt", content:"x\n"}); return `+expr+`;`)
+			if !r.IsError {
+				t.Fatalf("%s must fail the program: %s", expr, r.Content)
+			}
+			out := decodeStageResult(t, r)
+			if out.Status != codemode.StatusUnserializable {
+				t.Fatalf("%s: status = %q, want %s", expr, out.Status, codemode.StatusUnserializable)
+			}
+			if _, err := os.Stat(filepath.Join(root, "nan.txt")); !errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("%s: a non-finite return committed the staged batch: %v", expr, err)
+			}
+		})
 	}
 }
 
@@ -1536,6 +1655,50 @@ func TestStageBatchRevalidatesAtEveryEffectBoundary(t *testing.T) {
 	}
 }
 
+// The real apply path backs the receipt pins above: a snapshot that fails
+// after the bytes landed reports the file as landed (discarded 0), and one
+// that changes the postimage is outcome_unknown — never "not applied".
+func TestStageSingletonPostWriteOutcomeDrivesTheReceipt(t *testing.T) {
+	t.Run("landed", func(t *testing.T) {
+		env, root := testEnv(t)
+		env.Snap = &afterSnap{after: func(string) error { return errors.New("record failed") }}
+		r := stageRun(t, env, `return await tools.stageWrite({path:"notes.txt", content:"hello\n"});`)
+		if !r.IsError {
+			t.Fatalf("a post-write failure must fail the run: %s", r.Content)
+		}
+		out := decodeStageResult(t, r)
+		if out.Class != "host" || out.Discarded != 0 || len(out.Landed) != 1 || out.Landed[0] != "notes.txt" {
+			t.Fatalf("receipt = %+v", out)
+		}
+		if !strings.Contains(out.Message, "landed") {
+			t.Fatalf("message = %q", out.Message)
+		}
+		if b, err := os.ReadFile(filepath.Join(root, "notes.txt")); err != nil || string(b) != "hello\n" {
+			t.Fatalf("the landed file = %q / %v", b, err)
+		}
+	})
+	t.Run("unknown", func(t *testing.T) {
+		env, root := testEnv(t)
+		env.Snap = &afterSnap{after: func(p string) error {
+			if err := os.WriteFile(p, []byte("tampered\n"), 0o644); err != nil {
+				return err
+			}
+			return errors.New("record failed")
+		}}
+		r := stageRun(t, env, `return await tools.stageWrite({path:"notes.txt", content:"hello\n"});`)
+		if !r.IsError {
+			t.Fatalf("an ambiguous post-write failure must fail the run: %s", r.Content)
+		}
+		out := decodeStageResult(t, r)
+		if out.Class != "outcome_unknown" || out.Unknown != 1 || out.Discarded != 0 {
+			t.Fatalf("receipt = %+v, want unknown=1 discarded=0", out)
+		}
+		if _, err := os.Stat(filepath.Join(root, "notes.txt")); err != nil {
+			t.Fatalf("the possibly-written file is absent: %v", err)
+		}
+	})
+}
+
 // A singleton that landed and then failed a later step must not be counted
 // discarded: the file, the journal and the structured receipt have to agree.
 // This pinned the books-keeping error that once reported "notes.txt landed"
@@ -1560,4 +1723,80 @@ func TestALandedSingletonIsNeverCountedDiscarded(t *testing.T) {
 	if len(got.Landed) != 1 || got.Landed[0] != "notes.txt" {
 		t.Fatalf("landed = %v, want [notes.txt]: %s", got.Landed, res.Content)
 	}
+}
+
+// A singleton and a stopped batch both owe one per-target fact, and the
+// receipt's prose and counters must be derived from it: a confirmed write may
+// not read as "not applied", and an ambiguous one is unknown, never discarded.
+func TestReceiptsDeriveFromPerTargetOutcomes(t *testing.T) {
+	type receipt struct {
+		Unknown   int      `json:"unknown"`
+		Discarded int      `json:"discarded"`
+		Landed    []string `json:"landed"`
+		Message   string   `json:"message"`
+		Batch     *struct {
+			Outcome   string `json:"outcome"`
+			Discarded int    `json:"discarded"`
+			Unknown   int    `json:"unknown"`
+		} `json:"batch"`
+	}
+	decode := func(t *testing.T, r Result) receipt {
+		t.Helper()
+		var got receipt
+		if err := json.Unmarshal([]byte(r.Content), &got); err != nil {
+			t.Fatalf("receipt: %v: %s", err, r.Content)
+		}
+		return got
+	}
+	tgt := &stagedTarget{path: "/w/notes.txt", display: "notes.txt", post: []byte("hello")}
+
+	t.Run("unknown singleton is not discarded", func(t *testing.T) {
+		lane := &stageLane{targets: []*stagedTarget{tgt}, singleStatus: rowUnknown}
+		res := codemodeFailed(&codemode.CallError{Class: "outcome_unknown",
+			Message: "notes.txt may have been written: the outcome is unknown"}, codemode.Result{}, lane, &liveLane{}, 3)
+		got := decode(t, res)
+		if got.Discarded != 0 || got.Unknown != 1 {
+			t.Fatalf("discarded=%d unknown=%d, want 0/1: %s", got.Discarded, got.Unknown, res.Content)
+		}
+	})
+
+	t.Run("stopped singleton that landed says so", func(t *testing.T) {
+		lane := &stageLane{targets: []*stagedTarget{tgt}, singleStatus: rowConfirmed}
+		lane.noteLanded(tgt)
+		res := codemodeStopped(InterruptSteer, codemode.Result{}, lane, &liveLane{}, 3)
+		got := decode(t, res)
+		if strings.Contains(got.Message, "was not applied") {
+			t.Fatalf("a landed singleton was reported not applied: %q", got.Message)
+		}
+		if len(got.Landed) != 1 || got.Discarded != 0 || got.Unknown != 0 {
+			t.Fatalf("landed=%v discarded=%d unknown=%d: %s", got.Landed, got.Discarded, got.Unknown, res.Content)
+		}
+	})
+
+	t.Run("stopped unknown singleton is unknown", func(t *testing.T) {
+		lane := &stageLane{targets: []*stagedTarget{tgt}, singleStatus: rowUnknown}
+		res := codemodeStopped(InterruptCancel, codemode.Result{}, lane, &liveLane{}, 3)
+		got := decode(t, res)
+		if !strings.Contains(got.Message, "outcome is unknown") || got.Unknown != 1 || got.Discarded != 0 {
+			t.Fatalf("discarded=%d unknown=%d message=%q", got.Discarded, got.Unknown, got.Message)
+		}
+	})
+
+	t.Run("stopped unknown batch is not discarded wholesale", func(t *testing.T) {
+		second := &stagedTarget{path: "/w/other.txt", display: "other.txt", post: []byte("x")}
+		lane := &stageLane{targets: []*stagedTarget{tgt, second}}
+		b := lane.newBatch()
+		b.Targets[0].Status = rowUnknown
+		b.Targets[1].Status = rowNotStarted
+		b.sync()
+		lane.batch = b
+		res := codemodeStopped(InterruptCancel, codemode.Result{}, lane, &liveLane{}, 3)
+		got := decode(t, res)
+		if strings.Contains(got.Message, "no staged file was applied") {
+			t.Fatalf("an ambiguous batch was summarized as nothing applied: %q", got.Message)
+		}
+		if got.Unknown != 1 || got.Discarded != 1 {
+			t.Fatalf("discarded=%d unknown=%d, want 1/1: %s", got.Discarded, got.Unknown, res.Content)
+		}
+	})
 }

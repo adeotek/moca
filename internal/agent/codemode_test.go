@@ -126,11 +126,11 @@ func TestResumeRefusesDonorHeaderKeys(t *testing.T) {
 	if err == nil {
 		t.Fatal("a donor-header session must be refused")
 	}
-	if !strings.Contains(err.Error(), "codemode-enabled session") || !strings.Contains(err.Error(), "Restore the build that wrote it") {
+	if !strings.Contains(err.Error(), "donor-marked codemode session") || !strings.Contains(err.Error(), "build that wrote it") {
 		t.Fatalf("wrong error: %v", err)
 	}
 	_, err = Resume(StartOptions{Config: codemodeConfig(config.CodemodeOn), Workdir: dir}, path)
-	if err == nil || !strings.Contains(err.Error(), "codemode-enabled session") {
+	if err == nil || !strings.Contains(err.Error(), "donor-marked codemode session") {
 		t.Fatalf("mode on must refuse a donor header too: %v", err)
 	}
 	after, err := os.ReadFile(path)

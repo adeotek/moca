@@ -61,6 +61,7 @@ var (
 	ErrJournalNoExclusion = errors.New("this platform cannot verify exclusive journal ownership")
 	ErrJournalMismatch    = errors.New("the changeset journal does not belong to this session")
 	ErrJournalPending     = errors.New("an unfinished changeset journal exists for this session")
+	ErrJournalCorrupt     = errors.New("the changeset journal has a damaged record")
 )
 
 // journalSync is the durability seam: a record that is not fsynced is not a
@@ -327,8 +328,17 @@ func (j *Journal) readLocked() error {
 	if len(data) > maxJournalBytes {
 		return fmt.Errorf("%s: %w: the journal is larger than %d bytes", j.path, ErrJournalMismatch, maxJournalBytes)
 	}
-	recs, valid, torn := decodeJournal(data)
-	if torn {
+	recs, valid, tail := decodeJournal(data)
+	switch tail {
+	case journalCorrupt:
+		// A newline-terminated record that does not parse is damage, not an
+		// interrupted append: a torn final write never reaches its newline.
+		// The complete prefix is not the evidence here — valid records may
+		// follow the damaged one, so truncating would discard them. Leave the
+		// bytes untouched and refuse reconciliation; the operator can inspect
+		// and repair the file deliberately.
+		return fmt.Errorf("%s: %w at byte %d (a newline-terminated record is damaged); the file was preserved, so inspect it before deleting anything", j.path, ErrJournalCorrupt, valid)
+	case journalTorn:
 		f, err := os.OpenFile(j.path, os.O_RDWR, 0o600)
 		if err != nil {
 			return err
@@ -340,7 +350,8 @@ func (j *Journal) readLocked() error {
 		if err := journalSync(f); err != nil {
 			return err
 		}
-	} else if len(data) > 0 && data[len(data)-1] != '\n' {
+	}
+	if tail == journalClean && len(data) > 0 && data[len(data)-1] != '\n' {
 		f, err := os.OpenFile(j.path, os.O_RDWR|os.O_APPEND, 0o600)
 		if err != nil {
 			return err
@@ -371,10 +382,24 @@ func (j *Journal) readLocked() error {
 	return nil
 }
 
+// journalTail classifies the end of a journal file. The distinction is the
+// whole evidence contract: an unterminated final line is a crash mid-append
+// and its complete prefix is the evidence; a newline-terminated line that
+// does not parse is damage, and valid records may follow it, so nothing may
+// be discarded.
+type journalTail int
+
+const (
+	journalClean   journalTail = iota // every byte is a complete record
+	journalTorn                       // an unterminated final line was cut mid-append
+	journalCorrupt                    // a newline-terminated record is damaged
+)
+
 // decodeJournal returns the complete records, the byte length they occupy and
-// whether a torn tail was dropped. Blank lines are tolerated; the first line
-// that is not a journal object ends the evidence.
-func decodeJournal(data []byte) ([]JournalRecord, int, bool) {
+// the tail's classification. Blank lines are tolerated. A torn tail is only
+// the unterminated final line; a terminated line that is not a journal object
+// is corruption and stops the decode without claiming the rest as absent.
+func decodeJournal(data []byte) ([]JournalRecord, int, journalTail) {
 	var recs []JournalRecord
 	off := 0
 	for off < len(data) {
@@ -382,13 +407,15 @@ func decodeJournal(data []byte) ([]JournalRecord, int, bool) {
 		if i < 0 {
 			line := bytes.TrimSpace(data[off:])
 			if len(line) == 0 {
-				return recs, off, true
+				return recs, len(data), journalClean
 			}
 			var r JournalRecord
 			if json.Unmarshal(line, &r) == nil && r.Type != "" {
-				return append(recs, r), len(data), false
+				// A complete final line without its newline: the record is
+				// whole, and readLocked appends the missing terminator.
+				return append(recs, r), len(data), journalClean
 			}
-			return recs, off, true
+			return recs, off, journalTorn
 		}
 		line := bytes.TrimSpace(data[off : off+i])
 		off += i + 1
@@ -397,11 +424,11 @@ func decodeJournal(data []byte) ([]JournalRecord, int, bool) {
 		}
 		var r JournalRecord
 		if err := json.Unmarshal(line, &r); err != nil || r.Type == "" {
-			return recs, off - (i + 1), true
+			return recs, off - (i + 1), journalCorrupt
 		}
 		recs = append(recs, r)
 	}
-	return recs, len(data), false
+	return recs, len(data), journalClean
 }
 
 // validate refuses a journal that names another session or whose sequences do
@@ -984,41 +1011,56 @@ func shortDigest(d string) string {
 	return d
 }
 
-// DeleteChangesetJournal removes this transcript's journal sidecar and lock
-// under ownership, idempotently. The journal is first renamed to a tombstone:
-// an interrupted deletion leaves that marker, and the next delete finishes it.
-// A journal another process owns is never removed (ErrJournalHeld), so a live
-// run's evidence survives a concurrent session delete.
-func DeleteChangesetJournal(transcript string) error {
+// claimJournalDeletion acquires the sidecar's verified ownership without
+// removing anything, so a delete can hold both ownership checks before its
+// first unlink. It returns (nil, nil) when the transcript never had a sidecar.
+func claimJournalDeletion(transcript string) (*Journal, error) {
 	path, lockPath := ChangesetJournalPath(transcript), ChangesetLockPath(transcript)
 	tomb := path + journalTombstoneSuffix
 	_, jerr := os.Stat(path)
 	_, terr := os.Stat(tomb)
 	_, lerr := os.Stat(lockPath)
 	if errors.Is(jerr, os.ErrNotExist) && errors.Is(terr, os.ErrNotExist) && errors.Is(lerr, os.ErrNotExist) {
-		return nil // nothing was ever written: a deferred or untouched session
+		return nil, nil
 	}
 	j := &Journal{transcript: transcript, path: path, lockPath: lockPath}
 	if err := j.claim(); err != nil {
-		return err
+		return nil, err
 	}
+	return j, nil
+}
+
+// finishDeletion removes the journal and lock under ownership already held:
+// rename to the tombstone, finish it, unlink the lock while it is still owned,
+// then release. An interrupted delete leaves the marker the next one finishes.
+func (j *Journal) finishDeletion() error {
 	defer j.releaseLock()
-	if err := os.Rename(path, tomb); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	if err := removeIfExists(tomb); err != nil {
-		return err
-	}
 	j.closeFile()
-	// Unlink the lock while ownership is held, then release.
-	if err := removeIfExists(lockPath); err != nil {
-		j.release()
-		j.release = nil
+	if err := os.Rename(j.path, j.path+journalTombstoneSuffix); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := removeIfExists(j.path + journalTombstoneSuffix); err != nil {
+		return err
+	}
+	if err := removeIfExists(j.lockPath); err != nil {
 		return err
 	}
 	j.release()
 	j.release = nil
 	return nil
+}
+
+// DeleteChangesetJournal removes this transcript's journal sidecar and lock
+// under ownership, idempotently. The journal is first renamed to a tombstone:
+// an interrupted deletion leaves that marker, and the next delete finishes it.
+// A journal another process owns is never removed (ErrJournalHeld), so a live
+// run's evidence survives a concurrent session delete.
+func DeleteChangesetJournal(transcript string) error {
+	j, err := claimJournalDeletion(transcript)
+	if err != nil || j == nil {
+		return err
+	}
+	return j.finishDeletion()
 }
 
 // ProbeJournalOwnership verifies, without leaving a journal behind, that this
@@ -1061,7 +1103,15 @@ func AppendWithJournal(w *Writer, e Entry, j *Journal) (Entry, error) {
 	}
 	if j != nil {
 		if ferr := j.Finish(); ferr != nil {
-			_ = j.Close()
+			// The outer result is durable, so the journal has nothing left to
+			// explain. A failed terminal record (a broken handle, a sync
+			// error) must not leave a non-terminal sidecar behind: the next
+			// mutating call's Begin would refuse it as pending evidence. Retire
+			// it; if that also fails, close and let the next resume reconcile
+			// the records that are on disk.
+			if rerr := j.Retire(); rerr != nil {
+				_ = j.Close()
+			}
 		}
 	}
 	return e, nil

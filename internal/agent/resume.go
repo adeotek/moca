@@ -66,8 +66,8 @@ func Resume(o StartOptions, path string) (*Agent, error) {
 	// A donor-marked header is incompatible with both modes: its stored prompt
 	// describes a surface neither this build's off nor its on defines.
 	if keys := session.RawHeaderCodemodeKeys(raw); len(keys) > 0 {
-		return nil, fmt.Errorf("%s: a codemode-enabled session (header keys: %s); this build has no codemode surface, so its stored prompt would promise tools it cannot run. Restore the build that wrote it or start a new session",
-			filepath.Base(path), strings.Join(keys, ", "))
+		return nil, fmt.Errorf("%s: a donor-marked codemode session (header keys: %s); this build declares codemode surface %q, which cannot read that donor header. Resume it with the build that wrote it or start a new session",
+			filepath.Base(path), strings.Join(keys, ", "), codemodeSurfaceV1)
 	}
 	// The frozen surface must match the mode this process runs, in both
 	// directions, and an unknown revision is refused in both (§2).
@@ -77,7 +77,7 @@ func Resume(o StartOptions, path string) (*Agent, error) {
 		return nil, fmt.Errorf("%s: session froze codemode surface %q; this build declares %q. Restore the build that wrote it or start a new session",
 			filepath.Base(path), h.CodemodeSurface, codemodeSurfaceV1)
 	case h.CodemodeSurface != "" && mode != config.CodemodeOn:
-		return nil, fmt.Errorf("%s: session froze codemode surface %q; this build is mode \"off\" and declares no codemode tool. Restore the build that wrote it or start a new session",
+		return nil, fmt.Errorf("%s: session froze codemode surface %q; this build is mode \"off\" and declares no codemode tool. Resume it with codemode.mode \"on\" or start a new session",
 			filepath.Base(path), h.CodemodeSurface)
 	case h.CodemodeSurface == "" && mode == config.CodemodeOn:
 		return nil, fmt.Errorf("%s: this session started with codemode.mode \"off\" (its header freezes no surface), and this build runs mode \"on\" declaring only [codemode, web]. Resume it with codemode.mode \"off\" or start a new session",

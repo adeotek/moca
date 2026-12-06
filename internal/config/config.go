@@ -677,6 +677,18 @@ func withPosition(src []byte, err error) error {
 		off = te.Offset
 	}
 	if off < 0 {
+		// Decoder.DisallowUnknownFields reports a plain error with no offset.
+		// The field name is still in the message, so point at its first
+		// occurrence: the codemode block's contract promises line:col for an
+		// unknown key, and a search for the key is the only handle the
+		// decoder leaves.
+		if field := unknownField(err); field != "" {
+			if i := bytes.Index(src, []byte(`"`+field+`"`)); i >= 0 {
+				off = int64(i)
+			}
+		}
+	}
+	if off < 0 {
 		return err
 	}
 	line, col := 1, 1
@@ -688,6 +700,23 @@ func withPosition(src []byte, err error) error {
 		}
 	}
 	return fmt.Errorf("%d:%d: %w", line, col, err)
+}
+
+// unknownField extracts the field name from encoding/json's
+// `json: unknown field "name"` error; any other error returns "".
+func unknownField(err error) string {
+	const marker = `unknown field "`
+	s := err.Error()
+	i := strings.Index(s, marker)
+	if i < 0 {
+		return ""
+	}
+	rest := s[i+len(marker):]
+	j := strings.IndexByte(rest, '"')
+	if j < 0 {
+		return ""
+	}
+	return rest[:j]
 }
 
 func SplitModel(q string) (string, string, error) {

@@ -134,6 +134,18 @@ func TestAdmitKeepsOutputEmittedBeforeTheStop(t *testing.T) {
 	}
 }
 
+// A guest that catches the stop and returns an unserializable value was
+// stopped, not failed: the stop is the host fact that ended the run, and it
+// outranks the completion's status.
+func TestAdmitStopOutranksAnUnserializableReturn(t *testing.T) {
+	d := &echoDispatch{}
+	p := `try { await tools.read({path:"x"}); } catch (e) {} return 10n;`
+	res, cerr := DefaultEngine().Execute(context.Background(), p, d.dispatch, Options{Admit: admitAfter(0, "steer")})
+	if cerr == nil || cerr.Class != "cancelled" || res.Stop != "steer" {
+		t.Fatalf("stopped unserializable return = %+v / %v, want cancelled with stop=steer", res, cerr)
+	}
+}
+
 // A nil barrier admits everything: engine uses outside an agent run (and every
 // off-mode path) keep their scheduling.
 func TestNilAdmitAdmitsEverything(t *testing.T) {

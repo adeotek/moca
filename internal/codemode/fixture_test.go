@@ -93,6 +93,13 @@ func TestFixtureUnserializableCompletion(t *testing.T) {
 		// throwing: walking the value is the only way to fail these.
 		{"nested function", `return [1, function () { return 2; }, 3]`},
 		{"nested symbol", `return {ok: 1, deep: {s: Symbol("x")}}`},
+		// Non-finite numbers have no JSON representation: stringify would
+		// silently turn them into null and the run would read as a success.
+		{"NaN", `return NaN`},
+		{"Infinity", `return Infinity`},
+		{"negative Infinity", `return -Infinity`},
+		{"division by zero", `return 0/0`},
+		{"nested NaN", `return {n: 0/0}`},
 	}
 	for _, tc := range cases {
 		res, cerr := run(t, tc.src, rec, Options{})
@@ -114,6 +121,46 @@ func TestFixtureUnserializableCompletion(t *testing.T) {
 		}
 		if got := strings.TrimSpace(string(res.Value)); got != "null" {
 			t.Fatalf("%s: value = %s, want null", src, got)
+		}
+	}
+}
+
+// A return is observed once: the getter that produces a member is called by
+// the serialization, not by a separate validation walk, and a toJSON method is
+// the ordinary conversion (so a BigInt behind it serializes like
+// JSON.stringify). An unconverted nested function or BigInt still refuses.
+func TestFixtureCompletionIsSerializedOnce(t *testing.T) {
+	rec := &recorder{}
+	cases := []struct {
+		name string
+		src  string
+		want string
+	}{
+		{"getter called once", `let n = 0; const o = { get count() { if (++n > 1) { throw new Error("getter called twice"); } return 1; } }; return o;`, `{"count":1}`},
+		{"toJSON converts a BigInt", `return { toJSON() { return 10n.toString(); }, n: 10n, tag: "x" };`, `"10"`},
+		{"nested date", `return {d: new Date(0)};`, `{"d":"1970-01-01T00:00:00.000Z"}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res, cerr := run(t, tc.src, rec, Options{})
+			if cerr != nil || res.Status != StatusOK {
+				t.Fatalf("completion = %+v / %v, want ok", res, cerr)
+			}
+			if got := strings.TrimSpace(string(res.Value)); got != tc.want {
+				t.Fatalf("value = %s, want %s", got, tc.want)
+			}
+		})
+	}
+	// The one-pass serialization must not silently accept the shapes the old
+	// walk rejected on purpose.
+	for _, src := range []string{
+		`return {ok: {toJSON() { return 5; }}, bad: function () {}}`,
+		`return {ok: {toJSON() { return 5; }}, bad: 10n}`,
+		`return { get bad() { return function () {}; } }`,
+	} {
+		res, cerr := run(t, src, rec, Options{})
+		if cerr == nil || cerr.Class != StatusUnserializable || res.Status != StatusUnserializable {
+			t.Fatalf("%s: completion = %+v / %v, want unserializable", src, res, cerr)
 		}
 	}
 }

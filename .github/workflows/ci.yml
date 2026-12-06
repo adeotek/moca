@@ -128,7 +128,7 @@ jobs:
       - name: go test (session lock contract)
         shell: bash
         run: |
-          out=$(go test ./internal/session -run 'TestTranscriptHandleAcceptsTheWriterLock' -v 2>&1) || { printf '%s\n' "$out"; exit 1; }
+          out=$(go test ./internal/session -run 'TestTranscriptHandleAcceptsTheWriterLock' -count=1 -v 2>&1) || { printf '%s\n' "$out"; exit 1; }
           printf '%s\n' "$out"
           printf '%s\n' "$out" | grep -q -- '--- PASS: TestTranscriptHandleAcceptsTheWriterLock' || { echo 'the named test did not run'; exit 1; }
 
@@ -139,12 +139,17 @@ jobs:
       - name: go test (shell containment)
         shell: bash
         run: |
-          out=$(go test ./internal/tools -run 'TestShellContain' -v 2>&1) || { printf '%s\n' "$out"; exit 1; }
+          out=$(go test ./internal/tools -run 'TestShellContain' -count=1 -v 2>&1) || { printf '%s\n' "$out"; exit 1; }
           printf '%s\n' "$out"
           printf '%s\n' "$out" | grep -q -- '--- PASS: TestShellContain' || { echo 'no TestShellContain test ran'; exit 1; }
 
       - name: go test (flock)
-        run: go test ./internal/flock
+        shell: bash
+        run: |
+          out=$(go test ./internal/flock -count=1 -v 2>&1) || { printf '%s\n' "$out"; exit 1; }
+          printf '%s\n' "$out"
+          printf '%s\n' "$out" | grep -q -- '--- PASS: TestLockWaitsThenAcquires' || { echo 'TestLockWaitsThenAcquires did not run'; exit 1; }
+          printf '%s\n' "$out" | grep -q -- '--- PASS: TestLockHonoursContext' || { echo 'TestLockHonoursContext did not run'; exit 1; }
 
       # permissions' suite is POSIX-shaped (paths like /etc/x, file modes, shell
       # redirects), so the package is not run whole on Windows; the windows-tagged
@@ -156,6 +161,6 @@ jobs:
         env:
           MOCA_WINPARSE: "1"
         run: |
-          out=$(go test ./internal/permissions -run 'TestWindowsParseLive' -v 2>&1) || { printf '%s\n' "$out"; exit 1; }
+          out=$(go test ./internal/permissions -run 'TestWindowsParseLive' -count=1 -v 2>&1) || { printf '%s\n' "$out"; exit 1; }
           printf '%s\n' "$out"
           printf '%s\n' "$out" | grep -q -- '--- PASS: TestWindowsParseLive' || { echo 'the live parser test did not run (MOCA_WINPARSE unset?)'; exit 1; }

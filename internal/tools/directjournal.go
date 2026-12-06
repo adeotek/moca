@@ -96,7 +96,7 @@ func beginDirectFile(env *Env, op, display, abs string, post []byte) (*JournalTa
 		t.Pre = pre
 	}
 	if err := env.Journal.Begin(JournalBatch{Targets: []JournalTarget{t}}); err != nil {
-		r := errorf("refused: the crash journal could not record this %s before it changed anything (%v); nothing was written (%s)", op, err, JournalRemedy)
+		r := errorf("refused: the crash journal could not record this %s before it changed anything (%v); nothing was written (%s)", op, err, journalRefusalRemedy(err))
 		return nil, &r
 	}
 	if err := env.Journal.Intent(JournalTarget{Op: op, Path: display, Absent: absent}); err != nil {

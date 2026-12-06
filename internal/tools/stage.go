@@ -101,6 +101,11 @@ type stageLane struct {
 	failure string // latched; non-empty means the batch cannot commit
 	batch   *stageBatch
 	landed  []stageOutcome // confirmed files, in the order they landed
+	// singleStatus is the one target's outcome after applySingle ran:
+	// rowConfirmed, rowNotStarted or rowUnknown. A singleton receipt derives
+	// its prose and counts from it, exactly as a batch derives them from its
+	// rows — "not applied" must never describe an unknown or a landed write.
+	singleStatus string
 }
 
 func newStageLane(env *Env, lane string) *stageLane {
@@ -240,8 +245,11 @@ func (s *stageLane) preimage(abs string, outside bool, guestPath string) (pre []
 		return nil, 0, nil, false, s.refuse("host", "%s: %v", guestPath, err)
 	}
 	if outside {
-		return nil, 0, nil, false, s.refuse("refused",
-			"%s exists outside the workdir; a stage target there needs a tracked read, which the workdir jail cannot give it", guestPath)
+		// An existing ask-write target (the global prompt templates) keeps the
+		// direct edit tool's authority: a successful tracked read of exactly
+		// these bytes, then the write path's own outside-root question at
+		// apply. The read guard below is the gate; the batch still refuses
+		// every outside target before any question.
 	}
 	if fi.Mode()&fs.ModeSymlink != 0 || !fi.Mode().IsRegular() {
 		return nil, 0, nil, false, s.refuse("not_regular", "%s is not an ordinary file (%s); not staged", guestPath, fi.Mode().Type())
@@ -523,6 +531,7 @@ type stageBatch struct {
 	Staged    int                  `json:"staged"`
 	Applied   int                  `json:"applied"`
 	Discarded int                  `json:"discarded"`
+	Unknown   int                  `json:"unknown,omitempty"`
 	Atomic    bool                 `json:"atomic"`
 	Manifest  []stageManifestEntry `json:"manifest"`
 	Targets   []stageTargetRow     `json:"targets"`
@@ -606,7 +615,7 @@ func (b *stageBatch) sync() {
 			unknown++
 		}
 	}
-	b.Applied, b.Discarded = applied, discarded
+	b.Applied, b.Discarded, b.Unknown = applied, discarded, unknown
 	switch {
 	case applied == b.Staged:
 		b.Outcome = batchApplied
@@ -645,6 +654,13 @@ func (s *stageLane) batchEligible() *codemode.CallError {
 	if s.env.Plan {
 		s.env.internalRefusal = true
 		return s.ineligible("plan mode does not apply a multi-file stage")
+	}
+	// A required-but-unavailable journal is checked before the question: asking
+	// a human to approve a batch that could never be journaled spends their
+	// attention on a refusal, not a decision.
+	if s.env.Journal == nil && s.env.JournalRequired {
+		return s.latch(&codemode.CallError{Class: "refused",
+			Message: "the crash journal could not be opened with verified exclusive ownership, so a multi-file stage cannot commit; nothing was asked and nothing was written (" + JournalRemedy + ")"})
 	}
 	// A -p run is reported first when it cannot ask: "-p is untrusted by
 	// construction" in ask/auto, and that is the actionable fact, not the trust
@@ -993,13 +1009,13 @@ func (s *stageLane) beginJournal() *codemode.CallError {
 	if s.env.Journal == nil {
 		if s.env.JournalRequired {
 			return s.latch(&codemode.CallError{Class: "refused",
-				Message: "the crash journal could not be opened (verified exclusive ownership was not available); nothing was written"})
+				Message: "the crash journal could not be opened (verified exclusive ownership was not available); nothing was written (" + JournalRemedy + ")"})
 		}
 		return nil
 	}
 	if err := s.env.Journal.Begin(JournalBatch{Targets: s.journalTargets()}); err != nil {
 		return s.latch(&codemode.CallError{Class: "refused",
-			Message: "the crash journal could not record this batch before its first change (" + err.Error() + "); nothing was written"})
+			Message: "the crash journal could not record this batch before its first change (" + err.Error() + "); nothing was written (" + journalRefusalRemedy(err) + ")"})
 	}
 	return nil
 }
@@ -1210,6 +1226,7 @@ func (s *stageLane) applyBatch(ctx context.Context) ([]stageOutcome, *stageBatch
 // staged digest.
 func (s *stageLane) applySingle(ctx context.Context) (*stageOutcome, *codemode.CallError) {
 	t := s.targets[0]
+	s.singleStatus = rowNotStarted
 	abs := t.path
 	if t.outside {
 		var err error
@@ -1279,6 +1296,7 @@ func (s *stageLane) applySingle(ctx context.Context) (*stageOutcome, *codemode.C
 	if err != nil {
 		switch s.classifyAfterError(t) {
 		case rowConfirmed:
+			s.singleStatus = rowConfirmed
 			// The bytes are on disk and verified: record the fact even
 			// though a later step of the write failed.
 			if jerr := s.landedJournal(t); jerr != nil {
@@ -1291,11 +1309,13 @@ func (s *stageLane) applySingle(ctx context.Context) (*stageOutcome, *codemode.C
 			return nil, &codemode.CallError{Class: "host",
 				Message: fmt.Sprintf("%s was not started (%v); nothing was written", t.display, err)}
 		default:
+			s.singleStatus = rowUnknown
 			return nil, &codemode.CallError{Class: "outcome_unknown",
 				Message: fmt.Sprintf("%s may have been written (%v): the outcome is unknown, so check the disk before anything else; no retry", t.display, err)}
 		}
 	}
 	if err := verifyPost(t); err != nil {
+		s.singleStatus = rowUnknown
 		// The intent stays in the journal: a resume reports the target as
 		// unknown rather than claiming it untouched.
 		return nil, &codemode.CallError{Class: "outcome_unknown",
@@ -1308,6 +1328,7 @@ func (s *stageLane) applySingle(ctx context.Context) (*stageOutcome, *codemode.C
 		slog.Debug("stage: landed file could not be journaled", "path", t.display, "err", err)
 	}
 	s.noteLanded(t)
+	s.singleStatus = rowConfirmed
 	if s.env.Plan {
 		s.env.PlanWrote = true
 	} else if _, ok := skillRel(s.env, abs); !ok {
