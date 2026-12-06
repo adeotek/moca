@@ -11,6 +11,10 @@ import (
 // lockSupported reports whether this platform enforces the single-writer rule.
 const lockSupported = true
 
+// lockRemoveNeedsClose reports whether the file must be closed before it can
+// be unlinked (Windows refuses to delete an open file).
+const lockRemoveNeedsClose = false
+
 // lockFile takes a non-blocking exclusive advisory lock on f. The kernel drops
 // it when the descriptor closes or the process dies, so a crashed moca never
 // leaves a stale lock behind.

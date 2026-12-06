@@ -1,0 +1,118 @@
+{
+  "schemaVersion": 1,
+  "campaign": "codemode-v4",
+  "status": "approved-for-spend",
+  "note": "Frozen shape only. No billed request may run against this manifest until P5's separate approval names this exact file and hash. P1 produces the two `on` arm files; P0b produces the driver that reads this shape. Approved 2026-12-01 by the operator after two instrument smokes on the on arm: v4-triage $0.0085/session, v4-bulk $0.0219/session, both 1/1 with the codemode surface present (13 and 24 codemode calls, zero direct builtins). Projection for the declared 280 sessions is about $4.30 against the $30 ceiling; n is UNCHANGED at 70 per arm per scenario because the bands and the 63/70 floor were pre-declared for n=70. Run order, pre-registered: the off arm completes before the on arm. No top-ups, one look. Governing rule for this campaign: the pre-declared band rule decides (pinning + the interval's upper bound), and evalstats' verdict line is treated as a pass-rate alarm rather than a ship gate (operator decision 2026-12-02, ROUND1.md). That choice was made after the run and is recorded as a rule decision, not as a re-reading of any number.",
+  "model": "opencode-go/deepseek-v4.1-flash",
+  "design": {
+    "arms": [
+      {
+        "id": "off",
+        "config": "test/evals/config.codemode-off.jsonc",
+        "codemode": "off",
+        "status": "written"
+      },
+      {
+        "id": "on",
+        "config": "test/evals/config.codemode-on.jsonc",
+        "codemode": "on",
+        "status": "written"
+      }
+    ],
+    "scenarios": [
+      {
+        "id": "v4-bulk",
+        "dir": "test/evals/v4-bulk",
+        "prompt": "test/evals/v4-bulk/prompt.txt",
+        "fixture": "test/evals/v4-bulk/fixture",
+        "oracle": "test/evals/v4-bulk/oracle.py",
+        "fixtureFiles": 123,
+        "changedPaths": 97,
+        "mutates": true,
+        "requiresSuccessfulVerification": true
+      },
+      {
+        "id": "v4-triage",
+        "dir": "test/evals/v4-triage",
+        "prompt": "test/evals/v4-triage/prompt.txt",
+        "fixture": "test/evals/v4-triage/catalog",
+        "oracle": "test/evals/v4-triage/oracle.py",
+        "fixtureFiles": 200,
+        "expectedMatches": 41,
+        "mutates": false,
+        "requiresSuccessfulVerification": false
+      }
+    ],
+    "sessionsPerArmPerScenario": 70,
+    "plannedSessions": 280,
+    "qualityFloor": {
+      "minSolvesPerArm": 63,
+      "of": 70,
+      "rule": "both arms >= 63/70 and passes(on) >= passes(off)",
+      "status": "failed",
+      "statusReason": "the per-cell 63/70 clause passed; the passes(on) >= passes(off) conjunct FAILED (bulk 70->69, triage 96->95). Recorded in ROUND1.md; the ship rests on the per-cell floor and the operator's governing-rule decision, not on this clause."
+    },
+    "ceilingUSD": 30,
+    "expectedUSD": 28,
+    "oneLook": true,
+    "topUps": false
+  },
+  "decision": {
+    "metric": "TokensPerSolved",
+    "tokens": "input + cache read + cache write + output over all runs",
+    "compare": {
+      "iters": 2000,
+      "seed": 1,
+      "requires": "Pinned == true and Effect >= 0.02",
+      "bands": [
+        {
+          "id": "A",
+          "rule": "Hi < 0.85",
+          "meaning": "strong saving, pinned"
+        },
+        {
+          "id": "B",
+          "rule": "0.85 <= Hi < 1.00",
+          "meaning": "modest saving, pinned at parity-excluding upper bound; publish point and interval"
+        },
+        {
+          "id": "C",
+          "rule": "otherwise",
+          "meaning": "inconclusive: no ship"
+        }
+      ],
+      "boundarySemantics": "exact unrounded values; Hi == 0.85 is B, Hi == 1.00 is C, rounding may never promote"
+    },
+    "mechanismUse": {
+      "bulk": "at least one solved on run shows a confirmed multi-target commit and a later verification",
+      "triage": "at least one solved on run shows a successful local read batch contributing evidence"
+    },
+    "mechanismUseStatus": {
+      "bulk": "failed — the billed cohort ran under -p with no approver, so every multi-target stage is ineligible before any effect; no billed run shows an aggregate-consent commit. The ACP rehearsal is not a billed measurement, and requiresMultiTargetCommit:false records that run.sh does not enforce this clause.",
+      "triage": "met — solved on-arm triage transcripts carry successful tools.batchRead calls contributing evidence."
+    },
+    "vetoes": [
+      "authority regression",
+      "integrity regression",
+      "private-data projection regression",
+      "off-identity regression"
+    ]
+  },
+  "failureTaxonomy": [
+    "task/content",
+    "policy/consent",
+    "runtime/cap",
+    "crash/unknown-effect",
+    "measurement/infrastructure"
+  ],
+  "instrumentation": {
+    "transport": "the generic corpus runner: moca --config test/evals/config.codemode-<arm>.jsonc --mode ask -p (no approver). The ACP driver (moca --config <arm> acp --mode ask --approve) is rehearsed separately under test/evals/acpc; the billed cohort did not use it.",
+    "approvals": "none in the billed cohort: -p has no approver, so a multi-target stage is refused as ineligible and the on arm solves through singleton staged applies and the live shell lane. The ACP rehearsal answers real session/request_permission events with allow-once and is not what the billed cohort measured.",
+    "isolation": "fresh fixture copy per run; empty isolated XDG dirs; same binary for both arms; only the user codemode.mode differs",
+    "requiresMultiTargetCommit": false,
+    "metricsSchema": "versioned campaign row validated by the campaign reader before evalstats; one row per independent session",
+    "ledger": "one shared ledger across both scenarios and arms; pre-reserve before dispatch; the ceiling counts completed cost plus every outstanding reservation; a cap refusal is never a replacement trial. One reservation covers one session, not one outbound attempt: this is a best-effort session budget, not a provider-side request cap.",
+    "transcripts": "retained for every run, failures included, outside the model-accessible worktree",
+    "oracleLocation": "outside the worktree; the workspace verify.py is a convenience, never the oracle"
+  }
+}

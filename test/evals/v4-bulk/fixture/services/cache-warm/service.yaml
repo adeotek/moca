@@ -1,0 +1,5 @@
+# cache-warm — owned by platform. Generated from the service template.
+name: cache-warm
+image: ghcr.io/acme/cache-warm:2.2.12
+replicas: 2
+mode: blue-green

@@ -1,0 +1,5 @@
+id: node-066
+kind: retired
+region: r2
+timeout_ms: 482
+inputs: [edge-066]

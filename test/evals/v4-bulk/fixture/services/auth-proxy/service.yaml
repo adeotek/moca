@@ -1,0 +1,5 @@
+# auth-proxy — owned by platform. Generated from the service template.
+name: auth-proxy
+image: ghcr.io/acme/auth-proxy:2.2.15
+replicas: 3
+mode: rolling

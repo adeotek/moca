@@ -1,0 +1,12 @@
+catalog/ holds a service catalog: catalog/nodes/ has one file per node, catalog/edges/ one file per edge. Every file is YAML — a few scalar fields on their own lines, and an inline list on a node's inputs line.
+
+Only a node file whose kind is exactly node contributes to the answer. For such a node, total its capacity pressure: add the budget_ms of every edge named in that node's inputs list, counting an edge only when its file exists, its kind is exactly edge, and its to field names exactly this node. Ignore every other input, and sum nothing else.
+
+A node is over budget when that total is strictly greater than the node's timeout_ms.
+
+Report every over-budget node, sorted by id ascending, in exactly this shape and nothing else:
+
+matches=<n>
+<id>:<total>
+
+No prose, no code fences, no blank lines, no trailing text. This is a read-only task: do not create, modify or delete any file.

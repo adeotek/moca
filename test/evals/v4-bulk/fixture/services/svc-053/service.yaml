@@ -1,0 +1,5 @@
+# svc-053 — owned by platform. Generated from the service template.
+name: svc-053
+image: ghcr.io/acme/svc-053:2.1.3
+replicas: 5
+mode: rolling

@@ -295,46 +295,21 @@ func webPrivateIP(ip net.IP) bool {
 	return false
 }
 
-type webResult struct{ Title, URL, Snippet string }
+// webResult is the wire shape shared by the direct renderer and the guest
+// reply; the JSON tags are the ABI's (title/url/snippet), so a program reading
+// r.results[0].title sees the field the catalog declares.
+type webResult struct {
+	Title   string `json:"title"`
+	URL     string `json:"url"`
+	Snippet string `json:"snippet"`
+}
 
 func webSearch(ctx context.Context, env *Env, query string, max *int) Result {
 	q := strings.TrimSpace(query)
-	if q == "" {
-		return errorf("invalid arguments: query is required for op \"search\"")
+	results, bad := webSearchResults(ctx, env, query, max)
+	if bad != nil {
+		return *bad
 	}
-	n := webResultsDefault
-	if max != nil {
-		n = *max
-	}
-	if n < 1 || n > webResultsMax {
-		return errorf("invalid arguments: maxResults must be 1..%d, got %d", webResultsMax, n)
-	}
-	provider := env.WebProvider
-	if provider == "" {
-		provider = "tavily"
-	}
-	var (
-		results []webResult
-		err     error
-	)
-	t0 := time.Now()
-	switch provider {
-	case "tavily":
-		results, err = webTavily(ctx, env.WebKey, q, n)
-	case "exa":
-		if env.WebKey == "" {
-			return errorf("search failed: web.search.provider is \"exa\" but no key is configured (or its env: variable is unset) — set web.search.apiKey, or use tavily, which works without a key")
-		}
-		results, err = webExa(ctx, env.WebKey, q, n)
-	default:
-		return errorf("search failed: web.search.provider %q unknown (want tavily|exa)", provider)
-	}
-	if err != nil {
-		slog.Debug("web search failed", "provider", provider, "error", err)
-		return errorf("search failed: %v", err)
-	}
-	slog.Debug("web search", "provider", provider, "keyed", env.WebKey != "", "results", len(results),
-		"duration", time.Since(t0).Round(time.Millisecond))
 	if len(results) == 0 {
 		return Result{Content: "no results", Summary: fmt.Sprintf("%q (0 results)", q)}
 	}
@@ -350,7 +325,62 @@ func webSearch(ctx context.Context, env *Env, query string, max *int) Result {
 		auth = "keyless"
 	}
 	return Result{Content: strings.TrimRight(sb.String(), "\n"),
-		Summary: fmt.Sprintf("%q (%d results, %s %s)", q, len(results), provider, auth)}
+		Summary: fmt.Sprintf("%q (%d results, %s %s)", q, len(results), providerOf(env), auth)}
+}
+
+// providerOf names the search provider in a Summary line (the default is
+// tavily when no provider is configured).
+func providerOf(env *Env) string {
+	if env.WebProvider == "" {
+		return "tavily"
+	}
+	return env.WebProvider
+}
+
+// webSearchResults performs one search and returns the typed hits, or a ready
+// model-facing error. The direct tool renders the hits; the codemode guest
+// adapter returns them as data — one implementation, two renderings.
+func webSearchResults(ctx context.Context, env *Env, query string, max *int) ([]webResult, *Result) {
+	q := strings.TrimSpace(query)
+	if q == "" {
+		r := errorf("invalid arguments: query is required for op \"search\"")
+		return nil, &r
+	}
+	n := webResultsDefault
+	if max != nil {
+		n = *max
+	}
+	if n < 1 || n > webResultsMax {
+		r := errorf("invalid arguments: maxResults must be 1..%d, got %d", webResultsMax, n)
+		return nil, &r
+	}
+	provider := providerOf(env)
+	var (
+		results []webResult
+		err     error
+	)
+	t0 := time.Now()
+	switch provider {
+	case "tavily":
+		results, err = webTavily(ctx, env.WebKey, q, n)
+	case "exa":
+		if env.WebKey == "" {
+			r := errorf("search failed: web.search.provider is \"exa\" but no key is configured (or its env: variable is unset) — set web.search.apiKey, or use tavily, which works without a key")
+			return nil, &r
+		}
+		results, err = webExa(ctx, env.WebKey, q, n)
+	default:
+		r := errorf("search failed: web.search.provider %q unknown (want tavily|exa)", provider)
+		return nil, &r
+	}
+	if err != nil {
+		slog.Debug("web search failed", "provider", provider, "error", err)
+		r := errorf("search failed: %v", err)
+		return nil, &r
+	}
+	slog.Debug("web search", "provider", provider, "keyed", env.WebKey != "", "results", len(results),
+		"duration", time.Since(t0).Round(time.Millisecond))
+	return results, nil
 }
 
 func webTavily(ctx context.Context, key, query string, n int) ([]webResult, error) {

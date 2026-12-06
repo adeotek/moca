@@ -11,6 +11,7 @@ require (
 	github.com/charmbracelet/colorprofile v0.4.3
 	github.com/charmbracelet/ultraviolet v0.0.0-20261023060817-a45b7c86333f
 	github.com/charmbracelet/x/ansi v0.11.9
+	github.com/tetratelabs/wazero v1.12.0
 	mvdan.cc/sh/v3 v3.14.1
 )
 

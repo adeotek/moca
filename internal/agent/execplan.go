@@ -26,11 +26,15 @@ func uncheckedSteps(abs string) int {
 	return len(uncheckedRe.FindAllIndex(b, -1))
 }
 
-func execPrompt(rel string, n int, extra string) string {
+func execPrompt(rel string, n int, extra string, codemode bool) string {
+	tick := "with the edit tool"
+	if codemode {
+		tick = "with tools.stageEdit in a codemode program"
+	}
 	p := fmt.Sprintf("Execute the implementation plan in %s (%d unchecked steps). Work through its unchecked `- [ ]` steps in order: "+
-		"for each, make the change, run the verification the step names, then tick its box (`- [ ]` → `- [x]`) in %s with edit "+
+		"for each, make the change, run the verification the step names, then tick its box (`- [ ]` → `- [x]`) in %s %s "+
 		"before moving on. If a step is blocked or the plan turns out wrong, stop and explain instead of improvising a different plan. "+
-		"Final answer: steps completed, verification results, what remains.", rel, n, rel)
+		"Final answer: steps completed, verification results, what remains.", rel, n, rel, tick)
 	if extra = strings.TrimSpace(extra); extra != "" {
 		p += "\n\nAdditional instructions: " + extra
 	}
@@ -75,7 +79,7 @@ func (a *Agent) RunPlanWith(ctx context.Context, path, extra string, o RunOpts) 
 	rel = filepath.ToSlash(rel)
 	a.execPlan, a.execPlanRel = abs, rel
 	defer func() { a.execPlan, a.execPlanRel = "", "" }()
-	return a.RunWith(ctx, execPrompt(rel, n, extra), o)
+	return a.RunWith(ctx, execPrompt(rel, n, extra, a.codemode), o)
 }
 
 // nudgeExecPlan appends the unchecked-steps nudge when the plan being executed

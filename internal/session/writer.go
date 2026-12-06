@@ -109,11 +109,20 @@ func (w *Writer) reid() {
 	w.path = filepath.Join(w.dir, fmt.Sprintf("%s-%s-%s.jsonl", w.head.Session.StartedAt.Format("2006-01-02"), w.slug, w.id8))
 }
 
+// transcriptAppend is how a transcript is opened for appending, and it must
+// carry READ access as well as append: LockFileEx refuses a handle without
+// GENERIC_READ or GENERIC_WRITE, and on Windows O_APPEND alone maps the handle
+// to FILE_APPEND_DATA (Go's open clears GENERIC_WRITE when O_APPEND is set), so
+// O_WRONLY|O_APPEND took the writer lock and got ERROR_ACCESS_DENIED - every
+// session failed to materialize on Windows. O_RDWR keeps GENERIC_READ on the
+// handle; the file is still only appended to.
+const transcriptAppend = os.O_RDWR | os.O_APPEND
+
 // Open reopens a session file for appending and returns its entries. The
 // writer lock is taken first: trimming a "partial" last line or repairing
 // calls while another process is mid-write would damage its session.
 func Open(path string) (*Writer, []Entry, error) {
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0o600)
+	f, err := os.OpenFile(path, transcriptAppend, 0o600)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -192,7 +201,28 @@ func lastNewline(f *os.File, size int64) (int64, error) {
 	return 0, nil
 }
 
+// Sync flushes the transcript to disk. The changeset journal's begin record is
+// fsynced and names a persisted tool_use entry, so that entry must be durable
+// before the record that names it exists: a power loss in between must never
+// leave a durable journal pointing at an entry the transcript did not keep
+// (resume would hard-refuse the session as unreconcilable).
+func (w *Writer) Sync() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.f == nil {
+		return nil
+	}
+	return writerSync(w.f)
+}
+
 func (w *Writer) Append(e Entry) (Entry, error) {
+	return w.appendEntry(e, false)
+}
+
+// appendEntry is Append with the on-mode durability rule: sync also fsyncs the
+// entry before the caller may retire the journal evidence it explains. Off
+// never passes true, so its writer behaviour is byte-for-byte unchanged.
+func (w *Writer) appendEntry(e Entry, sync bool) (Entry, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if e.ID == "" {
@@ -214,6 +244,11 @@ func (w *Writer) Append(e Entry) (Entry, error) {
 	}
 	if err := w.write(e); err != nil {
 		return e, err
+	}
+	if sync {
+		if err := writerSync(w.f); err != nil {
+			return e, err
+		}
 	}
 	w.last = e.ID
 	return e, nil
@@ -246,7 +281,7 @@ func (w *Writer) materializeLocked() error {
 	}
 	os.Chmod(w.dir, 0o700)
 	for range 10 {
-		f, err := os.OpenFile(w.path, os.O_CREATE|os.O_EXCL|os.O_WRONLY|os.O_APPEND, 0o600)
+		f, err := os.OpenFile(w.path, os.O_CREATE|os.O_EXCL|transcriptAppend, 0o600)
 		if errors.Is(err, fs.ErrExist) {
 			w.reid()
 			continue

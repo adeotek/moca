@@ -1,0 +1,5 @@
+# svc-097 — owned by platform. Generated from the service template.
+name: svc-097
+image: ghcr.io/acme/svc-097:2.1.47
+replicas: 5
+mode: rolling

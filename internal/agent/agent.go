@@ -161,6 +161,9 @@ type Agent struct {
 	model   provider.Model
 	adapter provider.Adapter
 	effort  llm.Effort
+	// codemode is the session's frozen mode: mode on declares the two-tool
+	// surface and binds results to the changeset journal; off is untouched.
+	codemode bool
 	// rescueEffort and rescueMaxTokens override the effort and the output ceiling
 	// for exactly one turn: the retry after a truncated reply runs at low at most
 	// (rescueLevel) with a raised ceiling (rescueBudget), so the thought or the
@@ -232,6 +235,13 @@ type Agent struct {
 
 func New(o Options) (*Agent, error) {
 	a := &Agent{opts: o, entries: o.Prior}
+	a.codemode = o.Config.CodemodeMode() == config.CodemodeOn
+	// The codemode programs and the outer batch check their admission barrier
+	// (§4.2) against this session's steering queue. Off never consults it, so
+	// off scheduling is untouched.
+	if a.codemode && a.opts.Env != nil {
+		a.opts.Env.Interrupt = a.interrupt
+	}
 	// One Agent is one session: the "allow for this session" set lives in
 	// this wrapper, so /clear and /resume (a new Agent) start empty and
 	// /mode, /model and /effort keep it. nil in stays nil (-p denies).
@@ -386,6 +396,13 @@ func (a *Agent) emit(e Event) {
 }
 
 func (a *Agent) append(e session.Entry) (session.Entry, error) {
+	return a.appendEntry(e, false)
+}
+
+// appendEntry is append with the on-mode durability rule: sync fsyncs the
+// entry before the caller may retire journal evidence or publish state. Off
+// always passes false, so its writer behaviour is unchanged.
+func (a *Agent) appendEntry(e session.Entry, sync bool) (session.Entry, error) {
 	// A user message appended while plan mode is on carries the flag its
 	// envelope renders from (B1.1): the flag lives on the entry, so the
 	// request rendering stays append-only across /plan toggles.
@@ -394,7 +411,12 @@ func (a *Agent) append(e session.Entry) (session.Entry, error) {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	e, err := a.opts.Session.Append(e)
+	var err error
+	if sync {
+		e, err = a.opts.Session.AppendSync(e)
+	} else {
+		e, err = a.opts.Session.Append(e)
+	}
 	if err == nil {
 		a.entries = append(a.entries, e)
 	}
@@ -492,7 +514,7 @@ func rescueLevel(e llm.Effort, m provider.Model) llm.Effort {
 // and the persisted tool calls. A context overflow (or a length stop with the
 // input within reserve of the window) becomes errOverflow and nothing is
 // persisted: Run compacts once and repeats the turn (§6).
-func (a *Agent) turn(ctx context.Context, choice llm.ToolChoice) (llm.Response, []llm.ToolCall, error) {
+func (a *Agent) turn(ctx context.Context, choice llm.ToolChoice) (llm.Response, []llm.ToolCall, []session.Entry, error) {
 	req := a.request(choice)
 	reqChars := compact.RequestChars(req.System+req.SystemTail, req.Tools, req.Messages)
 	resp, err := a.adapter.Stream(ctx, req, func(e llm.Event) {
@@ -514,11 +536,11 @@ func (a *Agent) turn(ctx context.Context, choice llm.ToolChoice) (llm.Response, 
 				resp.Usage.Input+resp.Usage.CacheRead+resp.Usage.CacheWrite)
 		}
 		a.emit(StreamReset{})
-		return resp, nil, errOverflow
+		return resp, nil, nil, errOverflow
 	}
 	if err != nil {
 		a.append(session.Entry{Type: session.TypeError, Error: &session.ErrorInfo{Message: err.Error()}})
-		return resp, nil, err
+		return resp, nil, nil, err
 	}
 	var body []llm.ContentBlock
 	var calls []llm.ToolCall
@@ -550,8 +572,9 @@ func (a *Agent) turn(ctx context.Context, choice llm.ToolChoice) (llm.Response, 
 		ThinkingDropped: resp.ThinkingDropped,
 		Message:         &llm.Message{Role: llm.RoleAssistant, Content: body}})
 	if err != nil {
-		return resp, nil, err
+		return resp, nil, nil, err
 	}
+	var uses []session.Entry
 	for _, c := range calls {
 		pc := c
 		if !json.Valid(pc.Input) {
@@ -561,9 +584,11 @@ func (a *Agent) turn(ctx context.Context, choice llm.ToolChoice) (llm.Response, 
 			// without executing it (§6).
 			pc.Input = json.RawMessage("{}")
 		}
-		if _, err := a.append(session.Entry{Type: session.TypeToolUse, ToolUse: &session.ToolUse{MessageID: msgEntry.ID, Call: pc}}); err != nil {
-			return resp, nil, err
+		ue, err := a.append(session.Entry{Type: session.TypeToolUse, ToolUse: &session.ToolUse{MessageID: msgEntry.ID, Call: pc}})
+		if err != nil {
+			return resp, nil, nil, err
 		}
+		uses = append(uses, ue)
 	}
 	// Anchor the §6 estimate after everything this turn appended: UsageTokens
 	// covers the request plus this response (text and calls).
@@ -583,12 +608,49 @@ func (a *Agent) turn(ctx context.Context, choice llm.ToolChoice) (llm.Response, 
 	}
 	a.mu.Unlock()
 	a.emit(TurnEnd{Message: resp.Message, Usage: resp.Usage, Cost: cost, Stop: resp.Stop})
-	return resp, calls, nil
+	return resp, calls, uses, nil
 }
 
 func (a *Agent) result(call llm.ToolCall, r tools.Result) error {
-	_, err := a.append(session.Entry{Type: session.TypeToolResult,
-		ToolResult: &llm.ToolResult{CallID: call.ID, Content: r.Content, IsError: r.IsError}})
+	return a.resultWithJournal(call, r, nil)
+}
+
+// resultWithJournal persists the outer result. When the call had a journal,
+// the entry is fsynced and only then is the journal retired: the receipt must
+// be durable before the evidence explaining an unanswered use is removed
+// (a plain Writer.write only calls Write). A journaled call whose journal
+// never started is still fsynced, but only closed — there is no evidence to
+// retire. A failed append closes the journal without retiring it, so the next
+// resume reconciles from the complete disk records. Read-only off calls keep
+// the historic unsynced append.
+func (a *Agent) resultWithJournal(call llm.ToolCall, r tools.Result, j *session.Journal) error {
+	e := session.Entry{Type: session.TypeToolResult,
+		ToolResult: &llm.ToolResult{CallID: call.ID, Content: r.Content, IsError: r.IsError}}
+	if j != nil || a.codemode {
+		a.mu.Lock()
+		var err error
+		if j != nil && j.Started() {
+			e, err = session.AppendWithJournal(a.opts.Session, e, j)
+		} else {
+			e, err = a.opts.Session.AppendSync(e)
+		}
+		if err == nil {
+			a.entries = append(a.entries, e)
+		}
+		a.mu.Unlock()
+		if j != nil {
+			if err == nil && j.Started() {
+				if rerr := j.Retire(); rerr != nil {
+					slog.Debug("changeset journal: retirement failed; the next resume retires it", "err", rerr)
+				}
+			} else {
+				_ = j.Close()
+			}
+		}
+		a.emit(ToolEnd{Call: call, Result: r})
+		return err
+	}
+	_, err := a.appendEntry(e, false)
 	a.emit(ToolEnd{Call: call, Result: r})
 	return err
 }
@@ -599,6 +661,19 @@ func (a *Agent) abort(reason string) {
 	a.mu.Lock()
 	entries := append([]session.Entry(nil), a.entries...)
 	a.mu.Unlock()
+	if a.codemode {
+		// Occurrence-aware: a provider may reuse a call id on a later turn, so
+		// the fix is paired with the exact use it answers, never with the
+		// first entry that happens to carry the id.
+		for _, p := range session.RepairPairs(entries, reason) {
+			e, err := a.appendEntry(p.Result, true)
+			if err != nil || e.ToolResult == nil {
+				continue
+			}
+			a.emit(ToolEnd{Call: p.Use.ToolUse.Call, Result: tools.Result{Content: e.ToolResult.Content, IsError: e.ToolResult.IsError}})
+		}
+		return
+	}
 	for _, fix := range session.Repair(entries, reason) {
 		if _, err := a.append(fix); err != nil || fix.ToolResult == nil {
 			continue
@@ -617,30 +692,30 @@ func (a *Agent) abort(reason string) {
 // turnWithRecovery runs one turn; on overflow it compacts once and retries.
 // A failed compaction, or a second overflow, surfaces the original error;
 // a cancelled one surfaces the cancellation (esc must read as an interrupt).
-func (a *Agent) turnWithRecovery(ctx context.Context, choice llm.ToolChoice) (llm.Response, []llm.ToolCall, error) {
+func (a *Agent) turnWithRecovery(ctx context.Context, choice llm.ToolChoice) (llm.Response, []llm.ToolCall, []session.Entry, error) {
 	if err := a.prepareRequest(ctx, true); err != nil {
-		return llm.Response{}, nil, err
+		return llm.Response{}, nil, nil, err
 	}
-	resp, calls, err := a.turn(ctx, choice)
+	resp, calls, uses, err := a.turn(ctx, choice)
 	if !errors.Is(err, errOverflow) {
-		return resp, calls, err
+		return resp, calls, uses, err
 	}
 	a.logger().Info("context overflow: compacting and retrying the turn")
 	orig := a.lastOverflow
 	if cerr := a.Compact(ctx); cerr != nil {
 		if ctx.Err() != nil || errors.Is(cerr, context.Canceled) {
-			return resp, nil, cerr
+			return resp, nil, nil, cerr
 		}
-		return resp, nil, orig
+		return resp, nil, nil, orig
 	}
 	if perr := a.prepareRequest(ctx, false); perr != nil {
-		return resp, nil, perr
+		return resp, nil, nil, perr
 	}
-	resp, calls, err = a.turn(ctx, choice)
+	resp, calls, uses, err = a.turn(ctx, choice)
 	if errors.Is(err, errOverflow) {
-		return resp, nil, orig
+		return resp, nil, nil, orig
 	}
-	return resp, calls, err
+	return resp, calls, uses, err
 }
 
 // wrapUp ends a run with one tool-less turn answering text (the step limit,
@@ -649,7 +724,7 @@ func (a *Agent) wrapUp(ctx context.Context, text string) (Outcome, error) {
 	if _, err := a.append(session.Entry{Type: session.TypeMessage, Message: userText(text)}); err != nil {
 		return Outcome{}, err
 	}
-	resp, calls, err := a.turnWithRecovery(ctx, llm.ToolChoiceNone)
+	resp, calls, _, err := a.turnWithRecovery(ctx, llm.ToolChoiceNone)
 	if err != nil {
 		return Outcome{}, err
 	}
@@ -757,7 +832,7 @@ func (a *Agent) run(ctx context.Context, prompt string, o RunOpts) (Outcome, err
 				return Outcome{}, err
 			}
 		}
-		resp, calls, err := a.turnWithRecovery(ctx, llm.ToolChoiceAuto)
+		resp, calls, uses, err := a.turnWithRecovery(ctx, llm.ToolChoiceAuto)
 		// The rescue overrides are for one turn only.
 		a.rescueEffort, a.rescueMaxTokens = "", 0
 		if err != nil {
@@ -836,7 +911,7 @@ func (a *Agent) run(ctx context.Context, prompt string, o RunOpts) (Outcome, err
 				if !nudged {
 					// One bounded retry: a plan run must end with its file.
 					nudged = true
-					if err := a.nudge("plan", planNudge); err != nil {
+					if err := a.nudge("plan", a.planNudgeText()); err != nil {
 						return Outcome{}, err
 					}
 					continue
@@ -877,20 +952,39 @@ func (a *Agent) run(ctx context.Context, prompt string, o RunOpts) (Outcome, err
 			}
 			return Outcome{Text: llm.TextOf(resp.Message)}, nil
 		}
-		for _, call := range calls {
+		for i, call := range calls {
 			if ctx.Err() != nil {
 				a.abort(session.AbortedByUser)
 				return Outcome{}, ctx.Err()
 			}
+			if a.codemode {
+				// The admission barrier (§4.2) also guards the outer batch: a
+				// message queued while an earlier sibling ran means no later
+				// sibling starts. The skipped call still gets exactly one
+				// factual result — never silence — and the queued text follows
+				// every result of this batch.
+				if cause := a.interrupt(); cause != "" {
+					a.emit(ToolStart{Call: call})
+					if err := a.result(call, tools.InterruptedResult(cause)); err != nil {
+						return Outcome{}, err
+					}
+					continue
+				}
+			}
 			a.emit(ToolStart{Call: call})
 			var r tools.Result
+			var j *session.Journal
 			if resp.Stop == llm.StopLength {
 				r = tools.Result{IsError: true, Content: fmt.Sprintf("your output was cut off at the token limit, so this %s call "+
 					"was not executed. Split the work into smaller calls (e.g. write a short file, then extend it with edit).", call.Name)}
 			} else {
-				r = a.opts.Tools.Run(ctx, a.opts.Env, call)
+				use := session.Entry{}
+				if i < len(uses) {
+					use = uses[i]
+				}
+				r, j = a.runTool(ctx, call, use)
 			}
-			if err := a.result(call, r); err != nil {
+			if err := a.resultWithJournal(call, r, j); err != nil {
 				return Outcome{}, err
 			}
 		}

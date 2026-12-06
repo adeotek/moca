@@ -14,28 +14,34 @@ import (
 
 func TestFind(t *testing.T) {
 	dir := t.TempDir()
-	w1, _ := Create(dir, Header{Workdir: "/a"}, "one")
+	// Absolute, platform-native workdirs: filepath.Abs(workA) is D:\a on Windows,
+	// so a POSIX root in a header and a POSIX root in the query never matched.
+	root := t.TempDir()
+	workA := filepath.Join(root, "a")
+	workB := filepath.Join(root, "b")
+	workC := filepath.Join(root, "c")
+	w1, _ := Create(dir, Header{Workdir: workA}, "one")
 	w1.Close()
 	time.Sleep(20 * time.Millisecond)
-	w2, _ := Create(dir, Header{Workdir: "/b"}, "two")
+	w2, _ := Create(dir, Header{Workdir: workB}, "two")
 	w2.Close()
 	// "last" is the newest session of the given workdir, not of the store.
-	if p, err := Find(dir, "last", "/a"); err != nil || p != w1.Path() {
+	if p, err := Find(dir, "last", workA); err != nil || p != w1.Path() {
 		t.Fatal(p, err)
 	}
-	if p, err := Find(dir, "last", "/b"); err != nil || p != w2.Path() {
+	if p, err := Find(dir, "last", workB); err != nil || p != w2.Path() {
 		t.Fatal(p, err)
 	}
-	if _, err := Find(dir, "last", "/c"); err == nil || !strings.Contains(err.Error(), "no session for") {
+	if _, err := Find(dir, "last", workC); err == nil || !strings.Contains(err.Error(), "no session for") {
 		t.Fatal("no session for this workdir:", err)
 	}
-	if p, err := Find(dir, w1.ID8(), "/b"); err != nil || p != w1.Path() {
+	if p, err := Find(dir, w1.ID8(), workB); err != nil || p != w1.Path() {
 		t.Fatal(p, err)
 	}
-	if _, err := Find(dir, "deadbeef", "/a"); err == nil || !strings.Contains(err.Error(), w2.ID8()) {
+	if _, err := Find(dir, "deadbeef", workA); err == nil || !strings.Contains(err.Error(), w2.ID8()) {
 		t.Fatal("not-found lists recent ids:", err)
 	}
-	if _, err := Find(dir, "../x", "/a"); err == nil {
+	if _, err := Find(dir, "../x", workA); err == nil {
 		t.Fatal("ref must be 8 hex chars")
 	}
 }
@@ -89,9 +95,13 @@ func TestFindNoSessions(t *testing.T) {
 // not by directory-iteration chance.
 func TestFindMtimeTieDeterministic(t *testing.T) {
 	dir := t.TempDir()
-	w1, _ := Create(dir, Header{Workdir: "/a"}, "one")
+	// Absolute, platform-native workdirs: filepath.Abs(workA) is D:\a on Windows,
+	// so a POSIX root in a header and a POSIX root in the query never matched.
+	root := t.TempDir()
+	workA := filepath.Join(root, "a")
+	w1, _ := Create(dir, Header{Workdir: workA}, "one")
 	w1.Close()
-	w2, _ := Create(dir, Header{Workdir: "/a"}, "two")
+	w2, _ := Create(dir, Header{Workdir: workA}, "two")
 	w2.Close()
 	ts := time.Now()
 	for _, p := range []string{w1.Path(), w2.Path()} {
@@ -100,7 +110,7 @@ func TestFindMtimeTieDeterministic(t *testing.T) {
 		}
 	}
 	// Stable sort keeps directory-name order among ties: "one" wins.
-	p, err := Find(dir, "last", "/a")
+	p, err := Find(dir, "last", workA)
 	if err != nil || p != w1.Path() {
 		t.Fatalf("mtime ties must resolve by name order: %s (%v)", p, err)
 	}

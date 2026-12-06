@@ -28,8 +28,12 @@ func TestDelete(t *testing.T) {
 	if _, err := os.Stat(held.Path()); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("file still exists after delete")
 	}
-	if err := Delete(held.Path()); err == nil {
-		t.Fatal("deleting a missing session must fail")
+	// Deleting an absent session is a no-op, not an error: a crash between
+	// the unlink and the sidecar cleanup must be finishable by repeating the
+	// delete (P2b-2), and ACP's session/delete already treats an absent
+	// session as success.
+	if err := Delete(held.Path()); err != nil {
+		t.Fatalf("a repeated delete must finish an interrupted one: %v", err)
 	}
 }
 

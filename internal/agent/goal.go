@@ -280,7 +280,7 @@ func goalExtra(objectives map[string]string, e session.Entry) []llm.ContentBlock
 func (a *Agent) messagesLocked() []llm.Message {
 	objectives := session.GoalObjectives(a.entries)
 	extra := func(e session.Entry) []llm.ContentBlock {
-		blocks := planExtra(e)
+		blocks := planExtra(e, a.codemode)
 		return append(blocks, goalExtra(objectives, e)...)
 	}
 	msgs := session.MessagesRequest(a.entries, extra, a.model.KeepsTailThinking())

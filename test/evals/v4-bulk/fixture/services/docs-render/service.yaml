@@ -1,0 +1,5 @@
+# docs-render — owned by platform. Generated from the service template.
+name: docs-render
+image: ghcr.io/acme/docs-render:2.2.16
+replicas: 2
+mode: blue-green

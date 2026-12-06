@@ -1,0 +1,5 @@
+# svc-065 — owned by platform. Generated from the service template.
+name: svc-065
+image: ghcr.io/acme/svc-065:2.1.15
+replicas: 5
+mode: rolling

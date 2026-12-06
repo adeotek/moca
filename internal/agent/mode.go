@@ -82,9 +82,20 @@ func (a *Agent) Yolo() bool { return a.mode == ModeYolo }
 // /mode must refuse while running too).
 func (a *Agent) applyMode(m PermMode) {
 	env := a.opts.Env
+	// The stage lane's live view of the mode (tools.Env.Mode): a multi-file
+	// batch asks under ask/auto and never under yolo, and it must read the
+	// mode actually installed here, not guess from Env.Ask.
+	env.Mode = string(m)
 	switch m {
 	case ModeYolo:
-		env.Paths, env.Commands, env.Ask, env.Judge = permissions.NewUnjailed(env.Root), permissions.AllowAll{}, tools.AutoAllow, nil
+		// yolo widens what may be written, not what the codemode guest may
+		// read: the mode-on prompt still lists skill/prompt/spill paths, and
+		// an Unjailed checker with no ReadRoots would refuse exactly those.
+		uj := permissions.NewUnjailed(env.Root)
+		if rr, ok := a.checkers.paths.(tools.ReadRoots); ok {
+			uj.WithReadRoots(rr.ReadRoots())
+		}
+		env.Paths, env.Commands, env.Ask, env.Judge = uj, permissions.AllowAll{}, tools.AutoAllow, nil
 	case ModeAuto:
 		env.Paths, env.Commands, env.Ask, env.Judge = a.checkers.autoPaths, a.checkers.autoCmds, a.checkers.ask, a.judgeFn()
 	default:

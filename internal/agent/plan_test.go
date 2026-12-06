@@ -425,7 +425,7 @@ func TestResumeRendersLegacyPlanSession(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		msgs := session.MessagesWith(b.entries, planExtra, false)
+		msgs := session.MessagesWith(b.entries, func(e session.Entry) []llm.ContentBlock { return planExtra(e, false) }, false)
 		b.Session().Close()
 		return msgs
 	}
@@ -442,5 +442,25 @@ func TestResumeRendersLegacyPlanSession(t *testing.T) {
 	}
 	if len(m1) == 0 {
 		t.Fatal("the resumed history must not be empty")
+	}
+}
+
+// The plan envelope names the surface it is rendered for: mode on declares no
+// read/write/edit tool, so its envelope must speak the guest methods and never
+// the off-mode tool names (R7).
+func TestPlanEnvelopeNamesTheDeclaredSurface(t *testing.T) {
+	e := session.Entry{Plan: true, Message: &llm.Message{Role: llm.RoleUser,
+		Content: []llm.ContentBlock{{Type: llm.BlockText, Text: "make a plan"}}}}
+	off := planExtra(e, false)
+	on := planExtra(e, true)
+	if len(off) != 1 || len(on) != 1 {
+		t.Fatalf("envelopes = %d/%d, want one each", len(off), len(on))
+	}
+	if !strings.Contains(off[0].Text, "with the write tool") || strings.Contains(off[0].Text, "tools.stageWrite") {
+		t.Fatalf("the off envelope does not name the off surface: %s", off[0].Text)
+	}
+	if !strings.Contains(on[0].Text, "tools.stageWrite") || strings.Contains(on[0].Text, "The write and edit tools") ||
+		strings.Contains(on[0].Text, "with the write tool") {
+		t.Fatalf("the on envelope names a tool mode on does not declare: %s", on[0].Text)
 	}
 }
