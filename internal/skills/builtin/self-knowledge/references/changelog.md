@@ -28,7 +28,19 @@ every mutating direct call in **both** modes (an off `write`/`edit`/`shell`/`mcp
 and leaves a sidecar that resume reconciles), which is the accepted off-mode durability change
 recorded in SPECS §4.
 
-### Windows: three defects the cross-build could not see
+### Fixed — a skill write is refused once per phase, not once per defect
+
+The self-managed-skills validator returned at the first defect, so a model fixing a
+write learned one problem per round trip with the whole conversation re-sent: the
+Windows harness measured six refusals in a row and ~115k prompt tokens on a
+three-line scenario. It now collects the independent defects phase by phase — every
+malformed body line in one refusal, every added rule over the line or `<when>` cap in
+another — and returns each phase's list where its check already ran, so the body cap
+still reports before the per-line caps. A single defect keeps its exact wording and
+`refused: ` prefix, and state-dependent rules (provenance transitions, a claim this
+session never ran) stay first-error because they depend on one another.
+
+### Windows: four defects the cross-build could not see
 
 A native run of the lock manual on Windows failed every session at the first prompt with a bare
 `Access is denied`: the transcript was opened `O_WRONLY|O_APPEND`, Go clears `GENERIC_WRITE` when
@@ -47,6 +59,11 @@ backstop, and a call that cannot be contained logs `containment: unavailable` ra
 silently. Unix is unchanged (`Setpgid` plus kill-on-cancel already cover it; nothing portable
 survives a `SIGKILL` of the parent). CI now runs the lock packages and the containment test on
 windows-latest, and a named test step fails unless the named test actually ran.
+
+A fourth native-only defect sat in the journal's retirement path: `flock` opened its lock file
+without `FILE_SHARE_DELETE`, and because the journal retires by unlinking its lock while the handle
+is still open, every retirement returned a sharing violation. `openLockFile` now shares delete
+(pinned by the lock suite that runs on windows-latest).
 
 ## v0.8.5 (2026-11-21)
 
