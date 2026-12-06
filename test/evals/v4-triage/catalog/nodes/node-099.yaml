@@ -1,0 +1,5 @@
+id: node-099
+kind: retired
+region: r3
+timeout_ms: 783
+inputs: [edge-099]

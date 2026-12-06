@@ -1,0 +1,5 @@
+id: edge-090
+kind: retired
+from: node-033
+to: node-090
+budget_ms: 870

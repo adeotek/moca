@@ -139,6 +139,14 @@
     // "recordNudge": true
   },
 
+  // Code mode (docs/specs/codemode.md): "on" declares an exclusive `codemode`
+  // tool (plus `web`) and demotes every other builtin to script-only; "off" is
+  // the ordinary surface. Absent means "off". User config only — a project's
+  // `.moca/config.jsonc` may not set it, and changing it needs a new process.
+  // EXPERIMENTAL (v0.9.0). Measured 0.74 tokens per solved task on a 97-file change and 1.25 on a
+  // small read-only task: enable it for bulk work, not as a default.
+  // "codemode": { "mode": "off" },      // "off" | "on"
+
   // Diagnostic log: ~/.local/state/moca/logs (MOCA_LOG overrides for one run).
   "log": { "level": "info" } // "info" | "debug" | "off"
 }

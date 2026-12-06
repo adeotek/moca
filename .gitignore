@@ -23,6 +23,12 @@ dist/
 # os
 .DS_Store
 
+# python — the eval fixtures' gen.py imports its oracle; running it writes a
+# bytecode cache beside the fixture (`test/evals/v4-triage/__pycache__/`).
+# The selftest sets PYTHONDONTWRITEBYTECODE, this catches a manual run.
+__pycache__/
+*.pyc
+
 # graphify — commit only the curated outputs; the rest is machine-local/regenerable
 **/graphify-out/*
 !**/graphify-out/GRAPH_REPORT.md

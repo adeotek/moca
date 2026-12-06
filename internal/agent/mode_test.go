@@ -12,6 +12,7 @@ import (
 	"github.com/adeotek/moca/internal/config"
 	"github.com/adeotek/moca/internal/permissions"
 	"github.com/adeotek/moca/internal/session"
+	"github.com/adeotek/moca/internal/tools"
 )
 
 func TestSetModeSwapsCheckers(t *testing.T) {
@@ -33,6 +34,29 @@ func TestSetModeSwapsCheckers(t *testing.T) {
 	last := a.entries[len(a.entries)-1].PermissionMode
 	if last.Mode != "ask" || last.Yolo || last.Plan {
 		t.Fatalf("entry %+v", last)
+	}
+}
+
+// yolo widens writes; it must not narrow the codemode guest's reads. The
+// mode-on prompt lists skill/prompt/spill paths, and the guest's read backend
+// takes them from the path checker's ReadRoots — which Unjailed must carry.
+func TestYoloKeepsTheSessionReadRoots(t *testing.T) {
+	a, _, _ := startTest(t, newScript(t), 40)
+	before, ok := a.opts.Env.Paths.(tools.ReadRoots)
+	if !ok {
+		t.Fatalf("the ask-mode checker has no read roots: %T", a.opts.Env.Paths)
+	}
+	want := before.ReadRoots()
+	if len(want) == 0 {
+		t.Fatal("the session read roots are empty")
+	}
+	a.SetMode(ModeYolo)
+	after, ok := a.opts.Env.Paths.(tools.ReadRoots)
+	if !ok {
+		t.Fatalf("yolo's checker has no ReadRoots: %T", a.opts.Env.Paths)
+	}
+	if got := after.ReadRoots(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("yolo read roots = %v, want %v", got, want)
 	}
 }
 

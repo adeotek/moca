@@ -10,6 +10,7 @@ import (
 	"github.com/adeotek/moca/internal/llm"
 	"github.com/adeotek/moca/internal/provider"
 	"github.com/adeotek/moca/internal/session"
+	"github.com/adeotek/moca/internal/tools"
 )
 
 type savedModel struct {
@@ -224,6 +225,18 @@ func (a *Agent) Steer(text, typed string) {
 	a.mu.Lock()
 	a.steer = append(a.steer, steerMsg{text: text, typed: typed})
 	a.mu.Unlock()
+}
+
+// interrupt is the codemode admission barrier (§4.2): a queued steering
+// message stops every nested admission inside a running program and every later
+// outer sibling in the same turn. It only reads the queue — applySteering is
+// still its single consumer, so the text is delivered exactly once, after all
+// of the batch's result pairs.
+func (a *Agent) interrupt() string {
+	if a.PendingSteering() > 0 {
+		return tools.InterruptSteer
+	}
+	return ""
 }
 
 // PendingSteering is the number of queued steering messages not yet applied.

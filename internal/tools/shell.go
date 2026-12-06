@@ -125,23 +125,88 @@ func approve(ctx context.Context, env *Env, need, every []string, command string
 	}
 }
 
+// ShellBeforeDispatch is the live lane's pre-dispatch barrier: it records the
+// effect's content-free intent and returns an error to refuse dispatch. It runs
+// after every policy decision and immediately before the process starts, so a
+// refusal here means nothing ran. The direct tool passes nil and is unchanged.
+type ShellBeforeDispatch func() error
+
+// shellRun is one shell invocation's full record: the ordinary Result (which is
+// exactly what the direct tool returns) plus the host facts the live lane needs
+// to settle an effect row without parsing model-facing text.
+type shellRun struct {
+	Result
+	Started  bool // the process actually started
+	ExitCode int
+	TimedOut bool
+	Output   string // the captured output before model-facing truncation
+	CtxErr   error  // the parent context's error after the join, if any
+	Err      error  // RunShell's error
+	// Class names why nothing was dispatched: "invalid_args" (the call never
+	// reached policy), "refused" (policy, a guard or the pre-dispatch barrier
+	// said no) or "" (the call was admitted; Started says whether the process
+	// actually started).
+	Class string
+}
+
+// Run is one direct shell call. A mutating direct call is journaled in every
+// mode (P6b): a content-free effect intent is synced after every policy
+// decision and immediately before the process exists, and the host's outcome
+// after it settles. A journal that could not be opened refuses dispatch —
+// never an unjournaled effect — and a refused call writes no journal.
 func (shellTool) Run(ctx context.Context, env *Env, input json.RawMessage) Result {
+	if env.Journal == nil && !env.JournalRequired {
+		return shellTool{}.run(ctx, env, input, nil).Result
+	}
+	if env.Journal == nil {
+		return errorf("refused: the crash journal could not be opened with verified exclusive ownership; the command was not run and nothing changed (%s)", JournalRemedy)
+	}
+	id, ok := env.nextEffect()
+	if !ok {
+		return errorf("refused: this call has no persistence identity (no journal-anchored outer tool_use entry), so the command was refused rather than run unrecorded")
+	}
+	begun := false
+	rep := shellTool{}.run(ctx, env, input, func() error {
+		if err := env.Journal.BeginLive(); err != nil {
+			return fmt.Errorf("the crash journal could not record this command before it ran (%v); the command was not run (%s)", err, journalRefusalRemedy(err))
+		}
+		if err := env.Journal.EffectIntent(JournalEffect{Seq: id.Seq, Op: "shell"}); err != nil {
+			_ = env.Journal.Abort("the command's journal intent could not be recorded")
+			return fmt.Errorf("the crash journal could not record this command's intent (%v); the command was not run (%s)", err, JournalRemedy)
+		}
+		begun = true
+		return nil
+	})
+	if begun {
+		outcome, cause := settleShell(ctx, rep)
+		if err := env.Journal.EffectOutcome(JournalEffect{Seq: id.Seq, Op: "shell"}, outcome, cause); err != nil {
+			slog.Debug("shell: effect outcome could not be journaled; a resume reports it unknown", "seq", id.Seq, "err", err)
+		}
+	}
+	return rep.Result
+}
+
+// run is the whole ordinary shell tool. before is the live lane's journal
+// barrier; every other caller (the direct tool, plan mode, tests) passes nil,
+// so the policy ladder, guards, deadlines, output handling and verification
+// accounting are the same code for both paths.
+func (shellTool) run(ctx context.Context, env *Env, input json.RawMessage, before ShellBeforeDispatch) shellRun {
 	var a struct {
 		Command string `json:"command"`
 		Timeout *int   `json:"timeout"`
 	}
 	if r := decode(input, &a); r != nil {
-		return *r
+		return shellRun{Result: *r, Class: "invalid_args"}
 	}
 	timeout := 30
 	if a.Timeout != nil {
 		timeout = *a.Timeout
 	}
 	if timeout < 1 || timeout > 300 {
-		return errorf("timeout must be 1..300 seconds")
+		return shellRun{Result: errorf("timeout must be 1..300 seconds"), Class: "invalid_args"}
 	}
 	if strings.TrimSpace(a.Command) == "" {
-		return errorf("empty command")
+		return shellRun{Result: errorf("empty command"), Class: "invalid_args"}
 	}
 	need, every, unsure, err := env.Commands.Check(a.Command)
 	if err != nil {
@@ -152,7 +217,7 @@ func (shellTool) Run(ctx context.Context, env *Env, input json.RawMessage) Resul
 		if errors.As(err, &ie) && ie.Internal() {
 			env.internalRefusal = true
 		}
-		return errorf("refused: %v", err)
+		return shellRun{Result: errorf("refused: %v", err), Class: "refused"}
 	}
 	// Stateful-file guard (§10): refuse a SQLite open that would consume a
 	// sidecar the database engine will delete, unless the run has copied it.
@@ -161,7 +226,7 @@ func (shellTool) Run(ctx context.Context, env *Env, input json.RawMessage) Resul
 	refusal, copies := sqliteSidecarGuard(env, a.Command)
 	if refusal != "" {
 		env.internalRefusal = true // moca's own guard, not the project's wisdom
-		return errorf("%s", refusal)
+		return shellRun{Result: errorf("%s", refusal), Class: "refused"}
 	}
 	if len(unsure) > 0 {
 		// The auto table's unsure tier goes to the classifier first (§7.5):
@@ -175,15 +240,26 @@ func (shellTool) Run(ctx context.Context, env *Env, input json.RawMessage) Resul
 		need = append(need, unsure...)
 	}
 	if err := approve(ctx, env, need, every, a.Command); err != nil {
-		return errorf("%v", err)
+		return shellRun{Result: errorf("%v", err), Class: "refused"}
+	}
+	// Everything that can refuse has refused. The live lane records its
+	// content-free intent here, before the process exists; an error refuses
+	// dispatch rather than running an unrecorded effect.
+	if before != nil {
+		if err := before(); err != nil {
+			return shellRun{Result: errorf("refused: %v", err), Class: "refused"}
+		}
 	}
 	out, err := RunShell(ctx, env.Root, env.ShellEnv, a.Command, time.Duration(timeout)*time.Second)
+	rep := shellRun{Started: out.Started, ExitCode: out.ExitCode, TimedOut: out.TimedOut,
+		Output: out.Output, CtxErr: ctx.Err(), Err: err}
 	if err != nil {
-		return errorf("%v", err)
+		rep.Result = errorf("%v", err)
+		return rep
 	}
 	if out.ExitCode == 0 && !out.TimedOut {
-		// Only a copy that actually happened unlocks a later open (§10);
-		// a failed cp leaves the refusal in place.
+		// Only a copy that actually happened unlocks a later open (§10); a
+		// failed cp leaves the refusal in place.
 		env.markCopied(copies...)
 	}
 	body := Truncate(out.Output, shellMaxOutput)
@@ -234,8 +310,9 @@ func (shellTool) Run(ctx context.Context, env *Env, input json.RawMessage) Resul
 			env.TestFailed, env.FailingTest = false, ""
 		}
 	}
-	return Result{Content: body + status, IsError: out.ExitCode != 0 || out.TimedOut,
+	rep.Result = Result{Content: body + status, IsError: out.ExitCode != 0 || out.TimedOut,
 		Summary: fmt.Sprintf("%s %s", short, status), Detail: Truncate(out.Output, shellDetailMax)}
+	return rep
 }
 
 // testRunners identify a test run from its command line (case-insensitive).

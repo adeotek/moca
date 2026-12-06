@@ -1,0 +1,5 @@
+# metrics-sink — owned by platform. Generated from the service template.
+name: metrics-sink
+image: ghcr.io/acme/metrics-sink:2.2.14
+replicas: 4
+mode: blue-green

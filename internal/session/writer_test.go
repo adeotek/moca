@@ -216,3 +216,32 @@ func TestOpenRefusesWhileAnotherWriterHoldsTheFile(t *testing.T) {
 	}
 	w2.Close()
 }
+
+// Sync is the transcript's durability seam: the journal's begin record names a
+// persisted tool_use entry, so that entry must reach disk before the record
+// exists. A writer with no file yet has nothing to sync.
+func TestWriterSyncUsesTheDurabilitySeam(t *testing.T) {
+	old := writerSync
+	calls := 0
+	writerSync = func(f *os.File) error { calls++; return nil }
+	defer func() { writerSync = old }()
+
+	w, err := Create(t.TempDir(), Header{Workdir: "/w"}, "sync")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	if err := w.Sync(); err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("Sync called the durability seam %d times, want 1", calls)
+	}
+	lazy, err := CreateLazy(t.TempDir(), Header{Workdir: "/w"}, "lazy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := lazy.Sync(); err != nil || calls != 1 {
+		t.Fatalf("a deferred writer has nothing to sync: err=%v calls=%d", err, calls)
+	}
+}

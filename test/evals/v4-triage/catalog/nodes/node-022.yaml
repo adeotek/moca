@@ -1,0 +1,5 @@
+id: node-022
+kind: retired
+region: r2
+timeout_ms: 694
+inputs: [edge-022]

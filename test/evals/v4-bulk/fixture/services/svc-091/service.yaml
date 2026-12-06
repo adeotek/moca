@@ -1,0 +1,5 @@
+# svc-091 — owned by platform. Generated from the service template.
+name: svc-091
+image: ghcr.io/acme/svc-091:2.1.41
+replicas: 3
+mode: rolling

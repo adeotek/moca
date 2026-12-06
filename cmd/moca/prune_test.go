@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/adeotek/moca/internal/session"
 )
 
 // pruneEnv points the data dir at a temp dir holding two leftovers (an older
@@ -117,6 +119,38 @@ func TestFormatBytes(t *testing.T) {
 	for in, want := range map[int64]string{0: "0 B", 1023: "1023 B", 1024: "1.0 KiB", 1536: "1.5 KiB", 5 << 20: "5.0 MiB"} {
 		if got := formatBytes(in); got != want {
 			t.Errorf("formatBytes(%d) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// moca prune cleans builtin extractions only: a stored session and the
+// changeset journal that a crash left beside its transcript are recoverable
+// evidence, never garbage.
+func TestPruneKeepsSessionsAndJournals(t *testing.T) {
+	pruneEnv(t)
+	dir := filepath.Join(os.Getenv("XDG_DATA_HOME"), "moca", "sessions")
+	w, err := session.Create(dir, session.Header{Workdir: "/w"}, "p")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := w.Path()
+	j, err := session.OpenChangesetJournal(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := j.Begin("entry-1", 0, []session.JournalTarget{{Op: "create", Path: "a.txt", Absent: true}}, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.Close(); err != nil { // a crash: the evidence stays
+		t.Fatal(err)
+	}
+	w.Close()
+	if code, _, errb := execPrune(t); code != exitOK {
+		t.Fatalf("exit %d, stderr: %s", code, errb)
+	}
+	for _, p := range []string{path, session.ChangesetJournalPath(path), session.ChangesetLockPath(path)} {
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("prune removed recoverable evidence %s: %v", p, err)
 		}
 	}
 }

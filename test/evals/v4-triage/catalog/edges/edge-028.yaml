@@ -1,0 +1,5 @@
+id: edge-028
+kind: edge
+from: node-099
+to: node-028
+budget_ms: 584

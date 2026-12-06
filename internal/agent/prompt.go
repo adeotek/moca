@@ -31,6 +31,11 @@ type PromptInput struct {
 	// SelfManaged carries the self-managed skills policy (nil = the feature
 	// is off for this session, and the prompt carries nothing about it).
 	SelfManaged *SelfManagedInput
+	// Codemode selects the mode-on prompt variant: the codemode tool is the
+	// only file tool, so the fixed text describes its guest API and names no
+	// write or shell capability (§2). False renders the off template, byte for
+	// byte (TestOffPromptIsByteIdentical).
+	Codemode bool
 }
 
 // SelfManagedInput carries the self-managed skills policy into the system
@@ -67,11 +72,23 @@ var embeddedTemplate string
 //go:embed system-prompt-env.md
 var embeddedEnvTemplate string
 
+// The mode-on variant of the fixed text (§2): one codemode tool plus the
+// direct web tool, the guest API exactly as the tool description states it,
+// and no write/shell tool to name. It renders through the same {{token}}
+// replacer and always ends with the environment block, so SplitSystemPrompt's
+// head/tail split is the same contract in both modes. It deliberately carries
+// no {{rtk}} slot: there is no shell in this mode to spend rtk on.
+//
+//go:embed system-prompt-codemode.md
+var embeddedCodemodeTemplate string
+
 // promptTemplate trims the file's trailing newline: the markdown file ends
 // with one (editors, diffs), the prompt text must not.
 var promptTemplate = strings.TrimRight(embeddedTemplate, "\n")
 
 var envTemplate = strings.TrimRight(embeddedEnvTemplate, "\n")
+
+var codemodePromptTemplate = strings.TrimRight(embeddedCodemodeTemplate, "\n")
 
 // renderPrompt resolves every {{token}} in one NewReplacer pass over one of
 // the two embedded templates (the fixed text and the environment block) —
@@ -115,10 +132,18 @@ func BuildSystemPrompt(in PromptInput) string {
 	sections := make([]string, 0, 6+len(in.Instructions))
 	add := func(s string) { sections = append(sections, strings.TrimSpace(s)) }
 
-	add(renderPrompt(promptTemplate, in, verify, rtk))
+	fixed := promptTemplate
+	if in.Codemode {
+		fixed = codemodePromptTemplate
+	}
+	add(renderPrompt(fixed, in, verify, rtk))
 	if len(in.Skills) > 0 {
 		var b strings.Builder
-		b.WriteString("# Skills\nLoad a skill's instructions with read on its path when the task matches.\n")
+		if in.Codemode {
+			b.WriteString("# Skills\nLoad a skill's instructions with a codemode program that reads its path (tools.read) when the task matches.\n")
+		} else {
+			b.WriteString("# Skills\nLoad a skill's instructions with read on its path when the task matches.\n")
+		}
 		for _, s := range in.Skills {
 			if s.Auto {
 				fmt.Fprintf(&b, "- %s: %s (%s) (auto)\n", s.Name, oneLine(s.Description), s.Path)
@@ -137,7 +162,9 @@ func BuildSystemPrompt(in PromptInput) string {
 		}
 		add(b.String())
 	}
-	if in.SelfManaged != nil {
+	// The self-managed block is a write contract: mode on declares no write
+	// tool, so the block (and its guard) belongs to off only.
+	if in.SelfManaged != nil && !in.Codemode {
 		var b strings.Builder
 		b.WriteString(selfManagedProbe(in.SelfManaged.Dir))
 		b.WriteString("- Write one only when something durable came up: a rule the user stated, a practice this\n" +
@@ -153,9 +180,16 @@ func BuildSystemPrompt(in PromptInput) string {
 			"  `(×2, <today>)`, and a ×2 line is final. When a rule is wrong, fix or delete it in the same turn.\n")
 		add(b.String())
 	}
+	// Mode on declares no mcp tool, but the live codemode lane can call the
+	// same servers through tools.mcp.call: the roster names them without
+	// advertising a tool this surface does not declare.
 	if len(in.Servers) > 0 {
 		var b strings.Builder
-		b.WriteString("# MCP servers (use the mcp tool)\n")
+		if in.Codemode {
+			b.WriteString("# MCP servers (call them inside a live codemode program)\n")
+		} else {
+			b.WriteString("# MCP servers (use the mcp tool)\n")
+		}
 		for _, s := range in.Servers {
 			if s.Description != "" {
 				fmt.Fprintf(&b, "- %s: %s\n", s.Name, s.Description)

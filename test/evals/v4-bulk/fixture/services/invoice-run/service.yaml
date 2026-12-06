@@ -1,0 +1,5 @@
+# invoice-run — owned by platform. Generated from the service template.
+name: invoice-run
+image: ghcr.io/acme/invoice-run:2.2.19
+replicas: 3
+mode: rolling

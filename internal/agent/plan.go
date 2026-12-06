@@ -83,6 +83,17 @@ const planEnvelope = "[plan mode] You are producing an implementation plan, not 
 	"Plan format: a one-paragraph goal; current state (file paths); numbered steps as `- [ ]` checkboxes (each: what changes, which files, how it is verified); then verification, out-of-scope and risks/decisions sections. " +
 	"Do not modify any other file."
 
+// planEnvelopeCodemode is the same contract for the exclusive surface: mode
+// on declares neither read nor write tool, so an envelope naming them would
+// tell the model to call tools it does not have. The guest methods are the
+// stage lane's, and the stage lane enforces the same docs/plans zone.
+const planEnvelopeCodemode = "[plan mode] You are producing an implementation plan, not making changes. " +
+	"Investigate inside a codemode program with tools.read/tools.search/tools.ls/tools.batchRead as needed — tools.shell and tools.mcp.call run under the normal permission rules, and you must use them only to inspect, never to change anything. " +
+	"The stage lane refuses any path outside docs/plans (tools.stageWrite and tools.stageEdit). " +
+	"Then write the plan to docs/plans/<kebab-case-slug>.md with tools.stageWrite in a codemode program (tools.stageEdit to update an existing one) and stop with a 3-5 line summary naming the file. " +
+	"Plan format: a one-paragraph goal; current state (file paths); numbered steps as `- [ ]` checkboxes (each: what changes, which files, how it is verified); then verification, out-of-scope and risks/decisions sections. " +
+	"Do not modify any other file."
+
 // planOffNote is appended once when plan mode turns off. The envelopes
 // attached to earlier messages cannot be un-sent, so the note says they no
 // longer apply.
@@ -94,10 +105,22 @@ const planOffNote = "[plan mode is off] The plan-mode instructions attached to e
 const planNudge = "You are in plan mode and this run has not written a plan file under docs/plans/ yet. " +
 	"Write the deliverable now (write for a new plan, edit to update one), then summarize in 3-5 lines."
 
+// planNudgeCodemode names the guest methods for mode on.
+const planNudgeCodemode = "You are in plan mode and this run has not written a plan file under docs/plans/ yet. " +
+	"Write the deliverable now (tools.stageWrite for a new plan, tools.stageEdit to update one, inside a codemode program), then summarize in 3-5 lines."
+
 // planReserveText is persisted two steps before a plan run's tool-less
 // wrap-up when its file is still missing (§14).
 const planReserveText = "You are running out of steps for this plan-mode run. Write the plan file under docs/plans/ now " +
 	"with what you know (mark open questions in its risks section), then summarize in 3-5 lines."
+
+// planNudgeText picks the nudge that names the tools this surface declares.
+func (a *Agent) planNudgeText() string {
+	if a.codemode {
+		return planNudgeCodemode
+	}
+	return planNudge
+}
 
 // warnPlanMissing flags a plan run ending without its deliverable — after
 // the nudge, or at the tool-less maxSteps wrap-up.
@@ -109,16 +132,20 @@ func (a *Agent) warnPlanMissing() {
 
 // planExtra is the per-entry hook session.MessagesWith runs for each user
 // message entry: a flagged entry (appended while plan mode was on, §13) gets
-// the envelope appended immediately after its own blocks — before any later
-// entry merges in, so an entry appended later can never move or drop the
+// its surface's envelope appended immediately after its own blocks — before any
+// later entry merges in, so an entry appended later can never move or drop the
 // envelope an earlier request already carried.
-func planExtra(e session.Entry) []llm.ContentBlock {
+func planExtra(e session.Entry, codemode bool) []llm.ContentBlock {
 	if !e.Plan || e.Message == nil || e.Message.Role != llm.RoleUser {
 		return nil
 	}
+	text := planEnvelope
+	if codemode {
+		text = planEnvelopeCodemode
+	}
 	for _, b := range e.Message.Content {
 		if b.Type == llm.BlockText {
-			return []llm.ContentBlock{{Type: llm.BlockText, Text: planEnvelope}}
+			return []llm.ContentBlock{{Type: llm.BlockText, Text: text}}
 		}
 	}
 	return nil

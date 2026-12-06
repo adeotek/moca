@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"strings"
@@ -15,6 +16,10 @@ type ShellOutput struct {
 	Output   string
 	ExitCode int
 	TimedOut bool
+	// Started reports whether the process actually started. A fork/exec
+	// failure returns Started=false with no side effect, while a wait error
+	// after Start is an ambiguous effect — the live lane records the difference.
+	Started bool
 }
 
 var forcedEnv = []string{"PAGER=cat", "GIT_PAGER=cat", "GIT_EDITOR=true", "GIT_TERMINAL_PROMPT=0"}
@@ -55,6 +60,16 @@ func RunShell(ctx context.Context, dir string, env []string, command string, tim
 	if err := cmd.Start(); err != nil {
 		return ShellOutput{}, err
 	}
+	// Contain the call's process tree for its whole life. The release runs on
+	// every return path, after Wait has reaped the child; see the per-platform
+	// files for what it guarantees.
+	if release, cerr := containProcess(cmd); cerr != nil {
+		// Never silent: an uncontained shell call is the exact defect this
+		// path exists to end, and a quiet fallback would hide it again.
+		slog.Warn("containment: unavailable", "reason", cerr)
+	} else {
+		defer release()
+	}
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
 	var werr error
@@ -64,7 +79,7 @@ func RunShell(ctx context.Context, dir string, env []string, command string, tim
 		KillProcessGroup(cmd)
 		werr = <-done
 	}
-	out := ShellOutput{Output: strings.ToValidUTF8(w.String(), "\uFFFD")}
+	out := ShellOutput{Output: strings.ToValidUTF8(w.String(), "\uFFFD"), Started: true}
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		out.TimedOut = true
 	}

@@ -1,0 +1,5 @@
+id: node-049
+kind: node
+region: r1
+timeout_ms: 773
+inputs: [edge-049]

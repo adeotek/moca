@@ -42,7 +42,15 @@ while [ $# -gt 0 ]; do
   esac
 done
 if [ ${#SCENARIOS[@]} -eq 0 ]; then
-  for d in "$EVALS"/*/; do [ -f "$d/prompt.txt" ] && SCENARIOS+=("$(basename "$d")"); done
+  for d in "$EVALS"/*/; do
+    s="$(basename "$d")"
+    # The two frozen campaign workloads stay out of the ordinary corpus: a
+    # 97-file and a 200-file fixture would change every run's cost and pass
+    # rate, and neither ships testdata/reference (their own selftest.sh is the
+    # hermetic gate). Name them explicitly to run them.
+    case "$s" in v4-bulk|v4-triage) continue ;; esac
+    [ -f "$d/prompt.txt" ] && SCENARIOS+=("$s")
+  done
 fi
 
 if ! command -v go >/dev/null 2>&1; then
@@ -124,6 +132,19 @@ if [ "$SELFTEST" = 1 ]; then
     fresh_repo "$s" "$work"
     if (cd "$work" && VARIANT=on bash "$EVALS/$s/check.sh" >/dev/null 2>&1); then
       echo "FAIL $s: checker passes the untouched fixture"; bad=1
+    fi
+    # A frozen campaign workload owns its checker: its selftest.sh rebuilds the
+    # fixture from gen.py, proves the checker both ways and runs its negative
+    # controls. The generic reference arm cannot apply — neither ships a
+    # testdata/reference (the fixture is 97/200 files, not a reference overlay).
+    if [ ! -d "$EVALS/$s/testdata/reference" ] && [ -f "$EVALS/$s/selftest.sh" ]; then
+      if out=$(bash "$EVALS/$s/selftest.sh" 2>&1); then
+        echo "ok   $s (own selftest)"
+      else
+        echo "FAIL $s: own selftest: $out"; bad=1
+      fi
+      rm -rf "$work"
+      continue
     fi
     if [ -d "$EVALS/$s/testdata/reference" ]; then
       cp -r "$EVALS/$s/testdata/reference/." "$work/"

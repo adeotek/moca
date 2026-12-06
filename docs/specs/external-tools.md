@@ -13,6 +13,13 @@ seeded standard skill (`internal/skills/seed/rtk/`, planted in
 `~/.config/moca/skills/rtk/` on start when missing — see below) teaching the
 model to prefer `rtk <cmd>` variants.
 
+The seeded skill is kept current with **rtk 1.3.0** (verified 2026-12-03 against
+the latest Homebrew/GitHub release and `rtk --help`): it documents the wrapper
+families, and the 1.3 read-side surface the earlier text missed — `rtk log`,
+`rtk json --keys-only`, `rtk diff`, `rtk deps`, `rtk env`, `rtk smart`, `rtk gain`,
+`rtk bypass` (with `proxy` as the deprecated alias) — plus the standing rule that
+`rtk init` configures *other* agents and is not how moca is set up.
+
 The shell analyser unwraps rtk so it cannot launder a non-allowlisted
 command:
 
@@ -57,6 +64,11 @@ On Windows the best-effort analyser unwraps rtk on the same rule, without a
 quoting model or option tables; the Unix analyser stays the reference.
 
 ## graphify
+
+**Current: byte-identical to graphify 0.9.125** — `SKILL.md` plus the eight
+`references/*.md` match the wheel's `claude` bundle by sha256 (verified
+2026-12-03 against PyPI `graphifyy` 0.9.125). The history below records the last
+re-generation and is kept for the "what changed and why" trail.
 
 `graphify` (codebase knowledge graph) is in the default allowlist, and its
 skill is seeded like rtk's: on start moca plants the bundled copy (graphify

@@ -4,12 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
-	"io/fs"
+	"log/slog"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/adeotek/moca/internal/llm"
@@ -34,61 +32,6 @@ func countLines(s string) int {
 	return strings.Count(strings.TrimSuffix(s, "\n"), "\n") + 1
 }
 
-// guardedWrite applies the read guard, the skill guard, snapshot and mode
-// preservation shared by write and edit.
-func guardedWrite(env *Env, abs string, data []byte) error {
-	if err := env.Reads.Check(abs); err != nil {
-		return err
-	}
-	// SkillGuard enforces the self-managed skill contract (§12) on the exact
-	// bytes that would land — for edit, the post-edit content — and only for
-	// paths under SkillDir. Both are unset when the feature is off.
-	// Only a validated skill file counts as "the model is recording": a resource
-	// file beside a hand-written skill, or a loose file in the skills root, is
-	// the user's business and must not consume the one-shot hint.
-	guarded, created := false, false
-	if rel, ok := skillRel(env, abs); ok && env.SkillGuard != nil {
-		if err := env.SkillGuard(abs, rel, data); err != nil {
-			env.skillRefused = true // Registry.Run: the guard's own refusal never arms the hint
-			return err
-		}
-		if isSkillFile(rel) {
-			_, serr := os.Stat(abs)
-			guarded, created = true, errors.Is(serr, fs.ErrNotExist)
-		}
-	}
-	mode := fs.FileMode(0o644)
-	if fi, err := os.Stat(abs); err == nil {
-		mode = fi.Mode().Perm()
-	}
-	do := func() error {
-		if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
-			return err
-		}
-		return os.WriteFile(abs, data, mode)
-	}
-	var err error
-	if env.Snap != nil {
-		err = env.Snap.Guard(abs, do)
-	} else {
-		err = do()
-	}
-	if err != nil {
-		return err
-	}
-	if guarded {
-		env.skillWrote = true // Registry.Run: a landed skill write satisfies the hint
-	}
-	if created {
-		env.SkillCreations++ // counted once the file landed, never on a failed write
-		// The repo is not cold any more: under the validating guard a created
-		// SKILL.md is an auto skill, so later runs of this session must not get
-		// the cold-repo nudge again.
-		env.SkillCold = false
-	}
-	return env.Reads.Record(abs)
-}
-
 func (writeTool) Run(ctx context.Context, env *Env, input json.RawMessage) Result {
 	var a struct {
 		Path    string `json:"path"`
@@ -97,21 +40,9 @@ func (writeTool) Run(ctx context.Context, env *Env, input json.RawMessage) Resul
 	if r := decode(input, &a); r != nil {
 		return *r
 	}
-	abs, err := env.Paths.Resolve(a.Path, true)
-	if env.Plan && (err != nil || !planAllows(env, abs)) {
-		// Plan mode (rev 20): the ask-write roots stay closed too — only
-		// docs/plans/*.md may change.
-		env.internalRefusal = true
-		return errorf("%s", planWriteRefusal)
-	}
-	if err != nil {
-		abs, err = askOutsideWrite(ctx, env, a.Path, err)
-	}
-	if err != nil {
-		return errorf("%v", err)
-	}
-	if fi, err := os.Stat(abs); err == nil && fi.IsDir() {
-		return errorf("%s is a directory", a.Path)
+	abs, bad := writeTarget(ctx, env, a.Path)
+	if bad != nil {
+		return *bad
 	}
 	prevLines, hasPrev := 0, false
 	if fi, err := os.Stat(abs); err == nil && !fi.IsDir() {
@@ -119,8 +50,30 @@ func (writeTool) Run(ctx context.Context, env *Env, input json.RawMessage) Resul
 			prevLines, hasPrev = n, true
 		}
 	}
-	if err := guardedWrite(env, abs, []byte(a.Content)); err != nil {
+	w, err := prepareWrite(env, abs, []byte(a.Content))
+	if err != nil {
 		return errorf("%v", err)
+	}
+	// The journal's begin and content-free intent are durable before the
+	// commit; a required journal that could not record them refuses here,
+	// when nothing has been written yet (P6b). The manifest derives
+	// create/replace from the same absence marker the commit will see.
+	jt, jbad := beginDirectFile(env, "", journalDisplay(env, abs), abs, w.data)
+	if jbad != nil {
+		return *jbad
+	}
+	if err := w.commit(env); err != nil {
+		return errorf("%v", err)
+	}
+	if jt != nil {
+		// A record only follows a postimage verified on disk: a write that
+		// returned nil but left other bytes is unknown, not confirmed.
+		if err := verifyDirectPost(abs, w.data); err != nil {
+			return errorf("%s was written but its postimage could not be verified (%v); the journal keeps this call's intent, so a resume reports it unknown — read the file before changing it", a.Path, err)
+		}
+		if err := env.Journal.Landed(*jt); err != nil {
+			slog.Debug("write: landed file could not be journaled; a resume reports it unknown", "path", a.Path, "err", err)
+		}
 	}
 	if env.Plan {
 		env.PlanWrote = true

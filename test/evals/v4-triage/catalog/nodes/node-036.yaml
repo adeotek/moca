@@ -1,0 +1,5 @@
+id: node-036
+kind: node
+region: r0
+timeout_ms: 752
+inputs: [edge-036]
