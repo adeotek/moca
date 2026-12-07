@@ -87,7 +87,7 @@ func TestShellAnalysisLadder(t *testing.T) {
 		`$'s\x75do' id`: {deny: "non-literal"},
 		"sud? id":       {deny: "non-literal"},
 		"su* id":        {deny: "non-literal"},
-		"s[ud]o id":     {deny: "cannot parse"}, // array-index syntax → parse-level refusal
+		"s[ud]o id":     {deny: "non-literal"}, // mvdan/sh v3.15 parses a[i]-style names; still not a literal, so refused
 		// redirect hardening (review: cd-relative and <> targets)
 		"cd / && echo hi > etc/moca-test": {deny: "relative redirect"},
 		"cd .. && echo hi > x":            {deny: "relative redirect"},
