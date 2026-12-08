@@ -106,6 +106,9 @@ type stageLane struct {
 	// its prose and counts from it, exactly as a batch derives them from its
 	// rows — "not applied" must never describe an unknown or a landed write.
 	singleStatus string
+	// trace is the display-only ledger the codemode tool hands the lane, so a
+	// staged call can print the same line and diff the direct edit tool does.
+	trace *callTrace
 }
 
 func newStageLane(env *Env, lane string) *stageLane {
@@ -383,6 +386,7 @@ func (s *stageLane) stageWrite(raw json.RawMessage) (json.RawMessage, *codemode.
 		return nil, cerr
 	}
 	s.put(t, idx)
+	s.traceStaged("stage.write", t, t.pre, []hunk{{Line: 1, Old: stageDiffLines(t.pre), New: stageDiffLines(t.post)}})
 	return stageReply(t)
 }
 
@@ -412,7 +416,7 @@ func (s *stageLane) stageEdit(raw json.RawMessage) (json.RawMessage, *codemode.C
 	if cerr != nil {
 		return nil, cerr
 	}
-	out, _, err := applyEdit(base, a.OldString, a.NewString, a.ReplaceAll)
+	out, hunks, err := applyEdit(base, a.OldString, a.NewString, a.ReplaceAll)
 	if err != nil {
 		return nil, s.refuse("mismatch", "%s: %v", a.Path, err)
 	}
@@ -424,6 +428,7 @@ func (s *stageLane) stageEdit(raw json.RawMessage) (json.RawMessage, *codemode.C
 		return nil, cerr
 	}
 	s.put(t, idx)
+	s.traceStaged("stage.edit", t, base, hunks)
 	return stageReply(t)
 }
 

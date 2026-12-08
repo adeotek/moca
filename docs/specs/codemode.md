@@ -213,6 +213,22 @@ host ledger and `slog` carry allowlisted metadata only — operation class, coun
 durations, outcomes and paths — never a command, MCP arguments, URL query or userinfo, file
 contents, state values, error bodies or a diff.
 
+**Display trace (v0.9.0).** The TUI is owed what the program did, not only its
+aggregate: each nested call appends one display-only row to the outer result
+(`tools.Result.Trace`) — the operation, its subject (path, command, pattern,
+URL, MCP server/tool), its outcome, and for a staged target the same
+`[+a −d]` and unified diff the direct `edit` prints. The rows do not print as
+separate scrollback items: the aggregate `codemode` item's summary is built
+from them — `ran N commands (cmd1; cmd2)`, `changed N files (path1; path2)`,
+or `read N files`/`searched N patterns` — with the action list trimmed (an
+explicit `…`) so the whole line stays under 128 characters and the duration
+always kept. The full rows (subjects, exit statuses, diffs) open in that item's
+pager. The trace is not part of `Content`, is never sent to the model, is not
+persisted in the session, and does not enter the host ledger, the changeset
+journal or `slog`; `/resume` therefore shows the aggregate from the stored
+envelope without the per-call rows. Each row's detail is bounded, and a trace is never
+the consent manifest: the manifest is the one the question carries.
+
 ## Consent and safety
 
 **Stage resolution.** Every target is resolved under the live file policy before anything is opened.

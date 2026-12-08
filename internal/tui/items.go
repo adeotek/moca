@@ -49,9 +49,15 @@ func (s *Items) AddTool(call llm.ToolCall, r tools.Result) Item {
 		if desc == "" {
 			desc, _, _ = strings.Cut(r.Content, "\n")
 		}
-		return s.add("tool", "✗", call.Name+" "+desc, body)
+		return s.add("tool", "✗", call.Name+" "+trimToolName(call.Name, desc), body)
 	}
-	return s.add("tool", "▸", call.Name+" "+r.Summary, body)
+	return s.add("tool", "▸", call.Name+" "+trimToolName(call.Name, r.Summary), body)
+}
+
+// trimToolName keeps a summary that already names its tool from printing the
+// name twice ("codemode codemode: program ok"): the item line owns the name.
+func trimToolName(name, desc string) string {
+	return strings.TrimPrefix(desc, name+": ")
 }
 
 func (s *Items) Get(n int) (Item, bool) {

@@ -172,7 +172,9 @@ func (codemodeTool) Run(ctx context.Context, env *Env, input json.RawMessage) Re
 	if a.TimeoutMS != nil {
 		opts.Timeout = time.Duration(*a.TimeoutMS) * time.Millisecond
 	}
+	tr := &callTrace{}
 	lane := newStageLane(env, a.Lane)
+	lane.trace = tr
 	live := newLiveLane(env, a.Lane)
 	// A real interactive permission answer is the first of §3's two waits that
 	// suspend the active budget: the question is a human's turn, not the
@@ -189,7 +191,7 @@ func (codemodeTool) Run(ctx context.Context, env *Env, input json.RawMessage) Re
 		defer func() { env.Ask = ask }()
 	}
 	start := time.Now()
-	res, cerr := codemode.DefaultEngine().Execute(ctx, a.Program, codemodeDispatcher(env, local, lane, live), opts)
+	res, cerr := codemode.DefaultEngine().Execute(ctx, a.Program, tr.wrap(codemodeDispatcher(env, local, lane, live)), opts)
 	ms := time.Since(start).Milliseconds()
 	// A stopped program reports the stop as its cause: the engine latched it
 	// mid-program (res.Stop), or the run was cancelled and the engine's own
@@ -201,10 +203,10 @@ func (codemodeTool) Run(ctx context.Context, env *Env, input json.RawMessage) Re
 		stop = Interrupted(ctx, env)
 	}
 	if stop != "" {
-		return codemodeStopped(stop, res, lane, live, ms)
+		return tr.attach(codemodeStopped(stop, res, lane, live, ms))
 	}
 	if cerr != nil {
-		return codemodeFailed(cerr, res, lane, live, ms)
+		return tr.attach(codemodeFailed(cerr, res, lane, live, ms))
 	}
 	// The program returned successfully: this is the only path that can land
 	// staged bytes, and it lands them through the ordinary guarded write path.
@@ -214,9 +216,9 @@ func (codemodeTool) Run(ctx context.Context, env *Env, input json.RawMessage) Re
 		// boundary (a steer in that window): the apply refuses and the result
 		// is the stop, with the batch rows it actually reached.
 		if cause := Interrupted(ctx, env); cause != "" {
-			return codemodeStopped(cause, res, lane, live, ms)
+			return tr.attach(codemodeStopped(cause, res, lane, live, ms))
 		}
-		return codemodeFailed(aerr, res, lane, live, ms)
+		return tr.attach(codemodeFailed(aerr, res, lane, live, ms))
 	}
 	value := res.Value
 	if len(value) == 0 {
@@ -233,14 +235,11 @@ func (codemodeTool) Run(ctx context.Context, env *Env, input json.RawMessage) Re
 	if err != nil {
 		return errorf("codemode: the result could not be encoded: %v", err)
 	}
-	summary := fmt.Sprintf("codemode: program ok (%d calls, %dms)", res.Calls, ms)
-	switch {
-	case batch != nil:
-		summary = fmt.Sprintf("codemode: applied %d of %d files (%d calls, %dms)", batch.Applied, batch.Staged, res.Calls, ms)
-	case len(applied) == 1:
-		summary = fmt.Sprintf("codemode: applied %s (%d calls, %dms)", applied[0].Path, res.Calls, ms)
+	summary := tr.summary(ms)
+	if summary == "" {
+		summary = fmt.Sprintf("program ok (%dms)", ms)
 	}
-	return Result{Content: string(b), Summary: summary}
+	return tr.attach(Result{Content: string(b), Summary: summary})
 }
 
 // stoppedText is the model-facing fact of an admission stop (§4.2).
@@ -316,7 +315,7 @@ func codemodeStopped(cause string, res codemode.Result, lane *stageLane, live *l
 	if err != nil {
 		return errorf("codemode: stopped (%s): the result could not be encoded: %v", cause, err)
 	}
-	return Result{Content: string(b), IsError: true, Summary: "codemode: stopped (" + cause + ")"}
+	return Result{Content: string(b), IsError: true, Summary: "stopped (" + cause + ")"}
 }
 
 // landedPaths is the failed/stopped receipt's landed list: the staged files
@@ -384,7 +383,11 @@ func codemodeFailed(cerr *codemode.CallError, res codemode.Result, lane *stageLa
 	if err != nil {
 		return errorf("codemode: %s: %s", cerr.Class, cerr.Message)
 	}
-	return Result{Content: string(b), IsError: true, Summary: "codemode: " + cerr.Class}
+	summary := cerr.Class
+	if summary == "" {
+		summary = "failed"
+	}
+	return Result{Content: string(b), IsError: true, Summary: summary}
 }
 
 // guestPathArg reads the guest's `path` argument without validating it: the

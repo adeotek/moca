@@ -2,6 +2,7 @@ package tui
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 
 	"github.com/adeotek/moca/internal/llm"
@@ -20,6 +21,8 @@ func toolArgSummary(call llm.ToolCall) string {
 		Action  string `json:"action"`
 		Query   string `json:"query"`
 		URL     string `json:"url"`
+		Program string `json:"program"`
+		Lane    string `json:"lane"`
 	}
 	if json.Unmarshal(call.Input, &a) != nil {
 		return ""
@@ -46,6 +49,17 @@ func toolArgSummary(call llm.ToolCall) string {
 		} else {
 			s = a.Query
 		}
+	case "codemode":
+		lane := a.Lane
+		if lane == "" {
+			lane = "stage"
+		}
+		s = "program (" + lane + " lane"
+		if a.Program != "" {
+			n := strings.Count(strings.TrimRight(a.Program, "\n"), "\n") + 1
+			s += fmt.Sprintf(", %d lines", n)
+		}
+		s += ")"
 	case "mcp":
 		switch {
 		case a.Server != "" && a.Tool != "":

@@ -21,6 +21,23 @@ type Result struct {
 	IsError bool
 	Summary string
 	Detail  string
+	// Trace is the display-only ledger of a composite tool's inner actions
+	// (codemode's nested calls): the compact codemode summary is built from
+	// it and the TUI shows it in the aggregate item's pager. It is never part
+	// of Content, never sent to the model and never persisted in the session.
+	Trace []TraceRow
+}
+
+// TraceRow is one display-only row of a composite tool's inner actions: the
+// tool name, its one-line summary, an optional pager/diff body, whether the
+// inner action failed, and the subject the compact summary lists (a command
+// or a changed path; empty when the call was refused and never ran).
+type TraceRow struct {
+	Name    string
+	Summary string
+	Detail  string
+	IsError bool
+	Subject string
 }
 
 type Tool interface {
