@@ -371,6 +371,35 @@ func (j *liveJournal) EffectOutcome(e JournalEffect, outcome, cause string) erro
 	return nil
 }
 
+// The display records the runner's pre-truncation capture, its effective
+// timeout and its per-op elapsed around the whole invocation — the host facts
+// the model-facing 12 000-byte window hides.
+func TestLiveShellDisplayKeepsThePreTruncationCapture(t *testing.T) {
+	env, _ := liveEnv(t)
+	env.CaptureCodemodeDisplay = true
+	r := liveRun(t, env, `await tools.shell({command: "seq 1 5000"}); return "ok";`)
+	if r.IsError {
+		t.Fatalf("program failed: %s", r.Content)
+	}
+	d := r.CodemodeDisplay
+	if d == nil || len(d.Ops) != 1 {
+		t.Fatalf("display = %+v, want one shell block", d)
+	}
+	op := d.Ops[0]
+	if len(op.Output) <= shellMaxOutput {
+		t.Fatalf("captured display output = %d bytes, want the pre-truncation capture above %d", len(op.Output), shellMaxOutput)
+	}
+	if !strings.Contains(op.Output, "5000") {
+		t.Fatal("the captured display output lost its tail")
+	}
+	if op.Timeout != 30*time.Second {
+		t.Fatalf("timeout = %v, want the effective 30s default", op.Timeout)
+	}
+	if op.Elapsed <= 0 {
+		t.Fatalf("elapsed = %v, want the per-op duration", op.Elapsed)
+	}
+}
+
 func liveEnv(t *testing.T) (*Env, string) {
 	t.Helper()
 	env, root := testEnv(t)

@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Codemode activity receipts — host-side capture (in progress)
+
+A `codemode` call now leaves a display-only trace of what the host actually
+observed — commands with their real output, exit codes and refusals, stage
+rows with final pre→post diffs — recorded in memory, redacted and size-capped,
+reachable only by the interactive TUI. `-p`, ACP and `moca execute` never
+enable it, and it never enters sessions, journals or logs. Foundation slice of
+the activity/navigation/help plan; the scrollback row, pager and keyboard
+surfaces land in the following PRs of the train.
+
 ## v0.9.0 (2026-12-02)
 
 ### codemode — experimental, opt-in
