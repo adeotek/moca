@@ -31,8 +31,11 @@ states what the keys actually do. Twenty-one independent defects are fixed
 alongside: session deletion deletes on `y` only, `/copy` follows the
 session, `Ctrl+V` pastes through moca's own path, `/help` wraps to your
 terminal, a refused prompt keeps your draft, the frame stays inside the
-screen, and the `/show`, `@` and status-line nits are gone. The hermetic
-TUI gate and the docs close-out follow in the final PR.
+screen, and the `/show`, `@` and status-line nits are gone. The train closes
+with a hermetic TUI gate (`test/tuigate`): the built TUI runs in tmux against
+a scripted provider through the receipt, navigation, help, restart and
+codemode-off legs — each with a negative control — with no key, no network
+and no model spend.
 
 ## v0.9.0 (2026-12-02)
 
