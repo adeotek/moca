@@ -144,9 +144,13 @@ func (m *model) agentSkills() []skills.Skill {
 // HelpText is the /help listing. Descriptions line up in one column per block
 // — built-ins with the prompt templates, then the skills under their own
 // heading — sized to the longest name in the block, since a template or skill
-// can be named anything (a hard-coded width broke on `self-knowledge`).
+// can be named anything (a hard-coded width broke on `self-knowledge`). The
+// listing ends with the one key catalog (keybindings.go), rendered from the
+// default widget keymaps: a caller outside the package has no live model to
+// read, so it gets the same constructor newModel installs. (The live path is
+// helpText, below — a keyMaps parameter could not be exported sensibly.)
 func HelpText(prompts []skills.Prompt, sk []skills.Skill) string {
-	return renderHelp(prompts, sk, nil)
+	return helpText(prompts, sk, defaultKeyMaps())
 }
 
 // StyledHelpText is HelpText with the command column wrapped by cmd — `/help`'s
@@ -155,10 +159,25 @@ func HelpText(prompts []skills.Prompt, sk []skills.Skill) string {
 // styled output strips back to exactly HelpText and the descriptions stay
 // aligned.
 func StyledHelpText(prompts []skills.Prompt, sk []skills.Skill, cmd func(string) string) string {
-	return renderHelp(prompts, sk, cmd)
+	return styledHelpText(prompts, sk, defaultKeyMaps(), cmd)
 }
 
-func renderHelp(prompts []skills.Prompt, sk []skills.Skill, cmdStyle func(string) string) string {
+// helpText is HelpText against a live model's widget keymaps: /help's own path,
+// so the printed list follows a rebound widget key. It is unexported with the
+// keyMaps argument on purpose — only the package can name that type, and the
+// exported surface must never accept a zero keyMaps{}, which would silently
+// drop every widget row (a zero key.Binding is not Enabled()).
+func helpText(prompts []skills.Prompt, sk []skills.Skill, km keyMaps) string {
+	return renderHelp(prompts, sk, km, nil)
+}
+
+// styledHelpText is styled /help against the live widget keymaps — the same
+// split as HelpText/helpText, for the same reason.
+func styledHelpText(prompts []skills.Prompt, sk []skills.Skill, km keyMaps, cmd func(string) string) string {
+	return renderHelp(prompts, sk, km, cmd)
+}
+
+func renderHelp(prompts []skills.Prompt, sk []skills.Skill, km keyMaps, cmdStyle func(string) string) string {
 	var listedPrompts []skills.Prompt
 	for _, p := range prompts {
 		if !slices.Contains(BuiltinCommands, p.Name) {
@@ -237,6 +256,8 @@ func renderHelp(prompts []skills.Prompt, sk []skills.Skill, cmdStyle func(string
 	}
 	row(w, "!cmd", "run cmd, output goes to the model   !!cmd  run cmd locally only")
 	sb.WriteString("type / for the command dropdown — ↑/↓ pick · tab completes · enter on an exact name sends\n")
-	sb.WriteString("enter send · shift+enter newline · esc interrupt · shift+tab cycle mode (ask/auto/plan/yolo) · ctrl+t cycle effort · ctrl+o pager (latest item) · alt+t read the latest thinking · alt+p paste chips · ctrl+r search history · ctrl+c×2 quit")
+	// The complete key reference closes the listing: one catalog, the same text
+	// the Ctrl+/ overlay shows alone (Task 4).
+	sb.WriteString("\n" + keyBindingsText(keyCatalog(km)))
 	return sb.String()
 }

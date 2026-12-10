@@ -105,8 +105,12 @@ type model struct {
 	histSearch bool
 	// drop is the live /command autocomplete state (derived from the draft;
 	// see dropdown.go).
-	drop   *dropState
-	pager  *pagerModel
+	drop  *dropState
+	pager *pagerModel
+	// help is the Ctrl+/ key list: the catalog alone on the alt screen, above
+	// every other layer (see helpModel). While it is open, keys, pastes and
+	// held scrollback belong to it.
+	help   *helpModel
 	status StatusInfo
 	width  int
 	height int
@@ -493,13 +497,16 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.width, m.height = msg.Width, msg.Height
 		m.ta.MaxHeight = max(1, msg.Height-inputChrome)
 		m.ta.SetWidth(max(10, msg.Width)) // also re-fits the box height
+		if m.help != nil {
+			m.help.resize(msg.Width, msg.Height)
+		}
 		if m.pager != nil {
 			m.pager.resize(msg.Width, msg.Height)
 		}
 		return m, nil
 	case releaseMsg:
-		if m.pager != nil {
-			return m, nil // reopened meanwhile: keep holding
+		if m.altScreen() {
+			return m, nil // reopened, or another alt-screen view is still up: keep holding
 		}
 		return m, m.release()
 	case settleMsg:
@@ -546,6 +553,12 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		markHint(m.opts.HintsPath, "shiftEnter")
 		return m, m.hold(m.printlnMuted("hint: this terminal can't report shift+enter; use alt+enter or ctrl+j for a newline (shown once)"))
 	case tea.PasteMsg:
+		if m.help != nil {
+			// The key list owns the keyboard: a paste lands in its query field
+			// only while that is being typed, never in the draft behind it.
+			m.help.paste(msg.Content)
+			return m, nil
+		}
 		if m.pager != nil {
 			// The pager owns the keyboard; a paste lands in the query field
 			// only while it is being typed, as one sanitized line.
@@ -572,6 +585,17 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	case tea.KeyPressMsg:
+		if helpChord(msg) {
+			// Intercepted before every modal layer (picker, login, approval,
+			// pager): the chord is the one key that works everywhere, and the
+			// list it toggles is a static modal over whatever is behind it.
+			return m, m.toggleHelp()
+		}
+		if m.help != nil {
+			// The overlay is the topmost layer: it owns the keyboard until it
+			// closes, and nothing behind it is answered meanwhile.
+			return m, m.helpKey(msg)
+		}
 		if m.pager != nil {
 			// Routed before every modal state: View draws the pager alone
 			// over the alt screen, so it is the layer the user sees and the
@@ -645,9 +669,14 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-// hold defers a scrollback print while the pager (alt-screen) is open.
+// altScreen reports an alt-screen body view on screen: the pager or the Ctrl+/
+// key list. Held scrollback output is released only when the last one closes.
+func (m *model) altScreen() bool { return m.pager != nil || m.help != nil }
+
+// hold defers a scrollback print while an alt-screen view is open: Bubble Tea
+// writes tea.Println into the alt buffer, where it is lost.
 func (m *model) hold(cmd tea.Cmd) tea.Cmd {
-	if m.pager == nil || cmd == nil {
+	if !m.altScreen() || cmd == nil {
 		return cmd
 	}
 	m.held = append(m.held, cmd)
@@ -704,6 +733,11 @@ func (m *model) forward(k tea.KeyPressMsg) tea.Cmd {
 }
 
 func (m *model) handleKey(k tea.KeyPressMsg) tea.Cmd {
+	if m.help != nil {
+		// Defensive like the pager branch below: Update routes a visible key
+		// list first, so a direct caller must not reach the composer either.
+		return m.helpKey(k)
+	}
 	if m.pager != nil {
 		// Defensive: Update routes a visible pager first; a direct caller must
 		// not fall through to the composer either.
@@ -816,10 +850,10 @@ func (m *model) openPager(it Item) {
 func (m *model) pagerKey(k tea.KeyPressMsg) tea.Cmd {
 	if !m.pager.typing {
 		switch k.String() {
-		case "[":
+		case keyItemPrev:
 			m.switchItem(-1)
 			return nil
-		case "]":
+		case keyItemNext:
 			m.switchItem(+1)
 			return nil
 		}
@@ -827,10 +861,76 @@ func (m *model) pagerKey(k tea.KeyPressMsg) tea.Cmd {
 	open, cmd := m.pager.update(k)
 	if !open {
 		m.pager = nil
-		// Not released at once: the renderer leaves the alt screen on its
-		// next flush, and a Println that lands before that is written to the
-		// alt screen and lost (see releaseMsg).
-		return tea.Batch(cmd, tea.Tick(pagerSettle, func(time.Time) tea.Msg { return releaseMsg{} }))
+		return tea.Batch(cmd, m.leaveAltScreen())
+	}
+	return cmd
+}
+
+// leaveAltScreen schedules the release of the held scrollback: not at once,
+// because the renderer leaves the alt screen on its next flush and a Println
+// that lands before that is written to the alt screen and lost (see
+// releaseMsg). The release is a no-op while another alt-screen view is up.
+func (m *model) leaveAltScreen() tea.Cmd {
+	return tea.Tick(pagerSettle, func(time.Time) tea.Msg { return releaseMsg{} })
+}
+
+// helpChord reports the key-list toggle in both wire spellings the decoder
+// produces for the chord (F9): `ESC[47;5u` arrives as ctrl+/, `ESC[95;5u` and
+// the legacy 0x1f byte as ctrl+_. Bare /, ? and _ are ordinary typing and are
+// never matched — nor is ctrl+o.
+func helpChord(k tea.KeyPressMsg) bool {
+	switch k.String() {
+	case "ctrl+/", "ctrl+_":
+		return true
+	}
+	return false
+}
+
+// helpModel is the Ctrl+/ key list: the catalog alone on the alt screen. It is
+// a pagerModel with n == 0 — unnumbered, so its header drops the `[/] prev/next`
+// hint — and the two views share one search, one scroll and one close
+// implementation. `[`/`]` do nothing over it: the item route is pagerKey's
+// switch, which helpKey never calls, not a branch pagerModel.update has.
+// Nothing behind it is touched (a pager's offset and query, a picker's
+// selection, an approval), so closing restores the origin exactly.
+type helpModel struct{ pagerModel }
+
+// helpPendingHint is the overlay's pending-approval segment. Unlike the pager's
+// it names its own chord, because the chord is what returns to the question.
+const helpPendingHint = "⚠ approval pending — ctrl+/ or q returns"
+
+// newHelpOverlay builds the key list for the current size. Its body is the very
+// text /help ends with (keyBindingsText), so the two surfaces cannot disagree.
+func newHelpOverlay(km keyMaps, w, h int, accent string) *helpModel {
+	body := keyBindingsText(keyCatalog(km))
+	// The same body view the pager builds: one constructor, so the two
+	// alt-screen views cannot drift.
+	vp := newBodyView(w, h, accent)
+	vp.SetContent(body)
+	return &helpModel{pagerModel{vp: vp, title: "Key bindings", body: body, pendingHint: helpPendingHint}}
+}
+
+// toggleHelp opens or closes the key list. Opening costs nothing behind it:
+// the catalog is static binding data, so a draft, a picker or an approval is
+// left exactly as it was.
+func (m *model) toggleHelp() tea.Cmd {
+	if m.help != nil {
+		m.help = nil
+		return m.leaveAltScreen()
+	}
+	m.help = newHelpOverlay(m.keyMaps(), max(20, m.width), max(6, m.height), m.th.colors(m.darkBG).Accent)
+	return nil
+}
+
+// helpKey routes a key to the key list. The body keys are pagerModel.update's
+// (search, n/N, g/G, q/esc); `ctrl+c` closes there like q and never reaches
+// m.ctrlC() behind the screen, where it would clear or quit a draft the user
+// cannot see (V2-11).
+func (m *model) helpKey(k tea.KeyPressMsg) tea.Cmd {
+	open, cmd := m.help.update(k)
+	if !open {
+		m.help = nil
+		return tea.Batch(cmd, m.leaveAltScreen())
 	}
 	return cmd
 }
@@ -960,7 +1060,7 @@ func (m *model) runCommand(c Parsed) tea.Cmd {
 		// The command column reads in the theme's help blue; the descriptions
 		// stay at the terminal's default foreground (§3.5).
 		st := m.th.helpCmdStyle(m.darkBG)
-		return m.println(StyledHelpText(m.opts.Prompts, m.allSkills(), func(s string) string { return st.Render(s) }))
+		return m.println(styledHelpText(m.opts.Prompts, m.allSkills(), m.keyMaps(), func(s string) string { return st.Render(s) }))
 	case "exit":
 		return m.quit()
 	case "copy":
@@ -1581,6 +1681,16 @@ func (m *model) View() tea.View {
 		body := m.rule() + m.statusLine() + "\n"
 		rows := strings.Count(body, "\n") + 1
 		return tea.NewView(body + m.padForShrink(rows, rows-1))
+	}
+	if m.help != nil {
+		// The key list is the topmost layer: drawn over the alt screen with the
+		// same keyboard flags as the composer and the pager (row 6b's pairing —
+		// every alt-screen view carries them).
+		v := tea.NewView(m.help.view(m.approval != nil))
+		v.AltScreen = true
+		v.KeyboardEnhancements = tea.KeyboardEnhancements{ReportAllKeysAsEscapeCodes: true, ReportAlternateKeys: true}
+		v.ReportFocus = true
+		return v
 	}
 	if m.pager != nil {
 		v := tea.NewView(m.pager.view(m.approval != nil))

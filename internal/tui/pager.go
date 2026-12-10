@@ -20,6 +20,11 @@ type pagerModel struct {
 	title string
 	body  string
 
+	// pendingHint is the header segment shown while an approval waits behind
+	// this view: the pager points at `q`, the help overlay at its own chord.
+	// Empty uses the pager's default.
+	pendingHint string
+
 	typing bool    // the search query is being typed
 	query  string  // the query being typed / last applied
 	ranges [][]int // byte ranges of the applied query in body, in order
@@ -57,14 +62,12 @@ func newPager(it Item, w, h int, accent string) *pagerModel {
 		}
 	}
 	body = Sanitize(body)
-	vp := viewport.New(viewport.WithWidth(w), viewport.WithHeight(max(3, h-1)))
-	// Reasoning and tool output are long prose lines: wrap them instead of
-	// cutting them off at the right edge.
-	vp.SoftWrap = true
-	vp.HighlightStyle = lipgloss.NewStyle().Reverse(true)
-	vp.SelectedHighlightStyle = lipgloss.NewStyle().Reverse(true).Bold(true).Foreground(lipgloss.Color(accent))
+	// Reasoning and tool output are long prose lines: the shared body viewport
+	// wraps them instead of cutting them off at the right edge (and carries the
+	// match styling both alt-screen views share).
+	vp := newBodyView(w, h, accent)
 	vp.SetContent(body)
-	return &pagerModel{vp: vp, n: it.N, title: title, body: body}
+	return &pagerModel{vp: vp, n: it.N, title: title, body: body, pendingHint: pendingMark}
 }
 
 // itemTitle is the pager title of an ordinary item: the number once, then the
@@ -302,13 +305,25 @@ func (p *pagerModel) searchState() string {
 // into the title's minimum budget ends the build, so the header is exactly one
 // row at every width (F6). The pending mark is the one segment truncated
 // rather than dropped: it says why the screen is not answering.
+//
+// The item-navigation hint exists only where there are items to walk: the
+// unnumbered help overlay and the approval pager show none. Its spelling comes
+// from the catalog's own constants (keybindings.go), so the header and the key
+// list name the same keys.
 func (p *pagerModel) suffix(pending bool, width int) string {
 	budget := width - minPagerTitle
 	segs := make([]string, 0, 4)
 	if pending {
-		segs = append(segs, pendingMark)
+		hint := p.pendingHint
+		if hint == "" {
+			hint = pendingMark
+		}
+		segs = append(segs, hint)
 	}
-	segs = append(segs, "q close", p.searchState(), "[ ] items")
+	segs = append(segs, "q close", p.searchState())
+	if p.n != 0 {
+		segs = append(segs, keyItemPrev+"/"+keyItemNext+" prev/next")
+	}
 	var kept []string
 	used := 2 // the two spaces between the title and the suffix
 	for _, s := range segs {

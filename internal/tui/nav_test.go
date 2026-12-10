@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -1040,5 +1041,1132 @@ func TestReplayCodemodeReceiptUnavailable(t *testing.T) {
 				t.Fatalf("body: %q", it.Body)
 			}
 		})
+	}
+}
+
+// ---- the key catalog's behavioural parity (Task 4 Step 5) ----
+
+// TestKeyCatalogEveryRowActs drives every catalog row's keys through Update in
+// the row's own context and asserts the documented action. Presence in the
+// list is not parity (V4-8) — the numbered pager's keys are a switch in
+// pagerModel.update, not a keymap the catalog could be derived from — so every
+// row is exercised where it lives, `[`/`]`, n/N and Ctrl+/ itself included.
+func TestKeyCatalogEveryRowActs(t *testing.T) {
+	cat := keyCatalog(defaultKeyMaps())
+	if n := keyRowCount(cat); n < 60 {
+		t.Fatalf("the catalog holds %d rows: the parity legs would pass vacuously", n)
+	}
+	for _, ctx := range cat {
+		for _, row := range ctx.rows {
+			for _, k := range row.keys {
+				t.Run(ctx.name+"/"+row.id+"/"+k, func(t *testing.T) { probeKeyRow(t, ctx.name, row.id, k) })
+			}
+			if row.typed != "" {
+				t.Run(ctx.name+"/"+row.id+"/typed-"+row.typed, func(t *testing.T) { probeTypedRow(t, ctx.name, row.id, row.typed) })
+			}
+		}
+	}
+}
+
+func probeKeyRow(t *testing.T, ctx, id, k string) {
+	t.Helper()
+	switch ctx {
+	case "composer":
+		probeComposerRow(t, id, k)
+	case "run & quit":
+		probeRunRow(t, id, k)
+	case "command & file completion":
+		probeDropdownRow(t, id, k)
+	case "pickers":
+		probePickerRow(t, id, k)
+	case "approvals":
+		probeApprovalRow(t, id, k)
+	case "login & setup":
+		probeLoginRow(t, id, k)
+	case "numbered pager":
+		probePagerRow(t, id, k)
+	case "help overlay":
+		probeHelpRow(t, id, k)
+	default:
+		t.Fatalf("no probe for context %q", ctx)
+	}
+}
+
+func probeTypedRow(t *testing.T, ctx, id, typed string) {
+	t.Helper()
+	switch ctx + "/" + id {
+	case "command & file completion/slash":
+		m := newTestModel()
+		m.Update(keyMsg(typed))
+		d := m.dropdown()
+		if d == nil || d.hist || d.mention || len(d.items) == 0 {
+			t.Fatalf("typing %q must open the command dropdown: %+v", typed, d)
+		}
+	case "command & file completion/mention":
+		m := newTestModel()
+		m.files = []string{"cmd/moca/main.go", "docs/readme.md"}
+		m.Update(keyMsg("@"))
+		d := m.dropdown()
+		if d == nil || !d.mention || len(d.items) == 0 {
+			t.Fatalf("typing %q must open the file completion: %+v", typed, d)
+		}
+	default:
+		t.Fatalf("no typed probe for %s/%s", ctx, id)
+	}
+}
+
+// drafter builds a composer model with a draft, the textarea synced and the
+// cursor at a known end.
+func drafter(draft string, atEnd bool) *model {
+	m := newTestModel()
+	m.input.SetBuffer(draft)
+	m.syncTextarea()
+	if atEnd {
+		m.ta.MoveToEnd()
+	} else {
+		m.ta.MoveToBegin()
+	}
+	return m
+}
+
+func probeComposerRow(t *testing.T, id, k string) {
+	t.Helper()
+	if field, ok := strings.CutPrefix(id, "composer."); ok {
+		probeComposerWidget(t, field, k)
+		return
+	}
+	m := drafter("", false)
+	switch id {
+	case "send":
+		// The documented action is the send itself: a configured composer
+		// starts a run and echoes the draft as the user line. The
+		// buffer-clear half alone would also pass on a refusal (Task 5 row 7),
+		// so it is asserted beside the run, not instead of it.
+		m = newAgentModel(t)
+		m.input.SetBuffer("hello")
+		m.syncTextarea()
+		m.ta.MoveToEnd()
+		m.Update(keyFrom(t, k))
+		if !m.running || m.runDone == nil {
+			t.Fatalf("%s must start a run (running=%v)", k, m.running)
+		}
+		if m.lastKind != kindUser {
+			t.Fatalf("%s must echo the sent draft as the user line", k)
+		}
+		if got := m.input.Buffer(); got != "" {
+			t.Fatalf("%s must clear the draft it sent (buffer %q)", k, got)
+		}
+	case "newline":
+		m = drafter("a", true)
+		m.Update(keyFrom(t, k))
+		if got := m.input.Buffer(); got != "a\n" {
+			t.Fatalf("%s must insert a newline, buffer %q", k, got)
+		}
+	case "help":
+		m.Update(keyFrom(t, k))
+		if m.help == nil {
+			t.Fatalf("%s must open the key list", k)
+		}
+	case "pagerLast":
+		m.items.AddThinking("one", 0)
+		m.items.AddThinking("two", 0)
+		m.Update(keyFrom(t, k))
+		if m.pager == nil || m.pager.n != 2 {
+			t.Fatalf("%s must open the latest item", k)
+		}
+	case "pagerThinking":
+		m.items.AddThinking("one", 0)
+		m.items.AddTool(llm.ToolCall{Name: "read"}, tools.Result{Summary: "x"}, m.width)
+		m.Update(keyFrom(t, k))
+		if m.pager == nil || m.pager.n != 1 {
+			t.Fatalf("%s must open the latest thinking block", k)
+		}
+	case "cycleMode":
+		m = newAgentModel(t)
+		before := m.agent.Mode()
+		m.Update(keyFrom(t, k))
+		if got := m.agent.Mode(); got == before {
+			t.Fatalf("%s must cycle the permission mode (still %s)", k, got)
+		}
+	case "cycleEffort":
+		m = newThinkingAgentModel(t)
+		before := m.agent.Status().Effort
+		m.Update(keyFrom(t, k))
+		if got := m.agent.Status().Effort; got == before {
+			t.Fatalf("%s must cycle the effort level (still %q)", k, got)
+		}
+	case "histSearch":
+		// The row's action is the search, not the flag: the draft becomes the
+		// query and the dropdown becomes history matches (dropdown()).
+		seedHistory(m, "older prompt", "newer prompt")
+		m.input.SetBuffer("new")
+		m.syncTextarea()
+		m.Update(keyFrom(t, k))
+		if !m.histSearch {
+			t.Fatalf("%s must start the history search", k)
+		}
+		d := m.dropdown()
+		if d == nil || !d.hist || len(d.items) != 1 || d.items[0].full != "newer prompt" {
+			t.Fatalf("%s must search the history with the draft as the query: %+v", k, d)
+		}
+	case "chips":
+		m.input.Paste(strings.Repeat("line\n", chipThreshold+5))
+		m.syncTextarea()
+		if !strings.Contains(m.input.Buffer(), "[paste ") {
+			t.Fatal("the paste must chip first")
+		}
+		m.Update(keyFrom(t, k))
+		if strings.Contains(m.input.Buffer(), "[paste ") {
+			t.Fatalf("%s must expand the paste chips", k)
+		}
+	default:
+		t.Fatalf("no composer probe for %q", id)
+	}
+}
+
+func probeComposerWidget(t *testing.T, field, k string) {
+	t.Helper()
+	key := keyFrom(t, k)
+	// cursorOf / valueOf read the widget's own state.
+	run := func(m *model) { m.Update(key) }
+	switch field {
+	case "CharacterForward":
+		m := drafter("abcdef", false)
+		before := m.ta.Column()
+		run(m)
+		if m.ta.Column() <= before {
+			t.Fatalf("%s: column %d → %d, want forward", k, before, m.ta.Column())
+		}
+	case "CharacterBackward":
+		m := drafter("abcdef", true)
+		before := m.ta.Column()
+		run(m)
+		if m.ta.Column() >= before {
+			t.Fatalf("%s: column %d → %d, want backward", k, before, m.ta.Column())
+		}
+	case "WordForward":
+		m := drafter("foo bar baz", false)
+		before := m.ta.Column()
+		run(m)
+		if m.ta.Column() <= before {
+			t.Fatalf("%s: column %d → %d, want a word forward", k, before, m.ta.Column())
+		}
+	case "WordBackward":
+		m := drafter("foo bar baz", true)
+		before := m.ta.Column()
+		run(m)
+		if m.ta.Column() >= before {
+			t.Fatalf("%s: column %d → %d, want a word backward", k, before, m.ta.Column())
+		}
+	case "LineNext":
+		m := drafter("abc\ndef", false)
+		run(m)
+		if m.ta.Line() != 1 {
+			t.Fatalf("%s must move to the next line, on line %d", k, m.ta.Line())
+		}
+		if k == "down" {
+			// The row's condition: on a single-line draft the same key walks
+			// prompt history instead (app.go's down branch), which the
+			// two-line case above never reaches.
+			m := drafter("", true)
+			seedHistory(m, "one", "two")
+			m.input.SetBuffer("draft")
+			m.syncTextarea()
+			m.ta.MoveToEnd()
+			m.Update(keyFrom(t, "up"))
+			if got := m.input.Buffer(); got != "two" {
+				t.Fatalf("up must recall the previous prompt first, buffer %q", got)
+			}
+			m.Update(keyFrom(t, k))
+			if got := m.input.Buffer(); got != "draft" {
+				t.Fatalf("%s on a single-line draft must return to the draft, buffer %q", k, got)
+			}
+		}
+	case "LinePrevious":
+		m := drafter("abc\ndef", true)
+		run(m)
+		if m.ta.Line() != 0 {
+			t.Fatalf("%s must move to the previous line, on line %d", k, m.ta.Line())
+		}
+		if k == "up" {
+			// The row's condition: a single-line draft sends the key to prompt
+			// history (app.go's up branch), and the recalled prompt must reach
+			// the textarea too.
+			m := drafter("", true)
+			seedHistory(m, "one", "two")
+			m.input.SetBuffer("draft")
+			m.syncTextarea()
+			m.ta.MoveToEnd()
+			m.Update(keyFrom(t, k))
+			if got := m.input.Buffer(); got != "two" {
+				t.Fatalf("%s on a single-line draft must recall the previous prompt, buffer %q", k, got)
+			}
+			if got := m.ta.Value(); got != "two" {
+				t.Fatalf("%s must show the recalled prompt in the textarea, value %q", k, got)
+			}
+		}
+	case "DeleteWordBackward":
+		m := drafter("foo bar", true)
+		run(m)
+		if got := m.ta.Value(); got != "foo " {
+			t.Fatalf("%s must delete the word before the cursor, value %q", k, got)
+		}
+	case "DeleteWordForward":
+		m := drafter("foo bar", false)
+		run(m)
+		if got := m.ta.Value(); got != " bar" {
+			t.Fatalf("%s must delete the word after the cursor, value %q", k, got)
+		}
+	case "DeleteAfterCursor":
+		m := drafter("abc", false)
+		run(m)
+		if got := m.ta.Value(); got != "" {
+			t.Fatalf("%s must delete to the end, value %q", k, got)
+		}
+	case "DeleteBeforeCursor":
+		m := drafter("abc", true)
+		run(m)
+		if got := m.ta.Value(); got != "" {
+			t.Fatalf("%s must delete to the start, value %q", k, got)
+		}
+	case "DeleteCharacterBackward":
+		m := drafter("abc", true)
+		run(m)
+		if got := m.ta.Value(); got != "ab" {
+			t.Fatalf("%s must delete backward, value %q", k, got)
+		}
+	case "DeleteCharacterForward":
+		m := drafter("abc", false)
+		run(m)
+		if got := m.ta.Value(); got != "bc" {
+			t.Fatalf("%s must delete forward, value %q", k, got)
+		}
+	case "LineStart":
+		m := drafter("abc", true)
+		run(m)
+		if m.ta.Column() != 0 {
+			t.Fatalf("%s must reach the line start, column %d", k, m.ta.Column())
+		}
+	case "LineEnd":
+		m := drafter("abc", false)
+		run(m)
+		if m.ta.Column() == 0 {
+			t.Fatalf("%s must reach the line end", k)
+		}
+	case "PageDown":
+		m := drafter(strings.Repeat("line\n", 60), false)
+		run(m)
+		if m.ta.Line() == 0 {
+			t.Fatalf("%s must page down", k)
+		}
+	case "PageUp":
+		m := drafter(strings.Repeat("line\n", 60), true)
+		before := m.ta.Line()
+		run(m)
+		if m.ta.Line() >= before {
+			t.Fatalf("%s must page up (line %d → %d)", k, before, m.ta.Line())
+		}
+	case "InputBegin":
+		m := drafter("abc\ndef", true)
+		run(m)
+		if m.ta.Line() != 0 || m.ta.Column() != 0 {
+			t.Fatalf("%s must reach the draft start, %d:%d", k, m.ta.Line(), m.ta.Column())
+		}
+	case "InputEnd":
+		m := drafter("abc\ndef", false)
+		run(m)
+		if m.ta.Line() != 1 {
+			t.Fatalf("%s must reach the draft end, line %d", k, m.ta.Line())
+		}
+	case "CapitalizeWordForward":
+		m := drafter("foo bar", false)
+		run(m)
+		if got := m.ta.Value(); got != "Foo bar" {
+			t.Fatalf("%s must capitalize the next word, value %q", k, got)
+		}
+	case "LowercaseWordForward":
+		m := drafter("FOO bar", false)
+		run(m)
+		if got := m.ta.Value(); got != "foo bar" {
+			t.Fatalf("%s must lowercase the next word, value %q", k, got)
+		}
+	case "UppercaseWordForward":
+		m := drafter("foo bar", false)
+		run(m)
+		if got := m.ta.Value(); got != "FOO bar" {
+			t.Fatalf("%s must uppercase the next word, value %q", k, got)
+		}
+	case "SelectCharacterForward", "SelectCharacterBackward", "SelectWordForward", "SelectWordBackward", "SelectLineUp", "SelectLineDown":
+		// A selection grows away from the cursor: forward keys start at the
+		// draft's start (or the first line), backward keys at its end.
+		atEnd := strings.HasSuffix(field, "Backward") || field == "SelectLineUp"
+		m := drafter("foo bar\nbaz qux", atEnd)
+		run(m)
+		if !m.ta.HasSelection() || m.ta.SelectedText() == "" {
+			t.Fatalf("%s must extend the selection", k)
+		}
+	case "SelectAll":
+		m := drafter("foo bar", false)
+		run(m)
+		if got := m.ta.SelectedText(); got != "foo bar" {
+			t.Fatalf("%s must select the whole draft, got %q", k, got)
+		}
+	case "CopySelection":
+		m := drafter("foo bar", false)
+		m.ta.SelectAll()
+		_, cmd := m.Update(key)
+		if !m.ta.HasSelection() || m.ta.SelectedText() != "foo bar" {
+			t.Fatalf("%s must keep the selection it copies", k)
+		}
+		if cmd == nil {
+			t.Fatalf("%s must reach the widget's copy path", k)
+		}
+	default:
+		t.Fatalf("no probe for the textarea field %q", field)
+	}
+}
+
+// seedHistory puts prompts in the composer's history, oldest first, through
+// the same Submit path a sent draft takes.
+func seedHistory(m *model, prompts ...string) {
+	for _, p := range prompts {
+		m.input.SetBuffer(p)
+		m.input.Submit()
+	}
+}
+
+func probeRunRow(t *testing.T, id, k string) {
+	t.Helper()
+	switch id {
+	case "interrupt":
+		m := newTestModel()
+		m.running = true
+		cancelled := false
+		m.cancel = func() { cancelled = true }
+		m.Update(keyFrom(t, k))
+		if !cancelled {
+			t.Fatalf("%s must interrupt the run", k)
+		}
+	case "quit":
+		// The row promises two things in order: the first press clears a
+		// draft, and on the now-empty draft a second press arms the quit, a
+		// third within the second quits. Asserting only the clear would pass
+		// on a ctrl+c that can never quit.
+		m := drafter("draft", true)
+		m.Update(keyFrom(t, k))
+		if got := m.input.Buffer(); got != "" {
+			t.Fatalf("%s must clear the draft, buffer %q", k, got)
+		}
+		if m.input.QuitArmed(m.now()) {
+			t.Fatal("the first ctrl+c must not arm the quit after clearing")
+		}
+		m.Update(keyFrom(t, k))
+		if !m.input.QuitArmed(m.now()) {
+			t.Fatalf("%s on an empty draft must arm the quit", k)
+		}
+		if m.quitting {
+			t.Fatalf("arming the quit must not quit yet")
+		}
+		m.Update(keyFrom(t, k))
+		if !m.quitting {
+			t.Fatalf("%s once armed must quit", k)
+		}
+	default:
+		t.Fatalf("no run probe for %q", id)
+	}
+}
+
+func probeDropdownRow(t *testing.T, id, k string) {
+	t.Helper()
+	m := drafter("/mod", true)
+	if d := m.dropdown(); d == nil {
+		t.Fatal("the dropdown must be open to drive it")
+	}
+	switch id {
+	case "move":
+		m.Update(keyFrom(t, k))
+		d := m.dropdown()
+		if d == nil {
+			t.Fatal("the dropdown closed on a move")
+		}
+		want := 1
+		if k == "up" {
+			want = 0
+		}
+		if d.cursor != want {
+			t.Fatalf("%s: cursor %d, want %d", k, d.cursor, want)
+		}
+	case "complete":
+		m.Update(keyFrom(t, k))
+		if got := m.input.Buffer(); got != "/model " {
+			t.Fatalf("%s must complete into the draft, buffer %q", k, got)
+		}
+	case "enter":
+		m.Update(keyFrom(t, k))
+		if got := m.input.Buffer(); got != "/model " {
+			t.Fatalf("%s must complete a partial word, buffer %q", k, got)
+		}
+	case "dismiss":
+		m.Update(keyFrom(t, k))
+		if d := m.dropdown(); d != nil {
+			t.Fatalf("%s must dismiss the list", k)
+		}
+	default:
+		t.Fatalf("no dropdown probe for %q", id)
+	}
+}
+
+// pickProbe builds a picker over three rows and records the callbacks.
+func pickProbe() (*model, *[]string) {
+	var calls []string
+	m := newTestModel()
+	m.pick = &pickState{
+		title:         "pick one",
+		items:         []pickItem{{"a", "row a"}, {"b", "row b"}, {"c", "row c"}},
+		onChoose:      func(key string) tea.Cmd { calls = append(calls, "choose:"+key); return nil },
+		onDelete:      func(key string) tea.Cmd { calls = append(calls, "delete:"+key); return nil },
+		confirmPrompt: func(key string) string { return "delete " + key + "?" },
+	}
+	return m, &calls
+}
+
+func probePickerRow(t *testing.T, id, k string) {
+	t.Helper()
+	m, calls := pickProbe()
+	if id == "choose" {
+	} // the picker is already up
+	switch id {
+	case "move":
+		m.Update(keyFrom(t, k))
+		want := 1
+		if k == "up" {
+			want = 0
+		}
+		if m.pick.cursor != want {
+			t.Fatalf("%s: cursor %d, want %d", k, m.pick.cursor, want)
+		}
+	case "page":
+		m.pick.cursor = 2
+		m.Update(keyFrom(t, k))
+		want := 2
+		if k == "pgup" {
+			want = 0
+		}
+		if m.pick.cursor != want {
+			t.Fatalf("%s: cursor %d, want %d", k, m.pick.cursor, want)
+		}
+	case "firstLast":
+		want := 0
+		if k == "end" {
+			want = 2
+		}
+		m.Update(keyFrom(t, k))
+		if m.pick.cursor != want {
+			t.Fatalf("%s: cursor %d, want %d", k, m.pick.cursor, want)
+		}
+	case "choose":
+		m.Update(keyFrom(t, k))
+		if m.pick != nil || len(*calls) != 1 || (*calls)[0] != "choose:a" {
+			t.Fatalf("%s must choose the highlighted row: %v pick=%v", k, *calls, m.pick)
+		}
+	case "cancel":
+		m.Update(keyFrom(t, k))
+		if m.pick != nil {
+			t.Fatalf("%s must cancel the picker", k)
+		}
+	case "deleteAsk":
+		m.Update(keyFrom(t, k))
+		if !m.pick.confirm {
+			t.Fatalf("%s must ask first", k)
+		}
+	case "delete":
+		m.pick.confirm = true
+		m.Update(keyFrom(t, k))
+		if len(*calls) != 1 || (*calls)[0] != "delete:a" || m.pick.confirm {
+			t.Fatalf("%s must delete the session: %v", k, *calls)
+		}
+	case "deleteBack":
+		m.pick.confirm = true
+		m.Update(keyFrom(t, k))
+		if len(*calls) != 0 || m.pick.confirm {
+			t.Fatalf("%s must keep the session: %v", k, *calls)
+		}
+	default:
+		t.Fatalf("no picker probe for %q", id)
+	}
+}
+
+func approvalProbe() (*model, chan tools.Answer) {
+	reply := make(chan tools.Answer, 4)
+	m := newTestModel()
+	m.approval = &approvalState{approvalMsg: approvalMsg{
+		q:     tools.Question{Kind: "shell", Subject: "python3", Detail: "python3 -c 1", CanAlways: true},
+		reply: reply,
+	}}
+	return m, reply
+}
+
+func probeApprovalRow(t *testing.T, id, k string) {
+	t.Helper()
+	m, reply := approvalProbe()
+	switch id {
+	case "allowOnce", "allowSession", "allowAlways", "deny", "denyEsc", "confirm":
+		m.Update(keyFrom(t, k))
+		want := map[string]tools.Answer{
+			"allowOnce": tools.AllowOnce, "allowSession": tools.AllowSession,
+			"allowAlways": tools.AllowAlways, "deny": tools.Deny,
+			"denyEsc": tools.Deny, "confirm": tools.AllowOnce,
+		}[id]
+		select {
+		case got := <-reply:
+			if got != want {
+				t.Fatalf("%s answered %v, want %v", k, got, want)
+			}
+		default:
+			t.Fatalf("%s did not answer", k)
+		}
+	case "move":
+		before := m.approval.sel
+		m.Update(keyFrom(t, k))
+		if m.approval.sel == before {
+			t.Fatalf("%s must move the selection", k)
+		}
+		select {
+		case <-reply:
+			t.Fatalf("%s answered the prompt", k)
+		default:
+		}
+	default:
+		t.Fatalf("no approval probe for %q", id)
+	}
+}
+
+func loginProbe(t *testing.T, step loginStep) *model {
+	t.Helper()
+	m := newTestModel()
+	m.login = &loginState{
+		step:          step,
+		back:          loginPickProvider,
+		provider:      "openai",
+		items:         []loginChoice{{key: "api_key", label: "API key"}, {key: "oauth", label: "Subscription"}},
+		providerItems: []loginChoice{{key: "openai", label: "openai"}},
+		cursor:        0,
+	}
+	// A real file on disk: the confirmation's y writes providers.<name>.auth
+	// through it, and the n must leave it byte-for-byte alone, so both legs
+	// have something to read (TestLoginOAuthFlowAndAuthFlip's shape).
+	path := filepath.Join(t.TempDir(), "config.jsonc")
+	if err := os.WriteFile(path, []byte("{\n  \"model\": \"openai/gpt-6-astra\"\n}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m.opts.ConfigPath = path
+	return m
+}
+
+func probeLoginRow(t *testing.T, id, k string) {
+	t.Helper()
+	switch id {
+	case "move":
+		m := loginProbe(t, loginPickMethod)
+		m.Update(keyFrom(t, k))
+		want := 1
+		if k == "up" {
+			want = 0
+		}
+		if m.login.cursor != want {
+			t.Fatalf("%s: cursor %d, want %d", k, m.login.cursor, want)
+		}
+	case "enter":
+		m := loginProbe(t, loginPickMethod)
+		m.Update(keyFrom(t, k))
+		if m.login == nil || m.login.step != loginEnterKey {
+			t.Fatalf("%s must choose the row and start key entry: %+v", k, m.login)
+		}
+	case "back":
+		m := loginProbe(t, loginPickProvider)
+		m.Update(keyFrom(t, k))
+		if m.login != nil {
+			t.Fatalf("%s must cancel at the first level", k)
+		}
+	case "backspace":
+		m := loginProbe(t, loginEnterKey)
+		m.login.key = []rune("abc")
+		m.Update(keyFrom(t, k))
+		if got := string(m.login.key); got != "ab" {
+			t.Fatalf("%s must delete the last character, key %q", k, got)
+		}
+	case "switchAuth":
+		// y is the flip: the config the flow writes must carry the new auth
+		// mode. Asserting only that the prompt closed cannot tell this row
+		// from keepAuth (the two documented effects are opposites).
+		m := loginProbe(t, loginConfirmOAuth)
+		path := m.opts.ConfigPath
+		m.Update(keyFrom(t, k))
+		if m.login != nil {
+			t.Fatalf("%s must close the confirmation", k)
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("%s must rewrite the config: %v", k, err)
+		}
+		if !strings.Contains(string(raw), `"auth": "oauth"`) {
+			t.Fatalf("%s must set providers.openai.auth to \"oauth\":\n%s", k, raw)
+		}
+	case "keepAuth":
+		// n is the refusal: the config file must be byte-unchanged.
+		m := loginProbe(t, loginConfirmOAuth)
+		path := m.opts.ConfigPath
+		before, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("%s: config unreadable before the key: %v", k, err)
+		}
+		m.Update(keyFrom(t, k))
+		if m.login != nil {
+			t.Fatalf("%s must close the confirmation", k)
+		}
+		after, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("%s: config unreadable after the key: %v", k, err)
+		}
+		if string(before) != string(after) {
+			t.Fatalf("%s must leave the config unchanged:\nbefore %q\nafter  %q", k, before, after)
+		}
+	default:
+		t.Fatalf("no login probe for %q", id)
+	}
+}
+
+// pagerProbe opens a numbered item over a body long enough to scroll.
+func pagerProbe() *model {
+	m := newTestModel()
+	m.items.AddThinking(strings.Repeat("needle line\n", 120), 0)
+	m.items.AddThinking(strings.Repeat("other line\n", 120), 0)
+	m.Update(key("alt+t"))
+	return m
+}
+
+func probePagerRow(t *testing.T, id, k string) {
+	t.Helper()
+	m := pagerProbe()
+	if m.pager == nil {
+		t.Fatal("the pager must be open to drive it")
+	}
+	switch id {
+	case "item":
+		want := 1
+		if k == keyItemNext {
+			want = 2
+		}
+		m.Update(keyFrom(t, k))
+		if m.pager == nil || m.pager.n != want {
+			t.Fatalf("%s must walk to item %d, on %d", k, want, m.pager.n)
+		}
+	case "search":
+		m.Update(keyFrom(t, k))
+		if !m.pager.typing {
+			t.Fatalf("%s must start the search field", k)
+		}
+	case "match":
+		m.Update(key("/"))
+		typeText(m, "line")
+		m.Update(key("enter"))
+		if m.pager.hits == 0 {
+			t.Fatal("the search must find its matches")
+		}
+		before := m.pager.cur
+		m.Update(keyFrom(t, k))
+		want := (before + 1) % m.pager.hits
+		if k == "N" {
+			want = (before - 1 + m.pager.hits) % m.pager.hits
+		}
+		if m.pager.cur != want {
+			t.Fatalf("%s: match %d, want %d", k, m.pager.cur, want)
+		}
+	case "topBottom":
+		if k == "G" {
+			m.Update(keyFrom(t, k))
+			if m.pager.vp.YOffset() == 0 {
+				t.Fatal("G must go to the bottom")
+			}
+		} else {
+			m.pager.vp.GotoBottom()
+			m.Update(keyFrom(t, k))
+			if m.pager.vp.YOffset() != 0 {
+				t.Fatalf("%s must go to the top, offset %d", k, m.pager.vp.YOffset())
+			}
+		}
+	case "close":
+		m.Update(keyFrom(t, k))
+		if m.pager != nil {
+			t.Fatalf("%s must close the pager", k)
+		}
+	case "closeHard":
+		m.input.SetBuffer("draft")
+		m.syncTextarea()
+		m.Update(keyFrom(t, k))
+		if m.pager != nil {
+			t.Fatalf("%s must close the pager", k)
+		}
+		if got := m.input.Buffer(); got != "draft" || m.input.QuitArmed(m.now()) {
+			t.Fatalf("%s must leave the draft and the quit alone: %q", k, got)
+		}
+	default:
+		probeScrollRow(t, m, id, k, func() int { return m.pager.vp.YOffset() }, func() { m.pager.vp.GotoBottom() })
+	}
+}
+
+// probeScrollRow drives a viewport binding on an open body view: forward keys
+// must move the offset down from the top, backward keys up from the bottom.
+func probeScrollRow(t *testing.T, m *model, id, k string, offset func() int, bottom func()) {
+	t.Helper()
+	if strings.HasSuffix(id, "PageUp") || strings.HasSuffix(id, "HalfPageUp") || strings.HasSuffix(id, "Up") {
+		bottom()
+	}
+	before := offset()
+	m.Update(keyFrom(t, k))
+	after := offset()
+	if strings.HasSuffix(id, "PageUp") || strings.HasSuffix(id, "HalfPageUp") || strings.HasSuffix(id, "Up") {
+		if after >= before {
+			t.Fatalf("%s (%s) must scroll up: offset %d → %d", k, id, before, after)
+		}
+		return
+	}
+	if after <= before {
+		t.Fatalf("%s (%s) must scroll down: offset %d → %d", k, id, before, after)
+	}
+}
+
+func probeHelpRow(t *testing.T, id, k string) {
+	t.Helper()
+	m := newTestModel()
+	m.Update(key("ctrl+/"))
+	if m.help == nil {
+		t.Fatal("the key list must be open to drive it")
+	}
+	switch id {
+	case "toggle":
+		m.Update(keyFrom(t, k))
+		if m.help != nil {
+			t.Fatalf("%s must close the list", k)
+		}
+	case "search":
+		m.Update(keyFrom(t, k))
+		if !m.help.typing {
+			t.Fatalf("%s must start the search field", k)
+		}
+	case "match":
+		m.Update(key("/"))
+		typeText(m, "ctrl")
+		m.Update(key("enter"))
+		if m.help.hits == 0 {
+			t.Fatal("the search must find its matches")
+		}
+		before := m.help.cur
+		m.Update(keyFrom(t, k))
+		want := (before + 1) % m.help.hits
+		if k == "N" {
+			want = (before - 1 + m.help.hits) % m.help.hits
+		}
+		if m.help.cur != want {
+			t.Fatalf("%s: match %d, want %d", k, m.help.cur, want)
+		}
+	case "topBottom":
+		if k == "G" {
+			m.Update(keyFrom(t, k))
+			if m.help.vp.YOffset() == 0 {
+				t.Fatal("G must go to the bottom")
+			}
+		} else {
+			m.help.vp.GotoBottom()
+			m.Update(keyFrom(t, k))
+			if m.help.vp.YOffset() != 0 {
+				t.Fatalf("%s must go to the top, offset %d", k, m.help.vp.YOffset())
+			}
+		}
+	case "close":
+		m.Update(keyFrom(t, k))
+		if m.help != nil {
+			t.Fatalf("%s must close the list", k)
+		}
+	case "closeHard":
+		m.input.SetBuffer("draft")
+		m.syncTextarea()
+		m.Update(keyFrom(t, k))
+		if m.help != nil {
+			t.Fatalf("%s must close the list", k)
+		}
+		if got := m.input.Buffer(); got != "draft" || m.input.QuitArmed(m.now()) {
+			t.Fatalf("%s must leave the draft and the quit alone: %q", k, got)
+		}
+	default:
+		probeScrollRow(t, m, id, k, func() int { return m.help.vp.YOffset() }, func() { m.help.vp.GotoBottom() })
+	}
+}
+
+// ---- the Ctrl+/ overlay's safety (Task 4 Step 4) ----
+
+// The overlay is static binding data over whatever is behind it: a draft, a
+// picker selection and a pending approval are neither shown nor changed, esc
+// cancels the query before it closes anything, ctrl+c closes like q without
+// reaching the composer's clear/quit, and a resize re-fits the list.
+func TestHelpOverlayKeepsItsOrigin(t *testing.T) {
+	m := newAgentModel(t)
+	m.input.SetBuffer("a draft that stays")
+	m.syncTextarea()
+	m.ta.MoveToBegin()
+	reply := make(chan tools.Answer, 1)
+	m.Update(approvalMsg{q: tools.Question{Kind: "shell", Subject: "SECRET-APPROVAL", Detail: "run SECRET-APPROVAL"}, reply: reply})
+	m.pick = &pickState{title: "pick", items: []pickItem{{"a", "a"}, {"b", "b"}}, cursor: 1,
+		onChoose: func(string) tea.Cmd { return nil }}
+	m.login = &loginState{step: loginEnterKey, provider: "openai", key: []rune("SECRET-KEY")}
+	cursor := m.pick.cursor
+	caret := m.ta.Column()
+
+	m.Update(key("ctrl+/"))
+	if m.help == nil {
+		t.Fatal("ctrl+/ must open the key list")
+	}
+	body := m.help.vp.GetContent()
+	for _, secret := range []string{"a draft that stays", "SECRET-APPROVAL"} {
+		if strings.Contains(body, secret) {
+			t.Fatalf("the overlay shows %q:\n%s", secret, body)
+		}
+	}
+	if m.pick.cursor != cursor || m.approval == nil || m.login == nil || m.ta.Column() != caret {
+		t.Fatal("opening the list must not touch the picker, the approval, the login or the caret")
+	}
+	select {
+	case a := <-reply:
+		t.Fatalf("the overlay answered the approval: %v", a)
+	default:
+	}
+
+	// resize is handled
+	m.Update(tea.WindowSizeMsg{Width: 90, Height: 30})
+	if m.help.vp.Width() != 90 {
+		t.Fatalf("resize: viewport width %d, want 90", m.help.vp.Width())
+	}
+	if got := lipgloss.Width(strings.Split(m.View().Content, "\n")[0]); got > 90 {
+		t.Fatalf("the resized header is %d cells wide", got)
+	}
+
+	// esc cancels the query first, then closes.
+	m.Update(key("/"))
+	typeText(m, "pgdown")
+	if !m.help.typing || m.help.query != "pgdown" {
+		t.Fatalf("the query must be typed: %q", m.help.query)
+	}
+	m.Update(key("esc"))
+	if m.help == nil || m.help.typing || m.help.query != "" {
+		t.Fatal("esc must cancel the query and keep the list open")
+	}
+	m.Update(key("esc"))
+	if m.help != nil {
+		t.Fatal("the second esc must close the list")
+	}
+	// ctrl+c closes like q and never clears or quits the draft behind.
+	m.Update(key("ctrl+/"))
+	m.Update(key("ctrl+c"))
+	if m.help != nil {
+		t.Fatal("ctrl+c must close the list")
+	}
+	if got := m.input.Buffer(); got != "a draft that stays" {
+		t.Fatalf("ctrl+c in the overlay changed the draft: %q", got)
+	}
+	if m.input.QuitArmed(m.now()) {
+		t.Fatal("ctrl+c in the overlay must not arm the quit")
+	}
+	if m.pick == nil || m.pick.cursor != cursor || m.approval == nil || m.login == nil || m.ta.Column() != caret {
+		t.Fatal("closing the list must restore the picker, the approval, the login and the caret")
+	}
+}
+
+// A key list opened over a pager search returns to exactly that search: the
+// offset, query and selected match survive, and the held scrollback keeps
+// holding until the last alt-screen view leaves.
+func TestHelpOverlayOverAPagerRestoresIt(t *testing.T) {
+	m := newTestModel()
+	m.running = true
+	m.items.AddThinking(strings.Repeat("needle line\n", 120), 0)
+	m.Update(key("alt+t"))
+	m.Update(key("/"))
+	typeText(m, "needle")
+	m.Update(key("enter"))
+	m.Update(key("G"))
+	if m.pager.hits == 0 || m.pager.vp.YOffset() == 0 {
+		t.Fatalf("the pager leg needs a search on a scrolled body: hits=%d off=%d", m.pager.hits, m.pager.vp.YOffset())
+	}
+	want := struct {
+		query  string
+		hits   int
+		cur    int
+		offset int
+	}{m.pager.query, m.pager.hits, m.pager.cur, m.pager.vp.YOffset()}
+
+	m.Update(key("ctrl+/"))
+	if m.help == nil || m.pager == nil {
+		t.Fatal("the list opens over the pager without closing it")
+	}
+	// Held output while both are up: the event must not print.
+	if _, cmd := m.Update(agentEventMsg{agent.TextDelta{Text: "behind\nboth"}}); cmd != nil {
+		t.Fatal("a print must be held while an alt-screen view is open")
+	}
+	m.Update(key("/"))
+	typeText(m, "ctrl")
+	m.Update(key("enter"))
+	if m.help.hits == 0 {
+		t.Fatal("the overlay's own search must work")
+	}
+	m.Update(key("/"))
+	typeText(m, "zzz")   // a query being typed, not applied
+	m.Update(key("esc")) // cancels the query, keeps the list
+	if m.help == nil || m.help.typing || m.help.query != "" {
+		t.Fatal("esc must cancel the query before closing")
+	}
+	m.Update(key("esc")) // close the list
+	if m.help != nil || m.pager == nil {
+		t.Fatal("closing the list must return to the pager")
+	}
+	if got := struct {
+		query  string
+		hits   int
+		cur    int
+		offset int
+	}{m.pager.query, m.pager.hits, m.pager.cur, m.pager.vp.YOffset()}; got != want {
+		t.Fatalf("the pager's search state changed: %+v, want %+v", got, want)
+	}
+	// The pager is still up: the settle tick must not release the prints yet.
+	if _, cmd := m.Update(releaseMsg{}); cmd != nil {
+		t.Fatal("the held output was released while the pager was still open")
+	}
+	// Closing the pager releases everything, in order.
+	m.Update(key("q"))
+	if m.pager != nil || m.help != nil {
+		t.Fatal("q must close the pager")
+	}
+	if _, cmd := m.Update(releaseMsg{}); cmd == nil {
+		t.Fatal("the last alt-screen exit must release the held output")
+	}
+}
+
+// An approval that arrives behind the list shows the overlay's own hint,
+// answers nothing, and leaves the question intact for the close.
+func TestHelpOverlayPendingApproval(t *testing.T) {
+	m := newTestModel()
+	m.Update(key("ctrl+/"))
+	if strings.Contains(ansi.Strip(m.View().Content), "approval pending") {
+		t.Fatal("no hint without a question")
+	}
+	reply := make(chan tools.Answer, 1)
+	m.Update(approvalMsg{q: tools.Question{Kind: "shell", Subject: "python3", Detail: "python3 -c 1"}, reply: reply})
+	view := ansi.Strip(m.View().Content)
+	if !strings.Contains(view, "approval pending — ctrl+/ or q returns") {
+		t.Fatalf("the overlay must say how to get back:\n%s", view)
+	}
+	select {
+	case a := <-reply:
+		t.Fatalf("the overlay answered the approval: %v", a)
+	default:
+	}
+	m.Update(key("q"))
+	if m.help != nil {
+		t.Fatal("q must close the list")
+	}
+	if m.approval == nil {
+		t.Fatal("the approval must still be pending after the close")
+	}
+}
+
+// The list is longer than one screen and searchable: every group is reachable
+// by scrolling, and a query finds bindings with n/N stepping the matches.
+func TestHelpOverlayIsLongerThanOneScreen(t *testing.T) {
+	m := newTestModel()
+	m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	m.Update(key("ctrl+/"))
+	if m.help.vp.TotalLineCount() <= m.help.vp.VisibleLineCount() {
+		t.Fatalf("the list must exceed one screen: %d lines in %d rows",
+			m.help.vp.TotalLineCount(), m.help.vp.VisibleLineCount())
+	}
+	last := keyCatalog(m.keyMaps())[len(keyCatalog(m.keyMaps()))-1].name
+	m.Update(key("G"))
+	if !strings.Contains(m.help.vp.View(), last) {
+		t.Fatalf("G must reach the last group (%q):\n%s", last, m.help.vp.View())
+	}
+	m.Update(key("g"))
+	m.Update(key("/"))
+	typeText(m, "pgdown")
+	m.Update(key("enter"))
+	if m.help.hits == 0 {
+		t.Fatal("the query must find bindings")
+	}
+	head := strings.Split(ansi.Strip(m.help.view(false)), "\n")[0]
+	if !strings.Contains(head, "/pgdown") || !strings.Contains(head, strconv.Itoa(m.help.hits)) {
+		t.Fatalf("the header must count the matches: %q", head)
+	}
+	before := m.help.cur
+	m.Update(key("n"))
+	if m.help.cur == before && m.help.hits > 1 {
+		t.Fatalf("n must step the match counter: %d", m.help.cur)
+	}
+}
+
+// The pager and the key list are one body view built twice: newBodyView gives
+// both the soft wrap and the match styling (reverse video, the selected match
+// in the accent colour), so a change to one cannot leave the other behind.
+func TestAltScreenViewsShareOneBodyView(t *testing.T) {
+	pager := newTestModel()
+	pager.items.AddThinking("needle\nneedle\n", 0)
+	pager.Update(key("alt+t"))
+	if pager.pager == nil {
+		t.Fatal("the pager must be open")
+	}
+	help := newTestModel()
+	help.Update(key("ctrl+/"))
+	if help.help == nil {
+		t.Fatal("the key list must be open")
+	}
+	p, h := pager.pager.vp, help.help.vp
+	if !p.SoftWrap || !h.SoftWrap {
+		t.Fatalf("both body views soft-wrap: pager=%v help=%v", p.SoftWrap, h.SoftWrap)
+	}
+	if got, want := h.HighlightStyle.Render("match"), p.HighlightStyle.Render("match"); got != want {
+		t.Fatalf("the two body views must share their match styling: %q vs %q", got, want)
+	}
+	if got, want := h.SelectedHighlightStyle.Render("match"), p.SelectedHighlightStyle.Render("match"); got != want {
+		t.Fatalf("the two body views must share their selected-match styling: %q vs %q", got, want)
+	}
+	if h.HighlightStyle.Render("match") == "match" || h.SelectedHighlightStyle.Render("match") == "match" {
+		t.Fatal("the shared body view must actually style its matches")
+	}
+}
+
+// The pager header's item hint and the overlay's missing one follow the
+// catalog: the hint is worded from the catalog's key constants, a numbered
+// pager shows it, and the unnumbered views (the approval pager, the key list)
+// do not pretend to have neighbours.
+func TestPagerNavHintFollowsTheCatalog(t *testing.T) {
+	m := pagerProbe()
+	if head := ansi.Strip(strings.Split(m.pager.view(false), "\n")[0]); !strings.Contains(head, "[/] prev/next") {
+		t.Fatalf("the numbered pager names its item keys: %q", head)
+	}
+	appr := newTestModel()
+	appr.approval = &approvalState{approvalMsg: approvalMsg{q: tools.Question{Kind: "shell", Subject: "x"}, reply: make(chan tools.Answer, 1)}}
+	appr.Update(key("ctrl+o"))
+	if head := ansi.Strip(strings.Split(appr.pager.view(false), "\n")[0]); strings.Contains(head, "prev/next") {
+		t.Fatalf("the unnumbered approval pager has no neighbours: %q", head)
+	}
+	help := newTestModel()
+	help.Update(key("ctrl+/"))
+	if help.help.n != 0 {
+		t.Fatalf("the key list is unnumbered: n=%d", help.help.n)
+	}
+	if head := ansi.Strip(strings.Split(help.help.view(false), "\n")[0]); strings.Contains(head, "prev/next") {
+		t.Fatalf("the key list has no item hint: %q", head)
+	}
+	// `[`/`]` are no-ops there rather than a jump into the pager's list.
+	help.Update(key("["))
+	help.Update(key("]"))
+	if help.help == nil || help.pager != nil {
+		t.Fatal("brackets must not navigate the key list")
 	}
 }

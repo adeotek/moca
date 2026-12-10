@@ -350,7 +350,7 @@ func TestHelpCommandPrintsStyled(t *testing.T) {
 	}
 	// printed() renders tea.Println's message, whose body sits inside braces.
 	got := strings.TrimSuffix(strings.TrimPrefix(ansi.Strip(out), "{"), "}")
-	if want := HelpText(m.opts.Prompts, m.allSkills()); got != want {
+	if want := helpText(m.opts.Prompts, m.allSkills(), m.keyMaps()); got != want {
 		t.Fatalf("/help text lost a row or an escape leaked:\n%q\n---\n%q", got, want)
 	}
 }
@@ -389,5 +389,82 @@ func TestCreateCommandReservesEveryBuiltin(t *testing.T) {
 		if !reserved[name] {
 			t.Errorf("create-command's reserved list omits the built-in /%s", name)
 		}
+	}
+}
+
+// The exported help functions take no keyMaps: an outside caller has no model
+// to read, so they must fill the widget rows from the same constructor newModel
+// installs. A zero keyMaps{} would silently truncate the list to the app rows
+// (a zero key.Binding is not Enabled()), which is why the type stays in the
+// package and the default is applied here.
+func TestHelpTextDefaultsToTheLiveWidgetKeyMaps(t *testing.T) {
+	want := keyBindingsText(keyCatalog(defaultKeyMaps()))
+	plain := HelpText(nil, nil)
+	if !strings.HasSuffix(plain, want) {
+		t.Fatalf("the exported HelpText must end with the default catalog:\n%q\n---\n%q", plain, want)
+	}
+	if !strings.Contains(plain, "copy the selection to the system clipboard") {
+		t.Fatal("the exported HelpText dropped the composer's widget rows — a zero keyMaps truncates the list")
+	}
+	if styled := ansi.Strip(StyledHelpText(nil, nil, func(s string) string { return s })); styled != plain {
+		t.Fatalf("the exported StyledHelpText must render the same rows:\n%q\n---\n%q", styled, plain)
+	}
+}
+
+// /help keeps the commands, templates, skills and the !/!! row first and then
+// appends the complete headed Key bindings section — and the Ctrl+/ overlay's
+// standalone text is exactly that suffix, so the two surfaces cannot drift
+// (Task 4 Steps 2 and 5).
+func TestHelpTextEndsWithTheKeyBindings(t *testing.T) {
+	m := newTestModel()
+	m.opts.Prompts = []skills.Prompt{{Name: "review", Description: "review a diff"}}
+	sk := []skills.Skill{{Name: "tidy", Description: "tidy up"}}
+	plain := helpText(m.opts.Prompts, sk, m.keyMaps())
+	section := keyBindingsText(keyCatalog(m.keyMaps()))
+	if !strings.HasSuffix(plain, section) {
+		t.Fatalf("/help must end with the key catalog:\n%q\n---\n%q", plain, section)
+	}
+	// Commands first: the last command row and the shell row precede the
+	// heading, and the heading occurs exactly once.
+	head := strings.Index(plain, keyHeading)
+	if head < 0 || strings.Count(plain, keyHeading) != 1 {
+		t.Fatalf("the Key bindings heading must appear once: %q", plain)
+	}
+	for _, before := range []string{"/exit", "/review", "/tidy", "!cmd"} {
+		if i := strings.Index(plain, before); i < 0 || i > head {
+			t.Fatalf("%q must precede the Key bindings section (%d > %d)", before, i, head)
+		}
+	}
+	// The groups keep the catalog's order.
+	prev := head
+	for _, ctx := range keyCatalog(m.keyMaps()) {
+		i := strings.Index(plain[head:], "\n"+ctx.name+"\n")
+		if i < 0 {
+			t.Fatalf("the %q group is missing from /help", ctx.name)
+		}
+		if head+i < prev {
+			t.Fatalf("the %q group is out of order", ctx.name)
+		}
+		prev = head + i
+	}
+	// The standalone surface is the suffix itself, unstyled.
+	m.Update(keyMsg("ctrl+/"))
+	if m.help == nil {
+		t.Fatal("ctrl+/ must open the key list")
+	}
+	standalone := m.help.vp.GetContent()
+	if standalone != section {
+		t.Fatalf("the standalone list must be the /help suffix:\n%q\n---\n%q", standalone, section)
+	}
+	if !strings.HasSuffix(plain, standalone) {
+		t.Fatal("the standalone text is not a suffix of /help")
+	}
+	// The styled listing still strips back to the plain one, key section
+	// included (the alignment/color pins hold for the new rows too).
+	styled := styledHelpText(m.opts.Prompts, sk, m.keyMaps(), func(s string) string {
+		return m.th.helpCmdStyle(true).Render(s)
+	})
+	if got := ansi.Strip(styled); got != plain {
+		t.Fatalf("styled /help must strip back to the plain listing:\n%q\n---\n%q", got, plain)
 	}
 }

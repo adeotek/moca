@@ -24,7 +24,12 @@ message leading the body — never a success word. Item navigation is in:
 the pager header fits itself to the width, search folds case properly and
 its match counter follows the selection, `ctrl+c` closes the pager without
 touching the draft, and the pager owns the keyboard even when a modal sits
-behind it. The keyboard catalog and `Ctrl+/` land in the next PR (Task 4).
+behind it. The keyboard catalog is in: `Ctrl+/` (or `ctrl+_`) opens a
+searchable key-reference overlay anywhere, and `/help` ends with the same
+complete section — every key, per context, from one maintained list that
+states what the keys actually do. The hermetic TUI gate, the remaining
+independent defect fixes and the docs close-out follow in the train's
+closing PRs.
 
 ## v0.9.0 (2026-12-02)
 

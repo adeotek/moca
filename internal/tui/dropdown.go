@@ -137,9 +137,9 @@ func exactCursor(items []dropItem, word string) int {
 // dropdown returns the active autocomplete state for the current draft, or
 // nil. It is hidden whenever enter would be refused or the screen is owned by
 // something else: a run (typed text steers the model), a compaction, a `!`
-// command, the login wizard, or the pager.
+// command, the login wizard, the pager, or the Ctrl+/ key list.
 func (m *model) dropdown() *dropState {
-	if m.login != nil || m.pick != nil || m.pager != nil || m.running || m.compacting || m.shellBusy {
+	if m.login != nil || m.pick != nil || m.pager != nil || m.help != nil || m.running || m.compacting || m.shellBusy {
 		return nil
 	}
 	buf := m.input.Buffer()
