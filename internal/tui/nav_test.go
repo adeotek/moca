@@ -199,6 +199,39 @@ func TestHistoryRecallAcrossLaunches(t *testing.T) {
 	}
 }
 
+// ctrl+r with nothing remembered still answers: the panel says so and esc
+// cancels the search. (The plan's row 13 expected the empty row to be
+// unreachable; at this tree the history branch returns its state before the
+// empty-list guard, so this pins the behaviour rather than fixing it. The
+// "esc must not interrupt" half is ctrl+r's own busy refusal: a search never
+// opens over a run, so esc always reaches the run only when no search is up.)
+func TestCtrlRWithEmptyHistory(t *testing.T) {
+	m := newTestModel()
+	m.Update(key("ctrl+r"))
+	if d := m.dropdown(); d == nil || !d.hist || len(d.items) != 0 {
+		t.Fatalf("the empty search state must be up: %+v", d)
+	}
+	if v := m.View().Content; !strings.Contains(v, "no history matches") {
+		t.Fatalf("the panel must say the history is empty:\n%s", v)
+	}
+	m.Update(key("esc"))
+	if m.histSearch {
+		t.Fatal("esc must cancel the search")
+	}
+	// With a run in flight ctrl+r is refused, so no search sits between the
+	// user and the interrupt.
+	cancelled := false
+	m.running, m.cancel = true, func() { cancelled = true }
+	m.Update(key("ctrl+r"))
+	if m.histSearch || m.dropdown() != nil {
+		t.Fatal("no history search may open over a run")
+	}
+	m.Update(key("esc"))
+	if !cancelled {
+		t.Fatal("esc with no search up interrupts the run")
+	}
+}
+
 func TestCtrlRHistorySearch(t *testing.T) {
 	m := newTestModel()
 	m.input.LoadHistory([]string{"alpha", "beta one\nsecond line", "gamma", "beta two"})
@@ -782,6 +815,84 @@ func TestPagerAdjacentItems(t *testing.T) {
 	}
 }
 
+// A model refresh that lands while the pager owns the screen must not open a
+// picker behind it: the list would be invisible while owning the keys, and a
+// bare enter would choose a model the user never saw (Task 5 row 2). The
+// request waits for the close and is discarded when a layer supersedes it.
+func TestLateModelRefreshWaitsForThePager(t *testing.T) {
+	m := newAgentModel(t)
+	openPager(m)
+	m.Update(modelsRefreshedMsg{})
+	if m.pick != nil {
+		t.Fatal("the picker must not open behind the pager")
+	}
+	// Enter reaches the pager, not an unseen list: no choice is made.
+	m.Update(key("enter"))
+	if m.pick != nil {
+		t.Fatalf("enter chose from an unseen picker: %+v", m.pick)
+	}
+	m.Update(key("q"))
+	if m.pager != nil {
+		t.Fatal("q must close the pager")
+	}
+	if m.pick == nil {
+		t.Fatal("closing the pager opens the deferred picker, visibly")
+	}
+	// Superseded: a layer the user entered while the pager was up wins, and
+	// the stale request is dropped instead of popping over it.
+	m.pick = nil
+	openPager(m)
+	m.Update(modelsRefreshedMsg{})
+	m.login = &loginState{}
+	m.Update(key("q"))
+	if m.pick != nil {
+		t.Fatal("a superseded refresh must not open its picker over the login")
+	}
+	if m.pendingModels != nil {
+		t.Fatal("the superseded request is dropped, not replayed later")
+	}
+}
+
+// A refresh deferred by the Ctrl+/ overlay is consumed by that view's close
+// just like the pager's: the picker opens on the way back, and no later close
+// resurrects a request. /clear drops a held one — it starts a new transcript,
+// so its picker would land over the wrong session (Task 5 row 2).
+func TestLateModelRefreshReleasedByTheHelpClose(t *testing.T) {
+	m := newAgentModel(t)
+	m.Update(key("ctrl+/"))
+	if m.help == nil {
+		t.Fatal("ctrl+/ must open the key list")
+	}
+	m.Update(modelsRefreshedMsg{})
+	if m.pick != nil || m.pendingModels == nil {
+		t.Fatalf("the picker must wait for the overlay: pick=%v pending=%v", m.pick != nil, m.pendingModels != nil)
+	}
+	m.Update(key("ctrl+/")) // the documented toggle is the overlay's own close path
+	if m.help != nil {
+		t.Fatal("the second ctrl+/ must close the key list")
+	}
+	if m.pendingModels != nil {
+		t.Error("the deferred refresh leaked past the close")
+	}
+	if m.pick == nil {
+		t.Error("the deferred picker did not open on close")
+	}
+	// A request held when the session is replaced is dropped, not replayed:
+	// the next pager close in the new session must stay quiet.
+	m.pick = nil
+	late := modelsRefreshedMsg{}
+	m.pendingModels = &late
+	simulate(m, m.restartSession())
+	if m.pendingModels != nil {
+		t.Error("/clear must drop the held refresh")
+	}
+	openPager(m)
+	m.Update(key("q"))
+	if m.pick != nil || m.pendingModels != nil {
+		t.Fatalf("a cleared refresh popped over a later pager close: pick=%v pending=%v", m.pick != nil, m.pendingModels != nil)
+	}
+}
+
 // With an ollama server configured, /model re-reads its models before the
 // picker opens, so a model pulled meanwhile is there.
 func TestModelPickerRefreshesOllama(t *testing.T) {
@@ -1161,6 +1272,24 @@ func probeComposerRow(t *testing.T, id, k string) {
 		m.Update(keyFrom(t, k))
 		if got := m.input.Buffer(); got != "a\n" {
 			t.Fatalf("%s must insert a newline, buffer %q", k, got)
+		}
+	case "paste":
+		// The row's action is the app's clipboard read: the fake reader stands
+		// in for atotto/clipboard, and the returned message takes the same
+		// Prepare/paste-chip path a bracketed paste does.
+		old := readClipboard
+		t.Cleanup(func() { readClipboard = old })
+		readClipboard = func() (string, error) { return "clip", nil }
+		m.input.SetBuffer("ab")
+		m.syncTextarea()
+		m.ta.MoveToBegin()
+		_, cmd := m.Update(keyFrom(t, k))
+		if cmd == nil {
+			t.Fatalf("%s must start a clipboard read", k)
+		}
+		m.Update(cmd())
+		if got := m.input.Buffer(); got != "clipab" {
+			t.Fatalf("%s must insert the clipboard at the cursor, buffer %q", k, got)
 		}
 	case "help":
 		m.Update(keyFrom(t, k))

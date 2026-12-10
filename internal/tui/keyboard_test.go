@@ -19,6 +19,20 @@ func TestViewRequestsAlternateKeys(t *testing.T) {
 	if !ke.ReportAllKeysAsEscapeCodes || !ke.ReportAlternateKeys {
 		t.Fatalf("keyboard enhancements = %+v, want all-keys + alternate keys", ke)
 	}
+	// Every alt-screen view carries the same flags (Task 5 row 6b): leaving
+	// the alt screen must not drop shift+enter disambiguation or focus
+	// reports on the way back.
+	check := func(name string, v tea.View) {
+		t.Helper()
+		if !v.AltScreen || !v.KeyboardEnhancements.ReportAllKeysAsEscapeCodes || !v.KeyboardEnhancements.ReportAlternateKeys || !v.ReportFocus {
+			t.Fatalf("%s view: alt=%v ke=%+v focus=%v", name, v.AltScreen, v.KeyboardEnhancements, v.ReportFocus)
+		}
+	}
+	m.openPager(Item{N: 1, Kind: "tool", Line: "▸ #1 x", Body: "body"})
+	check("pager", m.View())
+	m.pager = nil
+	m.toggleHelp()
+	check("help", m.View())
 }
 
 // decodeKey is one raw byte sequence through the decoder Bubble Tea itself

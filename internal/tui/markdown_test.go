@@ -15,6 +15,30 @@ func plainMD(s string, width int) string {
 	return ansi.Strip(renderMarkdown(DefaultTheme(), &st, s, width, true))
 }
 
+// Heading levels render distinctly (Task 5 row 16): a document's structure is
+// visible instead of every heading collapsing into one bold style. Text is
+// unchanged (strip leaves the title), only the styling differs by level.
+func TestMarkdownHeadingLevelsDiffer(t *testing.T) {
+	var st mdState
+	h := func(s string) string { return renderMarkdown(DefaultTheme(), &st, s, 0, true) }
+	one, two, three := h("# One"), h("## Two"), h("### Three")
+	for _, c := range []struct{ name, out, sgr, text string }{
+		{"h1", one, "\x1b[4m", " One"},
+		{"h2", two, "\x1b[1m", " Two"},
+		{"h3", three, "\x1b[2m", " Three"},
+	} {
+		if !strings.Contains(c.out, c.sgr) {
+			t.Errorf("%s must carry %q: %q", c.name, c.sgr, c.out)
+		}
+		if plain := ansi.Strip(c.out); !strings.Contains(plain, c.text) || strings.Contains(plain, "#") {
+			t.Errorf("%s text is %q, want %q without the hashes", c.name, plain, c.text)
+		}
+	}
+	if one == two || two == three {
+		t.Fatal("heading levels must not render identically")
+	}
+}
+
 func TestMarkdownBlocks(t *testing.T) {
 	cases := []struct{ in, want string }{
 		{"# Title", " Title"},

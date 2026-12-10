@@ -27,7 +27,7 @@ var routedActions = []struct {
 	context string
 	ids     []string
 }{
-	{"composer", []string{"send", "newline", "help", "pagerLast", "pagerThinking", "cycleMode", "cycleEffort", "histSearch", "chips"}},
+	{"composer", []string{"send", "newline", "paste", "help", "pagerLast", "pagerThinking", "cycleMode", "cycleEffort", "histSearch", "chips"}},
 	{"run & quit", []string{"interrupt", "quit"}},
 	{"command & file completion", []string{"slash", "mention", "move", "complete", "enter", "dismiss"}},
 	{"pickers", []string{"move", "page", "firstLast", "choose", "cancel", "deleteAsk", "delete", "deleteBack"}},
@@ -48,7 +48,7 @@ var excludedWidgets = map[string]map[string]string{
 	"composer": {
 		"InsertNewline":              "enter is the app's send before the widget sees it; the ctrl+m alias is in the newline row",
 		"TransposeCharacterBackward": "ctrl+t is the app's effort cycle",
-		"Paste":                      "the widget's paste reply never reaches the app (composer paste is a separate defect fix)",
+		"Paste":                      "ctrl+v is the app's clipboard paste before the widget sees it; the widget's own paste reply never reaches the app",
 	},
 	"numbered pager": {"Left": "the body view soft-wraps, so a horizontal scroll moves nothing visible", "Right": "the body view soft-wraps, so a horizontal scroll moves nothing visible"},
 	"help overlay":   {"Left": "the body view soft-wraps, so a horizontal scroll moves nothing visible", "Right": "the body view soft-wraps, so a horizontal scroll moves nothing visible"},
@@ -203,6 +203,105 @@ func TestKeyCatalogComposerNewlineCarriesTheTextareaAlias(t *testing.T) {
 	if reason := excludedWidgets["composer"]["InsertNewline"]; strings.Contains(reason, "same carriage return") {
 		t.Fatalf("the fixture repeats the false reason: %q", reason)
 	}
+}
+
+// The composer's ctrl+v is the app's own clipboard read (Task 5 row 4): the
+// catalog must carry it as an effective composer row, and the textarea's own
+// Paste binding must stay excluded for the true reason — the app consumes the
+// key before the widget sees it, so the widget's paste reply never reaches the
+// app — not the old "nothing reaches the draft" claim that the row made false.
+func TestKeyCatalogCarriesTheComposerPaste(t *testing.T) {
+	km := defaultKeyMaps()
+	row, ok := catalogRow(keyCatalog(km), "composer", "paste")
+	if !ok {
+		t.Fatal("the composer catalog has no paste row: ctrl+v is routed but documented nowhere")
+	}
+	if !hasKey(row.keys, "ctrl+v") {
+		t.Fatalf("the paste row's keys = %v, want ctrl+v", row.keys)
+	}
+	if action := strings.ToLower(row.action); !strings.Contains(action, "clipboard") || !strings.Contains(action, "cursor") {
+		t.Fatalf("the paste row must name the clipboard and the cursor: %q", row.action)
+	}
+	section := keyContextText(keyBindingsText(keyCatalog(km)), "composer")
+	if !strings.Contains(section, "ctrl+v") {
+		t.Fatalf("the rendered composer section omits ctrl+v:\n%s", section)
+	}
+	// The widget's binding is still unreachable — the app owns the key — and
+	// the exclusion has to say that instead of the pre-fix reason; the
+	// fixture's own copy has to agree.
+	if !hasKey(km.textarea.Paste.Keys(), "ctrl+v") {
+		t.Fatalf("the textarea no longer binds Paste — this pin is stale: %v", km.textarea.Paste.Keys())
+	}
+	for _, reason := range []string{composerExcluded["Paste"], excludedWidgets["composer"]["Paste"]} {
+		if reason == "" {
+			t.Fatal("the textarea's Paste binding is no longer excluded")
+		}
+		if !strings.Contains(reason, "ctrl+v") || !strings.Contains(reason, "before the widget") {
+			t.Fatalf("the exclusion must say the app consumes ctrl+v before the widget sees it: %q", reason)
+		}
+	}
+}
+
+// The delete confirmation's enter backs out (Task 5 row 1): the pickers
+// context includes that panel, so the enter row may not promise a choose
+// there, and the confirmation's own keys (y/Y delete; n/N/enter/esc/ctrl+c
+// back out) must be documented by condition — the same set
+// TestSessionsDeleteFlow pins in code.
+func TestKeyCatalogDeleteConfirmTellsTheTruth(t *testing.T) {
+	cat := keyCatalog(defaultKeyMaps())
+	choose, ok := catalogRow(cat, "pickers", "choose")
+	if !ok || !hasKey(choose.keys, "enter") {
+		t.Fatalf("the pickers context has no enter choose row: %+v", choose)
+	}
+	when := strings.ToLower(choose.when)
+	if !strings.Contains(when, "delete confirmation") {
+		t.Fatalf("the enter row must exclude the delete confirmation: %q", choose.when)
+	}
+	if !strings.Contains(when, "back") {
+		t.Fatalf("the enter row must say enter backs out in the confirmation: %q", choose.when)
+	}
+	// Every key of the confirmation is owned by a conditioned row: y/Y
+	// delete, n/N back out, and esc/ctrl+c/enter all cancel.
+	if r, _ := catalogRow(cat, "pickers", "delete"); !strings.Contains(strings.ToLower(r.when), "delete confirmation") {
+		t.Fatalf("the delete row is not conditioned on the confirmation: %q", r.when)
+	}
+	if r, _ := catalogRow(cat, "pickers", "deleteBack"); !strings.Contains(strings.ToLower(r.when), "delete confirmation") {
+		t.Fatalf("the n/N row is not conditioned on the confirmation: %q", r.when)
+	}
+	cancel, ok := catalogRow(cat, "pickers", "cancel")
+	if !ok || !strings.Contains(strings.ToLower(cancel.when), "delete confirmation") {
+		t.Fatalf("the cancel row must cover the confirmation: %+v", cancel)
+	}
+	if !strings.Contains(strings.ToLower(cancel.when), "enter") {
+		t.Fatalf("the cancel row must name the enter alias the confirmation accepts: %q", cancel.when)
+	}
+	// The rendered list carries the condition on the enter line, not just
+	// the row.
+	section := keyContextText(keyBindingsText(cat), "pickers")
+	var enterLine string
+	for _, ln := range strings.Split(section, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(ln), "enter") {
+			enterLine = ln
+			break
+		}
+	}
+	if enterLine == "" || !strings.Contains(enterLine, "delete confirmation") {
+		t.Fatalf("the rendered enter row still promises a choose in the delete confirmation: %q\n%s", enterLine, section)
+	}
+}
+
+// keyContextText returns one rendered catalog block: the lines between the
+// context's heading and the next blank line.
+func keyContextText(text, name string) string {
+	i := strings.Index(text, "\n"+name+"\n")
+	if i < 0 {
+		return ""
+	}
+	rest := text[i+len(name)+2:]
+	if j := strings.Index(rest, "\n\n"); j >= 0 {
+		return rest[:j]
+	}
+	return strings.TrimSuffix(rest, "\n")
 }
 
 // The composer's copy binding is bubbles' textarea CopySelection: its handler

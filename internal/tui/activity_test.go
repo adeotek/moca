@@ -147,6 +147,28 @@ func TestViewCursorInsideInputBox(t *testing.T) {
 	}
 }
 
+// The streamed live response has a row budget: a long delta must not push the
+// input box and the status bar off the screen, or hide the frame's head. The
+// newest rows win (Task 5 row 9).
+func TestLiveResponseFitsTheFrame(t *testing.T) {
+	for _, size := range []struct{ w, h int }{{120, 40}, {80, 24}, {80, 12}} {
+		m := newTestModel()
+		m.Update(tea.WindowSizeMsg{Width: size.w, Height: size.h})
+		m.running = true
+		m.Update(agentEventMsg{agent.TextDelta{Text: strings.Repeat("abcdef ", 1000)}}) // 6000+ chars
+		if m.live.Len() == 0 {
+			t.Fatal("setup: the delta must stay live")
+		}
+		v := m.View()
+		if got := strings.Count(v.Content, "\n") + 1; got > size.h {
+			t.Fatalf("%dx%d: a long live delta rendered %d rows", size.w, size.h, got)
+		}
+		if !strings.Contains(v.Content, "abcdef ") {
+			t.Fatal("the newest live text must stay visible")
+		}
+	}
+}
+
 // A frame is never shorter than the cursor row the renderer may still
 // remember (the inline renderer mis-clamps it otherwise and strands the old
 // frame's top rows in the scrollback): after a tall draft is cleared the

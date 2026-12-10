@@ -56,14 +56,17 @@ func (m *model) openPicker(p *pickState) { m.pick = p }
 func (m *model) pickKey(k tea.KeyPressMsg) tea.Cmd {
 	p := m.pick
 	if p.confirm {
+		// Deleting is y/Y only: the panel says `[y] delete · [n] back`, and a
+		// bare enter — the reflex "confirm" — must never destroy a session a
+		// user only meant to look at. Everything else backs out.
 		switch k.String() {
-		case "y", "Y", "enter":
+		case "y", "Y":
 			p.confirm = false
 			if p.cursor < 0 || p.cursor >= len(p.items) {
 				return nil
 			}
 			return p.onDelete(p.items[p.cursor].key)
-		case "n", "N", "esc", "ctrl+c":
+		case "n", "N", "enter", "esc", "ctrl+c":
 			p.confirm = false
 		}
 		return nil
@@ -103,15 +106,24 @@ func (m *model) pickKey(k tea.KeyPressMsg) tea.Cmd {
 // pickRows caps the rendered list.
 const pickRows = 10
 
+// listLimit is how many rows a modal list may draw: cap at most, and never
+// more than the screen leaves above the input. The picker, the login
+// wizard's lists and the composer dropdown share it, so every list shrinks
+// the same way (Task 5 row 10).
+func (m *model) listLimit(cap int) int {
+	limit := cap
+	if m.height > 0 {
+		limit = min(limit, max(3, m.height-11))
+	}
+	return limit
+}
+
 // pickerPanel renders the question (or the delete confirmation) and the
 // visible window of rows. The View opens it with the panel separator, so
 // every panel above the input starts the same way.
 func (m *model) pickerPanel() string {
 	p := m.pick
-	limit := pickRows
-	if m.height > 0 {
-		limit = min(limit, max(3, m.height-11))
-	}
+	limit := m.listLimit(pickRows)
 	start, end := windowRange(p.cursor, len(p.items), limit)
 	var b strings.Builder
 	if p.confirm {
@@ -140,6 +152,6 @@ func (m *model) pickerPanel() string {
 	if len(p.items) > limit {
 		legend = strconv.Itoa(p.cursor+1) + "/" + strconv.Itoa(len(p.items)) + " · " + legend
 	}
-	b.WriteString(dim.Render("  " + legend))
+	b.WriteString(m.th.mutedStyle(m.darkBG).Render(clampCells("  "+legend, max(1, m.width))))
 	return b.String()
 }

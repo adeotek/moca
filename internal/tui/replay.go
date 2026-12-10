@@ -183,6 +183,22 @@ func fmtAge(d time.Duration) string {
 	return fmt.Sprintf("%dw ago", int(d.Hours()/24/7))
 }
 
+// lastAssistantText is the last non-empty assistant answer in a session's
+// history — what /copy copies after a resume. It scans the whole history, not
+// the replayed window: the display cutoff (replayTurns) must not change what
+// the clipboard holds.
+func lastAssistantText(msgs []llm.Message) string {
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].Role != llm.RoleAssistant {
+			continue
+		}
+		if t := llm.TextOf(msgs[i]); strings.TrimSpace(t) != "" {
+			return t
+		}
+	}
+	return ""
+}
+
 // runResume is `/resume [id8]`: with an id, resume that session; without,
 // pick one of this directory's other sessions.
 func (m *model) runResume(args string) tea.Cmd {
@@ -244,6 +260,17 @@ func (m *model) resumeSession(path string) tea.Cmd {
 	m.thinking.Reset()
 	m.md = mdState{}
 	m.sessionUsed = true
+	// /copy follows the resumed session, not the one it replaced (Task 5
+	// row 3; the Resumed event seeds the same value — this path is what makes
+	// it hold even when events are not wired, as in tests).
+	m.lastAssistant = lastAssistantText(a.History())
+	// A clipboard read started in the session being replaced must not land,
+	// the empty-list notes belong to the session they were shown in, and a
+	// model refresh held for an alt-screen close is dropped with the session
+	// that asked for it (Task 5 row 2).
+	m.pasteGen++
+	m.emptyHints = nil
+	m.pendingModels = nil
 	m.status.Transient = ""
 	m.refreshStatus()
 	// The Resumed event (through the pipe) prints the header and the replay.

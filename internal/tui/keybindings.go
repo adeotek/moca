@@ -6,10 +6,11 @@ package tui
 // copied from their defaults, so a rebound key cannot drift away from the two
 // listings that show it.
 //
-// `/help` appends the whole catalog as its "Key bindings" section; Ctrl+/
-// shows the same text alone on the alt screen (the overlay itself lives in
-// app.go beside the other modal state). The numbered pager's own keys are a
-// switch in pagerModel.update, not a keymap (V4-8), so its rows name the
+// `/help` appends the whole catalog as its "Key bindings" section, wrapped at
+// the terminal width; Ctrl+/ shows the same content alone on the alt screen,
+// unwrapped — its body viewport soft-wraps it there (the overlay itself lives
+// in app.go beside the other modal state). The numbered pager's own keys are
+// a switch in pagerModel.update, not a keymap (V4-8), so its rows name the
 // constants that switch reads (keyItemPrev/keyItemNext) and the header's hint
 // is worded from them; the parity test drives every row through Update.
 
@@ -110,12 +111,13 @@ func newBodyView(w, h int, accent string) viewport.Model {
 }
 
 // composerExcluded are the composer bindings the catalog does not list as
-// widget rows, with the reason. Either the app consumes the key first, the
-// widget's answer never arrives at the app, or — InsertNewline — one alias is
-// the app's own key and the other is documented in the app's newline row:
-// either way the widget's row is not an *effective* entry, which is what the
-// list documents. The fixture keeps its own copy of this table on purpose: a
-// change here has to be justified there too.
+// widget rows, with the reason. Either the app consumes the key first — so the
+// widget never sees it and its own reply never reaches the app (ctrl+t, ctrl+v)
+// — or, InsertNewline, one alias is the app's own key and the other is
+// documented in the app's newline row: either way the widget's row is not an
+// *effective* entry, which is what the list documents. The fixture keeps its
+// own copy of this table on purpose: a change here has to be justified there
+// too.
 var composerExcluded = map[string]string{
 	// enter is the app's send, before the textarea sees it; ctrl+m is a
 	// different key on the mode this TUI requests (ESC[109;5u) and is listed
@@ -123,10 +125,11 @@ var composerExcluded = map[string]string{
 	"InsertNewline": "enter is the app's send before the widget sees it; the ctrl+m alias is in the newline row",
 	// ctrl+t cycles the effort level in handleKey before the textarea sees it.
 	"TransposeCharacterBackward": "ctrl+t is the app's effort cycle",
-	// ctrl+v reads the clipboard inside bubbles and answers a private message
-	// the app's Update never receives; nothing reaches the draft until the
-	// composer owns the reader (a separate defect fix, out of this task).
-	"Paste": "the widget's paste reply never reaches the app",
+	// ctrl+v is the app's clipboard paste (Task 5 row 4), read in handleKey
+	// before the textarea sees the key: the widget's own paste binding and
+	// its private answer never reach the app, and the paste row documents
+	// the key that does.
+	"Paste": "ctrl+v is the app's clipboard paste before the widget sees it; the widget's own paste reply never reaches the app",
 }
 
 // pagerExcluded are the body view's bindings the catalog does not list: the
@@ -254,6 +257,8 @@ func composerAppRows() []keyRow {
 		{id: "send", keys: []string{"enter"}, action: "send the message (/command runs it, !cmd runs a shell command)"},
 		{id: "newline", keys: []string{"shift+enter", "alt+enter", "ctrl+j", "ctrl+m"}, action: "insert a newline",
 			when: "shift+enter and ctrl+m need a terminal that reports all keys; the others always work"},
+		{id: "paste", keys: []string{"ctrl+v"}, action: "paste the clipboard at the cursor (a long paste becomes a chip)",
+			when: "a terminal with a clipboard helper; a failed read keeps the draft and names the terminal's own paste"},
 		{id: "help", keys: []string{"ctrl+/", "ctrl+_"}, action: "open the key list (this section alone)",
 			when: "a terminal may eat the chord: /help lists it too"},
 		{id: "pagerLast", keys: []string{"ctrl+o"}, action: "open the latest item in the pager",
@@ -296,15 +301,18 @@ func dropdownRows() []keyRow {
 }
 
 // pickerRows is the modal list (/model, /resume, /sessions, /mode) and the
-// sessions delete confirmation.
+// sessions delete confirmation. Enter chooses in the list but backs out of the
+// confirmation — deleting is y/Y only (Task 5 row 1) — which is why the choose
+// row is conditioned and the cancel row names its aliases there.
 func pickerRows() []keyRow {
 	return []keyRow{
 		{id: "move", keys: []string{"up", "down"}, action: "move the selection"},
 		{id: "page", keys: []string{"pgup", "pgdown"}, action: "move a page"},
 		{id: "firstLast", keys: []string{"home", "end"}, action: "first / last row"},
-		{id: "choose", keys: []string{"enter"}, action: "choose the highlighted row"},
+		{id: "choose", keys: []string{"enter"}, action: "choose the highlighted row",
+			when: "the modal list only: the delete confirmation backs out on enter (delete is y only)"},
 		{id: "cancel", keys: []string{"esc", "ctrl+c"}, action: "cancel the picker",
-			when: "the delete confirmation: back to the list"},
+			when: "the delete confirmation: back to the list, like enter, n and N"},
 		{id: "deleteAsk", keys: []string{"ctrl+d"}, action: "ask to delete the highlighted session",
 			when: "a list that can delete (/sessions)"},
 		{id: "delete", keys: []string{"y", "Y"}, action: "delete the session",
@@ -386,32 +394,79 @@ const keyHeading = "Key bindings · ctrl+/ opens this list on its own"
 // screen right.
 const keyColMax = 30
 
+// keyDescMin is the description column a catalog row keeps before the key
+// column gives way on a narrow terminal — the same 20 cells the command rows
+// keep before they wrap.
+const keyDescMin = 20
+
+// keyBindingsText rendering follows the width: the key column is measured but
+// never wider than the line leaves for a description, and a key line that is
+// still too wide wraps on its own, so the catalog fits any terminal down to
+// ~20 cells.
+
 // keyBindingsText renders the catalog: the heading, then one block per
-// context. Both surfaces render exactly this text (the overlay's body is the
-// /help suffix), so the two can never disagree.
+// context. It is the width-agnostic form; /help calls keyBindingsTextAt with
+// the terminal width, and the overlay hands this text to the body viewport's
+// soft wrap — the same content either way, only the whitespace differs.
 func keyBindingsText(cat []keyContext) string {
+	return keyBindingsTextAt(cat, 0)
+}
+
+// keyBindingsTextAt is keyBindingsText wrapped to width. /help prints plain
+// text, so it pre-wraps the catalog to the terminal width; the overlay instead
+// hands the unwrapped lines to the body viewport, which soft-wraps them on
+// screen — the same content, only the whitespace differs. A width ≤ 0 keeps
+// every line whole (the exported helpers' width-agnostic form); a narrow
+// width shrinks the key column and wraps an over-column key line rather than
+// letting any row run off the screen.
+func keyBindingsTextAt(cat []keyContext, width int) string {
 	var sb strings.Builder
-	sb.WriteString(keyHeading + "\n")
+	writeCatalogLine(&sb, "", keyHeading, width)
 	for _, ctx := range cat {
-		sb.WriteString("\n" + Sanitize(ctx.name) + "\n")
+		sb.WriteString("\n")
+		writeCatalogLine(&sb, "", Sanitize(ctx.name), width)
 		col := 0
 		for _, r := range ctx.rows {
 			col = max(col, lipgloss.Width(r.keysText()))
 		}
 		col = min(col, keyColMax)
+		if width > 0 {
+			// The key column gives way first: it always leaves the
+			// description its 20-cell column, and the rows whose keys no
+			// longer fit move them to their own line below.
+			col = min(col, max(0, width-keyDescMin-2))
+		}
 		for _, r := range ctx.rows {
 			keys, action := Sanitize(r.keysText()), Sanitize(r.action)
-			line := "  " + keys
-			if lipgloss.Width(keys) > col {
-				line += "\n      " + action
-			} else {
-				line += strings.Repeat(" ", col-lipgloss.Width(keys)+2) + action
-			}
 			if r.when != "" {
-				line += " — " + Sanitize(r.when)
+				action += " — " + Sanitize(r.when)
 			}
-			sb.WriteString(line + "\n")
+			if lipgloss.Width(keys) > col {
+				writeCatalogLine(&sb, "  ", keys, width)
+				writeCatalogLine(&sb, "      ", action, width)
+				continue
+			}
+			pad := strings.Repeat(" ", col-lipgloss.Width(keys)+2)
+			writeCatalogLine(&sb, "  "+keys+pad, action, width)
 		}
 	}
 	return strings.TrimSuffix(sb.String(), "\n") + "\n"
+}
+
+// writeCatalogLine writes prefix+text, wrapped to width with any continuation
+// hanging at the prefix's own column — the indent grammar the command rows
+// keep. A width ≤ 0 writes the line whole (the width-agnostic form). A
+// positive width always wraps: even a prefix that leaves less than the usual
+// description column must not let the line run off the screen.
+func writeCatalogLine(sb *strings.Builder, prefix, text string, width int) {
+	indent := lipgloss.Width(prefix)
+	if width <= 0 || width-indent < 1 {
+		sb.WriteString(prefix + text + "\n")
+		return
+	}
+	lines := strings.Split(lipgloss.Wrap(text, width-indent, ""), "\n")
+	sb.WriteString(prefix + lines[0] + "\n")
+	for _, l := range lines[1:] {
+		sb.WriteString(strings.Repeat(" ", indent) + l + "\n")
+	}
 }

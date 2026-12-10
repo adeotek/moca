@@ -33,15 +33,46 @@ func (m *model) invalidateFiles() {
 	m.filesGen++
 }
 
-// mentionQuery returns the fragment after the `@` of the draft's last word
-// and the byte offset of that `@`; ok=false when the last word is not a
+// mentionQuery returns the fragment after the `@` of the mention the caret is
+// in, and the byte offset of that `@`; ok=false when the caret is not in a
 // mention (the `@` must start the word, so an email address never opens it).
-func mentionQuery(buf string) (query string, start int, ok bool) {
-	i := strings.LastIndexAny(buf, " \t\n") + 1
-	if i >= len(buf) || buf[i] != '@' {
+//
+// The gate is the caret, not the draft's last word: a mention typed earlier in
+// a sentence stays completable while the caret is inside it, and a mention
+// that merely ends the draft does not open a list while the user edits
+// somewhere else (Task 5 row 11).
+func mentionQuery(buf string, caret int) (query string, start int, ok bool) {
+	if caret < 0 || caret > len(buf) {
+		caret = len(buf)
+	}
+	i := strings.LastIndexAny(buf[:caret], " 	\n") + 1
+	if i >= len(buf) || caret <= i || buf[i] != '@' {
 		return "", 0, false
 	}
-	return buf[i+1:], i, true
+	return buf[i+1 : caret], i, true
+}
+
+// caretOffset is the caret's byte offset in the draft: the start of its
+// logical row plus its column in runes (the textarea's cursor, which arrow
+// keys move without the buffer changing).
+func (m *model) caretOffset() int {
+	buf := m.input.Buffer()
+	off := 0
+	for i := 0; i < m.ta.Line(); i++ {
+		j := strings.IndexByte(buf[off:], '\n')
+		if j < 0 {
+			return len(buf)
+		}
+		off += j + 1
+	}
+	col, n := m.ta.Column(), 0
+	for i := range buf[off:] {
+		if n == col {
+			return off + i
+		}
+		n++
+	}
+	return len(buf)
 }
 
 // maybeLoadFiles starts the workdir walk the first time a mention is typed
@@ -51,7 +82,7 @@ func (m *model) maybeLoadFiles() tea.Cmd {
 	if m.files != nil || m.filesLoading {
 		return nil
 	}
-	if _, _, ok := mentionQuery(m.input.Buffer()); !ok {
+	if _, _, ok := mentionQuery(m.input.Buffer(), m.caretOffset()); !ok {
 		return nil
 	}
 	m.filesLoading = true

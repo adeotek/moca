@@ -27,9 +27,12 @@ touching the draft, and the pager owns the keyboard even when a modal sits
 behind it. The keyboard catalog is in: `Ctrl+/` (or `ctrl+_`) opens a
 searchable key-reference overlay anywhere, and `/help` ends with the same
 complete section — every key, per context, from one maintained list that
-states what the keys actually do. The hermetic TUI gate, the remaining
-independent defect fixes and the docs close-out follow in the train's
-closing PRs.
+states what the keys actually do. Twenty-one independent defects are fixed
+alongside: session deletion deletes on `y` only, `/copy` follows the
+session, `Ctrl+V` pastes through moca's own path, `/help` wraps to your
+terminal, a refused prompt keeps your draft, the frame stays inside the
+screen, and the `/show`, `@` and status-line nits are gone. The hermetic
+TUI gate and the docs close-out follow in the final PR.
 
 ## v0.9.0 (2026-12-02)
 

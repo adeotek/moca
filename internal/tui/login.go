@@ -578,34 +578,42 @@ func (m *model) loginPanel() string {
 	q := func(text string) { b.WriteString(m.th.promptMark(m.darkBG) + Sanitize(text) + "\n") }
 	switch s.step {
 	case loginPickProvider:
-		q("store a credential for which provider?  (↑/↓ · enter · esc cancels)")
-		for i, it := range s.items {
-			b.WriteString(choiceRow(i == s.cursor, it.label) + "\n")
-		}
+		q("store a credential for which provider?  (↑/↓ select · enter · esc cancel)")
+		m.writeChoiceRows(&b, s)
 	case loginPickMethod:
 		q(fmt.Sprintf("how should moca authenticate to %s?", s.provider))
-		for i, it := range s.items {
-			b.WriteString(choiceRow(i == s.cursor, it.label) + "\n")
-		}
+		m.writeChoiceRows(&b, s)
 	case loginPickLogout:
-		q("remove the stored credential of which provider?  (↑/↓ · enter · esc cancels)")
-		for i, it := range s.items {
-			b.WriteString(choiceRow(i == s.cursor, it.label) + "\n")
-		}
+		q("remove the stored credential of which provider?  (↑/↓ select · enter · esc cancel)")
+		m.writeChoiceRows(&b, s)
 	case loginEnterKey:
 		q(fmt.Sprintf("API key for %s — enter stores it, esc goes back (it is never echoed or shown again)", s.provider))
 		if len(s.key) == 0 {
-			b.WriteString("  " + dim.Render("type or paste the key") + "\n")
+			b.WriteString("  " + m.th.mutedStyle(m.darkBG).Render("type or paste the key") + "\n")
 		} else {
 			b.WriteString("  " + masked(s.key) + "\n")
 		}
 	case loginBusy:
 		q(fmt.Sprintf("waiting for the %s sign-in to complete…", s.provider))
-		b.WriteString(dim.Render("  esc cancels · if the browser cannot reach this machine, paste the redirect URL or code in the input below (alt+p expands paste chips)") + "\n")
+		b.WriteString(m.th.mutedStyle(m.darkBG).Render("  esc cancels · if the browser cannot reach this machine, paste the redirect URL or code in the input below (alt+p expands paste chips)") + "\n")
 	case loginConfirmOAuth:
 		q(fmt.Sprintf("logged in — switch providers.%s.auth to \"oauth\" in the config?  [y/N]", s.provider))
 	}
 	return strings.TrimRight(b.String(), "\n")
+}
+
+// writeChoiceRows draws the wizard's list like the picker's: the same window,
+// following the cursor, so a 30-provider list cannot push the frame off the
+// screen (Task 5 row 10).
+func (m *model) writeChoiceRows(b *strings.Builder, s *loginState) {
+	limit := m.listLimit(pickRows)
+	start, end := windowRange(s.cursor, len(s.items), limit)
+	for i := start; i < end; i++ {
+		b.WriteString(choiceRow(i == s.cursor, s.items[i].label) + "\n")
+	}
+	if len(s.items) > limit {
+		b.WriteString(m.th.mutedStyle(m.darkBG).Render(fmt.Sprintf("  %d/%d", s.cursor+1, len(s.items))) + "\n")
+	}
 }
 
 func choiceRow(active bool, label string) string {

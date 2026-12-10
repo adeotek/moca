@@ -13,7 +13,9 @@ import (
 func TestCompactedAndResumedLines(t *testing.T) {
 	m := newAgentModel(t)
 	_, cmd := m.Update(agentEventMsg{agent.Compacted{TokensBefore: 26896, TokensAfter: 14500}})
-	if got := printed(cmd); !strings.Contains(got, "compacted: 26896 → 14500 tokens") {
+	// The notice prints the bar's abbreviated numbers, never raw integers
+	// (Task 5 row 17).
+	if got := printed(cmd); !strings.Contains(got, "compacted: 26k → 14k tokens") {
 		t.Fatalf("compacted line: %q", got)
 	}
 	ack(m)

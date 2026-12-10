@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/adeotek/moca/internal/agent"
 	"github.com/adeotek/moca/internal/llm"
@@ -133,11 +134,16 @@ func RenderStatus(s StatusInfo, width int) (l1, l2 []segment) {
 			branch += "*"
 		}
 	}
+	// Nothing has been sent yet: 0/0 and $0.0000 read as measurements rather
+	// than as "no request yet" (Task 5 row 17).
+	unstarted := s.In == 0 && s.Out == 0 && s.Cost == 0
 	cost := fmt.Sprintf("$%.4f", s.Cost)
 	switch {
 	case s.Sub:
 		cost = "sub"
 	case s.CostUnknown:
+		cost = "—"
+	case unstarted:
 		cost = "—"
 	}
 	if s.Transient != "" {
@@ -157,11 +163,15 @@ func RenderStatus(s StatusInfo, width int) (l1, l2 []segment) {
 	if window <= 0 {
 		window = s.effectiveWindow()
 	}
+	usage := FmtTokens(s.In) + "/" + FmtTokens(s.Out)
+	if unstarted {
+		usage = "—"
+	}
 	l2 = renderLine([]segment{
 		{text: s.Model, role: roleModel}, {text: string(AbbrevEffort(s.Effort)), role: roleEffort},
 		{text: "ctx " + FmtWindow(window), role: roleMuted}, {text: capSegment(s), role: roleMuted, drop: 3},
 		{text: FmtPercent(s.Used, s.effectiveWindow()), role: rolePct}, {text: hint, role: roleHint, drop: 2},
-		{text: FmtTokens(s.In) + "/" + FmtTokens(s.Out), role: roleMuted, drop: 2}, {text: cost, role: roleCost},
+		{text: usage, role: roleMuted, drop: 2}, {text: cost, role: roleCost},
 	}, width, 0)
 	return l1, l2
 }
@@ -229,7 +239,7 @@ func renderLine(segs []segment, width, truncAt int) []segment {
 	// The truncAt segment (rank 0, never dropped) gives up `over` cells plus
 	// one for the ellipsis.
 	if over := widthOf() - width; over > 0 && truncAt >= 0 {
-		segs[truncAt].text = truncCells(segs[truncAt].text, max(1, lipgloss.Width(segs[truncAt].text)-over-1)) + "…"
+		segs[truncAt].text = clampCells(segs[truncAt].text, max(1, lipgloss.Width(segs[truncAt].text)-over))
 	}
 	// Last resort: still over after dropping and truncating (wide runes,
 	// many narrow segments). Drop trailing segments (rank order reversed:
@@ -254,17 +264,19 @@ func renderLine(segs []segment, width, truncAt int) []segment {
 	return segs
 }
 
-// truncCells cuts s to at most w terminal cells (wide runes count 2).
-func truncCells(s string, w int) string {
-	var sb strings.Builder
-	used := 0
-	for _, r := range s {
-		rw := lipgloss.Width(string(r))
-		if used+rw > w {
-			break
-		}
-		sb.WriteRune(r)
-		used += rw
+// clampCells cuts s to at most n terminal cells, ellipsized inside the budget
+// (wide runes count 2). It is the one clamp helper for every row, hint and
+// status segment: cell budgets, not rune counts, and x/ansi measures exactly
+// what the terminal draws (Task 5 row 12).
+func clampCells(s string, n int) string {
+	if n <= 0 {
+		return ""
 	}
-	return sb.String()
+	if ansi.StringWidth(s) <= n {
+		return s
+	}
+	if n == 1 {
+		return "…"
+	}
+	return ansi.Truncate(s, n-1, "") + "…"
 }

@@ -168,16 +168,24 @@ func StyledHelpText(prompts []skills.Prompt, sk []skills.Skill, cmd func(string)
 // exported surface must never accept a zero keyMaps{}, which would silently
 // drop every widget row (a zero key.Binding is not Enabled()).
 func helpText(prompts []skills.Prompt, sk []skills.Skill, km keyMaps) string {
-	return renderHelp(prompts, sk, km, nil)
+	return renderHelp(prompts, sk, km, nil, 0)
+}
+
+// helpTextAt is the /help the TUI prints at a known width: rows whose
+// description would run past it are wrapped, and the continuation hangs under
+// the description column instead of under the command (Task 5 row 18). A
+// width ≤ 0 leaves every row on one line (HelpText's width-agnostic form).
+func helpTextAt(prompts []skills.Prompt, sk []skills.Skill, km keyMaps, cmdStyle func(string) string, width int) string {
+	return renderHelp(prompts, sk, km, cmdStyle, width)
 }
 
 // styledHelpText is styled /help against the live widget keymaps — the same
 // split as HelpText/helpText, for the same reason.
 func styledHelpText(prompts []skills.Prompt, sk []skills.Skill, km keyMaps, cmd func(string) string) string {
-	return renderHelp(prompts, sk, km, cmd)
+	return renderHelp(prompts, sk, km, cmd, 0)
 }
 
-func renderHelp(prompts []skills.Prompt, sk []skills.Skill, km keyMaps, cmdStyle func(string) string) string {
+func renderHelp(prompts []skills.Prompt, sk []skills.Skill, km keyMaps, cmdStyle func(string) string, wrap int) string {
 	var listedPrompts []skills.Prompt
 	for _, p := range prompts {
 		if !slices.Contains(BuiltinCommands, p.Name) {
@@ -215,12 +223,43 @@ func renderHelp(prompts []skills.Prompt, sk []skills.Skill, km keyMaps, cmdStyle
 		// Sanitized at print time), and a skill's or template's name/description
 		// is user-written text.
 		cmd, desc = Sanitize(cmd), Sanitize(desc)
-		pad := strings.Repeat(" ", max(width+2-lipgloss.Width(cmd), 1))
+		if budget := wrap - width - 2; wrap > 0 && budget >= 20 {
+			pad := strings.Repeat(" ", max(width+2-lipgloss.Width(cmd), 1))
+			lines := strings.Split(lipgloss.Wrap(desc, budget, ""), "\n")
+			first := cmd
+			if cmdStyle != nil {
+				first = cmdStyle(cmd)
+			}
+			sb.WriteString(first + pad + lines[0] + "\n")
+			for _, l := range lines[1:] {
+				sb.WriteString(strings.Repeat(" ", width+2) + l + "\n")
+			}
+			return
+		}
+		if wrap > 0 {
+			// Narrow terminal: no description column is left beside the
+			// command, so the command keeps its own row and the description
+			// wraps under a two-cell indent — a /help row never runs past
+			// the width.
+			first := cmd
+			if cmdStyle != nil {
+				first = cmdStyle(cmd)
+			}
+			sb.WriteString(first + "\n")
+			for _, l := range strings.Split(lipgloss.Wrap(desc, max(1, wrap-2), ""), "\n") {
+				sb.WriteString("  " + l + "\n")
+			}
+			return
+		}
 		if cmdStyle != nil {
 			cmd = cmdStyle(cmd)
 		}
+		pad := strings.Repeat(" ", max(width+2-lipgloss.Width(cmd), 1))
 		sb.WriteString(cmd + pad + desc + "\n")
 	}
+	// The commands open their own block, headed like the skills one: /help is
+	// a list of blocks, not one undifferentiated run of rows (Task 5 row 18).
+	sb.WriteString("commands:\n")
 	for _, c := range BuiltinCommands {
 		row(w, "/"+c, builtinHelp[c])
 	}
@@ -255,9 +294,16 @@ func renderHelp(prompts []skills.Prompt, sk []skills.Skill, km keyMaps, cmdStyle
 		sb.WriteString("auto skills: " + Sanitize(strings.Join(autoNames, ", ")) + "\n")
 	}
 	row(w, "!cmd", "run cmd, output goes to the model   !!cmd  run cmd locally only")
-	sb.WriteString("type / for the command dropdown — ↑/↓ pick · tab completes · enter on an exact name sends\n")
+	hint := "type / for the command dropdown — ↑/↓ select · tab complete · enter on an exact name sends"
+	if wrap > 0 {
+		hint = lipgloss.Wrap(hint, wrap, "")
+	}
+	sb.WriteString(hint + "\n")
 	// The complete key reference closes the listing: one catalog, the same text
-	// the Ctrl+/ overlay shows alone (Task 4).
-	sb.WriteString("\n" + keyBindingsText(keyCatalog(km)))
+	// the Ctrl+/ overlay shows alone (Task 4), pre-wrapped to this width like
+	// every command row above it (Task 5 row 18). The overlay instead gives the
+	// unwrapped lines to the body viewport, whose soft wrap shows the same
+	// content.
+	sb.WriteString("\n" + keyBindingsTextAt(keyCatalog(km), wrap))
 	return sb.String()
 }
