@@ -19,8 +19,12 @@ why; a steered stop reads `stopped (cause)`. A replayed call shows its stored
 receipt facts plus a not-saved notice, never a fabricated trace; a reused call
 ID pairs with its own use, and a repaired crash's stub is never borrowed. A
 failed call pages a `failed` header with the envelope's status, class and
-message leading the body — never a success word. Item navigation (`[`/`]`),
-the keyboard catalog and `Ctrl+/` land in the following PRs of the train.
+message leading the body — never a success word. Item navigation is in:
+`[`/`]` step through numbered items (numbers survive `/clear` and resume),
+the pager header fits itself to the width, search folds case properly and
+its match counter follows the selection, `ctrl+c` closes the pager without
+touching the draft, and the pager owns the keyboard even when a modal sits
+behind it. The keyboard catalog and `Ctrl+/` land in the next PR (Task 4).
 
 ## v0.9.0 (2026-12-02)
 

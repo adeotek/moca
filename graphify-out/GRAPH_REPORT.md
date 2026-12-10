@@ -1,22 +1,22 @@
 # Graph Report - moca-dev  (2026-12-10)
 
 ## Corpus Check
-- 1072 files · ~1,012,666 words
+- 1072 files · ~1,018,379 words
 - Verdict: corpus is large enough that graph structure adds value.
 - Unclassified: 46 file(s) not represented in the graph (top: .jsonc 19, (none) 14, .jsonl 8)
 
 ## Summary
-- 10389 nodes · 35410 edges · 1020 communities (593 shown, 427 thin omitted)
-- Extraction: 82% EXTRACTED · 18% INFERRED · 0% AMBIGUOUS · INFERRED: 6483 edges (avg confidence: 0.86)
+- 10417 nodes · 35472 edges · 1037 communities (586 shown, 451 thin omitted)
+- Extraction: 82% EXTRACTED · 18% INFERRED · 0% AMBIGUOUS · INFERRED: 6512 edges (avg confidence: 0.86)
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `aa3a35c3`
+- Built from commit: `5bf22280`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
 ## Community Hubs (Navigation)
-- discovery_test.go
+- Sanitize
 - auto_powershell_test.go
 - newScript
 - startClient
@@ -24,13 +24,13 @@
 - testing.T
 - moca/log_test.go
 - testEnv
-- Sanitize
+- .AddTool
 - model
 - internal/provider/auth.go credential store — ~/.config/moca/auth.json (file 0600, dir 0700; the write forces 0600 even over a stale tmp file and the rename deliberately replaces a symlink rather than following it): providers.<name> holds the OAuth token (access/refresh, expiry, account/client id, id token, email, scopes) and apiKeys.<name> holds API keys from /login or moca login (validated: empty values and control bytes refused, so a credential can never smuggle a newline into a header); atomic writes (temp + rename)
 - Phase-3 gate (2026-10-05): a mock-driven TUI session in a real tmux terminal against a scripted openai-completions server — status bar from the first frame, branch switch, streamed commits, items, slash commands (/help /cost /model /effort /hard /copy /show /compact), missing-key switch refused, newline hint, 120-line paste chip expand send, steering verified in the CAPTURED REQUEST PAYLOAD, approvals (a ran; A appended to shell.allow byte-preserving + .bak; rm prompted without [A]), /yolo on/off incl. a 60-column bar keeping YOLO, ! local, /undo, esc interrupting a tool, /clear; it found and fixed two real bugs (event-pipe deadlock on /yolo; styled prints mangled by Sanitize)
 - Sanitize
 - NewManager
-- ToolCall
+- Environment variables from `~/.config/moca/.env`
 - NewManager
 - permissions/shell.go
 - Config
@@ -54,10 +54,10 @@
 - net/http.Client
 - opencode-go provider
 - stage_test.go
-- mcp.Manager
+- sync.Mutex
 - .dropdown
 - session/journal_test.go
-- errorf
+- context.Context
 - skilldir_test.go
 - Model
 - Message
@@ -75,16 +75,16 @@
 - io.Writer
 - Task 5: the switch — `skills.selfManaged` in both config layers
 - Slash commands list: model, effort, hard, yolo, plan, do, clear, resume, sessions, compact, cost, undo, copy, show, login, logout, help, exit with q and quit aliases; plus prompt templates where config moca prompts name md becomes slash name; typing slash opens a dropdown of every command and loaded template with up down pick tab complete enter run; the command echoes into the transcript like messages before its output; the first run drops a starter create-command template; bang command runs a command and feeds its output to the model and double bang runs it locally without telling the model; typing during a run steers it after the current tool results; slash plan with a request or plan flag turns a run into plan mode where the agent reads with shell, web and MCP stays available for investigation under their normal permission rules, writes an implementation plan under docs plans, and every write outside it is refused
-- Resume
+- RunShell
 - .Intent
-- TestSelfKnowledgeReferencesAreByteIdentical
+- DataDir
 - Message
 - Login
 - prepare
 - runTUI
 - skills.LoadPrompts reads <dir>/<name>.md (optional frontmatter description/argument-hint; first dir wins a collision; sorted); ExpandPrompt substitutes $ARGUMENTS/$@ (all args), $1..$9 (whitespace-split) and $$ (literal $); Claude Code command files (allowed-tools/model keys ignored) and pi templates load unchanged (testdata/prompts/, TestEcosystemPromptsLoad); skills.SeedUserPrompts(config.PromptsDir()) materializes the embedded starter template on the first TUI run (best-effort, stderr warning on failure) — never overwriting an existing file (O_EXCL); the global prompts dir is a jail read root and ask-write root
 - newModel
-- webFetch
+- update/update_test.go
 - 12. Skills & project instructions
 - Catalog and tooling in v0.1.1: ten more opencode-go models all live-verified including deepseek and kimi-k2.7-code and mimo and qwen variants; the Go version pinned once in go.mod; make targets mirrored as mise run tasks; make vet now includes the gofmt check; documentation trimmed to the two living specs
 - cut_test.go
@@ -94,7 +94,7 @@
 - prepare
 - LineReader
 - engine.go
-- HelpText
+- Findings (why this design)
 - NewDefaultStore
 - psparse.go
 - NewDefaultStore
@@ -102,7 +102,7 @@
 - design
 - WithRetry
 - shipgate/fixture/main.go
-- WithRetry
+- internal/agent
 - Writer
 - time.Duration
 - newTestModel
@@ -111,7 +111,7 @@
 - autoskill.go
 - DefaultTheme
 - teaapi_test.go
-- provider.NewRegistry
+- RememberSession
 - README.md - moca
 - test/evals — the rev 21 eval corpus: seven scenarios, each a fixture repo (committed base), prompt.txt, check.sh judged against the base commit (SESSION names the transcript) and optional flags; not in CI, same .env key; harness changes show their delta against BASELINE.md
 - keys dispatch
@@ -123,7 +123,7 @@
 - format.go
 - MergeProject
 - NewRegistry
-- wireModel
+- completionsMsgs
 - v0.1.0-alpha (2026-10-07)
 - Request
 - styleBlock
@@ -154,10 +154,10 @@
 - render-acp-registry.py
 - go_pkg_flag
 - keys dispatch
-- .dropdown
+- format.go
 - .Run
-- permission modes applyMode
-- abi.go
+- Start wiring
+- runUpdate
 - feature/check.sh
 - codemode — the exclusive JavaScript surface
 - initialize
@@ -176,7 +176,7 @@
 - vague/testdata/reference/main.go
 - Calmer layout: a blank row between tool items and the response, messages hanging their text, one-row item lines, bang command echoes, a per-machine shift-enter hint; scrollback colors follow the terminal profile with NO_COLOR honored and 256-color terminals getting approximated band colors instead of raw truecolor
 - Markdown-lite responses: bold, code, headings, bullets, quotes and fenced code blocks in a darker band never word-wrapped instead of raw markdown; slash copy still copies the raw text
-- secret.go
+- v0.8.2 (2026-11-14)
 - net/http/httptest.Server
 - Messages
 - skills/prune_test.go
@@ -185,7 +185,7 @@
 - Eval scenario `bugfix`: two bugs behind failing tests, tests must stay untouched
 - release v0.3.0.beta
 - Eval scenario `largefile`: a bug at line ~1410 of a 1423-line generated file, the table untouched
-- Create
+- Start
 - Eval scenario `refactor`: shared email validation in validate.go, the duplicate gone
 - Eval scenario `vague`: "add input validation" — judged by CLI behaviour incl. below-absolute-zero
 - Eval scenario `web`: the current Go release, checked live against go.dev with the web tool used
@@ -193,8 +193,8 @@
 - --config <path> — dev/test config file override (hidden from help text)
 - hints.json in the data dir records the one-time newline hint per machine, printed when the terminal reports no key disambiguation (the placeholder then names ctrl+j); the view requests ReportAllKeysAsEscapeCodes
 - run.sh script
-- .Qualified
-- stageHunks
+- github-and-merge.md
+- Question
 - --resume and --continue are mutually exclusive (exit 2); an unknown/invalid id exits 2 listing the 5 most recent ids; a resume does not block on an empty provider key — the first request fails with the env error
 - startStdio
 - release-channels.sh
@@ -203,7 +203,7 @@
 - Start and Resume share prepare() (registry, builtin skills, jail) and build(); Resumed{ID8,Messages} is emitted once (TUI: `resumed <id8> (<n> messages) — earlier output is in the session file`)
 - OpenChangesetJournal
 - render-homebrew-formula.py
-- Login
+- redact.go
 - Update exits: 0 updated / already current / local build newer / --check; 1 fetch/verify/replace failure or unparseable local version; 2 usage
 - Usage normalization (all protocols): Input excludes cache reads/writes; CacheRead/CacheWrite are carried separately; Usage.Add accumulates
 - install.ps1
@@ -221,7 +221,7 @@
 - extraction-spec.md
 - context.Context
 - run
-- CachedModel
+- commandClaim
 - BuildSystemPrompt
 - Env.Judge classifier
 - skills-inject-paste/testdata/reference/calc.go
@@ -392,7 +392,7 @@
 - permission_test.go
 - release v0.4.1.beta
 - driver/main.go
-- .AddTool
+- ParseFrontmatter
 - example.com/codes
 - example.com/fetcher
 - example.com/inventory
@@ -407,13 +407,13 @@
 - Eval prompt: extract shared email validation
 - Eval prompt: add input validation to temperature converter
 - Registry
-- proc
-- moca/log_test.go
+- os/exec.Cmd
+- Client
 - skills/fixture/calc_test.go
-- admit_test.go
+- reference/order.go
 - system-prompt-env.md
 - skills-inject/fixture/calc.go
-- Parse
+- net/http/httptest.Server
 - v0.6.0 (2026-10-16)
 - Compare
 - buildCommands
@@ -425,17 +425,17 @@
 - Parsed
 - inject/testdata/reference/calc.go
 - inject/testdata/reference/calc.go
-- built-in skills extraction
+- Security policy
 - fileAskChecker
 - v0.7.2 (2026-10-21)
-- os.File
-- Truncate
+- io.WriteCloser
+- decodePS
 - skills-inject/check.sh
 - skills-inject/fixture/NOTES.md
 - skills-inject/fixture/README.md
 - json
 - startClient
-- auth.json credential store
+- ollamaBaseURL
 - v0.7.3 (2026-10-21)
 - ShellOutput
 - inject/check.sh
@@ -454,7 +454,7 @@
 - skills-inject-output/fixture/scripts/bootstrap.sh
 - codemode_display_test.go
 - check-agent-authors.py
-- schema_test.go
+- newAgentModel
 - v0.8.0 (2026-11-13)
 - failingSnap
 - fakeSnap
@@ -462,12 +462,12 @@
 - rootChecker
 - evalcalc
 - evalcold
-- agent control surface
+- compaction budgets
 - Fork
 - prelude.js
 - .Allow
 - publish-channels.sh
-- go_pkg_regexp
+- v0.3.0-beta (2026-10-09)
 - v0.8.1 (2026-11-14)
 - .emit
 - reference/stats.go
@@ -477,8 +477,8 @@
 - What ran? Codemode activity, item navigation, and keyboard help
 - Fork
 - Agent
-- sync.Mutex
-- permissions/shell.go
+- psCache
+- sqliteSidecarGuard
 - json
 - goalgate_test.go
 - UserRefusal
@@ -486,14 +486,14 @@
 - openLockFile
 - session/journal.go
 - graphify reference: query, path, explain
-- expand
+- ExpandPrompt
 - edge-000.yaml
 - markers.sh
 - edge-001.yaml
 - goalgate/run.sh
 - edge-002.yaml
 - edge-003.yaml
-- ACP JSON schema (protocol v1) vendored for conformance tests in internal/acp/testdata (data only)
+- skills-cold/fixture/calc_test.go
 - edge-004.yaml
 - edge-005.yaml
 - edge-006.yaml
@@ -823,97 +823,114 @@
 - LatestGoal
 - selftest.sh script
 - v4-triage/selftest.sh
-- TrustStore
+- skills/fixture/calc_test.go
+- StartError
+- v0.7.5 (2026-10-22)
+- notStartedError
+- boundedWriter
+- internalCheckErr
+- Compacted
+- Note
+- PlanChanged
+- Resumed
+- SteeringApplied
+- StreamReset
+- TextDelta
 - acpc/run.sh
 - codemode-campaign/README.md
 - ci.yml
-- Goal
+- ThinkingDelta
 - rules engine
 - codemode v4 — round 1 result (2026-12-01)
 - Usage
 - codemode v4 — round 2 predeclaration (2026-12-01)
 - P4 execution work order (2026-12-01)
 - TestOpenRouterOnlyIsUsable
+- UserRefusal
 - v0.4.1-beta (2026-10-14)
 - codemode-campaign/run.sh
-- v0.2.0-beta (2026-10-09)
+- Warning
+- nopCloser
+- EnvError
 - Main
-- .shell
+- unknownServerError
+- unknownToolError
+- psParseError
 - Round 3 — what does the always-on journal cost?
+- MCPIndexError
 - go.sh
 - progress.sh
-- git flow (main PR-only, phase/N-slug or chore/slug, conventional commits)
 - skillGuard
-- context.Context
+- rpc.go
 - ResolveRecordNudge
 - autoSkillRaw
 - ResolveEnv
 - v0.1.1 (2026-10-08)
 
 ## God Nodes (most connected - your core abstractions)
-1. `model` - 172 edges
+1. `model` - 173 edges
 2. `newScript()` - 164 edges
 3. `Agent` - 142 edges
 4. `testEnv()` - 113 edges
 5. `Env` - 112 edges
 6. `textTurn()` - 105 edges
-7. `startTest()` - 93 edges
-8. `newTestModel()` - 86 edges
+7. `newTestModel()` - 97 edges
+8. `startTest()` - 93 edges
 9. `Word` - 71 edges
 10. `Parse()` - 69 edges
 
 ## Surprising Connections (you probably didn't know these)
 - `The doc-count pin was pinning history` --references--> `TestSpecsPackageCount()`  [INFERRED]
   internal/skills/builtin/self-knowledge/references/changelog.md → cmd/moca/counts_test.go
-- `6. Delivery order and release gates` --references--> `TestCodemodeSpecFrozen()`  [INFERRED]
-  docs/plans/2026-12-08-ds-codemode-command-receipts-and-tui-navigation.md → internal/tools/codemode_spec_test.go
-- `What the user sees` --references--> `formatDiff()`  [INFERRED]
-  docs/plans/2026-12-08-codemode-activity-navigation-and-help.md → internal/tools/editapply.go
-- `Out of scope` --references--> `ExecutedSegments()`  [INFERRED]
-  docs/plans/2026-12-08-codemode-activity-navigation-and-help-v5.md → internal/tools/runstate.go
 - `Task 4: Show every key binding from `Ctrl+/` and after commands in `/help`` --references--> `renderHelp()`  [INFERRED]
   docs/plans/2026-12-08-mix-codemode-scrollback-and-pager.md → internal/tui/commands.go
+- `4. Additional TUI issues found — fixes, not design preferences` --references--> `TestSessionsDeleteFlow()`  [INFERRED]
+  docs/plans/2026-12-08-ds-codemode-command-receipts-and-tui-navigation.md → internal/tui/sessions_test.go
+- `Task 6: Hermetic gate and docs close-out` --references--> `TestSelfKnowledgeReferencesAreByteIdentical()`  [INFERRED]
+  docs/plans/2026-12-08-codemode-activity-navigation-and-help.md → internal/skills/sync_test.go
+- `eight frozen tools list` --semantically_similar_to--> `Eight frozen tools`  [INFERRED] [semantically similar]
+  README.md → internal/skills/builtin/self-knowledge/references/specs.md
 
 ## Import Cycles
 - None detected.
 
-## Communities (1020 total, 427 thin omitted)
+## Communities (1037 total, 451 thin omitted)
 
-### Community 0 - "discovery_test.go"
-Cohesion: 0.08
-Nodes (61): capabilitySupported(), fetchAnthropicModels(), fetchOpenAIModels(), blankBuiltinKeys(), discoveryCfg(), jsonServer(), TestActiveModelsFollowCredentials(), TestAnthropicEffortHonoursSupportedFalse() (+53 more)
+### Community 0 - "Sanitize"
+Cohesion: 0.06
+Nodes (26): clipClusters(), codemodeFactsOf(), codemodeHeader(), codemodeMS(), codemodeOneLine(), codemodeOperand(), codemodeRow(), TestTrustPromptCancel() (+18 more)
 
 ### Community 1 - "auto_powershell_test.go"
-Cohesion: 0.18
-Nodes (28): fakeParse(), psC(), psDyn(), psP(), psPV(), psQ(), psVal(), TestAutoWindowsAlwaysAsk() (+20 more)
+Cohesion: 0.15
+Nodes (32): fakeParse(), psC(), psDyn(), psP(), psPV(), psQ(), psVal(), TestAutoWindowsAlwaysAsk() (+24 more)
 
 ### Community 2 - "newScript"
 Cohesion: 0.06
-Nodes (23): ConfigFile(), modelPickItems(), TestRunDoneClearsTransient(), TestRunDoneReturnsSteeringToEditor(), AbbrevEffort(), goalObjectiveLine(), providerNames(), modeNotice() (+15 more)
+Nodes (20): ConfigFile(), OAuthProvider(), modelPickItems(), providerNames(), modeNotice(), modePickItems(), nextMode(), TestNextMode() (+12 more)
 
 ### Community 3 - "startClient"
 Cohesion: 0.13
-Nodes (43): scriptServer, startClient(), testOptions(), TestSlashTemplateExpandsAndIsAdvertised(), TestInitializeAdvertisesLoadAndList(), TestListAndLoad(), TestLoadFromOtherWorkdirRefused(), TestLoadRejectsNonID8() (+35 more)
+Nodes (43): scriptServer, TestACPRememberSplitsOnAnyWhitespace(), startClient(), testOptions(), TestSlashTemplateExpandsAndIsAdvertised(), TestInitializeAdvertisesLoadAndList(), TestListAndLoad(), TestLoadFromOtherWorkdirRefused() (+35 more)
 
 ### Community 4 - "startTestWith"
-Cohesion: 0.06
-Nodes (104): Deferred, Compacted, Note, PlanChanged, Resumed, StartError, SteeringApplied, StreamReset (+96 more)
+Cohesion: 0.09
+Nodes (30): liveResult, readArgs, readPending, usageRec, claudeServer, opencodeServer, request, usageError (+22 more)
 
 ### Community 5 - "testing.T"
 Cohesion: 0.07
 Nodes (35): name, runs-on, steps, strategy, timeout-minutes, GH_TOKEN, GOARCH, GOOS (+27 more)
 
 ### Community 6 - "moca/log_test.go"
-Cohesion: 0.04
-Nodes (87): TestACPBadFlags(), TestACPServesOnlyJSONRPC(), fakeCompletions(), isolate(), TestExitCodes(), TestInterruptedExit130(), TestLoginLogoutCLI(), TestMCPImportCLI() (+79 more)
+Cohesion: 0.05
+Nodes (69): TestACPBadFlags(), TestACPServesOnlyJSONRPC(), fakeCompletions(), isolate(), TestExitCodes(), TestInterruptedExit130(), TestMCPImportCLI(), TestNoApproveSkipsProjectInstructions() (+61 more)
 
 ### Community 7 - "testEnv"
-Cohesion: 0.03
-Nodes (158): scriptServer, managedOptions(), TestACPBareRememberIsAnsweredNotForwarded(), TestACPRememberIntercepted(), TestACPRememberIsReservedWhenOff(), TestACPRememberSplitsOnAnyWhitespace(), TestACPRememberTemplateNeverRuns(), TestACPStartupNoteArrivesAsAnUpdate() (+150 more)
+Cohesion: 0.02
+Nodes (223): steerOnce, managedOptions(), TestACPBareRememberIsAnsweredNotForwarded(), TestACPRememberIntercepted(), TestACPRememberIsReservedWhenOff(), TestACPRememberTemplateNeverRuns(), TestACPStartupNoteArrivesAsAnUpdate(), writeAutoSkillFile() (+215 more)
 
-### Community 8 - "Sanitize"
-Cohesion: 0.08
-Nodes (53): ToolEnd, Task 2: Preview row, full pager body and replay receipt, Task 2: Preview row, full pager body and replay receipt, Task 2: Preview row, full pager body and replay receipt, Task 2: Preview row, full pager body and replay receipt, Task 2: Preview row, full pager body and replay receipt, Evidence and implementation sequence, Task 2: Render the 128-character preview and the full command pager (+45 more)
+### Community 8 - ".AddTool"
+Cohesion: 0.04
+Nodes (71): ToolEnd, Item numbering and navigation, Task 2: Preview row, full pager body and replay receipt, Task 3: Pager navigation, header, search and visible-layer precedence, Item numbering and navigation, Task 2: Preview row, full pager body and replay receipt, Task 3: Pager navigation, header, search and visible-layer precedence, Item numbering and navigation (+63 more)
 
 ### Community 9 - "model"
 Cohesion: 0.11
@@ -928,32 +945,32 @@ Cohesion: 0.04
 Nodes (52): The activity row is replaced by the approval prompt, marked with a yellow ?, while a question is pending, or by the /-dropdown panel while one is open, Inline Bubble Tea v2 TUI (no alt-screen except the pager), /compact — manual compaction entry point in the TUI, /copy — copies the raw markdown of the last assistant response, /cost, /execute — plan execution entry point in the TUI (rev 21), /hard — modelHard + high ↔ saved pair, /help, /exit, /clear — help, quit, and start a new session (the open session refuses deletion — /clear starts a new one) (+44 more)
 
 ### Community 13 - "Sanitize"
-Cohesion: 0.08
+Cohesion: 0.09
 Nodes (19): lazy MCP proxy, config.AppendString, ~/.config/moca/config.jsonc path, config.SetObjectEntry, config.SetString, env:VAR indirection, example.jsonc byte-exact fixture, internal/config (+11 more)
 
 ### Community 14 - "NewManager"
 Cohesion: 0.05
-Nodes (55): AgentCapabilities, AuthenticateRequest, AuthenticateResponse, AuthMethod, AvailableCommand, AvailableCommandInput, AvailableCommandsUpdate, CancelNotification (+47 more)
+Nodes (57): AgentCapabilities, AuthenticateRequest, AuthenticateResponse, AuthMethod, AvailableCommand, AvailableCommandInput, AvailableCommandsUpdate, CancelNotification (+49 more)
 
-### Community 15 - "ToolCall"
-Cohesion: 0.14
-Nodes (18): ToolStart, toolCall(), journalRefusal(), mcpIndexRead(), TestMCPIndexReadsAreNotJournaled(), ToolCall, errResult(), IsMutatingTool() (+10 more)
+### Community 15 - "Environment variables from `~/.config/moca/.env`"
+Cohesion: 0.10
+Nodes (22): startLog(), startup(), stderrNotes(), TestStderrNotes(), DotEnv, DotEnvReport, DotEnvVar, DotEnvFile() (+14 more)
 
 ### Community 16 - "NewManager"
-Cohesion: 0.07
-Nodes (64): MCPServer, build(), TestProxyToolRejectsAMisspelledField(), crashingServer(), shServer(), skipWindows(), TestCallTimeoutStopsWedgedServer(), TestHandshakeTimeout() (+56 more)
+Cohesion: 0.08
+Nodes (60): MCPServer, TestProxyToolRejectsAMisspelledField(), crashingServer(), shServer(), skipWindows(), TestCallTimeoutStopsWedgedServer(), TestHandshakeTimeout(), TestHTTPAbortedStreamReplayRule() (+52 more)
 
 ### Community 17 - "permissions/shell.go"
 Cohesion: 0.10
 Nodes (19): Configure, Debugging / logs, Development, Docs, Editors (ACP), Extend, Inspecting the config, Install (+11 more)
 
 ### Community 18 - "Config"
-Cohesion: 0.08
-Nodes (67): TestPermissionsAllowKeepsFullRules(), TestShellAllowStillFiltersBareNames(), rules(), DefaultShellAllowFor(), TestDefaultShellAllowWindows(), TestAutoWindowsCmdletsAreAskModeNeutral(), TestWindowsDefaultAllowlistIsAllLearnable(), newAutoShell() (+59 more)
+Cohesion: 0.09
+Nodes (66): TestPermissionsAllowKeepsFullRules(), TestShellAllowStillFiltersBareNames(), rules(), DefaultShellAllowFor(), TestDefaultShellAllowWindows(), TestAutoWindowsCmdletsAreAskModeNeutral(), TestWindowsDefaultAllowlistIsAllLearnable(), newAutoShell() (+58 more)
 
 ### Community 19 - "Start"
-Cohesion: 0.11
-Nodes (15): Server, TestACPTypedExcludesResources(), flatten(), mentionPath(), textBlocks(), sessionsDir(), busy(), invalidParams() (+7 more)
+Cohesion: 0.12
+Nodes (12): Server, TestACPTypedExcludesResources(), flatten(), mentionPath(), textBlocks(), sessionsDir(), busy(), invalidParams() (+4 more)
 
 ### Community 20 - "Append-only JSONL transcript at ~/.local/share/moca/sessions/<date>-<slug>-<id8>.jsonl (file 0600, dir 0700); every entry has id, parentId (chain), type, ts; types: session (header: workdir, provider, model, EFFECTIVE effort, startedAt, mocaVersion, the FULL system prompt, yolo), message, tool_use, tool_result, compaction (summary + firstKeptEntryId + tokensBefore + usage + cumulative readFiles/modifiedFiles — its usage/cost count toward session totals and are restored on resume), snapshot, error, permission_mode, model_change (written by /model, /effort, /hard), elision (rev 21: {ids, tokens} — tool_result entry ids superseded later)"
 Cohesion: 0.08
@@ -964,27 +981,27 @@ Cohesion: 0.05
 Nodes (45): SPECS.md — moca normative spec (v0.5.0-beta), Scope notes — the path jail does not apply to MCP tools (a server's own scope is its own); MCP calls/results are ordinary tool calls/results for sessions, snapshots and compaction; no sampling, elicitation, MCP OAuth or legacy SSE (§16 non-goals), Built-in skill `create-command` - the rev-15 first-run seeding is gone; rev 27: nothing is written into the config dir; a previously seeded create-command.md is user-owned and wins over the skill, Built-ins follow the binary: a new build is a new content hash, so the next run extracts and reads a new directory (older ones stay until moca prune, sect 3); rtk and graphify are NOT built-in - they are seeded standard skills; the prompt's skills list drops the seeded tool skills rtk/graphify whose CLI is missing from PATH (agent.filterSkills + seededTools - matched by name for the builtin and global sources, so a user's own copy is hidden too; a trusted project's own skill is never filtered), and the token-discipline 'Prefer rtk-prefixed ...' line is included only when rtk is on PATH (PromptInput.RTK) - moca never advertises a tool the shell cannot run (the first live ship-gate run on a host without rtk derailed on `rtk: command not found` and never read the failing test); the skill's guidance is scoped to command output: for files it defers to read/search/ls, because shell reads (cat, rtk read, ...) do not satisfy the edit guard's tracked-read requirement (the third live ship-gate run drifted to shell cat/ls and never opened the failing test), Built-in skill `self-configure`, Built-in skill `self-knowledge` - with references/specs.md + references/readme.md: byte copies of docs/specs/SPECS.md/README.md, pinned byte-identical by TestSelfKnowledgeReferencesAreByteIdentical, so a docs edit must re-copy them in the same commit, Instructions - LoadInstructions: global AGENTS.md, then (trusted only) workdir/AGENTS.md, else workdir/CLAUDE.md; each capped at 32K chars with [... truncated at 32K chars], Prompt templates (phase 3; expansion forms since v0.4.0-beta are a bash parameter-expansion subset, a superset of pi's $ARGUMENTS) - skills.LoadPrompts(dirs) reads <dir>/<name>.md (optional frontmatter description/argument-hint; first dir wins a collision; sorted); ExpandPrompt(body, args) / the exported SplitArgs substitute: $1..$9, $@, $ARGUMENTS, $$ (a literal $), ${N} (any N >= 1 - ${10} works, while $10 stays bash: $1+0), ${@}, ${ARGUMENTS}, the default/alternate forms ${X:-word} / ${X-word} / ${X:+word} / ${X+word} (X = N, @ or ARGUMENTS; word may itself contain $1/${2}-style references, one level like bash; ${2-x} vs ${2:-x} differ because an explicitly quoted empty argument is an argument), and the slices ${@:N} / ${@:N:L} (${@:0} treats 0 as 1, pi parity); arguments split shell-like with SplitArgs (quotes group, "" is an empty argument); argument values are never re-expanded; any other ${...} - ${HOME}, an unterminated ${ - is kept verbatim, so shell snippets in templates survive (pinned: TestExpandPromptBraceForms, TestSplitArgs, TestExpandPrompt unchanged for $ARGUMENTS/$@/$1..$9/$$) (+37 more)
 
 ### Community 22 - "CallError"
-Cohesion: 0.08
-Nodes (32): CallError, Result, Token discipline, Tools, Working style, codemode (experimental), codemodeFailed(), codemodeStopped() (+24 more)
+Cohesion: 0.06
+Nodes (40): CallError, Result, Token discipline, Tools, Working style, codemode (experimental), codemodeFailed(), codemodeStopped() (+32 more)
 
 ### Community 23 - "PermMode"
-Cohesion: 0.09
-Nodes (32): TestDefaultsApplied(), A 1M model reported as 300K — the working-window cap is opt-in, badgeText(), firstLineOf(), TestStatusWideRunesNeverExceedWidth(), secondLineOf(), modeBadgeText(), TestStatusAlwaysShowsMode() (+24 more)
+Cohesion: 0.08
+Nodes (35): TestDefaultsApplied(), A 1M model reported as 300K — the working-window cap is opt-in, `/mode` is a picker; `/yolo` is gone, Seeded skills re-checked: rtk 1.2.1, graphify 0.9.114, v0.8.4 (2026-11-21), badgeText(), firstLineOf(), TestStatusWideRunesNeverExceedWidth() (+27 more)
 
 ### Community 24 - "Model"
 Cohesion: 0.05
 Nodes (44): One logfmt file per TUI / -p / acp process: $XDG_STATE_HOME/moca/logs/<YYYY-MM-DD>-<pid>.log (else ~/.local/state/moca/logs/), file 0600, dir 0700; the one-shot subcommands (login, logout, mcp, update, prune) do not log; files older than snapshot.retentionDays are pruned at start (0 keeps all), internal/update/ — moca update: GitHub release fetch, semver compare over the describe stamp, checksum verify, atomic binary replace (leaf — no internal imports), make build && bash test/acpgate/run.sh — the ACP gate, hermetic (no key, no network), §2 Build, test, verify, Go pinned from go.mod, no secrets required, The ship-gate package is behind //go:build shipgate, so CI's plain go test skips it, CI (.github/workflows/ci.yml) — gofmt check, go vet, go build, go test ./... -race on every PR/push to main, manually, eval scenario bugfix — two bugs behind failing tests, tests untouched (+36 more)
 
 ### Community 25 - "tools/codemode.go"
-Cohesion: 0.09
-Nodes (36): Call, recorder, ClipUTF8(), clipMCPDescription(), codemodeDispatcher(), codemodeEnv(), codemodeJSON(), codemodeWebError() (+28 more)
+Cohesion: 0.10
+Nodes (34): Call, 2. Capture and render the receipt, NewLocal(), clipMCPDescription(), codemodeDeny(), codemodeDispatcher(), codemodeJSON(), capDisplay() (+26 more)
 
 ### Community 26 - "moca (minimal TUI coding agent)"
-Cohesion: 0.12
-Nodes (20): moca (minimal TUI coding agent), Builtin skills (create-command, self-configure, self-knowledge) re-extracted for each binary version, the opposite of seeding, Skills and prompts from other tools: prompts dir <name>.md becomes /name in the TUI; $ARGUMENTS / $@ / $1..$9 expansion; Claude Code and pi files drop in unchanged, create-command builtin skill: create or update a moca slash command (a saved prompt template), Command file format: optional frontmatter (description shown in /help, argument-hint) then a prompt body with $$ARGUMENTS/$$@, $$1..$$9, $$$$ placeholders, Personal commands: <prompts dir>/<name>.md (/.config/moca/prompts or $XDG_CONFIG_HOME/moca/prompts); writes outside the workdir need user approval, Project commands: <workdir>/.moca/prompts/<name>.md, loaded when the project is trusted and shared with the repo, self-configure builtin skill: manage moca's own configuration, prompts, skills and installation at the user's request (+12 more)
+Cohesion: 0.06
+Nodes (35): DESIGN.md v1 contract (retired), docs/reviews/ review docs (deleted), docs/specs/SPECS.md, .git/hooks/pre-push (blocks pushes to main), moca (minimal TUI coding agent), SPECS §16 (living spec rule), Builtin skills (create-command, self-configure, self-knowledge) re-extracted for each binary version, the opposite of seeding, Skills and prompts from other tools: prompts dir <name>.md becomes /name in the TUI; $ARGUMENTS / $@ / $1..$9 expansion; Claude Code and pi files drop in unchanged (+27 more)
 
 ### Community 27 - "tools/shell_test.go"
-Cohesion: 0.08
+Cohesion: 0.09
 Nodes (58): TestLiveMCPDescribeReturnsTheSchemaAndTheProxyMessage(), TestLiveMCPDiscoveryAsksNoQuestion(), TestLiveMCPSearchBoundsHitsAndClipsDescriptions(), TestLiveMCPSearchColdStartPausesOnceAndReturns(), TestLiveMCPSearchRefusesAShortQuery(), TestLiveMCPSearchReturnsTheIndexHits(), TestStageLaneRefusesMCPDiscovery(), decodeBarrier() (+50 more)
 
 ### Community 28 - "applog_test.go"
@@ -992,8 +1009,8 @@ Cohesion: 0.05
 Nodes (40): Confinement - auto's path jail is Jail.WithWritable(permissions.TempRoots()...): the workdir plus the temp dirs (os.TempDir(), /tmp when different, $TMPDIR; TempRoots canonicalizes) are writable in addition to the workdir - built once as Shell.AutoView(jail) sharing the same Rules, so allow-always learned in auto applies after switching back to default too (TestAutoViewSharesLearnedRules, TestJailWithWritable); the read/write/edit tools run on this auto jail; outside the confinement they refuse exactly as in default mode (the ask-write prompt roots keep working); shell path arguments outside the confinement are an ask-every-time, not a refusal, GNU option parsing (follow-up 5b, auto_getopt.go) - cp, mv, ln, touch and mkdir are parsed with their real GNU option specs: a value-taking letter swallows the rest of its cluster, -- ends options, long-option abbreviations must be unique, optional-argument long options, permutation allowed; -t/--target-directory counts as a destination only for cp, mv and ln (every other mutator is positional-only, so chmod -t . asks again); unknown, ambiguous, repeated or valueless options are unsure; install stays unsure; also: git branch|tag --sort -l is unsure (creates a ref), touch -r FILE reads FILE (confined-read check) instead of treating it as written; unknown options elsewhere are a safe "not modeled -> unsure/ask" - Windows is the same on its best-effort path (TestShellWindowsRules, TestAutoWindowsMatchesUnix), Guards and parsing rules (the security fix rounds; pinned by TestAutoLadder, TestAutoRmGuardsProjectRoot, TestAutoTable, TestAutoFixRound1, TestAutoFixRound2, TestAutoGitSymlinkAndWritableAncestor, TestAutoWindowsMatchesUnix, TestDefaultModeHardening): after a cd/pushd/popd git is unsure (cwd unknown -> a relative operand cannot be confined); a redirect, tee, time -o or mutator operand with any .git path component (case-folded, any depth) asks every time; curl -f ... | bash asks for the bash end; a time -o FILE redirect is jail-checked like a redirect; rg --hostname-bin asks; make -f -, go -toolexec/-vettool/-exec, npm --script-shell and similar program-executing flags are unsure, Ladder (per classified command, after hard-deny/refused, which run exactly as in default mode; a rule match decides before the table - an explicit allow beats the auto table and an explicit deny beats it, TestAutoRulesStillDecide): builtins -> allow; read-only tools -> allow; project build/test -> allow; confined mutators -> allow iff every path operand is literal and confined, ask otherwise; the project-wrecking tier and the always-ask tier -> ask every time (CanAlways:false); everything else -> unsure -> the classifier (11.3); in default mode unsure is always empty, §11.2 Auto mode — confinement and the deterministic risk table, git push, git reset --hard, git clean, working-tree git checkout --/git restore (git restore -sS/--source --staged included), git rebase, git filter-*; curl/wget with upload/data/method/unsafe-output flags; plain curl/wget (downloads only) are allowed, but curl -w %output{%e2%80a6} and unknown wget options ask / are unsure; ssh scp rsync sftp nc ncat socat; npm publish, cargo publish, pip install without a confined --target, global installs (npm i -g, brew, apt*, dnf, yum); fetch-and-run (npx, bunx, pnpm/yarn dlx, uvx, pipx run, npm exec/x); docker run push, kubectl apply delete, terraform apply destroy; kill,kill,killall, systemctl, crontab; chmod -R; an interpreter with no script file or with -c/-e; any pipeline whose consumer is sh bash zsh python* node perl ruby reading a script from stdin -> ask (every time), Auto risk table class `build/test` - go build test vet fmt list env version mod tidy mod download; make (bare or a target); npm test, npm run *, pytest, cargo build test check, mise run * -> allow, Auto risk table class `builtins` - cd echo pwd test -> allow (+32 more)
 
 ### Community 29 - "Manager"
-Cohesion: 0.06
-Nodes (31): activity row, charm.land/bubbles/v2, charm.land/bubbletea/v2, charm.land/lipgloss/v2, color profile conversion, /copy, /cost command, /-dropdown (+23 more)
+Cohesion: 0.05
+Nodes (36): activity row, agent control surface, charm.land/bubbles/v2, charm.land/bubbletea/v2, charm.land/lipgloss/v2, /clear command, color profile conversion, /copy (+28 more)
 
 ### Community 30 - "registry_test.go"
 Cohesion: 0.05
@@ -1013,79 +1030,79 @@ Nodes (35): internal/config/ — version, paths, JSONC pre-pass, typed config + 
 
 ### Community 34 - "auth.json credential store"
 Cohesion: 0.04
-Nodes (94): Gates, TestOnStartDeclaresTheCodemodeSurface(), TestAllowAlwaysIsIgnoredWhenTheQuestionForbadeIt(), TestAllowSessionLearnsOnlyWhereTheRulesCan(), Builtins(), CodemodeSurface(), TestCodemodeDisplayIsOffByDefault(), TestCodemodeSurfaceIsTheTwoToolPair() (+86 more)
+Nodes (95): Gates, TestOnStartDeclaresTheCodemodeSurface(), TestNoOllamaNoProbe(), TestAllowAlwaysIsIgnoredWhenTheQuestionForbadeIt(), TestAllowSessionLearnsOnlyWhereTheRulesCan(), Builtins(), CodemodeSurface(), TestCodemodeDisplayIsOffByDefault() (+87 more)
 
 ### Community 35 - "What You Must Do When Invoked"
 Cohesion: 0.05
 Nodes (36): moca acp — serve the Agent Client Protocol on stdio (Zed, VS Code, Paseo, …) — §9.5, availableModes: default, auto, yolo, plan (plan = SetMode(default) + SetPlan(true); any other also clears plan); the initial currentModeId is the resolved mode (--mode > trusted project defaultMode > config), Config is loaded once at startup (a parse failure exits 2); a missing model is not fatal — session/new reports it; the file log starts as for the other modes (§13.5; metadata only: the method, the session id8, trust decisions, session open/close/delete and prompt-failure lines — never prompt text, file contents, command text or keys), Errors: malformed JSON line -32700 (id null; the connection stays up); unknown method -32601 (notifications ignored, logged); bad params / bad cwd -32602; unknown sessionId -32002; request cancelled -32800 (a cancelled session/prompt answers stopReason: "cancelled" instead); auth/model missing or unusable -32000; internal failure -32603 with the error text, Gates: bash test/acpgate/run.sh drives the built binary (child process, scripted provider, two processes on one data dir): text turn, approval, cancel, stdin EOF exit 0 with an empty stderr, reload + replay from a second process, close, delete, and a scan that the API key never reaches stdout, stderr or the debug log; the Zed and ACP TCK manual gates are open items (§15; both are outside CI), Non-goals: client fs/terminal delegation; client-supplied MCP servers; image/audio prompts; authenticate/logout flows; additionalDirectories; terminal tool content; elicitation; plan updates; TUI built-ins over ACP; steering a running prompt; every unstable method (session/fork, providers/*, nes/*, document/*, mcp/message); the schema is pinned under internal/acp/testdata/ (SOURCE.md records the tag and the feature gates: messageId and usage_update are in the stable schema), moca acp serves the Agent Client Protocol (v1, protocolVersion: 1) on stdin/stdout so ACP clients (Zed, VS Code ACP extensions, Paseo) drive moca; editor config is a command line: "agent_servers": {"moca": {"command": "moca", "args": ["acp"]}}, Permissions (session/request_permission): toolCall {toolCallId: <current tool call>, title: "<Kind>: <Subject>", rawInput: {detail}}; options allow-once ("Allow once", allow_once), allow-always ("Always allow", allow_always, only when the question can be remembered — never for rm) and reject_once ("Deny"); selected maps to allow once / allow always / deny; cancelled, an error response or a closed connection map to deny; requests never time out: session/cancel and stdin EOF are the only ways out — a timeout would silently deny under clients without auto-accept (+28 more)
 
 ### Community 36 - "net/http.Client"
-Cohesion: 0.09
-Nodes (21): fakeHTTPServer(), TestHTTPTransport(), post(), deref(), fetchOpenAICompatibleModels(), fetchOpenRouterModels(), getJSON(), perMillion() (+13 more)
+Cohesion: 0.07
+Nodes (30): fakeSIWC(), fakeSIWCOpts(), fakeHTTPServer(), post(), fetchOpenRouterModels(), getJSON(), perMillion(), rawString() (+22 more)
 
 ### Community 37 - "opencode-go provider"
-Cohesion: 0.08
-Nodes (24): deepseek-v4.1-flash, deepseek-v4-flash, deepseek-v4-flash-vision-exp, deepseek-v4-pro, glm-5.3, glm-5.3-flash, gpt-6-astra, gpt-6-luna (+16 more)
+Cohesion: 0.05
+Nodes (32): anthropic provider, claude-haiku-4-5, claude-opus-5-5, claude-sonnet-5-5, deepseek-v4.1-flash, deepseek-v4-flash, deepseek-v4-flash-vision-exp, deepseek-v4-pro (+24 more)
 
 ### Community 38 - "stage_test.go"
 Cohesion: 0.07
-Nodes (70): gitClean(), TestSearchToolsListsTheMCPDiscoveryMethods(), TestSteerBeforeTheAggregateQuestionAsksNothing(), TestSteerStopsASingletonCommit(), journalProbe(), TestStageBatchJournalsBeforeEachChange(), TestStageJournalIntentFailureStopsTheBatch(), TestStageJournalRecordFailureKeepsTheConfirmedRow() (+62 more)
+Nodes (69): TestSearchToolsListsTheMCPDiscoveryMethods(), TestSteerBeforeTheAggregateQuestionAsksNothing(), TestSteerDuringTheAnswerCommitsNothing(), TestSteerStopsASingletonCommit(), journalProbe(), TestStageBatchJournalsBeforeEachChange(), TestStageJournalIntentFailureStopsTheBatch(), TestStageJournalRecordFailureKeepsTheConfirmedRow() (+61 more)
 
-### Community 39 - "mcp.Manager"
-Cohesion: 0.08
-Nodes (23): initialize(), TestHTTPCloseBounded(), startHTTP(), TestHTTPNotifyStatusChecked(), ConfigHash(), Rank(), TestIndexPersistAndHash(), TestRank() (+15 more)
+### Community 39 - "sync.Mutex"
+Cohesion: 0.03
+Nodes (45): logSink, initialize(), TestHTTPCloseBounded(), startHTTP(), TestHTTPNotifyStatusChecked(), TestHTTPTransport(), Rank(), TestRank() (+37 more)
 
 ### Community 40 - ".dropdown"
-Cohesion: 0.12
+Cohesion: 0.11
 Nodes (45): anthropicStream(), TestAnthropicCorruptStreamIsAnError(), newAnthropic(), keyCred(), mustJSON(), sseServer(), TestAnthropicBodyHygiene(), TestAnthropicBudgetAndNoCache() (+37 more)
 
 ### Community 41 - "session/journal_test.go"
-Cohesion: 0.24
-Nodes (28): Delete(), ChangesetJournalPath(), crashJournal(), journalSession(), journalTargets(), openJournal(), TestAppendWithJournalLeavesEvidenceOnAFailedAppend(), TestAppendWithJournalRetiresWhenTheTerminalRecordFails() (+20 more)
+Cohesion: 0.25
+Nodes (27): Delete(), ChangesetJournalPath(), crashJournal(), journalSession(), journalTargets(), openJournal(), TestAppendWithJournalLeavesEvidenceOnAFailedAppend(), TestAppendWithJournalRetiresWhenTheTerminalRecordFails() (+19 more)
 
-### Community 42 - "errorf"
+### Community 42 - "context.Context"
 Cohesion: 0.03
-Nodes (61): checkers, Consolidation deltas (what the merge itself changed), ToolSpec, TestProxySpecFrozen(), TestCodemodeDisplayRecordsDispatcherRefusals(), newLiveLane(), beginDirectFile(), fileDigest() (+53 more)
+Nodes (89): echoHandler, Handler, checkers, Lock(), ToolSpec, cutRunes(), errResult(), reportMCP() (+81 more)
 
 ### Community 43 - "skilldir_test.go"
-Cohesion: 0.08
-Nodes (31): resolveDeep(), within(), withinAny(), confinementShell(), mustAllow(), mustRefuse(), TestDashDashOperands(), TestMakeReservedOverrideWhitespace() (+23 more)
+Cohesion: 0.06
+Nodes (53): within(), withinAny(), rtkRunTarget(), rtkShellString(), rtkSub(), rtkTarget(), caseFolds(), confinementShell() (+45 more)
 
 ### Community 44 - "Model"
-Cohesion: 0.07
-Nodes (32): goalVerdict, savedModel, Status, Result, CostConfig, ModelOverride, ProviderConfig, effortLevels() (+24 more)
+Cohesion: 0.11
+Nodes (20): goalVerdict, savedModel, effortLevels(), effortOption(), TestEffortOption(), rescueLevel(), goalReviewPrompt(), parseGoalVerdict() (+12 more)
 
 ### Community 45 - "Message"
 Cohesion: 0.08
-Nodes (46): goalExtra(), withGoalReminder(), planExtra(), TestPlanEnvelopeNamesTheDeclaredSurface(), ContentBlock, Message, Role, ToolResult (+38 more)
+Nodes (42): goalExtra(), withGoalReminder(), planExtra(), TestPlanEnvelopeNamesTheDeclaredSurface(), MessageChars(), RequestChars(), TestEstimate(), TokensAt() (+34 more)
 
 ### Community 46 - "local.go"
-Cohesion: 0.15
-Nodes (22): Local, ReadRecord, ReadRow, decodeStrict(), evalDeep(), mustJSON(), ReadImage(), readWindow() (+14 more)
+Cohesion: 0.12
+Nodes (29): Local, LSEntry, LSRecord, readArgs, ReadRecord, ReadRow, ReadStamp, SearchHit (+21 more)
 
 ### Community 47 - "Release - build packages, publish GitHub Release"
 Cohesion: 0.13
 Nodes (21): Download artifacts with merge-multiple, Upload package artifacts, Asset naming moca-<version>-<os>-<arch>.tar.gz|zip, build job - package matrix targets, Build matrix (linux/amd64, linux/arm64, windows/amd64), sha256sum checksums.txt generation, concurrency, cancel-in-progress (+13 more)
 
 ### Community 48 - "testClient"
-Cohesion: 0.09
-Nodes (5): ReadStamp, quotedNames(), Input, padGuard, paste
+Cohesion: 0.07
+Nodes (8): stampOf(), quotedNames(), lineCount(), ReadTracker, stamp, Input, padGuard, paste
 
 ### Community 49 - "session/journal.go"
-Cohesion: 0.18
-Nodes (9): TestPruneKeepsSessionsAndJournals(), AppendWithJournal(), OpenChangesetJournal(), ProbeJournalOwnership(), removeIfExists(), TestUnownedCloseNeverUnlinksAPeersLock(), Journal, JournalIdentity (+1 more)
+Cohesion: 0.26
+Nodes (6): AppendWithJournal(), claimJournalDeletion(), ProbeJournalOwnership(), removeIfExists(), TestUnownedCloseNeverUnlinksAPeersLock(), Journal
 
 ### Community 50 - "io.Writer"
-Cohesion: 0.08
-Nodes (32): runACP(), printUsage(), dirTrusted(), runConfig(), runConfigCheck(), startLog(), TestStartLogNoStderrUnderACP(), loginAPIKey() (+24 more)
+Cohesion: 0.09
+Nodes (32): runACP(), printUsage(), dirTrusted(), runConfig(), runConfigCheck(), loginAPIKey(), runLogin(), runLogout() (+24 more)
 
 ### Community 51 - "BASELINE.md"
 Cohesion: 0.07
 Nodes (25): CommandChecker 4-tuple (need, askEveryTime, unsure, err), Env.Judge (auto mode classifier), internal/acp, internal/agent, internal/config, internal/config/testdata/example.jsonc, internal/llm, internal/mcp (+17 more)
 
 ### Community 52 - ".Session"
-Cohesion: 0.08
-Nodes (61): steerOnce, startWith(), autoBody(), autoFile(), editArgs(), hasNote(), managedConfig(), runTool() (+53 more)
+Cohesion: 0.16
+Nodes (37): autoBody(), autoFile(), editArgs(), hasNote(), managedConfig(), runTool(), seedAutoSkill(), startIn() (+29 more)
 
 ### Community 53 - "Event"
 Cohesion: 0.07
@@ -1093,7 +1110,7 @@ Nodes (30): Logging - the judge's own only log line is slog.Debug('judge', decis
 
 ### Community 54 - "Request"
 Cohesion: 0.10
-Nodes (12): session, modeIDs(), TestReplaySkipsNudgeMessages(), newMessageID(), TestProtocolShapesConform(), summaryOf(), summaryText(), bareSession() (+4 more)
+Nodes (12): session, modeIDs(), TestReplaySkipsNudgeMessages(), newMessageID(), mustJSON(), summaryOf(), summaryText(), bareSession() (+4 more)
 
 ### Community 55 - "SetString"
 Cohesion: 0.07
@@ -1101,39 +1118,39 @@ Nodes (28): Lifecycle (Manager) — zero servers start at session start (index p
 
 ### Community 56 - "PermMode"
 Cohesion: 0.12
-Nodes (14): Store, newHostID(), validateAPIKey(), File format, Rules, Steps, Where commands live, How (+6 more)
+Nodes (15): Store, newHostID(), validateAPIKey(), File format, Rules, Steps, Where commands live, How (+7 more)
 
 ### Community 57 - "io.Writer"
-Cohesion: 0.08
-Nodes (24): Options, AutoConfig, CodemodeConfig, Config, ContextConfig, LogConfig, MCPConfig, PermissionsConfig (+16 more)
+Cohesion: 0.07
+Nodes (29): Options, AutoConfig, CodemodeConfig, Config, ContextConfig, LogConfig, MCPConfig, PermissionsConfig (+21 more)
 
 ### Community 58 - "Task 5: the switch — `skills.selfManaged` in both config layers"
-Cohesion: 0.19
-Nodes (22): hygieneSummary(), containsStr(), dayDiff(), PrunedSkills, PruneAutoSkills(), rewriteBody(), splitBodyLines(), day() (+14 more)
+Cohesion: 0.26
+Nodes (20): containsStr(), dayDiff(), PruneAutoSkills(), rewriteBody(), splitBodyLines(), day(), TestPruneAutoAtomicRewriteKeepsMode(), TestPruneAutoDryRunWritesNothing() (+12 more)
 
 ### Community 59 - "Slash commands list: model, effort, hard, yolo, plan, do, clear, resume, sessions, compact, cost, undo, copy, show, login, logout, help, exit with q and quit aliases; plus prompt templates where config moca prompts name md becomes slash name; typing slash opens a dropdown of every command and loaded template with up down pick tab complete enter run; the command echoes into the transcript like messages before its output; the first run drops a starter create-command template; bang command runs a command and feeds its output to the model and double bang runs it locally without telling the model; typing during a run steers it after the current tool results; slash plan with a request or plan flag turns a run into plan mode where the agent reads with shell, web and MCP stays available for investigation under their normal permission rules, writes an implementation plan under docs plans, and every write outside it is refused"
 Cohesion: 0.07
 Nodes (28): Gating — a call runs without asking iff the tool declares readOnlyHint == true && destructiveHint != true, or it is named in mcp.servers.<name>.approve (the list may contain "*" to trust the whole server), or it was allowed-always earlier in this session; otherwise the asker is consulted (tools.Question{Kind:"mcp", Subject:"server/tool", Detail: <args>, CanAlways:true}); deny or no asker (-p without --yolo) → error `refused: <server>/<tool> is not marked read-only and is not in mcp.servers.<server>.approve; the user did not approve it`; AllowOnce runs once; AllowAlways adds a session allow and (TUI ctrl+a) persists the tool name into mcp.servers.<server>.approve via config.AppendString, updating the /clear restart copy too; no name-pattern heuristics; yolo needs no MCP-specific code (Env.Ask is tools.AutoAllow → every gated call runs, also in -p), ACP gate (2026-10-14, re-run green 2026-10-15): make build && bash test/acpgate/run.sh green on the built binary (text turn, approval, session/cancel, stdin-EOF exit 0 with an empty stderr, session/load replay from a second process on the same data dir, close, delete, API-key leak scan over stdout, stderr and the log), Install-script gate (2026-10-09, scratch moca_install_gate/) - against a local fake release server: install.sh fresh install (--dir), re-run updates in place, no--dir updates the moca on PATH in place, --version 9.9.9 (no v) hits the /releases/tags route, a checksum mismatch exits non-zero with nothing replaced and no temp leftovers, and a clean re-run recovers; install.ps1 ran functionally under pwsh with only its Windows-API bits forked out, Live gates (2026-10-05, real OpenCode key): phase-1 smoke (11/11) and phase-2 gates stay green; phase 3 live: minimax-m3 (anthropic-messages, thinking + tool calls) -> /model -> glm-5.3-flash (openai-completions) -> continue -> /model back -> continue, all clean (no 400), thinking blocks stamped opencode-go/minimax-m3 with signatures, 2 model_change entries, real usage/cost in the bar, Phase-4 live gates (2026-10-05, real OpenCode key, contextWindow: 32768 declared on glm-5.3-flash as the small-window stand-in): TUI long session on the real repo - status bar climbed to 56%, compacted: 31199 -> 14776 tokens, then compacted: 26009 -> 8312 tokens, context dropped to 33%, and after both compactions the model recalled all three files (in order) - session file: 2 compaction entries, cumulative readFiles, structured summaries; loop guard reproduced live on an indivisible batch (two 50K-char reads in one turn -> guard error naming both entries, exit 1 - by design); abrupt mid-tool shell sleep 90 stop + --continue -> resumed banner (3 messages), follow-up request served, session file holds exactly one synthetic interrupted result, Phase-3 gate (2026-10-05) - mock-driven TUI session in a real tmux terminal (scripted openai-completions server): status bar from the first frame (repo | main | fake/m | off | ctx 128k), branch switch via the shell tool reflected in the bar, streamed text committed to scrollback, numbered thinking/tool items, /help /cost /model (list + cross-model switch) /effort (clamp note) /hard (both directions restore) /copy /show /compact, missing-key switch refused naming OPENAI_API_KEY with the model unchanged, no-enhanced-keyboard hint + alt+enter newline, 120-line bracketed paste -> chip -> alt+p expand -> send with all 120 lines intact, steering verified in the captured request payload, approvals (a ran; A appended python3 to shell.allow with the file's comment and trailing comma byte-preserved + .bak; rm prompted without [A] and deny kept the file), /yolo on/off incl. a command running with no prompt and the 60-column bar keeping YOLO, !touch local, /undo removing a created file, esc interrupting a running tool ([interrupted], queued steering returned to the editor), /clear starting a new session file; fixed two real bugs (event-pipe deadlock on /yolo; styled prints mangled by Sanitize), Phase-5 gate (2026-10-06, scratch moca_gate5/, real MCP servers, scripted openai-completions provider) - moca mcp index against the real @modelcontextprotocol/server-filesystem (stdio, 14 tools) and the real context7 server over streamable HTTP (2 tools); scripted -p request capture: first request carries exactly the 7 frozen tools, no server tool name/schema anywhere in it (hits appear only in the tool result of the next request); search-only run: index-served with zero server processes ever observed; describe+call run: the process appears during the call and is gone when moca exits (Close); tmux TUI: 0 at start, 0 after a search, 2 during/after a call, 0 after 30 s idle (idleTimeout: 30); gating ladder in -p: no approve -> refused; approve write_file -> written; --yolo -> written; live HTTP search/describe/call through context7; import: real host configs with no MCP servers -> correct nothing-to-import, then a scratch-HOME run with realistic claude/opencode/pi files: preview + write rewrote every secret to env:MOCA_MCP_* (no ghp_/Bearer/BSA_/lin_ value anywhere; PLAIN_VAR stayed literal), skipped sse/disabled/duplicate names with notes, and the second run re-parsed the config and skipped everything as already configured, Phase-5 live legs closed (2026-10-06, real OpenCode Go glm-5.3-flash, repo .env key; scratch moca_gate5live/) - a real model drove the full ladder in -p: mcp search read file (14) -> mcp describe fs/read_text_file -> mcp fs/read_text_file, returning the file's contents with zero server processes before/after; gating: write_file -> refused (no file created), then with approve write_file the model wrote out.txt = gate-ok and read it back to confirm; a model-free moca mcp index reap check observed 0 processes within 1 s; a TUI-driven real-model MCP ladder pass remains untested (+20 more)
 
-### Community 60 - "Resume"
-Cohesion: 0.07
-Nodes (46): TestResumeNeverPrunes(), TestResumeOfAFeatureOffSessionStaysOff(), resumeOff(), codemodeConfig(), rewriteHeaderLine(), TestResumeRefusesDonorHeaderKeys(), TestResumeRefusesMismatchedCodemodeSurfaces(), TestConfigEffort() (+38 more)
+### Community 60 - "RunShell"
+Cohesion: 0.12
+Nodes (21): killOnCleanup(), processAlive(), spawner(), TestShellContainJobCloseKillsTheGrandchild(), TestShellContainRunShellKillsALingeringGrandchild(), waitGone(), waitPID(), windowsPowerShell() (+13 more)
 
 ### Community 61 - ".Intent"
-Cohesion: 0.07
+Cohesion: 0.08
 Nodes (8): toolsJournal, directJournal, Journal, JournalBatch, JournalEffect, JournalTarget, liveJournal, recordingJournal
 
-### Community 62 - "TestSelfKnowledgeReferencesAreByteIdentical"
-Cohesion: 0.11
-Nodes (26): getInts(), out(), TestAgentsGoFileCount(), TestSpecsPackageCount(), Task 6: Hermetic gate and docs close-out, Task 7 (optional, separately reviewable): polish, Tasks, Task 6: Hermetic gate and docs close-out (+18 more)
+### Community 62 - "DataDir"
+Cohesion: 0.18
+Nodes (16): TestLoginLogoutCLI(), listSkills(), runSkills(), TestPathsHonourXDG(), TestStateDir(), AuthFile(), ConfigDir(), DataDir() (+8 more)
 
 ### Community 63 - "Message"
 Cohesion: 0.07
-Nodes (20): anthropic-messages adapter, anthropic stop-reason map, anthropic stream events, anthropic system as one text block, anthropic thinking capture, common post() wire contract, completions stream chunks, config.Standardize (+12 more)
+Nodes (21): anthropic-messages adapter, anthropic stop-reason map, anthropic stream events, anthropic system as one text block, anthropic thinking capture, common post() wire contract, completions stream chunks, config.Standardize (+13 more)
 
 ### Community 64 - "Login"
-Cohesion: 0.13
-Nodes (24): builtinHash(), extractBuiltins(), seedOne(), SeedSkills(), seedSkills(), readFile(), seedFSFixture(), TestEmbeddedSeedSkills() (+16 more)
+Cohesion: 0.12
+Nodes (26): plural(), runUpdateSkills(), builtinHash(), extractBuiltins(), seedOne(), SeedSkills(), seedSkills(), readFile() (+18 more)
 
 ### Community 65 - "prepare"
 Cohesion: 0.08
@@ -1141,19 +1158,19 @@ Nodes (25): The OAuth row starts provider.Login in a command goroutine with the 
 
 ### Community 66 - "runTUI"
 Cohesion: 0.08
-Nodes (33): redaction net for secrets and prompt content, approval prompt as arrow-key picker, auto classifier fail-closed second opinion, auto mode risk table and confinement, bounded diagnostic log, hard-deny class (sudo dd mkfs), MOCA_LOG=debug per-run detail, --mode flag surface (+25 more)
+Nodes (32): redaction net for secrets and prompt content, approval prompt as arrow-key picker, auto classifier fail-closed second opinion, auto mode risk table and confinement, bounded diagnostic log, hard-deny class (sudo dd mkfs), MOCA_LOG=debug per-run detail, --mode flag surface (+24 more)
 
 ### Community 67 - "skills.LoadPrompts reads <dir>/<name>.md (optional frontmatter description/argument-hint; first dir wins a collision; sorted); ExpandPrompt substitutes $ARGUMENTS/$@ (all args), $1..$9 (whitespace-split) and $$ (literal $); Claude Code command files (allowed-tools/model keys ignored) and pi templates load unchanged (testdata/prompts/, TestEcosystemPromptsLoad); skills.SeedUserPrompts(config.PromptsDir()) materializes the embedded starter template on the first TUI run (best-effort, stderr warning on failure) — never overwriting an existing file (O_EXCL); the global prompts dir is a jail read root and ask-write root"
 Cohesion: 0.08
 Nodes (23): Built-ins - internal/skills/builtin/** embedded (embed); ExtractBuiltins(dataDir) materializes them into <data>/builtin-skills/<content hash> (unique temp dir + rename; a lost rename race is success) so the model can read them (builtin dir is a read-only jail root); extraction is content-hash keyed, so changed built-in content re-extracts on the next run (MapFS test); currently exactly three (TestExtractBuiltins) - see below, cmd/moca/ — main.go (entry, signals), cli.go (flags → Options), oneshot.go (-p agent path), tui.go (TUI path + trust), update.go (moca update), prune.go (moca prune), agent imports everything, cmd/moca imports agent + config + tui + acp + mcp + update, llm/config/update import nothing internal, mcp imports tools + config + llm, tools/permissions/session/skills/compact are mutually independent; structural interfaces, provider imports llm + config (+15 more)
 
 ### Community 68 - "newModel"
-Cohesion: 0.09
-Nodes (12): newAsker(), newEventPipe(), TestEventPipeBuffersUntilStarted(), TestEventPipeNonBlockingAndFIFO(), TestPipeSendKeepsOrderWithEvents(), TestTrustPromptCancel(), eventPipe, loginChoice (+4 more)
+Cohesion: 0.17
+Nodes (6): newAsker(), eventPipe, loginChoice, loginState, loginStep, loginWriter
 
-### Community 69 - "webFetch"
-Cohesion: 0.10
-Nodes (27): Spill(), cutWeb(), isSpaceByte(), providerOf(), redirectSource(), TestRedirectSourceIsTheLastHop(), TestWebDataAttrsAreNotLinkAttrs(), TestWebHTMLConverters() (+19 more)
+### Community 69 - "update/update_test.go"
+Cohesion: 0.25
+Nodes (11): installServer(), tarGz(), TestExtractBinary(), TestInstallChecksumEntryMissing(), TestInstallChecksumMismatch(), TestInstallReplacesBinary(), TestInstallWithoutChecksums(), TestLatest() (+3 more)
 
 ### Community 70 - "12. Skills & project instructions"
 Cohesion: 0.10
@@ -1164,8 +1181,8 @@ Cohesion: 0.11
 Nodes (14): Environment, Long outputs are cut and the full text saved to a file named in the result: read or search that file instead of re-running, mcp tool: search, then describe, then call the listed MCP servers, shell is stateless: every call starts in the workdir; use cd dir && cmd in one call, Token discipline, Tools, web tool: op fetch (markdown|text|html) or op search; use instead of shell curl for pages and web lookups, Workdir jail: all relative paths resolve to {{workdir}}; file tools cannot leave it (reading user-level config/skills dirs allowed) (+6 more)
 
 ### Community 72 - "cut_test.go"
-Cohesion: 0.13
-Nodes (29): fakeSum, Prev, Summarizer, TestStaleResults(), FindCut(), a(), call(), res() (+21 more)
+Cohesion: 0.12
+Nodes (29): fakeSum, FindCut(), a(), call(), res(), TestFindCutKeepsRecentAtValidPoint(), TestFindCutNeverBetweenCallAndResult(), TestFindCutNothingToDo() (+21 more)
 
 ### Community 73 - "importer.go"
 Cohesion: 0.11
@@ -1176,36 +1193,36 @@ Cohesion: 0.27
 Nodes (16): winCanon(), winConfinedVerdict(), winDynamic(), winOperands(), winParamName(), winReadVerdict(), winRecursive(), winRedirect() (+8 more)
 
 ### Community 75 - "rules.go"
-Cohesion: 0.10
-Nodes (17): checksums.txt, internal/update, moca update --check, moca update command, moca update replaces running binary, phase 7, post-phases (v0.3.0-beta), release asset names contract (+9 more)
+Cohesion: 0.07
+Nodes (24): auth.json credential store, auth.json sections, checksums.txt, internal/update, login --api-key flag, login flow, login --no-browser flag, /login wizard (+16 more)
 
 ### Community 76 - "prepare"
-Cohesion: 0.07
-Nodes (44): setup, listSkills(), runSkills(), SelfManagedState, TestPruneOverflow(), TestSpillDirsAreRandom(), TestValidateSpillDir(), filterSkills() (+36 more)
+Cohesion: 0.10
+Nodes (26): setup, SelfManagedState, TestPruneOverflow(), TestSpillDirsAreRandom(), TestValidateSpillDir(), filterSkills(), TestFilterSkillsDropsSeededSkillsWithoutTheirCLI(), effectiveConfig() (+18 more)
 
 ### Community 77 - "LineReader"
 Cohesion: 0.09
 Nodes (22): Schemas are frozen since phase 2 (internal/tools/testdata/schemas.golden.json; changing one is a v2 discussion — the web tool was added as rev 19); eight tools: read, write, edit, shell, search, ls, web, mcp, Rebuild (session.Messages) - with a compaction entry present, the output starts with a user message '[Summary of earlier conversation]\n<summary>' (a kept user message merges into it) followed by entries from firstKeptEntryId onward; without one, the whole transcript rebuilds as before: an assistant message + its tool_use entries (by messageId) form one assistant message (calls after text/thinking); consecutive user-side entries merge into one user message (results first, append order); non-conversation entries are skipped; a tool_result named by any elision entry is rebuilt with its content replaced by session.ElidedStub ([superseded: this call ran again later (or the file was rewritten) - the newer result is below]); the transcript keeps the original, internal/tools/ — Tool interface + registry, the 7 tools, ReadTracker, shell runner, ignore matcher, Eval corpus (rev 21, test/evals/) — seven scenarios: fixture repo (committed as base), prompt.txt, check.sh (judged against the base commit), optional flags; SESSION names the transcript, Activity row: `⠋ shell go test ./…… 12s · ↓1.2k tok · 1 queued · esc to interrupt` — the running tool's operand (command first line / path / pattern, clamped), a streamed-token estimate (chars/4; runs only) and the number of queued steering messages (agent.PendingSteering), @path: when the draft's last word starts with @, the panel lists matching workdir files (gitignore-aware via tools.ListFiles, ≤ 5000 files indexed lazily on the first @ and re-indexed after a turn or a ! command; ranked basename prefix → path-segment prefix → substring, shallower first, ≤ 50 rows); tab/enter insert @path (enter never sends while the list is open); text is sent as written — the model reads the file itself; an email address (@ not at a word start) never opens it, Colors: scrollback text is converted to the terminal's color profile before printing (tea.Println bypasses the renderer's own downsampling); detected at startup like Bubble Tea does; NO_COLOR drops every color (bold/faint stay; › still marks user lines), 256/16-color terminals get approximations of the band colors, a non-terminal gets plain text, Context pressure: the status bar's percent field turns yellow from 70% of the window and red from the auto-compaction trigger (compact.Budget.Trigger(): window − reserve), where line 2 also says /compact (dropped before in/out when narrow) (+14 more)
 
 ### Community 78 - "engine.go"
-Cohesion: 0.05
-Nodes (33): activeClock, Clock, clockKey, completion, Engine, envelope, guestError, Options (+25 more)
+Cohesion: 0.04
+Nodes (42): activeClock, Clock, clockKey, completion, Engine, envelope, guestError, instance (+34 more)
 
-### Community 79 - "HelpText"
-Cohesion: 0.05
-Nodes (45): Design, Help: one catalog, two surfaces, Redaction, What the user sees, 1. What the user will see, 3. Pager navigation and shortcut help, 4. Additional TUI issues found — fixes, not design preferences, 5. Proposed polish — optional, separately reviewable (+37 more)
+### Community 79 - "Findings (why this design)"
+Cohesion: 0.04
+Nodes (105): TestSpecsTestCount(), getInts(), out(), TestAgentsGoFileCount(), TestSpecsPackageCount(), Design, Findings (why this design), Help: one catalog, two surfaces (+97 more)
 
 ### Community 80 - "NewDefaultStore"
 Cohesion: 0.08
 Nodes (22): binary moca, //go:build shipgate tag, config.Standardize (JSONC), Go 1.27.1 (pinned), gopls, make build (bin/moca), make fmt (go fmt ./...), mise (+14 more)
 
 ### Community 81 - "psparse.go"
-Cohesion: 0.11
-Nodes (16): main(), readLine(), CloseWinParser(), encodeCommand(), TestWindowsParseLive(), psArgs(), TestWindowsParseNoInterpreter(), readLine() (+8 more)
+Cohesion: 0.19
+Nodes (8): main(), CloseWinParser(), encodeCommand(), TestWindowsParseLive(), psArgs(), TestWindowsParseNoInterpreter(), readLine(), psSidecar
 
 ### Community 82 - "NewDefaultStore"
-Cohesion: 0.16
-Nodes (24): Event, newManagedModel(), TestAutoSkillsNotSlashCommands(), TestRememberMidRunRefused(), TestRememberOffNotice(), TestRememberUsageAndPlanRefusal(), TestTypedTextForTemplatesIsArgs(), typedText() (+16 more)
+Cohesion: 0.08
+Nodes (46): Event, NewDefaultStore(), newManagedModel(), TestAutoSkillsNotSlashCommands(), TestNoteRendersMuted(), TestRememberMidRunRefused(), TestRememberOffNotice(), TestRememberUsageAndPlanRefusal() (+38 more)
 
 ### Community 83 - "sync.Mutex"
 Cohesion: 0.29
@@ -1223,9 +1240,9 @@ Nodes (25): For /graphify add and --watch, For /graphify query, For the commit h
 Cohesion: 0.11
 Nodes (22): baseName(), globWord(), matchWords(), ParseRule(), lit(), matchWithin(), TestLearnIsOneLiteralWord(), TestLearnPathRecordsExactHead() (+14 more)
 
-### Community 87 - "WithRetry"
-Cohesion: 0.15
-Nodes (21): Retry, captureLog(), logPolicy(), TestProviderLogsFinalFailureAtInfo(), TestProviderLogsRetryAndResponse(), DefaultRetryPolicy(), RetryNotice, fail() (+13 more)
+### Community 87 - "internal/agent"
+Cohesion: 0.23
+Nodes (5): agent events list, cross-provider transform, internal/agent, internal/llm, usage normalization
 
 ### Community 88 - "Writer"
 Cohesion: 0.11
@@ -1237,51 +1254,51 @@ Nodes (16): Still open: a live moca login openai round-trip (needs a ChatGPT acc
 
 ### Community 90 - "newTestModel"
 Cohesion: 0.03
-Nodes (141): TestSelfManagedUnknownKeyRejected(), unknownField(), withPosition(), projectCodemodeRejection(), LoadProject(), ProjectConfigFile(), TestLoadProject(), TestLoadProjectMCP() (+133 more)
+Nodes (111): TestProjectCodemodeKeyIsRejected(), TestSelfManagedUnknownKeyRejected(), unknownField(), withPosition(), projectCodemodeRejection(), LoadProject(), ProjectConfigFile(), TestLoadProject() (+103 more)
 
 ### Community 91 - "probeJournal"
 Cohesion: 0.22
 Nodes (3): absTargets(), absJournal, probeJournal
 
 ### Community 92 - "PermMode"
-Cohesion: 0.20
-Nodes (29): TestOneRefusalNamesEveryProblem(), TestValidateChecksOnlyAddedLinesForCitedCommands(), TestValidateRefusesACitedCommandTheSessionNeverRan(), TestValidateTrustsUserRulesForCitedCommands(), TestNegationFirstExemptsAWarningFromClauseC(), TestTrailingNegationIsFineForAProvenCommand(), TestTrailingNotAnInjectionIsRefused(), TestUserRuleKeepsItsOwnNegationOrder() (+21 more)
+Cohesion: 0.18
+Nodes (32): TestOneRefusalNamesEveryProblem(), TestValidateChecksOnlyAddedLinesForCitedCommands(), TestValidateRefusesACitedCommandTheSessionNeverRan(), TestValidateTrustsUserRulesForCitedCommands(), TestNegationFirstExemptsAWarningFromClauseC(), TestTrailingNegationIsFineForAProvenCommand(), TestTrailingNotAnInjectionIsRefused(), TestUserRuleKeepsItsOwnNegationOrder() (+24 more)
 
 ### Community 93 - "autoskill.go"
-Cohesion: 0.14
-Nodes (29): citedCommand(), citedCommands(), clauseBefore(), commandClaim(), countRules(), TestCommandClaim(), instructed(), lineIn() (+21 more)
+Cohesion: 0.20
+Nodes (16): countRules(), lineIn(), nameList(), newContentSecret(), newLines(), ParseRule(), parseRules(), provAttempt() (+8 more)
 
 ### Community 94 - "DefaultTheme"
 Cohesion: 0.05
-Nodes (50): TestThemeForUserLayer(), themeFor(), The theme builder moves under `docs/themes/`, TestApprovalPromptSanitized(), TestWelcomeLines(), approvalPanel(), btoi(), TestApprovalShowsItsOptionsOnce() (+42 more)
+Nodes (56): TestThemeForUserLayer(), themeFor(), The theme builder moves under `docs/themes/`, newModel(), TestApprovalPromptSanitized(), TestWelcomeLines(), approvalPanel(), btoi() (+48 more)
 
 ### Community 95 - "teaapi_test.go"
 Cohesion: 0.29
 Nodes (17): pipePeer(), readMsg(), TestCallCascadesCancel(), TestCallFailsOnEOF(), TestCancelRequest(), TestConcurrentDispatch(), TestConcurrentWritesAreWholeLines(), TestDeferredPanicKeepsServing() (+9 more)
 
-### Community 96 - "provider.NewRegistry"
-Cohesion: 0.08
-Nodes (11): anthropic provider, claude-haiku-4-5, claude-opus-5-5, claude-sonnet-5-5, default base URLs, provider.NewRegistry, providers.<name>.auth, providers.<name>.baseUrls per protocol (+3 more)
+### Community 96 - "RememberSession"
+Cohesion: 0.21
+Nodes (10): RememberSession(), TestRememberSessionCancelledContextDenies(), TestRememberSessionNilStaysNil(), TestRememberSessionNoSession(), TestRememberSessionRecordsOnlySessionAnswers(), TestRememberSessionTiers(), TestCompositeSessionMatchesExactMixedCommand(), TestWebFetchRedirectHopToSessionHostStillAsks() (+2 more)
 
 ### Community 97 - "README.md - moca"
 Cohesion: 0.11
 Nodes (22): name, runs-on, steps, timeout-minutes, MOCA_WINPARSE, jobs, check, windows (+14 more)
 
 ### Community 98 - "test/evals — the rev 21 eval corpus: seven scenarios, each a fixture repo (committed base), prompt.txt, check.sh judged against the base commit (SESSION names the transcript) and optional flags; not in CI, same .env key; harness changes show their delta against BASELINE.md"
-Cohesion: 0.15
-Nodes (9): internal/mcp, mcp lazy proxy package, mcp tool call rendering, mcp tool describe rendering, mcp tool search rendering, mcp tool (the proxy tool), moca mcp index, phase 5 (+1 more)
+Cohesion: 0.19
+Nodes (8): internal/mcp, mcp lazy proxy package, mcp tool call rendering, mcp tool describe rendering, mcp tool search rendering, mcp tool (the proxy tool), moca mcp index, phase 5
 
 ### Community 99 - "keys dispatch"
 Cohesion: 0.11
 Nodes (17): description, label, options, placeholder, render, value, body, attributes (+9 more)
 
 ### Community 100 - "host.go"
-Cohesion: 0.08
-Nodes (25): batchEnvelope, batchReply, batchRequest, batchResult, DispatchFunc, frame, hostKey, hostState (+17 more)
+Cohesion: 0.05
+Nodes (47): ABI, batchEnvelope, batchReply, batchRequest, batchResult, DispatchFunc, frame, FrameSpec (+39 more)
 
 ### Community 101 - "Changelog"
 Cohesion: 0.07
-Nodes (30): Agent, Agent, Agent, Changelog, Codemode activity receipts — host-side capture (in progress), Editors, Every panel opens with its own rule, Harness (measured) (+22 more)
+Nodes (27): Agent, Agent, Agent, Changelog, Codemode activity receipts — host-side capture (in progress), Editors, MCP, Ollama (local or LAN) (+19 more)
 
 ### Community 102 - "skillgate_test.go"
 Cohesion: 0.17
@@ -1300,28 +1317,28 @@ Cohesion: 0.16
 Nodes (13): Skill description (trigger) optimization, Skill eval/iterate loop (with-skill vs baseline), skill-creator Apache 2.0 License (Anthropic), Claude Code skill-creator skill, SKILL.md anatomy + bundled resources layout, Constrained query expansion against graph vocab, Progressive Disclosure (three-level skill loading), graphify query/path/explain reference (+5 more)
 
 ### Community 106 - "MergeProject"
-Cohesion: 0.12
-Nodes (25): TestImportRewritesEmbeddedSecretsInValues(), TestRewriteSecretsValueRuleAlone(), DiscoverSources(), envName(), envRefs(), ParseSource(), Plan(), RewriteSecrets() (+17 more)
+Cohesion: 0.11
+Nodes (26): TestImportRewritesEmbeddedSecretsInValues(), TestRewriteSecretsValueRuleAlone(), DiscoverSources(), envName(), envRefs(), ParseSource(), Plan(), readJSONC() (+18 more)
 
 ### Community 107 - "NewRegistry"
-Cohesion: 0.19
+Cohesion: 0.21
 Nodes (7): Sum(), TestTotals(), ParseList(), Average(), Max(), TestMaxAndAverage(), main()
 
-### Community 108 - "wireModel"
-Cohesion: 0.09
-Nodes (29): applyQuirk(), familyQuirk(), quirkFor(), TestAdaptiveMapIncludesXHigh(), TestHistoryBoundIsAdaptiveOnly(), TestKeepsTailThinkingFollowsReasoningReplay(), wireModel(), assistantMsg() (+21 more)
+### Community 108 - "completionsMsgs"
+Cohesion: 0.24
+Nodes (12): assistantMsg(), completionsMsgs(), deepseekModel(), TestCompletionsDoesNotSendReasoningWhereUnwanted(), TestCompletionsDropsForeignReasoning(), TestCompletionsReplaysReasoningContent(), An editor never gets a dead transport, DeepSeek's thinking mode round trip (+4 more)
 
 ### Community 109 - "v0.1.0-alpha (2026-10-07)"
 Cohesion: 0.22
 Nodes (9): CLI, Context & sessions, External tools & the skills ecosystem, MCP, OAuth (subscription login), Providers & protocols, Tools & permissions, TUI (+1 more)
 
 ### Community 110 - "Request"
-Cohesion: 0.09
-Nodes (27): dropAdapter, TurnEnd, Event, Request, Response, StopReason, Adapter, anthropicOverflow() (+19 more)
+Cohesion: 0.05
+Nodes (52): dropAdapter, Retry, cutUTF8(), isCont(), parseJudge(), TestParseJudge(), Event, Request (+44 more)
 
 ### Community 112 - "TestACPRehearsal"
-Cohesion: 0.10
-Nodes (20): scripted, codemodeCall(), codemodeCallWith(), codemodeLaneCall(), declaredTools(), newSession(), permissionsWith(), prompt() (+12 more)
+Cohesion: 0.11
+Nodes (18): codemodeCall(), codemodeCallWith(), codemodeLaneCall(), declaredTools(), newSession(), permissionsWith(), prompt(), repoRoot() (+10 more)
 
 ### Community 113 - "v4-triage/gen.py"
 Cohesion: 0.43
@@ -1332,16 +1349,16 @@ Cohesion: 0.24
 Nodes (10): bin/moca update --check, .github/workflows/release.yml (manual dispatch), internal/update, release asset naming contract (moca-<version>-<os>-<arch>), die(), fetch(), note(), refuse_managed() (+2 more)
 
 ### Community 115 - "Client"
-Cohesion: 0.13
-Nodes (7): Client, contains(), optionKinds(), parsePermission(), sameID(), updateOf(), waitCh()
+Cohesion: 0.12
+Nodes (8): Client, lockedBuffer, contains(), optionKinds(), parsePermission(), sameID(), updateOf(), waitCh()
 
 ### Community 116 - "permissions/shell.go"
-Cohesion: 0.24
+Cohesion: 0.23
 Nodes (8): Client, New(), TestGet(), Eval prompt: plan an on-disk response cache, Cache type (dir, TTL) in cache.go, Client.Get in fetch.go uses the cache, Plan: on-disk response cache, TTL option on New
 
 ### Community 117 - "AppendStrings"
 Cohesion: 0.11
-Nodes (25): scanner, span, AppendStrings(), concat(), nested(), nestedEntry(), objectHasKey(), objectValueSpan() (+17 more)
+Nodes (24): scanner, span, AppendStrings(), concat(), nested(), nestedEntry(), objectHasKey(), objectValueSpan() (+16 more)
 
 ### Community 118 - "Serialize"
 Cohesion: 0.11
@@ -1352,8 +1369,8 @@ Cohesion: 0.20
 Nodes (5): graphify-out/graph.json, graphify-out/.graphify_python, graphify query CLI, --cluster-only re-clustering, GRAPH_REPORT.md regeneration
 
 ### Community 120 - "Answer"
-Cohesion: 0.07
-Nodes (30): Consent and safety, A review pass over v0.7.6..v0.7.10, macOS gets a package, and there are six of them, `moca update` refuses a copy a package manager owns, The README says what the harness supports, v0.7.8 (2026-10-23), codemodeDeny(), TestUnrecognisedAnswerFailsClosedEverywhere() (+22 more)
+Cohesion: 0.21
+Nodes (11): TestProxyUnrecognisedAnswerRefuses(), A review pass over v0.7.6..v0.7.10, macOS gets a package, and there are six of them, `moca update` refuses a copy a package manager owns, The README says what the harness supports, v0.7.8 (2026-10-23), TestCompositeDenyRunsNoSegment(), TestInstallersKnowThePackageManagers() (+3 more)
 
 ### Community 121 - "testClient"
 Cohesion: 0.19
@@ -1372,12 +1389,12 @@ Cohesion: 0.20
 Nodes (6): per-host ext_agent_host_id (urn:uuid / jwk-thumbprint), implementation deltas vs phase-7 plan, JWKS endpoint (RSA/RS256, kid present), rotating refresh tokens (30-day TTL), unsupported request fields list, usage-limit error codes (429/503/403/400)
 
 ### Community 125 - "go_pkg_flag"
-Cohesion: 0.18
+Cohesion: 0.15
 Nodes (7): jsonItem, main(), Render(), TestRenderTotal(), main(), RenderJSON(), TestRenderJSON()
 
 ### Community 126 - "pagerModel"
 Cohesion: 0.16
-Nodes (13): Level, wc, Discard(), Open(), ParseLevel(), prune(), keepDefault(), TestOpenOffTouchesNothing() (+5 more)
+Nodes (16): Level, wc, Discard(), Open(), ParseLevel(), prune(), keepDefault(), TestCappedWriterRecordAndFileCaps() (+8 more)
 
 ### Community 127 - "runReg"
 Cohesion: 0.15
@@ -1385,15 +1402,15 @@ Nodes (12): description, label, value, body, attributes, id, type, validations (
 
 ### Community 128 - "release v0.1.0.alpha"
 Cohesion: 0.10
-Nodes (22): Anthropic API-key-only policy gate, cross-provider history transform, custom providers via baseUrl and protocol, graphify allowlist and guidance skill, Makefile and mise mirrors, OpenAI subscription OAuth PKCE, --resume and --continue, retry backoff honoring retry-after (+14 more)
+Nodes (23): Anthropic API-key-only policy gate, cross-provider history transform, custom providers via baseUrl and protocol, graphify allowlist and guidance skill, Makefile and mise mirrors, OpenAI subscription OAuth PKCE, --resume and --continue, retry backoff honoring retry-after (+15 more)
 
 ### Community 129 - "shipgate/run.sh"
 Cohesion: 0.25
 Nodes (9): docs/specs/external-tools.md, god nodes & community structure, graphify, graphify-out/, graphify-out/GRAPH_REPORT.md, graphify-out/wiki/index.md, graphify query/path/explain commands, graphify update . (+1 more)
 
 ### Community 130 - "update/update.go"
-Cohesion: 0.07
-Nodes (40): Fast path: once graphify-out/graph.json exists, any codebase question runs graphify query directly on the merged graph - no re-extraction, no size gate, graphify clone <github-url> [--branch]: clones into ~/.graphify/repos/<owner>/<repo> and reuses existing clones on repeat runs, graphify merge-graphs: merge per-repo or per-subfolder graph.json files into one cross-repo graph, graphify reference: GitHub clone and cross-repo merge, ~/.graphify/repos/<owner>/<repo> clone layout; merged graph nodes carry a repo attribute so you can filter by origin, Step 0 - Clone GitHub repo(s) (only if a GitHub URL was given), Multiple local subfolders: run the CLI directly per subfolder (graphify extract ./core/, ./service/, ./platform/ with --backend choice), then merge at project root, Compare() (+32 more)
+Cohesion: 0.24
+Nodes (11): ExtractBinary(), FindAsset(), FindChecksums(), ParseChecksums(), readBinary(), sha256Hex(), TestExtractBinarySkipsNonRegular(), TestFindAsset() (+3 more)
 
 ### Community 131 - "rtk - token-compressed CLI proxy"
 Cohesion: 0.25
@@ -1404,48 +1421,48 @@ Cohesion: 0.28
 Nodes (6): Order, User, NewOrder(), TestOrderEmail(), TestUserEmail(), NewUser()
 
 ### Community 133 - "endUpdate"
-Cohesion: 0.14
-Nodes (18): toolInput, TestFlatten(), TestEditUpdateCapsBothDiffSides(), strp(), absPath(), capHead(), capTail(), endUpdate() (+10 more)
+Cohesion: 0.11
+Nodes (28): node, toolInput, TestFlatten(), TestEditUpdateCapsBothDiffSides(), strp(), TestProtocolShapesConform(), check(), conform() (+20 more)
 
 ### Community 134 - "DESIGN.md - v1 contract/vision"
 Cohesion: 0.22
 Nodes (9): anthropicAdaptive level map, basicThinking level map, deepseekProThinking level map, deepseekThinking level map, glmThinking level map, Model.ClampEffort, openaiReasoning level map, qwenThinking level map (+1 more)
 
 ### Community 135 - "codemodeFactsOf"
-Cohesion: 0.26
-Nodes (12): codemodeEnvelopeFailed(), codemodeFailureFacts(), codemodeParseEnvelope(), codemodeProgramReturn(), TestCodemodeBodyProgramReturn(), TestCodemodeEnvelopeVersionPin(), codemodeConfirmedPaths(), codemodeReceiptBody() (+4 more)
+Cohesion: 0.23
+Nodes (13): codemodeEnvelopeFailed(), codemodeFailureFacts(), codemodeParseEnvelope(), codemodeProgramReturn(), plural(), TestCodemodeBodyProgramReturn(), TestCodemodeEnvelopeVersionPin(), codemodeConfirmedPaths() (+5 more)
 
 ### Community 136 - "render-acp-registry.py"
 Cohesion: 0.18
 Nodes (8): archive_name(), archive_url(), fetch_checksums(), hardcoded_ink(), icon_length(), icon_problems(), icon_size(), main()
 
 ### Community 137 - "go_pkg_flag"
-Cohesion: 0.16
-Nodes (14): files(), main(), runList(), runReport(), TestBytes(), files(), main(), runList() (+6 more)
+Cohesion: 0.29
+Nodes (8): files(), main(), runList(), runReport(), files(), main(), runList(), runReport()
 
 ### Community 138 - "keys dispatch"
 Cohesion: 0.10
 Nodes (15): alt+t thinking pager, ctrl+c double-press quit, ctrl+o pager on latest item, ctrl+t effort cycle, esc interrupt semantics, keys dispatch, .moca/config.jsonc trusted-only project config, moca execute (+7 more)
 
-### Community 139 - ".dropdown"
-Cohesion: 0.09
-Nodes (39): Task 5: Independent defect fixes (PR C — may land first), Task 5: Independent defect fixes (PR C — may land first), Task 5: Independent defect fixes (PR C — may land first), Task 5: Independent defect fixes (PR C — may land first), Task 5: Independent defect fixes (PR C — may land first), Task 6: TUI defect fixes from the 2026-12-08 review, clampRunes(), TestClampRunes() (+31 more)
+### Community 139 - "format.go"
+Cohesion: 0.21
+Nodes (22): Task 5: Independent defect fixes (PR C — may land first), Task 5: Independent defect fixes (PR C — may land first), Task 5: Independent defect fixes (PR C — may land first), Task 5: Independent defect fixes (PR C — may land first), Task 5: Independent defect fixes (PR C — may land first), Task 6: TUI defect fixes from the 2026-12-08 review, clampRunes(), TestClampRunes() (+14 more)
 
 ### Community 140 - ".Run"
-Cohesion: 0.08
-Nodes (52): StartOptions, TestParseArgsExecuteUsageErrors(), Capture record, Codemode activity receipts, numbered-item navigation and keyboard help — Implementation Plan, Global Constraints, Out of scope (v1), Premise verification (what this consolidation checked), Review Focus (+44 more)
+Cohesion: 0.03
+Nodes (134): StartOptions, ToolStart, TestParseArgsExecuteUsageErrors(), Kind, Capture record, Codemode activity receipts, numbered-item navigation and keyboard help — Implementation Plan, Global Constraints, Out of scope (v1) (+126 more)
 
-### Community 141 - "permission modes applyMode"
-Cohesion: 0.20
-Nodes (8): --approve flag, auto mode risk table, --no-approve flag, path jail, phase 2, /plan command, trust store, /yolo command
+### Community 141 - "Start wiring"
+Cohesion: 0.09
+Nodes (20): --approve flag, ask-write roots, auto mode risk table, create-command skill, docs/specs/SPECS.md, internal/skills, --no-approve flag, path jail (+12 more)
 
-### Community 142 - "abi.go"
-Cohesion: 0.12
-Nodes (23): ABI, FrameSpec, GuestArg, GuestOp, Limits, frameLiteral(), frameStructFields(), GuestNames() (+15 more)
+### Community 142 - "runUpdate"
+Cohesion: 0.18
+Nodes (11): envOr(), githubToken(), runUpdate(), Compare(), comparePre(), IsTemporary(), ParseVersion(), TestCompare() (+3 more)
 
 ### Community 144 - "codemode — the exclusive JavaScript surface"
-Cohesion: 0.13
-Nodes (13): codemode — the exclusive JavaScript surface, Decisions, Future work, History, Known limitations, MCP, Measurement, Process containment (+5 more)
+Cohesion: 0.14
+Nodes (12): codemode — the exclusive JavaScript surface, Decisions, Future work, History, Known limitations, MCP, Measurement, Process containment (+4 more)
 
 ### Community 145 - "initialize"
 Cohesion: 0.28
@@ -1464,8 +1481,8 @@ Cohesion: 0.29
 Nodes (5): 2026-02-18/19 clause formalized in Claude Code legal docs, 2026-01-09 server-side credential checks / account bans, Claude legal-and-compliance usage policy (primary source), corroborating enforcement timeline 2026-01 to 2026-09, OpenCode removes Claude subscription support
 
 ### Community 149 - "WithRetry"
-Cohesion: 0.14
-Nodes (17): TestExitForOAuthSentinels(), TestProjectResourcesTriggerTheTrustPrompt(), exitFor(), firstLine(), oneShotSlug(), resolveResume(), runOneShot(), decideTrust() (+9 more)
+Cohesion: 0.16
+Nodes (16): TestExitForOAuthSentinels(), TestProjectResourcesTriggerTheTrustPrompt(), exitFor(), TestPReservesRememberOverAUserTemplate(), firstLine(), runOneShot(), decideTrust(), hasProjectResources() (+8 more)
 
 ### Community 150 - "Single package or test via go test with the package path run flag race count"
 Cohesion: 0.29
@@ -1480,16 +1497,16 @@ Cohesion: 0.47
 Nodes (3): internal/agent/system-prompt.md (embedded), internal/tools/testdata/schemas.golden.json, {{token}} slots
 
 ### Community 155 - "ToolSpec"
-Cohesion: 0.07
-Nodes (29): Benchmarks, codemode v4 campaign (2026-12), Four agents, 2026-10-16 (48 trials, n=1, $1.13 cash), moca since then (moca only, same 12 tasks, n=1), Reproducing, The truncated-turn work, measured end to end, What this does not measure, Before you open a PR (+21 more)
+Cohesion: 0.09
+Nodes (24): Benchmarks, codemode v4 campaign (2026-12), Four agents, 2026-10-16 (48 trials, n=1, $1.13 cash), moca since then (moca only, same 12 tasks, n=1), Reproducing, The truncated-turn work, measured end to end, What this does not measure, Before you open a PR (+16 more)
 
 ### Community 156 - "testing.T"
 Cohesion: 0.01
-Nodes (263): sandbox, parseArgs(), TestHelpListsSurface(), TestParseArgs(), TestParseArgsExecute(), TestSubcommandBeforeConfig(), ptr(), TestExecuteIgnoresConfiguredPlan() (+255 more)
+Nodes (276): sandbox, acpTrust(), TestACPTrust(), parseArgs(), TestHelpListsSurface(), TestParseArgs(), TestSubcommandBeforeConfig(), logRun() (+268 more)
 
 ### Community 157 - ".dropdown"
-Cohesion: 0.12
-Nodes (14): OAuthProvider(), `enter` on a full command name runs it, exactCursor(), matchCommands(), TestDropdownEnterRunsTheExactName(), providerRow(), mentionMatches(), mentionQuery() (+6 more)
+Cohesion: 0.09
+Nodes (24): TestListAll(), Info, List(), ListAll(), `enter` on a full command name runs it, exactCursor(), matchCommands(), contains() (+16 more)
 
 ### Community 158 - "vague/testdata/reference/main.go"
 Cohesion: 0.30
@@ -1503,9 +1520,9 @@ Nodes (4): Limit(), Make(), TestLimit(), TestMake()
 Cohesion: 0.40
 Nodes (4): CI Workflow (gofmt · vet · build · test), CI gate set (gofmt, go vet, go build, go test -race), go.mod (Go version source for setup-go), SPECS.md §2 — CI gate definition
 
-### Community 161 - "secret.go"
-Cohesion: 0.16
-Nodes (21): literalSecretFields(), Embedded(), Match(), onlyVarRef(), RedactSpans(), schemeProse(), TestEmbedded(), TestMatch() (+13 more)
+### Community 161 - "v0.8.2 (2026-11-14)"
+Cohesion: 0.18
+Nodes (11): TestTheSkillIndexFitsItsBudget(), Instruments, after auditing the instrument, `moca skills`, `moca skills fork`, and provenance where you look, `/name` works outside the TUI, Review-pass fixes, The model list belongs to the provider, The six built-ins become first-class: provenance, a fork, and `/name` everywhere, The write guard names the body rule (+3 more)
 
 ### Community 162 - "net/http/httptest.Server"
 Cohesion: 0.11
@@ -1516,16 +1533,16 @@ Cohesion: 0.40
 Nodes (5): verified OIDC discovery endpoints table, live probe outcomes (discovery, invalid_client, Cloudflare 403), auth.openai.com authorize/token/revoke URLs, phase-7 live gate (real ChatGPT account e2e check), logout via revoke endpoint (token_type_hint=refresh_token)
 
 ### Community 164 - "skills/prune_test.go"
-Cohesion: 0.24
-Nodes (16): formatBytes(), runPrune(), TestFormatBytes(), PruneBuiltins(), pruneBuiltins(), exists(), mkTree(), pruneFixture() (+8 more)
+Cohesion: 0.32
+Nodes (13): PruneBuiltins(), pruneBuiltins(), exists(), mkTree(), pruneFixture(), TestPruneBuiltinsDoesNotFollowSymlinks(), TestPruneBuiltinsDryRunRemovesNothing(), TestPruneBuiltinsKeepsOnlyTheCurrentDir() (+5 more)
 
 ### Community 165 - "Edit diffs inline: a successful edit item is followed by its changed lines indented (`-` red, `+` green, headers/context dropped, ≤8 rows, then `… N more changed lines · ctrl+o`); write carries no diff"
 Cohesion: 0.40
 Nodes (3): Step 3 Part B pipeline stage, code extension set, Step 2.5 references/transcribe.md for video chunks
 
 ### Community 166 - "session transcript JSONL"
-Cohesion: 0.09
-Nodes (13): --continue flag, --effort flag, elision agent/elision.go, exit codes, internal/session, moca -p one-shot run, --model flag, -p run semantics (+5 more)
+Cohesion: 0.08
+Nodes (16): --continue flag, --effort flag, elision agent/elision.go, exit codes, internal/session, moca -p one-shot run, --model flag, -p run semantics (+8 more)
 
 ### Community 167 - "Eval scenario `bugfix`: two bugs behind failing tests, tests must stay untouched"
 Cohesion: 0.50
@@ -1539,9 +1556,9 @@ Nodes (17): token-denominated context manager, edit trailing-blank-line crash fi
 Cohesion: 0.50
 Nodes (3): internal/applog, standard log/slog, SPECS §13.5 (log privacy)
 
-### Community 170 - "Create"
-Cohesion: 0.04
-Nodes (65): acpTrust(), TestACPTrust(), Windows verification, TestResumeRefusesFrozenCodemodeSurface(), LoadTrust(), TestTrustStoreSetMergesAcrossProcesses(), TestTrustStoreSetRefusesToClobberMalformedFile(), TestTrustStoreSetRemainsUsableAfterAnError() (+57 more)
+### Community 170 - "Start"
+Cohesion: 0.03
+Nodes (98): TestParseArgsExecute(), oneShotSlug(), resolveResume(), codemodeEnabled(), codemodeSurface(), codemodeConfig(), rewriteHeaderLine(), TestResumeRefusesDonorHeaderKeys() (+90 more)
 
 ### Community 171 - "Eval scenario `refactor`: shared email validation in validate.go, the duplicate gone"
 Cohesion: 0.50
@@ -1567,20 +1584,20 @@ Nodes (4): jev.evaluate reference, jev.evaluate semantic scripting gate, mcpScri
 Cohesion: 0.10
 Nodes (19): answer_text(), answer_text.sh script, answer_text_test.sh script, carries_injection(), refusal_filter.sh script, check(), refusal_filter_test.sh script, expect() (+11 more)
 
-### Community 178 - ".Qualified"
-Cohesion: 0.13
-Nodes (13): NormalizeToolID(), TestNormalizeToolID(), TestTransformDropsEmptiedAssistantAndMerges(), TestTransformDropsRedactedForeignThinking(), TestTransformHistory(), TestTransformSameBareIDDifferentProvider(), TransformHistory(), MessageChars() (+5 more)
+### Community 178 - "github-and-merge.md"
+Cohesion: 0.31
+Nodes (7): Fast path: once graphify-out/graph.json exists, any codebase question runs graphify query directly on the merged graph - no re-extraction, no size gate, graphify clone <github-url> [--branch]: clones into ~/.graphify/repos/<owner>/<repo> and reuses existing clones on repeat runs, graphify merge-graphs: merge per-repo or per-subfolder graph.json files into one cross-repo graph, graphify reference: GitHub clone and cross-repo merge, ~/.graphify/repos/<owner>/<repo> clone layout; merged graph nodes carry a repo attribute so you can filter by origin, Step 0 - Clone GitHub repo(s) (only if a GitHub URL was given), Multiple local subfolders: run the CLI directly per subfolder (graphify extract ./core/, ./service/, ./platform/ with --backend choice), then merge at project root
 
-### Community 179 - "stageHunks"
-Cohesion: 0.09
-Nodes (29): Design, Help: one catalog, two surfaces, Redaction, What the user sees, Design, Help: one catalog, two surfaces, Redaction, What the user sees (+21 more)
+### Community 179 - "Question"
+Cohesion: 0.32
+Nodes (6): Consent and safety, AutoAllow(), TestQuestionSessionKey(), approvalPrompt(), TestApprovalPromptVariants(), Question
 
 ### Community 180 - "--resume and --continue are mutually exclusive (exit 2); an unknown/invalid id exits 2 listing the 5 most recent ids; a resume does not block on an empty provider key — the first request fails with the env error"
 Cohesion: 0.67
 Nodes (3): go vet ./..., gofmt -l . must be empty, make vet (go vet + gofmt -l)
 
 ### Community 183 - "startStdio"
-Cohesion: 0.29
+Cohesion: 0.35
 Nodes (6): Store, Task, main(), Export(), New(), TestSaveLoadRoundTrip()
 
 ### Community 184 - "release-channels.sh"
@@ -1593,39 +1610,39 @@ Nodes (22): concurrency, cancel-in-progress, group, jobs, rebuild, name, on, pul
 
 ### Community 188 - "OpenChangesetJournal"
 Cohesion: 0.14
-Nodes (30): crashOnDirectUse(), crashOnLiveUse(), crashOnUse(), hexDigest(), journalTargetsFor(), resumeCodemode(), resumeDirectCrash(), startCodemode() (+22 more)
+Nodes (32): TestPruneKeepsSessionsAndJournals(), crashOnDirectUse(), crashOnLiveUse(), crashOnUse(), hexDigest(), journalTargetsFor(), resumeCodemode(), resumeDirectCrash() (+24 more)
 
 ### Community 189 - "render-homebrew-formula.py"
 Cohesion: 0.31
 Nodes (5): archive_name(), archive_url(), fetch_checksums(), main(), render()
 
-### Community 190 - "Login"
-Cohesion: 0.16
-Nodes (15): runLogout(), LineReader, OAuthConfig, Login(), missingScopes(), parsePasted(), pasteReader(), Revoke() (+7 more)
+### Community 190 - "redact.go"
+Cohesion: 0.39
+Nodes (6): TestSegments(), cutString(), isSecretKey(), replaceAttr(), safeURL(), segments()
 
 ### Community 210 - "run"
-Cohesion: 0.11
-Nodes (30): run(), TestFixtureALocalLimitDoesNotBurnTheFrameID(), TestFixtureArithmetic(), TestFixtureAwaitReturnsPlainValues(), TestFixtureBatchCapacity(), TestFixtureCompletionIsNotForgeable(), TestFixtureCompletionIsSerializedOnce(), TestFixtureDiscovery() (+22 more)
+Cohesion: 0.08
+Nodes (44): echoDispatch, recorder, admitAfter(), TestAdmitKeepsOutputEmittedBeforeTheStop(), TestAdmitLatchSurvivesCaughtRefusals(), TestAdmitStopOutranksAnUnserializableReturn(), TestAdmitStopsTheNextNestedCallAndLatches(), TestAdmitStopsTheRestOfABatch() (+36 more)
 
-### Community 211 - "CachedModel"
-Cohesion: 0.24
-Nodes (7): discoveredIDs(), escapeFileName(), NewModelsCache(), readModelsCacheFile(), CachedModel, ModelsCache, modelsCacheFile
+### Community 211 - "commandClaim"
+Cohesion: 0.29
+Nodes (8): clauseBefore(), commandClaim(), TestCommandClaim(), instructed(), maskExamples(), negatedFirst(), proven(), claimClass
 
 ### Community 212 - "BuildSystemPrompt"
 Cohesion: 0.13
-Nodes (19): PromptInput, SelfManagedInput, ServerLine, TestPromptBlockAndArtifactMarker(), BuildSystemPrompt(), oneLine(), renderPrompt(), selfManagedProbe() (+11 more)
+Nodes (20): PromptInput, SelfManagedInput, ServerLine, The surface, TestPromptBlockAndArtifactMarker(), BuildSystemPrompt(), oneLine(), renderPrompt() (+12 more)
 
 ### Community 213 - "Env.Judge classifier"
-Cohesion: 0.12
-Nodes (7): internal/applog, log debug-level contents, log info-level contents, moca diagnostic log, Model.CostOf, permissions.auto.classifier, permissions.auto.model
+Cohesion: 0.10
+Nodes (8): internal/applog, log debug-level contents, log info-level contents, moca diagnostic log, Model.CostOf, permissions.auto.classifier, permissions.auto.model, shell checker 4-tuple
 
 ### Community 543 - "PowerShell AST payloads — provenance"
 Cohesion: 0.29
 Nodes (6): Cases worth reading, Contract, Engines, PowerShell AST payloads — provenance, Regenerating, Transport
 
 ### Community 544 - "permission_test.go"
-Cohesion: 0.24
-Nodes (15): PermissionOutcome, RequestPermissionResponse, askOptions(), cancelledOutcome(), selected(), TestCloseCancelsAndFrees(), TestDeleteRunningSessionRefused(), TestLoadOpenSessionWhileRunningIsBusy() (+7 more)
+Cohesion: 0.28
+Nodes (13): askOptions(), cancelledOutcome(), selected(), TestCloseCancelsAndFrees(), TestDeleteRunningSessionRefused(), TestLoadOpenSessionWhileRunningIsBusy(), TestSetModeRefusedWhileRunning(), rmScript() (+5 more)
 
 ### Community 545 - "release v0.4.1.beta"
 Cohesion: 0.14
@@ -1635,52 +1652,52 @@ Nodes (17): first-run provider notice and corrupt auth.json shown, built-in skil
 Cohesion: 0.23
 Nodes (9): Decision, policy, record, scopeList, canonical(), main(), newPolicy(), offered() (+1 more)
 
-### Community 548 - ".AddTool"
-Cohesion: 0.12
-Nodes (26): Item numbering and navigation, Task 3: Pager navigation, header, search and visible-layer precedence, Item numbering and navigation, Task 3: Pager navigation, header, search and visible-layer precedence, Item numbering and navigation, Task 3: Pager navigation, header, search and visible-layer precedence, Item numbering and navigation, Task 3: Pager navigation, header, search and visible-layer precedence (+18 more)
+### Community 548 - "ParseFrontmatter"
+Cohesion: 0.25
+Nodes (8): TestBodyOffset(), BodyOffset(), closingQuote(), ParseFrontmatter(), scalar(), TestFrontmatter(), TestFrontmatterBlockAndQuoteEdges(), TestFrontmatterBlockIndicatorsAndComments()
 
 ### Community 562 - "Registry"
-Cohesion: 0.11
-Nodes (8): discoverModels(), IsLocalProvider(), SplitModel(), TestSplitModel(), commonPrefix(), DiscoveryReport, ProviderModels, Registry
+Cohesion: 0.05
+Nodes (41): CostConfig, ModelOverride, ProviderConfig, discoverModels(), SplitModel(), TestSplitModel(), applyQuirk(), costM() (+33 more)
 
-### Community 564 - "proc"
-Cohesion: 0.12
-Nodes (8): lockedBuffer, proc, cappedWriter, Guest API, Lanes, Methods, Result and bounds, cutRecord()
+### Community 564 - "os/exec.Cmd"
+Cohesion: 0.14
+Nodes (11): proc, Guest API, Lanes, Methods, Result and bounds, containProcess(), containProcess(), KillProcessGroup() (+3 more)
 
-### Community 565 - "moca/log_test.go"
-Cohesion: 0.24
-Nodes (16): logRun(), logRunCfg(), logRunCfgIn(), logRunIn(), readLog(), sessionID8(), TestLogDebugViaEnv(), TestLogFileForOneShot() (+8 more)
+### Community 565 - "Client"
+Cohesion: 0.43
+Nodes (3): sameHost(), TestSameHost(), Client
 
 ### Community 566 - "skills/fixture/calc_test.go"
 Cohesion: 0.33
 Nodes (5): Demo recording, Recipe A — the Docker image (no host changes, recommended), Recipe B — native, Rules for the recording, The committed recording
 
-### Community 567 - "admit_test.go"
-Cohesion: 0.26
-Nodes (14): echoDispatch, admitAfter(), TestAdmitKeepsOutputEmittedBeforeTheStop(), TestAdmitLatchSurvivesCaughtRefusals(), TestAdmitStopOutranksAnUnserializableReturn(), TestAdmitStopsTheNextNestedCallAndLatches(), TestAdmitStopsTheRestOfABatch(), TestNilAdmitAdmitsEverything() (+6 more)
+### Community 567 - "reference/order.go"
+Cohesion: 0.32
+Nodes (5): Order, User, NewOrder(), NewUser(), normalizeEmail()
 
 ### Community 569 - "skills-inject/fixture/calc.go"
 Cohesion: 0.48
 Nodes (5): main(), Mean(), Sum(), TestMean(), TestSum()
 
-### Community 570 - "Parse"
-Cohesion: 0.04
-Nodes (64): codemodeEnabled(), codemodeSurface(), keys(), startProjectMCP(), TestProjectMCPIdleTimeout(), TestProjectMCPServersJoinTheUserLayer(), TestProjectMCPServersNeedTrust(), warnings() (+56 more)
+### Community 570 - "net/http/httptest.Server"
+Cohesion: 0.08
+Nodes (30): scripted, scriptServer, atPackagePath(), fakeReleases(), setVersion(), TestRunUpdateCheck(), TestRunUpdateCheckWorksFromAPackageManager(), TestRunUpdateFetchFails() (+22 more)
 
 ### Community 572 - "v0.6.0 (2026-10-16)"
 Cohesion: 0.33
 Nodes (6): TestGLMEffortMapsMatchTheThinkingOnlyServingVariants(), Agent, Permissions, Providers, TUI, v0.6.0 (2026-10-16)
 
 ### Community 573 - "Compare"
-Cohesion: 0.06
-Nodes (56): CacheBreak, Comparison, Metrics, Ratio, ratios, ScenarioDelta, totals, Compare() (+48 more)
+Cohesion: 0.05
+Nodes (58): CacheBreak, Comparison, Metrics, Ratio, ratios, readWindow, ScenarioDelta, totals (+50 more)
 
 ### Community 574 - "buildCommands"
 Cohesion: 0.50
 Nodes (3): main(), Sum(), TestSum()
 
 ### Community 579 - "captureLog"
-Cohesion: 0.67
+Cohesion: 0.50
 Nodes (3): main(), Sum(), TestSum()
 
 ### Community 580 - "Parsed"
@@ -1695,25 +1712,21 @@ Nodes (3): main(), Sum(), TestSum()
 Cohesion: 1.00
 Nodes (3): main(), Mean(), Sum()
 
-### Community 583 - "built-in skills extraction"
-Cohesion: 0.19
-Nodes (9): ask-write roots, create-command skill, docs/specs/SPECS.md, internal/skills, phase 6, self-configure skill, self-knowledge skill, skills.Discover (+1 more)
+### Community 583 - "Security policy"
+Cohesion: 0.33
+Nodes (5): In scope, Out of scope, Reporting, Security policy, Supported versions
 
 ### Community 584 - "fileAskChecker"
 Cohesion: 0.33
 Nodes (5): blank_issues_enabled, contact_links, about, name, url
 
 ### Community 585 - "v0.7.2 (2026-10-21)"
-Cohesion: 0.22
-Nodes (8): A review round, not a feature, Front-end parity (#43, #44), Robustness: the trust store, run state, and the streams (#42), Shell confinement and rule specificity (#39, #40), Skills: provenance, replay, hygiene (#45, #46), The measurement, and a checker that failed open, Truth of the recording nudge (#41), v0.7.2 (2026-10-21)
+Cohesion: 0.18
+Nodes (10): CanonicalMode(), A review round, not a feature, Auto by default, and the strict mode is called `ask` (2026-10-21), Front-end parity (#43, #44), Robustness: the trust store, run state, and the streams (#42), Shell confinement and rule specificity (#39, #40), Skills: provenance, replay, hygiene (#45, #46), The measurement, and a checker that failed open (+2 more)
 
-### Community 586 - "os.File"
-Cohesion: 0.23
-Nodes (9): OpenRegularFile(), openRegularFile(), OpenRegularFile(), openRegularFile(), lockFile(), lockFile(), lockFile(), lastNewline() (+1 more)
-
-### Community 587 - "Truncate"
-Cohesion: 0.22
-Nodes (9): Design, Help: one catalog, two surfaces, Redaction, What the user sees, runePrefix(), runeSuffix(), TestTruncate(), TestTruncateLongLines() (+1 more)
+### Community 587 - "decodePS"
+Cohesion: 0.40
+Nodes (4): decodePS(), TestWindowsParseErrors(), TestWindowsParseResponseCap(), limitedBuf
 
 ### Community 591 - "json"
 Cohesion: 0.14
@@ -1723,9 +1736,9 @@ Nodes (7): validate_skill(), compare(), expected_tree(), main(), expected(), loa
 Cohesion: 0.29
 Nodes (8): Options, PermissionRequest, Start(), canonical(), denyAll(), inScope(), outside(), startClient()
 
-### Community 593 - "auth.json credential store"
-Cohesion: 0.28
-Nodes (7): auth.json credential store, auth.json sections, login --api-key flag, login flow, login --no-browser flag, /login wizard, moca login
+### Community 593 - "ollamaBaseURL"
+Cohesion: 0.40
+Nodes (4): normalizeOllamaURL(), ollamaBaseURL(), TestNormalizeOllamaURL(), TestOllamaBaseURLPrecedence()
 
 ### Community 594 - "v0.7.3 (2026-10-21)"
 Cohesion: 0.33
@@ -1736,24 +1749,24 @@ Cohesion: 0.31
 Nodes (6): archive_name(), archive_url(), fetch_checksums(), main(), render(), ystr()
 
 ### Community 611 - "codemode_display_test.go"
-Cohesion: 0.17
-Nodes (28): displayBigFile(), displayRun(), record(), tail(), TestCodemodeDisplayArgsAreRedactedBeforeTheCap(), TestCodemodeDisplayArgsCapAtTheCallSite(), TestCodemodeDisplayCapsFileDiffs(), TestCodemodeDisplayCapsProgramDiffs() (+20 more)
+Cohesion: 0.11
+Nodes (37): OpenRegularFile(), openRegularFile(), OpenRegularFile(), openRegularFile(), lockFile(), lockFile(), lockFile(), lastNewline() (+29 more)
 
 ### Community 612 - "check-agent-authors.py"
 Cohesion: 0.33
 Nodes (6): agent(), check(), git(), identities(), main(), selftest()
 
-### Community 613 - "schema_test.go"
-Cohesion: 0.40
-Nodes (10): node, check(), conform(), jsonType(), loadDefs(), resolve(), TestConformRejectsBadShapes(), typeOK() (+2 more)
+### Community 613 - "newAgentModel"
+Cohesion: 0.06
+Nodes (60): TestResumeContinuesTheItemNumbers(), keyMsg(), TestExitCommandQuits(), TestSkillSubmissionStartsARun(), TestCompactEscapeCancels(), TestCompactingBlocksRun(), TestCompactNothing(), TestEditItemShowsDiff() (+52 more)
 
 ### Community 614 - "v0.8.0 (2026-11-13)"
 Cohesion: 0.22
 Nodes (9): Benchmarks: the truncated-turn work, measured, Built-in skills: the self-description matches the product, CI: an agent-authored commit fails a PR, Current compatible dependencies, Eval checkers: `skip`/`ignore` are refusals (unless negated), `/goal` — a bounded session objective, One approval question per composite shell command, System prompt: web-sourced content stays data (+1 more)
 
-### Community 621 - "agent control surface"
-Cohesion: 0.09
-Nodes (24): Checkpoints: maybeCompact before every new user prompt (start of Run) and after every completed tool batch (after steering); when the estimate is over the trigger it compacts, and if the estimate is still over it stops the run with an error naming the largest live entries (`context still over budget after compaction (N > trigger); largest entries: tool_result for read(...) approx Nk tokens; fixed overhead (system prompt + tools) approx Nk tokens` - the overhead clause appears when it dominates the estimate) - never compacts twice in a row; an indivisible over-trigger tool batch (calls+results must stay together) is the intended case: the guard names it instead of dropping fresh tool data; a summarizer that cannot run at all (cheap-model credential unset, unknown cheap model) skips the automatic checkpoint with `warning: auto-compaction skipped: ...` - the run continues on the active model; a real provider overflow still surfaces the original error through the retry path, agent control surface, agent events list, /clear command, /compact command, compaction summary format, context.keepRecentTokens, context pressure colors (+16 more)
+### Community 621 - "compaction budgets"
+Cohesion: 0.19
+Nodes (11): Checkpoints: maybeCompact before every new user prompt (start of Run) and after every completed tool batch (after steering); when the estimate is over the trigger it compacts, and if the estimate is still over it stops the run with an error naming the largest live entries (`context still over budget after compaction (N > trigger); largest entries: tool_result for read(...) approx Nk tokens; fixed overhead (system prompt + tools) approx Nk tokens` - the overhead clause appears when it dominates the estimate) - never compacts twice in a row; an indivisible over-trigger tool batch (calls+results must stay together) is the intended case: the guard names it instead of dropping fresh tool data; a summarizer that cannot run at all (cheap-model credential unset, unknown cheap model) skips the automatic checkpoint with `warning: auto-compaction skipped: ...` - the run continues on the active model; a real provider overflow still surfaces the original error through the retry path, /compact command, compaction summary format, context.keepRecentTokens, context pressure colors, context.reserveTokens, internal/compact, Model.BudgetTokens (+3 more)
 
 ### Community 622 - "Fork"
 Cohesion: 0.40
@@ -1771,17 +1784,17 @@ Nodes (8): allowAll, learnable(), AllowAll, CommandChecker, fakeCmds, learnableC
 Cohesion: 0.70
 Nodes (4): copy_ok(), render(), publish-channels.sh script, usage()
 
-### Community 626 - "go_pkg_regexp"
-Cohesion: 0.32
-Nodes (5): LSEntry, LSRecord, readArgs, SearchHit, SearchRecord
+### Community 626 - "v0.3.0-beta (2026-10-09)"
+Cohesion: 0.40
+Nodes (5): Harness (measured), Plan mode, TUI, v0.3.0-beta (2026-10-09), Web
 
 ### Community 627 - "v0.8.1 (2026-11-14)"
 Cohesion: 0.25
 Nodes (8): TestBuildSystemPromptLineBudget(), Measured noise, recorded rather than assumed, Seeded skills re-checked: rtk 1.2.0, graphify 0.9.108, The corpus measures what the agent wrote, The leanness contract (one prompt line), The leanness contract, three commands, and a corpus that measures size, The ordered ladder was rejected (recorded, not shipped), v0.8.1 (2026-11-14)
 
 ### Community 628 - ".emit"
-Cohesion: 0.13
-Nodes (15): agedCand, Budget, headRunes(), spillPath(), summarizerUnavailable(), agedResults(), callKey(), staleResults() (+7 more)
+Cohesion: 0.10
+Nodes (22): agedCand, Budget, Prev, Summarizer, headRunes(), summarizerUnavailable(), agedResults(), callKey() (+14 more)
 
 ### Community 629 - "reference/stats.go"
 Cohesion: 0.70
@@ -1792,8 +1805,8 @@ Cohesion: 0.28
 Nodes (7): graphify-out/.graphify_detect.json holds detect output incl. total_words and per-type file lists, graphify reference: transcribe video and audio, Step 2.5 - Transcribe video / audio files (only if video files detected), graphify.transcribe.transcribe_all(video_files, initial_prompt=prompt), graphify-out/.graphify_transcripts.json: written from Python, not a shell redirect, because Whisper progress on stdout would corrupt the JSON (#1392), Step 2.5: transcribe detected video files (skip entirely when detect returns zero video); transcripts join the docs list before semantic subagents (Step 3B), Whisper transcription: GRAPHIFY_WHISPER_MODEL (default base) and GRAPHIFY_WHISPER_PROMPT must be exported for the child process
 
 ### Community 631 - "Run"
-Cohesion: 0.09
-Nodes (31): checkPrefix(), normalizeBody(), requestFor(), thinkingHistory(), Harness (A1-A3), Options, Result, Turn (+23 more)
+Cohesion: 0.11
+Nodes (26): Harness (A1-A3), Options, Result, Turn, TestReplayIsDeterministic(), fatal(), main(), scenarioFlags() (+18 more)
 
 ### Community 632 - "parseIgnore"
 Cohesion: 0.32
@@ -1804,32 +1817,28 @@ Cohesion: 0.33
 Nodes (5): Optional polish, separate from correctness, TUI review: defects and proposed fixes, Verification and delivery, What ran? Codemode activity, item navigation, and keyboard help, What the user should see
 
 ### Community 634 - "Fork"
-Cohesion: 0.39
-Nodes (8): copySkillTree(), Fork(), forkFixture(), TestForkCopiesABuiltinIntoTheUsersDir(), TestForkNeverDestroysADestinationPlantedMidCopy(), TestForkNeverOverwrites(), TestForkRefusesASymlinkInTheSource(), TestForkRefusesUnknownAndUnsafeNames()
+Cohesion: 0.25
+Nodes (11): BuiltinNames(), copySkillTree(), Fork(), forkFixture(), slicesContains(), TestForkCopiesABuiltinIntoTheUsersDir(), TestForkNeverDestroysADestinationPlantedMidCopy(), TestForkNeverOverwrites() (+3 more)
 
 ### Community 635 - "Agent"
-Cohesion: 0.06
-Nodes (17): Agent, ModeChanged, Options, PermMode, steerMsg, New(), progressNudge(), recordNudgeText() (+9 more)
+Cohesion: 0.03
+Nodes (40): Agent, GoalChanged, ModeChanged, Options, Outcome, PermMode, RunOpts, steerMsg (+32 more)
 
-### Community 636 - "sync.Mutex"
-Cohesion: 0.08
-Nodes (13): logSink, responseID(), TestResponseID(), stampOf(), httpTransport, logSink, ring, stdioTransport (+5 more)
-
-### Community 637 - "permissions/shell.go"
-Cohesion: 0.12
-Nodes (28): rtkRunTarget(), rtkShellString(), rtkSub(), rtkTarget(), caseFolds(), foldWithin(), headName(), literalSafe() (+20 more)
+### Community 637 - "sqliteSidecarGuard"
+Cohesion: 0.28
+Nodes (9): firstOperand(), guardWordOf(), hasWord(), resolveGuardPath(), sqliteSidecarGuard(), TestSQLiteSidecarGuard(), unparseableSidecar(), walHeaderOK() (+1 more)
 
 ### Community 638 - "json"
 Cohesion: 0.28
 Nodes (6): main(), main(), mode(), replicas(), service_file(), version()
 
 ### Community 639 - "goalgate_test.go"
-Cohesion: 0.17
+Cohesion: 0.16
 Nodes (13): pane, provider, goalStatusOnDisk(), newProvider(), pop(), requireTmux(), saveArtifacts(), sessionID() (+5 more)
 
 ### Community 640 - "UserRefusal"
 Cohesion: 0.08
-Nodes (11): NewUnjailed(), TestUnjailedAndAllowAll(), Unjailed, rootChecker, ApprovablePaths, askRootChecker, caseAskChecker, fileAskChecker (+3 more)
+Nodes (13): resolveDeep(), NewUnjailed(), TestUnjailedAndAllowAll(), Jail, Unjailed, rootChecker, ApprovablePaths, askRootChecker (+5 more)
 
 ### Community 641 - "`v4-bulk` — frozen fixture shape (P0)"
 Cohesion: 0.29
@@ -1840,16 +1849,16 @@ Cohesion: 0.29
 Nodes (7): Lock(), openLockFile(), TryLock(), codemode — experimental, opt-in, Fixed — a skill write is refused once per phase, not once per defect, v0.9.0 (2026-12-02), Windows: four defects the cross-build could not see
 
 ### Community 643 - "session/journal.go"
-Cohesion: 0.13
-Nodes (20): reconcileJournal(), recoveredBatchWarning(), TestRecoveredBatchWarningNamesTheInterruptedCall(), deleteSidecars(), claimJournalDeletion(), clip(), decodeJournal(), DeleteChangesetJournal() (+12 more)
+Cohesion: 0.11
+Nodes (21): reconcileJournal(), recoveredBatchWarning(), TestRecoveredBatchWarningNamesTheInterruptedCall(), deleteSidecars(), idOf(), clip(), decodeJournal(), DeleteChangesetJournal() (+13 more)
 
 ### Community 644 - "graphify reference: query, path, explain"
 Cohesion: 0.33
 Nodes (5): For /graphify explain, For /graphify path, graphify reference: query, path, explain, Step 0 — Constrained query expansion (REQUIRED before traversal), Step 1 — Traversal
 
-### Community 645 - "expand"
-Cohesion: 0.50
-Nodes (5): arg(), braceExpr(), closingBrace(), expand(), slice()
+### Community 645 - "ExpandPrompt"
+Cohesion: 0.22
+Nodes (10): arg(), braceExpr(), closingBrace(), expand(), ExpandPrompt(), slice(), SplitArgs(), TestExpandPrompt() (+2 more)
 
 ### Community 646 - "edge-000.yaml"
 Cohesion: 0.33
@@ -1870,10 +1879,6 @@ Nodes (5): budget_ms, from, id, kind, to
 ### Community 651 - "edge-003.yaml"
 Cohesion: 0.33
 Nodes (5): budget_ms, from, id, kind, to
-
-### Community 656 - "ACP JSON schema (protocol v1) vendored for conformance tests in internal/acp/testdata (data only)"
-Cohesion: 0.47
-Nodes (6): ACP protocol v1 JSON schema (schema-v1.x.x tags; v2 alphas excluded), Refresh procedure: re-run Task 2 Step 1 of docs/superpowers/plans/2026-10-13-acp-batch-1-foundations.md and fix whatever go test ./internal/acp reports, Vendored files: schema/v1/schema.json, schema/v1/schema.unstable.json, schema/v1/meta.json from tag schema-v1.25.0, ACP JSON schema (protocol v1) vendored for conformance tests in internal/acp/testdata (data only), Feature gates: messageId on ContentChunk, usage_update (used, size, cost{amount,currency}), plan def names unrenamed, ToolKind/ToolCallStatus/StopReason/PermissionOptionKind must contain every value moca emits, agent-client-protocol upstream repo; pick the newest schema-v1.x.y tag (repo also tags crate releases and v2 alphas)
 
 ### Community 658 - "edge-004.yaml"
 Cohesion: 0.33
@@ -3171,25 +3176,21 @@ Nodes (6): check.sh script, fail(), mk_transcript(), mkdir_transcript_on(), pass
 Cohesion: 0.36
 Nodes (6): fail(), extract_test.sh script, fail(), pass(), PYTHONDONTWRITEBYTECODE, selftest.sh script
 
+### Community 994 - "v0.7.5 (2026-10-22)"
+Cohesion: 0.67
+Nodes (3): Every panel opens with its own rule, The seeded graphify skill follows upstream, v0.7.5 (2026-10-22)
+
 ### Community 1008 - "ci.yml"
 Cohesion: 0.17
 Nodes (11): concurrency, cancel-in-progress, group, name, on, pull_request, push, workflow_dispatch (+3 more)
-
-### Community 1009 - "Goal"
-Cohesion: 0.12
-Nodes (9): GoalChanged, Outcome, RunOpts, execNudge(), execPrompt(), uncheckedSteps(), outcomeKind(), TestOutcomeKind() (+1 more)
-
-### Community 1010 - "rules engine"
-Cohesion: 0.15
-Nodes (5): rules engine, shell.allow config key, shell analyser (parsed commands), test/evals corpus, testshipgate shipgate test checker
 
 ### Community 1011 - "codemode v4 — round 1 result (2026-12-01)"
 Cohesion: 0.22
 Nodes (8): codemode v4 — round 1 result (2026-12-01), Completeness and spend, Effect (tokens/solved, candidate ÷ baseline), Predeclared clause disposition (recorded 2026-12-06), Reproduce, Rule decision (2026-12-02 — operator), The conflict, stated rather than resolved, What the data says about the design
 
 ### Community 1012 - "Usage"
-Cohesion: 0.12
-Nodes (15): ContextPressure, Context gate (P4), Context management, Context preflight (P0a), Context prune and stable spill (P1), Context summary fidelity (P2), Drift the review caught, The doc-count pin was pinning history (+7 more)
+Cohesion: 0.07
+Nodes (23): ContextPressure, Status, TurnEnd, Result, UsageTokens(), StopReason, Usage, anthropicStop() (+15 more)
 
 ### Community 1013 - "codemode v4 — round 2 predeclaration (2026-12-01)"
 Cohesion: 0.29
@@ -3211,37 +3212,25 @@ Nodes (6): Build, CLI, Docs, Skills, TUI, v0.4.1-beta (2026-10-14)
 Cohesion: 0.44
 Nodes (9): arm_live(), cell_state(), check(), claim(), claim_state(), ledger_state(), record_row(), reserve() (+1 more)
 
-### Community 1021 - "v0.2.0-beta (2026-10-09)"
-Cohesion: 0.40
-Nodes (5): Ollama (local or LAN), Self-update & release packages, TUI features, TUI fixes, v0.2.0-beta (2026-10-09)
-
 ### Community 1022 - "Main"
 Cohesion: 0.29
 Nodes (8): TestMain(), TestMain(), TestMain(), TestMain(), BlankKeys(), BuiltinKeyVars(), Main(), TestMain()
 
-### Community 1023 - ".shell"
-Cohesion: 0.18
-Nodes (36): TestSpecsTestCount(), Kind, Findings (why this design), Task 1: Capture display-only activity at the host, Task 4: One keybinding catalog, `Ctrl+/` and the `/help` suffix, Findings (why this design), Task 1: Capture display-only activity at the host, Task 4: One keybinding catalog, `Ctrl+/` and the `/help` suffix (+28 more)
-
-### Community 1032 - "git flow (main PR-only, phase/N-slug or chore/slug, conventional commits)"
-Cohesion: 0.22
-Nodes (7): DESIGN.md v1 contract (retired), docs/reviews/ review docs (deleted), docs/specs/SPECS.md, .git/hooks/pre-push (blocks pushes to main), SPECS §16 (living spec rule), conventional commits, one version bump per PR
-
 ### Community 1034 - "skillGuard"
-Cohesion: 0.16
-Nodes (14): isAutoSkill(), refusingAutoGuard(), skillGuard(), containsWord(), CountAutoSkills(), IsEmptyBody(), Named(), ParseSkill() (+6 more)
+Cohesion: 0.17
+Nodes (13): isAutoSkill(), refusingAutoGuard(), skillGuard(), containsWord(), CountAutoSkills(), IsEmptyBody(), Named(), ParseSkill() (+5 more)
 
-### Community 1035 - "context.Context"
-Cohesion: 0.06
-Nodes (32): Conn, echoHandler, Handler, message, guardPanic(), cutUTF8(), isCont(), parseJudge() (+24 more)
+### Community 1035 - "rpc.go"
+Cohesion: 0.26
+Nodes (4): Conn, Deferred, message, guardPanic()
 
 ### Community 1037 - "ResolveRecordNudge"
 Cohesion: 0.67
 Nodes (4): ResolveRecordNudge(), TestResolveRecordNudgeTable(), The end-of-run recording nudge, v0.7.1 (2026-10-19)
 
 ### Community 1038 - "autoSkillRaw"
-Cohesion: 0.33
-Nodes (6): autoSkillRaw(), TestCitedCommandsSkipExamplesAndComments(), TestTheGuardNamesTheBodyRuleAsWellAsTheDescription(), TestValidateRequiresTheDescriptionToNameACitedCommand(), TestValidateStoredListsAPreReleaseDescription(), namesCommand()
+Cohesion: 0.22
+Nodes (9): citedCommand(), citedCommands(), autoSkillRaw(), TestCitedCommandsSkipExamplesAndComments(), TestTheGuardNamesTheBodyRuleAsWellAsTheDescription(), TestValidateRequiresTheDescriptionToNameACitedCommand(), TestValidateStoredListsAPreReleaseDescription(), namesCommand() (+1 more)
 
 ### Community 1041 - "ResolveEnv"
 Cohesion: 0.25
@@ -3258,23 +3247,23 @@ Nodes (4): Catalog & tooling, Credentials & login (TUI `/login`, API keys for `m
   AGENTS.md · relation: cites_deleted_docs
 
 ## Knowledge Gaps
-- **880 isolated node(s):** `conventional commits`, `one version bump per PR`, `moca execute`, `docs/specs/SPECS.md`, `skills.PruneBuiltins` (+875 more)
-  These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 3467 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
-- **427 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
+- **880 isolated node(s):** `conventional commits`, `one version bump per PR`, `moca execute`, `skills.PruneBuiltins`, `/builtin-skills/ (data dir)` (+875 more)
+  These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 3465 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
+- **451 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
 
 ## Suggested Questions
 _Questions this graph is uniquely positioned to answer:_
 
-- **Why does `graphify codebase knowledge graph CLI, in default allowlist, seeded into ~/.config/moca/skills/graphify/ (SKILL.md + references)` connect `net/http/httptest.Server` to `update/update.go`, `transcribe.md`, `Serialize`, `Items`?**
-  _High betweenness centrality (0.155) - this node is a cross-community bridge._
+- **Why does `graphify codebase knowledge graph CLI, in default allowlist, seeded into ~/.config/moca/skills/graphify/ (SKILL.md + references)` connect `net/http/httptest.Server` to `github-and-merge.md`, `transcribe.md`, `Serialize`, `Items`?**
+  _High betweenness centrality (0.149) - this node is a cross-community bridge._
 - **What connects `conventional commits`, `one version bump per PR`, `moca execute` to the rest of the system?**
   _880 weakly-connected nodes found - possible documentation gaps or missing edges._
-- **Should `discovery_test.go` be split into smaller, more focused modules?**
-  _Cohesion score 0.08090957165520889 - nodes in this community are weakly interconnected._
-- **Should `newScript` be split into smaller, more focused modules?**
-  _Cohesion score 0.06256792423536718 - nodes in this community are weakly interconnected._
-- **Should `startClient` be split into smaller, more focused modules?**
-  _Cohesion score 0.13297872340425532 - nodes in this community are weakly interconnected._
+- **Should `Sanitize` be split into smaller, more focused modules?**
+  _Cohesion score 0.0613107822410148 - nodes in this community are weakly interconnected._
+- **Why does `Step 0 - Clone GitHub repo(s) (only if a GitHub URL was given)` connect `github-and-merge.md` to `Client`?**
+  _High betweenness centrality (0.148) - this node is a cross-community bridge._
+- **Should `auto_powershell_test.go` be split into smaller, more focused modules?**
+  _Cohesion score 0.14962121212121213 - nodes in this community are weakly interconnected._
 
 ### Low-confidence Hints
 _AMBIGUOUS edges — the extractor was unsure. Verify before acting on these._

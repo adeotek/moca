@@ -249,8 +249,11 @@ func (m *model) argHints(cmd, arg string) []dropItem {
 	case "show":
 		for i := len(m.items.list) - 1; i >= 0; i-- { // newest first
 			it := m.items.list[i]
+			// The name quotes the item's own number — the preserved counter
+			// after a Reset, not its position — and the hint leaves the
+			// number out, because the name already carries it.
 			if n := strconv.Itoa(it.N); prefix(n) {
-				out = append(out, dropItem{name: n, hint: it.Line})
+				out = append(out, dropItem{name: n, hint: itemText(it.Line, it.N)})
 			}
 		}
 	case "resume":

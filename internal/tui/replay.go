@@ -239,7 +239,7 @@ func (m *model) resumeSession(path string) tea.Cmd {
 		m.agent.Close()
 	}
 	m.agent = a
-	m.items = Items{}
+	m.items.Reset()
 	m.live.Reset()
 	m.thinking.Reset()
 	m.md = mdState{}

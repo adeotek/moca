@@ -240,18 +240,27 @@ func TestPasteInsertsAtCursor(t *testing.T) {
 }
 
 func TestQuitCancelsRun(t *testing.T) {
-	for _, inPager := range []bool{false, true} {
-		m := newTestModel()
-		cancelled := false
-		m.running, m.cancel = true, func() { cancelled = true }
-		if inPager {
-			openPager(m)
-		}
-		m.Update(key("ctrl+c"))
-		_, cmd := m.Update(key("ctrl+c"))
-		if cmd == nil || !cancelled {
-			t.Fatalf("pager=%v: quitting must cancel the run (cancelled=%v)", inPager, cancelled)
-		}
+	m := newTestModel()
+	cancelled := false
+	m.running, m.cancel = true, func() { cancelled = true }
+	m.Update(key("ctrl+c"))
+	_, cmd := m.Update(key("ctrl+c"))
+	if cmd == nil || !cancelled {
+		t.Fatalf("the composer's quit must cancel the run (cancelled=%v)", cancelled)
+	}
+
+	// ctrl+c inside the pager closes the pager and nothing else: the run keeps
+	// going and the composer behind the alt screen never sees the key (F6).
+	hidden := newTestModel()
+	hiddenCancelled := false
+	hidden.running, hidden.cancel = true, func() { hiddenCancelled = true }
+	openPager(hidden)
+	hidden.Update(key("ctrl+c"))
+	if hidden.pager != nil {
+		t.Fatal("ctrl+c in the pager closes it")
+	}
+	if hiddenCancelled || hidden.quitting {
+		t.Fatal("ctrl+c in the pager must not quit the app or cancel the run")
 	}
 }
 

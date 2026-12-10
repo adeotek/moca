@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 
 	"github.com/adeotek/moca/internal/agent"
@@ -367,6 +368,240 @@ func TestPagerSearch(t *testing.T) {
 	}
 }
 
+// A new query starts at the first match from the top whatever the scroll
+// position: YOffset(0) then SetHighlights selects match 0 and EnsureVisible
+// scrolls it into view, and the pager's own counter indexes the match list.
+func TestPagerSearchStartsAtTheTop(t *testing.T) {
+	var body strings.Builder
+	for i := 0; i < 40; i++ {
+		body.WriteString("filler line\n")
+	}
+	body.WriteString("first needle\n")
+	for i := 0; i < 40; i++ {
+		body.WriteString("filler line\n")
+	}
+	body.WriteString("second needle\n")
+	m := newTestModel()
+	m.openPager(Item{N: 1, Kind: "tool", Line: "▸ #1 x", Body: body.String()})
+	m.Update(key("G"))
+	if m.pager.vp.YOffset() == 0 {
+		t.Fatal("the body must be scrolled away from the top first")
+	}
+	m.Update(key("/"))
+	typeText(m, "needle")
+	m.Update(key("enter"))
+	if m.pager.hits != 2 || m.pager.cur != 0 {
+		t.Fatalf("a new query starts at match 0: hits=%d cur=%d", m.pager.hits, m.pager.cur)
+	}
+	if view := ansi.Strip(m.pager.view(false)); !strings.Contains(view, "first needle") || !strings.Contains(view, "1/2") {
+		t.Fatalf("match 0 is scrolled into view and counted: %q", view)
+	}
+}
+
+// Case folding is rune-wise with an offset table back to the original bytes,
+// never a case-sensitive fallback: Go's unicode.ToLower is the simple case
+// mapping, so İ (U+0130, two bytes) lowercases to i (one byte) — a fold that
+// changed the byte length made the old whole-string ToLower bail out and miss
+// HELLO entirely.
+func TestMatchRangesFoldsRunesWithoutFallingBack(t *testing.T) {
+	body := "İSTANBUL HELLO hello K"
+	got := matchRanges(body, "hello")
+	if len(got) != 2 {
+		t.Fatalf("both case-only matches: %v", got)
+	}
+	if body[got[0][0]:got[0][1]] != "HELLO" || body[got[1][0]:got[1][1]] != "hello" {
+		t.Fatalf("ranges map back to the original bytes: %q / %q",
+			body[got[0][0]:got[0][1]], body[got[1][0]:got[1][1]])
+	}
+	// The length-changing fold is asserted by range, not by count: İ (two
+	// bytes) folds to i (one byte), so a half-rune end would pass a count-only
+	// check and slice the rune in half in the highlighter.
+	for _, c := range []struct {
+		body, query string
+		want        []int
+	}{
+		{"K", "k", []int{0, 1}},
+		{"İ", "i", []int{0, len("İ")}},
+	} {
+		got := matchRanges(c.body, c.query)
+		if len(got) != 1 || got[0][0] != c.want[0] || got[0][1] != c.want[1] {
+			t.Fatalf("a folded rune matches its whole source rune: %q/%q → %v, want [%d,%d]",
+				c.body, c.query, got, c.want[0], c.want[1])
+		}
+	}
+	if got := matchRanges("ABCabc", "abc"); len(got) != 2 || got[0][0] != 0 || got[1][0] != 3 {
+		t.Fatalf("every match is reported: %v", got)
+	}
+}
+
+// n/N move the viewport's selection and the pager's counter in the same step:
+// a match that is already on screen does not scroll, so a counter derived from
+// the scroll offset would snap back to the first visible match (V3-5).
+func TestPagerSearchCounterFollowsTheSelection(t *testing.T) {
+	m := newTestModel()
+	m.openPager(Item{N: 1, Kind: "tool", Line: "▸ #1 x", Body: "K\nHELLO\nhello\nK\n"})
+	m.Update(key("/"))
+	typeText(m, "hello")
+	m.Update(key("enter"))
+	if m.pager.hits != 2 || m.pager.cur != 0 || m.pager.vp.YOffset() != 0 {
+		t.Fatalf("apply: hits=%d cur=%d off=%d", m.pager.hits, m.pager.cur, m.pager.vp.YOffset())
+	}
+	m.Update(key("n"))
+	if m.pager.cur != 1 || m.pager.vp.YOffset() != 0 || !strings.Contains(ansi.Strip(m.pager.view(false)), "2/2") {
+		t.Fatalf("n selects the second match without scrolling: cur=%d off=%d", m.pager.cur, m.pager.vp.YOffset())
+	}
+	m.Update(key("N"))
+	if m.pager.cur != 0 || !strings.Contains(ansi.Strip(m.pager.view(false)), "1/2") {
+		t.Fatalf("N steps back: cur=%d", m.pager.cur)
+	}
+}
+
+// g/G move YOffset, so the counter is recomputed as the first match at or
+// below the new offset — the viewport's own rule — and n keeps stepping from
+// there in the same step (V4-7).
+func TestPagerGotoKeepsTheCounterAligned(t *testing.T) {
+	var body strings.Builder
+	for i := 0; i < 40; i++ {
+		body.WriteString("filler line\n")
+	}
+	body.WriteString("first needle\n")
+	for i := 0; i < 40; i++ {
+		body.WriteString("filler line\n")
+	}
+	body.WriteString("second needle\n")
+	m := newTestModel()
+	m.openPager(Item{N: 1, Kind: "tool", Line: "▸ #1 x", Body: body.String()})
+	m.Update(key("/"))
+	typeText(m, "needle")
+	m.Update(key("enter"))
+	m.Update(key("G"))
+	if m.pager.cur != 1 || m.pager.vp.YOffset() < 41 {
+		t.Fatalf("G selects the first match at or below the bottom offset: cur=%d off=%d", m.pager.cur, m.pager.vp.YOffset())
+	}
+	m.Update(key("n"))
+	if m.pager.cur != 0 || m.pager.vp.YOffset() >= 41 {
+		t.Fatalf("n steps on from the recomputed counter and scrolls to it: cur=%d off=%d", m.pager.cur, m.pager.vp.YOffset())
+	}
+	m.Update(key("g"))
+	if m.pager.cur != 0 || m.pager.vp.YOffset() != 0 {
+		t.Fatalf("g returns to the top match: cur=%d off=%d", m.pager.cur, m.pager.vp.YOffset())
+	}
+
+	// A short body never scrolls, so the viewport is already AtTop when g
+	// arrives — GotoTop early-returns without re-deriving the selection. The
+	// counter, the rendered bold selection and the next n must still agree,
+	// or the header names match 0 while match 1 stays selected (V3-5).
+	m = newTestModel()
+	m.openPager(Item{N: 1, Kind: "tool", Line: "▸ #1 x", Body: "needle one\nneedle two\n"})
+	m.Update(key("/"))
+	typeText(m, "needle")
+	m.Update(key("enter"))
+	first := m.pager.vp.View()
+	m.Update(key("n"))
+	second := m.pager.vp.View()
+	if second == first {
+		t.Fatal("n moves the rendered selection: the two views are identical")
+	}
+	m.Update(key("g"))
+	if m.pager.cur != 0 || m.pager.vp.YOffset() != 0 {
+		t.Fatalf("g at the top names the top match: cur=%d off=%d", m.pager.cur, m.pager.vp.YOffset())
+	}
+	if got := ansi.Strip(m.pager.view(false)); !strings.Contains(got, "1/2") {
+		t.Fatalf("the counter reads 1/2 after g: %q", got)
+	}
+	if got := m.pager.vp.View(); got != first {
+		t.Fatalf("g re-derives the viewport's selection: the bold match did not return to match 0: %q",
+			strings.Split(got, "\n")[:2])
+	}
+	m.Update(key("n"))
+	if m.pager.cur != 1 || m.pager.vp.YOffset() != 0 {
+		t.Fatalf("n steps on from the re-derived selection: cur=%d off=%d", m.pager.cur, m.pager.vp.YOffset())
+	}
+	if got := ansi.Strip(m.pager.view(false)); !strings.Contains(got, "2/2") {
+		t.Fatalf("the counter follows the selection after g+n: %q", got)
+	}
+	if got := m.pager.vp.View(); got != second {
+		t.Fatalf("n after g renders the second match:\n%q", ansi.Strip(strings.Split(got, "\n")[1]))
+	}
+}
+
+// A paste while the query is being typed appends the sanitized one-line query;
+// outside the field it is dropped.
+func TestPagerSearchPaste(t *testing.T) {
+	m := newTestModel()
+	m.openPager(Item{N: 1, Kind: "tool", Line: "▸ #1 x", Body: "hello one\nhello two\n"})
+	m.Update(key("/"))
+	m.Update(tea.PasteMsg{Content: "hello\nworld"})
+	if m.pager.query != "hello world" {
+		t.Fatalf("a multi-line paste becomes one line: %q", m.pager.query)
+	}
+	m.pager.query = ""
+	m.Update(tea.PasteMsg{Content: "\x1b[31mhello"})
+	if want := "^[[31mhello"; m.pager.query != want {
+		t.Fatalf("the pasted text is sanitized: %q", m.pager.query)
+	}
+	m.pager.query = ""
+	m.Update(tea.PasteMsg{Content: "hello"})
+	m.Update(key("enter"))
+	if m.pager.hits != 2 || m.pager.cur != 0 {
+		t.Fatalf("the pasted query searches: hits=%d", m.pager.hits)
+	}
+	m.pager = nil
+	m.Update(tea.PasteMsg{Content: "to the draft"})
+	if m.ta.Value() != "to the draft" {
+		t.Fatalf("with no pager a paste lands in the composer: %q", m.ta.Value())
+	}
+}
+
+// A pasted query never breaks the header row it is rendered in.
+func TestPagerSearchPasteStaysOnOneRow(t *testing.T) {
+	m := newTestModel()
+	m.openPager(Item{N: 1, Kind: "tool", Line: "▸ #1 x", Body: "hello one\nhello two\n"})
+	m.Update(key("/"))
+	m.Update(tea.PasteMsg{Content: "hello\nworld"})
+	head := strings.Split(ansi.Strip(m.pager.view(false)), "\n")[0]
+	if !strings.Contains(head, "/hello world▏") {
+		t.Fatalf("the pasted query is on the header row: %q", head)
+	}
+}
+
+// The header draws #N once — the item line's "mark #N " prefix is stripped and
+// the number redrawn — and stays on one row at every width, with and without
+// a query, because the state suffix is built richest-first under a minimum
+// title budget.
+func TestPagerHeaderBudget(t *testing.T) {
+	body := strings.Repeat("needle line\n", 40)
+	for _, w := range []int{12, 20, 30, 40} {
+		for _, q := range []string{"", "needle"} {
+			p := newPager(Item{N: 3, Kind: "tool", Line: "▸ #3 edit a.go [+2 −2]", Body: body}, w, 24, "#00ff00")
+			if q != "" {
+				p.query = q
+				p.search()
+			}
+			view := p.view(false)
+			head := strings.Split(view, "\n")[0]
+			if got := ansi.Strip(head); strings.Count(got, "#3") != 1 {
+				t.Fatalf("w=%d q=%q: #N once, got %q", w, q, got)
+			}
+			if got := lipgloss.Width(head); got > w {
+				t.Fatalf("w=%d q=%q: the header is one row of at most %d cells, got %d (%q)", w, q, w, got, ansi.Strip(head))
+			}
+			if !strings.HasPrefix(ansi.Strip(head), "#3 · ") {
+				t.Fatalf("w=%d q=%q: the number leads: %q", w, q, ansi.Strip(head))
+			}
+			if got := ansi.Strip(head); !strings.Contains(got, "edit") {
+				t.Fatalf("w=%d q=%q: the minimum title budget keeps the item's name: %q", w, q, got)
+			}
+		}
+	}
+	// The pending-approval marker is the richest segment: it survives while
+	// the title keeps its minimum, and the row still never exceeds the width.
+	p := newPager(Item{N: 3, Line: "▸ #3 x", Body: "b"}, 40, 24, "#00ff00")
+	if head := strings.Split(p.view(true), "\n")[0]; !strings.Contains(ansi.Strip(head), "approval pending") || lipgloss.Width(head) > 40 {
+		t.Fatalf("pending: %q", ansi.Strip(head))
+	}
+}
+
 func TestPagerShowsPendingApproval(t *testing.T) {
 	m := newTestModel()
 	m.openPager(Item{N: 1, Line: "▸ #1 x", Body: "b"})
@@ -375,6 +610,174 @@ func TestPagerShowsPendingApproval(t *testing.T) {
 	}
 	if !strings.Contains(ansi.Strip(m.pager.view(true)), "approval pending") {
 		t.Fatal("marker with a question waiting")
+	}
+}
+
+// pagerNavModel holds the three real item shapes `[`/`]` must cross: a live
+// codemode receipt (#1), a thinking block (#2) and a direct edit diff (#3).
+func pagerNavModel() *model {
+	m := newTestModel()
+	m.items.AddTool(codemodeCall(), tools.Result{CodemodeDisplay: codemodePagerRecord(), Content: `{"version":1,"value":null,"text":["done"],"log":["l1"],"calls":2,"ms":28}`}, m.width)
+	m.items.AddThinking("the reasoning", 0)
+	m.items.AddTool(llm.ToolCall{Name: "edit"}, tools.Result{Summary: "a.go [+2 −2]", Detail: "--- a/a.go\n+++ b/a.go\n@@ -1 +1 @@\n-old\n+new\n"}, m.width)
+	return m
+}
+
+const (
+	navCodemodeTitle = "#1 · codemode · live · partial · 28ms"
+	navThinkingTitle = "#2 · thinking 1 line"
+	navEditTitle     = "#3 · edit a.go [+2 −2]"
+)
+
+// pagerTitle is the pager's header title, safe on a closed pager.
+func pagerTitle(m *model) string {
+	if m.pager == nil {
+		return ""
+	}
+	return m.pager.title
+}
+
+// In the pager, `[` is the older item and `]` the newer one: the neighbours are
+// resolved through the numbered Items at keypress time, so /show, ctrl+o and
+// alt+t all land on a list they can walk — including back onto the codemode
+// receipt's Task-2 receipt body. A boundary, a single item, an unnumbered
+// approval pager and an active search are no-ops with the view intact.
+func TestPagerAdjacentItems(t *testing.T) {
+	m := pagerNavModel()
+	m.input.SetBuffer("/show 2")
+	m.syncTextarea()
+	_, cmd := m.Update(key("enter"))
+	simulate(m, cmd)
+	if m.pager == nil || m.pager.title != navThinkingTitle {
+		t.Fatalf("/show 2 opens the thinking item: %q", pagerTitle(m))
+	}
+	m.Update(key("["))
+	if got := pagerTitle(m); got != navCodemodeTitle {
+		t.Fatalf("[ walks back to the codemode item: %q", got)
+	}
+	if body := m.pager.vp.GetContent(); !strings.Contains(body, "command: go test ./... 2>&1 | tail -5") ||
+		!strings.Contains(body, "program return:") {
+		t.Fatalf("the codemode receipt body is the Task-2 one:\n%s", body)
+	}
+	m.Update(key("]"))
+	if got := pagerTitle(m); got != navThinkingTitle {
+		t.Fatalf("] walks forward to the thinking item: %q", got)
+	}
+	m.Update(key("]"))
+	if got := pagerTitle(m); got != navEditTitle {
+		t.Fatalf("] walks on to the edit diff: %q", got)
+	}
+	if body := m.pager.vp.GetContent(); !strings.Contains(body, "+new") {
+		t.Fatalf("the edit item pages its diff: %q", body)
+	}
+	m.Update(key("]"))
+	if got := pagerTitle(m); got != navEditTitle {
+		t.Fatalf("] on the last item is a no-op: %q", got)
+	}
+
+	// ctrl+o opens the last item; alt+t the last thinking block.
+	m.pager = nil
+	m.Update(key("ctrl+o"))
+	if got := pagerTitle(m); got != navEditTitle {
+		t.Fatalf("ctrl+o opens the last item: %q", got)
+	}
+	m.Update(key("["))
+	if got := pagerTitle(m); got != navThinkingTitle {
+		t.Fatalf("ctrl+o then [ reaches the thinking item: %q", got)
+	}
+	m.pager = nil
+	m.Update(key("alt+t"))
+	if got := pagerTitle(m); got != navThinkingTitle {
+		t.Fatalf("alt+t opens the thinking item: %q", got)
+	}
+	m.Update(key("["))
+	if got := pagerTitle(m); got != navCodemodeTitle {
+		t.Fatalf("alt+t then [ reaches the codemode item: %q", got)
+	}
+	m.Update(key("["))
+	if got := pagerTitle(m); got != navCodemodeTitle {
+		t.Fatalf("[ on the first item is a no-op: %q", got)
+	}
+
+	// An item appended while the pager is open becomes reachable.
+	m.items.AddTool(llm.ToolCall{Name: "read"}, tools.Result{Summary: "b.go", Detail: "package b\n"}, m.width)
+	m.Update(key("]"))
+	m.Update(key("]"))
+	m.Update(key("]"))
+	if m.pager == nil || m.pager.n != 4 || !strings.Contains(m.pager.vp.GetContent(), "package b") {
+		t.Fatalf("] reaches the item appended while open: %q", pagerTitle(m))
+	}
+
+	// A switch is a fresh pager (Step 2): top, no query, no selection. An
+	// in-place title/body swap on the open viewport would carry the old
+	// search and scroll state over.
+	sw := newTestModel()
+	sw.items.AddThinking(strings.Repeat("line\n", 80), 0)
+	sw.items.AddThinking(strings.Repeat("line\n", 80), 0)
+	sw.Update(key("alt+t"))
+	sw.Update(key("/"))
+	typeText(sw, "line")
+	sw.Update(key("enter"))
+	sw.Update(key("G"))
+	if sw.pager.n != 2 || sw.pager.hits == 0 || sw.pager.vp.YOffset() == 0 {
+		t.Fatalf("the switch leg needs a live search on a scrolled body: n=%d hits=%d off=%d",
+			sw.pager.n, sw.pager.hits, sw.pager.vp.YOffset())
+	}
+	sw.Update(key("["))
+	if sw.pager == nil || sw.pager.n != 1 || pagerTitle(sw) != "#1 · thinking 80 lines" {
+		t.Fatalf("[ switches to the older item: %q", pagerTitle(sw))
+	}
+	if sw.pager.query != "" || sw.pager.hits != 0 || sw.pager.cur != 0 || sw.pager.vp.YOffset() != 0 {
+		t.Fatalf("a switch starts at the top with no query and no selection: q=%q hits=%d cur=%d off=%d",
+			sw.pager.query, sw.pager.hits, sw.pager.cur, sw.pager.vp.YOffset())
+	}
+
+	// A single item has no neighbours at all, and a boundary no-op leaves the
+	// scroll and search state exactly as it was.
+	one := newTestModel()
+	one.items.AddThinking(strings.Repeat("line\n", 80), 0)
+	one.Update(key("alt+t"))
+	one.Update(key("/"))
+	typeText(one, "line")
+	one.Update(key("enter"))
+	hits := one.pager.hits
+	one.Update(key("G"))
+	off := one.pager.vp.YOffset()
+	if off == 0 {
+		t.Fatal("the single item's body must be scrolled first")
+	}
+	one.Update(key("["))
+	one.Update(key("]"))
+	if one.pager == nil || one.pager.n != 1 || one.pager.title != "#1 · thinking 80 lines" {
+		t.Fatalf("a single item stays put: %q", pagerTitle(one))
+	}
+	if one.pager.vp.YOffset() != off || one.pager.hits != hits || one.pager.query != "line" {
+		t.Fatalf("a boundary no-op keeps the scroll and search state: off=%d hits=%d q=%q",
+			one.pager.vp.YOffset(), one.pager.hits, one.pager.query)
+	}
+
+	// The approval pager is unnumbered: navigation is a no-op, not a jump.
+	appr := newTestModel()
+	appr.running = true
+	appr.approval = &approvalState{approvalMsg: approvalMsg{q: tools.Question{Kind: "shell", Subject: "python3", Detail: "python3 - <<'EOF'\nEOF"}, reply: make(chan tools.Answer, 1)}}
+	appr.Update(key("ctrl+o"))
+	appr.items.AddThinking("behind", 0)
+	appr.Update(key("]"))
+	if appr.pager == nil || appr.pager.n != 0 || !strings.Contains(appr.pager.vp.GetContent(), "python3") {
+		t.Fatalf("the approval pager has no neighbours: %q", pagerTitle(appr))
+	}
+
+	// While the query is being typed the brackets are literal characters.
+	m.pager = nil
+	m.Update(key("alt+t"))
+	m.Update(key("/"))
+	typeText(m, "a[b")
+	if m.pager == nil || m.pager.query != "a[b" || m.pager.n != 2 {
+		t.Fatalf("brackets go into the query while typing: %q n=%d", m.pager.query, m.pager.n)
+	}
+	m.Update(key("]"))
+	if m.pager.query != "a[b]" || m.pager.n != 2 {
+		t.Fatalf("] is a literal too: %q n=%d", m.pager.query, m.pager.n)
 	}
 }
 

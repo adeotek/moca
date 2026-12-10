@@ -37,17 +37,69 @@ func TestCtrlCQuitHint(t *testing.T) {
 	}
 }
 
-// ctrl+c inside the pager clears the draft in both the input state and the
-// textarea (they used to diverge, resurrecting the text on the next key).
-func TestPagerCtrlCClearsTextarea(t *testing.T) {
+// ctrl+c inside the pager closes the pager like q/esc. It must never reach
+// the composer's clear/quit (F6): View draws the pager alone, so the draft it
+// would destroy is invisible. The composer keeps its own ctrl+c meaning.
+func TestPagerCtrlCClosesThePager(t *testing.T) {
 	m := newTestModel()
 	for _, r := range "draft" {
 		m.Update(keyMsg(string(r)))
 	}
 	openPager(m)
+	_, cmd := m.Update(key("ctrl+c"))
+	if m.pager != nil {
+		t.Fatal("ctrl+c must close the pager")
+	}
+	if cmd == nil {
+		t.Fatal("closing schedules the scrollback release")
+	}
+	if m.ta.Value() != "draft" || m.input.Buffer() != "draft" {
+		t.Fatalf("the draft must survive ctrl+c in the pager: ta=%q buf=%q", m.ta.Value(), m.input.Buffer())
+	}
+	if m.quitting || m.input.QuitArmed(m.now()) {
+		t.Fatal("ctrl+c in the pager must neither quit nor arm quit")
+	}
+	// Composer ctrl+c is unchanged: clear a draft, then arm quit on an empty one.
 	m.Update(key("ctrl+c"))
 	if m.ta.Value() != "" || m.input.Buffer() != "" {
-		t.Fatalf("draft survived ctrl+c: ta=%q buf=%q", m.ta.Value(), m.input.Buffer())
+		t.Fatalf("composer ctrl+c clears the draft: ta=%q buf=%q", m.ta.Value(), m.input.Buffer())
+	}
+	_, cmd = m.Update(key("ctrl+c"))
+	if cmd == nil || !m.input.QuitArmed(m.now()) {
+		t.Fatalf("composer ctrl+c on an empty draft arms quit: cmd=%v armed=%v",
+			cmd != nil, m.input.QuitArmed(m.now()))
+	}
+}
+
+// The pager is the topmost input layer: View draws it alone over the alt
+// screen, so keys must reach it even while a modal state exists behind it
+// (Task 5 row 2's minimal form). The state behind survives the close.
+func TestPagerOwnsTheKeyboardOverAPicker(t *testing.T) {
+	m := newTestModel()
+	m.pick = &pickState{title: "pick", items: []pickItem{{key: "a", label: "a"}}, onChoose: func(string) tea.Cmd { return nil }}
+	openPager(m)
+	m.Update(key("q"))
+	if m.pager != nil {
+		t.Fatal("q must close the visible pager, not feed the picker")
+	}
+	if m.pick == nil || m.pick.title != "pick" {
+		t.Fatal("closing the pager must not dismiss the picker behind it")
+	}
+	openPager(m)
+	m.Update(key("ctrl+c"))
+	if m.pager != nil {
+		t.Fatal("ctrl+c follows the same precedence")
+	}
+	if m.pick == nil {
+		t.Fatal("ctrl+c in the pager must not reach the picker")
+	}
+	openPager(m)
+	m.items.AddThinking("first", 0)
+	m.items.AddThinking("second", 0)
+	m.openPager(Item{N: 2, Kind: "thinking", Line: "⋯ #2 thinking 1 line", Body: "second"})
+	m.Update(key("["))
+	if m.pager == nil || m.pager.n != 1 {
+		t.Fatal("item navigation is the pager's, not the picker's")
 	}
 }
 

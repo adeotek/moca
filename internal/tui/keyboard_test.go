@@ -64,3 +64,18 @@ func TestShiftedSymbolReachesTheDraft(t *testing.T) {
 		})
 	}
 }
+
+// The pager's alt-screen view carries the composer's keyboard flags: without
+// them the terminal stops reporting all keys (and their shifted forms) for as
+// long as the pager is up, and a shifted symbol loses its shift on the way out.
+func TestPagerViewRequestsAlternateKeys(t *testing.T) {
+	m := newTestModel()
+	openPager(m)
+	v := m.View()
+	if !v.AltScreen {
+		t.Fatal("the pager draws on the alt screen")
+	}
+	if ke := v.KeyboardEnhancements; !ke.ReportAllKeysAsEscapeCodes || !ke.ReportAlternateKeys || !v.ReportFocus {
+		t.Fatalf("pager view flags = %+v, focus=%v", ke, v.ReportFocus)
+	}
+}

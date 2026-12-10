@@ -546,6 +546,12 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		markHint(m.opts.HintsPath, "shiftEnter")
 		return m, m.hold(m.printlnMuted("hint: this terminal can't report shift+enter; use alt+enter or ctrl+j for a newline (shown once)"))
 	case tea.PasteMsg:
+		if m.pager != nil {
+			// The pager owns the keyboard; a paste lands in the query field
+			// only while it is being typed, as one sanitized line.
+			m.pager.paste(msg.Content)
+			return m, nil
+		}
 		if m.login != nil {
 			switch m.login.step {
 			case loginEnterKey:
@@ -558,7 +564,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 		}
-		if m.pager == nil && m.pick == nil {
+		if m.pick == nil {
 			// Insert at the cursor like typed text; a chip's marker goes there too.
 			m.ta.InsertString(m.input.Prepare(msg.Content))
 			m.pullTextarea()
@@ -566,6 +572,12 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	case tea.KeyPressMsg:
+		if m.pager != nil {
+			// Routed before every modal state: View draws the pager alone
+			// over the alt screen, so it is the layer the user sees and the
+			// one that must own the keyboard (Task 5 row 2, minimal form).
+			return m, m.pagerKey(msg)
+		}
 		if m.login != nil {
 			return m, m.loginKey(msg)
 		}
@@ -693,18 +705,9 @@ func (m *model) forward(k tea.KeyPressMsg) tea.Cmd {
 
 func (m *model) handleKey(k tea.KeyPressMsg) tea.Cmd {
 	if m.pager != nil {
-		if k.String() == "ctrl+c" {
-			return m.ctrlC()
-		}
-		open, cmd := m.pager.update(k)
-		if !open {
-			m.pager = nil
-			// Not released at once: the renderer leaves the alt screen on its
-			// next flush, and a Println that lands before that is written to
-			// the alt screen and lost (see releaseMsg).
-			return tea.Batch(cmd, tea.Tick(pagerSettle, func(time.Time) tea.Msg { return releaseMsg{} }))
-		}
-		return cmd
+		// Defensive: Update routes a visible pager first; a direct caller must
+		// not fall through to the composer either.
+		return m.pagerKey(k)
 	}
 	if m.approval != nil {
 		if cmd, handled := m.approvalKey(k); handled {
@@ -803,6 +806,50 @@ func (m *model) ctrlC() tea.Cmd {
 
 func (m *model) openPager(it Item) {
 	m.pager = newPager(it, max(20, m.width), max(6, m.height), m.th.colors(m.darkBG).Accent)
+}
+
+// pagerKey routes a key to the visible pager. The pager is the topmost input
+// layer — View draws it alone, over the alt screen — so it owns the keyboard
+// even while a picker or login state exists behind it. `[`/`]` switch items
+// only outside the search field: while the query is being typed they are
+// literal characters.
+func (m *model) pagerKey(k tea.KeyPressMsg) tea.Cmd {
+	if !m.pager.typing {
+		switch k.String() {
+		case "[":
+			m.switchItem(-1)
+			return nil
+		case "]":
+			m.switchItem(+1)
+			return nil
+		}
+	}
+	open, cmd := m.pager.update(k)
+	if !open {
+		m.pager = nil
+		// Not released at once: the renderer leaves the alt screen on its
+		// next flush, and a Println that lands before that is written to the
+		// alt screen and lost (see releaseMsg).
+		return tea.Batch(cmd, tea.Tick(pagerSettle, func(time.Time) tea.Msg { return releaseMsg{} }))
+	}
+	return cmd
+}
+
+// switchItem opens the item delta places away in the live list, resolved at
+// keypress time so an item appended while the pager is open is reachable. A
+// boundary — or an unnumbered approval pager — is a no-op that leaves scroll
+// and search state intact. The switch reuses openPager: a fresh pager starts
+// at the top with no query, the alt screen stays, and held scrollback prints
+// keep holding (only a close releases them).
+func (m *model) switchItem(delta int) {
+	if m.pager == nil || m.pager.n == 0 {
+		return
+	}
+	it, ok := m.items.Get(m.pager.n + delta)
+	if !ok {
+		return
+	}
+	m.openPager(it)
 }
 
 // submit classifies and dispatches the input line (enter).
@@ -1298,7 +1345,7 @@ func (m *model) restartSession() tea.Cmd {
 	m.agent = a
 	m.start = opts
 	m.sessionUsed = false
-	m.items = Items{}
+	m.items.Reset()
 	m.live.Reset()
 	m.md = mdState{}
 	m.thinking.Reset()
@@ -1538,6 +1585,11 @@ func (m *model) View() tea.View {
 	if m.pager != nil {
 		v := tea.NewView(m.pager.view(m.approval != nil))
 		v.AltScreen = true
+		// The same keyboard flags as the composer view: leaving the alt screen
+		// must not drop the all-keys/alternate-key reporting the composer
+		// asked for (a shifted symbol would lose its shift on the way back).
+		v.KeyboardEnhancements = tea.KeyboardEnhancements{ReportAllKeysAsEscapeCodes: true, ReportAlternateKeys: true}
+		v.ReportFocus = true
 		return v
 	}
 	var sb strings.Builder

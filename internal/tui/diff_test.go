@@ -66,8 +66,8 @@ func TestPagerKeepsTheDirectEditDiffBody(t *testing.T) {
 	if p.body != Sanitize(sampleDiff) {
 		t.Fatalf("the edit pager re-serializes the diff:\n got %q\nwant %q", p.body, Sanitize(sampleDiff))
 	}
-	if p.title != edit.Line {
-		t.Fatalf("the edit pager title is not the item line: %q != %q", p.title, edit.Line)
+	if want := "#1 · edit a.go [+2 −2]"; p.title != want {
+		t.Fatalf("the edit pager title draws the number once: %q != %q", p.title, want)
 	}
 
 	// A diff with no control bytes reaches the viewport exactly as Result.Detail
@@ -89,7 +89,7 @@ func TestPagerKeepsTheDirectEditDiffBody(t *testing.T) {
 	if p.body != plain || p.vp.GetContent() != plain {
 		t.Fatalf("an ordinary tool pager body is not Result.Detail byte for byte:\n got %q\nwant %q", p.body, plain)
 	}
-	if p.title != read.Line {
-		t.Fatalf("the ordinary pager title is not the item line: %q != %q", p.title, read.Line)
+	if want := "#3 · read a.go"; p.title != want {
+		t.Fatalf("the ordinary pager title draws the number once: %q != %q", p.title, want)
 	}
 }

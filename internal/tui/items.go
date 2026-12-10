@@ -28,7 +28,18 @@ type Item struct {
 	Failed bool
 }
 
-type Items struct{ list []Item }
+// Items is the live numbered scrollback list. next is the monotonic counter
+// behind Item.N: it survives Reset, so a #N row left in the scrollback can
+// never name a live item again (the numbering design: numbers stay unique for
+// the whole process).
+type Items struct {
+	list []Item
+	next int
+}
+
+// Reset clears the list and keeps the counter: /clear and /resume start a new
+// epoch whose first item continues the numbering instead of restarting it.
+func (s *Items) Reset() { s.list = nil }
 
 // add numbers the item; mark is "▸", "✗" or "⋯". Text is never used as a
 // format string (summaries may contain %).
@@ -39,7 +50,8 @@ type Items struct{ list []Item }
 // appended with the record and returned from the list, so the caller's value
 // and the stored item are the same item (V3-4).
 func (s *Items) add(kind, mark, text, body string, rec *tools.CodemodeDisplay, failed bool, width int) Item {
-	n := len(s.list) + 1
+	s.next++
+	n := s.next
 	if rec != nil {
 		avail := 0
 		if width > 0 {
@@ -103,14 +115,27 @@ func (s *Items) AddTool(call llm.ToolCall, r tools.Result, width int) Item {
 	return s.add("tool", "▸", call.Name+" "+r.Summary, body, nil, false, 0)
 }
 
+// Get resolves an item by its number, not by its position: the counter Reset
+// preserves makes every post-reset N exceed the list's length, and a
+// positional lookup would refuse exactly those items (V2-2). It is a linear
+// scan over the live list — a live list is one session's scrollback, so the
+// cost is a few hundred comparisons at most, paid on a keypress or a command.
 func (s *Items) Get(n int) (Item, bool) {
-	if n < 1 || n > len(s.list) {
-		return Item{}, false
+	for _, it := range s.list {
+		if it.N == n {
+			return it, true
+		}
 	}
-	return s.list[n-1], true
+	return Item{}, false
 }
 
-func (s *Items) Last() (Item, bool) { return s.Get(len(s.list)) }
+// Last reads the list tail directly; Get(len) would only find it by accident.
+func (s *Items) Last() (Item, bool) {
+	if len(s.list) == 0 {
+		return Item{}, false
+	}
+	return s.list[len(s.list)-1], true
+}
 
 // LastOfKind returns the most recent item of the given kind ("tool" or
 // "thinking").
