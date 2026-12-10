@@ -8,9 +8,19 @@ A `codemode` call now leaves a display-only trace of what the host actually
 observed — commands with their real output, exit codes and refusals, stage
 rows with final pre→post diffs — recorded in memory, redacted and size-capped,
 reachable only by the interactive TUI. `-p`, ACP and `moca execute` never
-enable it, and it never enters sessions, journals or logs. Foundation slice of
-the activity/navigation/help plan; the scrollback row, pager and keyboard
-surfaces land in the following PRs of the train.
+enable it, and it never enters sessions, journals or logs.
+
+The TUI renders it: a one-line scrollback row per call (file applies or
+commands first, operands in dispatch order, durations, fitted to the terminal
+width and sanitized) and a full pager body behind `/show N` and `ctrl+o` —
+the complete commands with their pre-truncation output, per-op outcomes, stage
+file rows with their diffs, and the program's return. A rejected program says
+why; a steered stop reads `stopped (cause)`. A replayed call shows its stored
+receipt facts plus a not-saved notice, never a fabricated trace; a reused call
+ID pairs with its own use, and a repaired crash's stub is never borrowed. A
+failed call pages a `failed` header with the envelope's status, class and
+message leading the body — never a success word. Item navigation (`[`/`]`),
+the keyboard catalog and `Ctrl+/` land in the following PRs of the train.
 
 ## v0.9.0 (2026-12-02)
 

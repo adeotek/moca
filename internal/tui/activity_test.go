@@ -244,7 +244,7 @@ func TestThinkingReadableInPager(t *testing.T) {
 	if got := printed(cmd); !strings.Contains(got, "thinking 1 line · alt+t to read") {
 		t.Fatalf("thinking line lacks the hint: %q", got)
 	}
-	m.items.AddTool(llm.ToolCall{Name: "ls"}, tools.Result{Summary: "2 entries"})
+	m.items.AddTool(llm.ToolCall{Name: "ls"}, tools.Result{Summary: "2 entries"}, 0)
 	m.Update(key("alt+t"))
 	if m.pager == nil {
 		t.Fatal("alt+t must open the pager on the thinking block")

@@ -16,6 +16,7 @@ import (
 	"github.com/adeotek/moca/internal/agent"
 	"github.com/adeotek/moca/internal/config"
 	"github.com/adeotek/moca/internal/llm"
+	"github.com/adeotek/moca/internal/tools"
 )
 
 func typeText(m *model, s string) {
@@ -497,5 +498,144 @@ func TestReplayMarksANudge(t *testing.T) {
 	}
 	if !strings.Contains(out, "› fix the failing test") {
 		t.Fatalf("the real user turn must stay a user turn:\n%s", out)
+	}
+}
+
+// replayMessages builds one assistant tool_use and its result pair in
+// transcript order.
+func replayMessages(calls []llm.ToolCall, results []llm.ToolResult) []llm.Message {
+	var msgs []llm.Message
+	for i := range calls {
+		c := calls[i]
+		msgs = append(msgs,
+			llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{{Type: llm.BlockText, Text: "go"}}},
+			llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{{Type: llm.BlockToolUse, ToolCall: &c}}},
+		)
+		if i < len(results) {
+			r := results[i]
+			msgs = append(msgs, llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{{Type: llm.BlockToolResult, ToolResult: &r}}})
+		}
+	}
+	return msgs
+}
+
+// A reused provider call ID pairs each use with its own occurrence in
+// transcript order: the second result must not overwrite the first (V2/F4).
+func TestReplayPairsReusedCallIDsInOrder(t *testing.T) {
+	calls := []llm.ToolCall{
+		{ID: "dup", Name: "read", Input: []byte(`{"path":"a.go"}`)},
+		{ID: "dup", Name: "read", Input: []byte(`{"path":"b.go"}`)},
+	}
+	msgs := replayMessages(calls, []llm.ToolResult{
+		{CallID: "dup", Content: "first"},
+		{CallID: "dup", Content: "second"},
+	})
+	m := newTestModel()
+	simulate(m, m.replay(msgs, 3, nil))
+	first, _ := m.items.Get(1)
+	second, _ := m.items.Get(2)
+	if first.Body != "first" || second.Body != "second" {
+		t.Fatalf("each use pairs with its own result: %q / %q", first.Body, second.Body)
+	}
+	if !strings.Contains(first.Line, "read a.go") || !strings.Contains(second.Line, "read b.go") {
+		t.Fatalf("rows keep their own arguments: %q / %q", first.Line, second.Line)
+	}
+	// One use and no result: the item never borrows a later turn's result.
+	m2 := newTestModel()
+	simulate(m2, m2.replay(replayMessages(calls[:1], nil), 3, nil))
+	if it, _ := m2.items.Get(1); it.Body != "" {
+		t.Fatalf("a missing result stays missing: %q", it.Body)
+	}
+}
+
+// A use whose result never arrived is repaired by resume with a synthetic stub
+// appended at the transcript tail, after the next turn's real result. The join
+// is protocol adjacency, not a per-ID queue: the dangling use takes nothing
+// (it never borrows the later occurrence's result) and the later use keeps its
+// own — including its success mark.
+func TestReplayRepairedCrashKeepsEachUseOnItsOwnResult(t *testing.T) {
+	dangling := llm.ToolCall{ID: "dup", Name: "read", Input: []byte(`{"path":"a.go"}`)}
+	reused := llm.ToolCall{ID: "dup", Name: "read", Input: []byte(`{"path":"b.go"}`)}
+	own := llm.ToolResult{CallID: "dup", Content: "LATER-TURN"}
+	stub := llm.ToolResult{CallID: "dup", Content: "[interrupted]", IsError: true}
+	msgs := []llm.Message{
+		{Role: llm.RoleUser, Content: []llm.ContentBlock{{Type: llm.BlockText, Text: "go"}}},
+		{Role: llm.RoleAssistant, Content: []llm.ContentBlock{{Type: llm.BlockToolUse, ToolCall: &dangling}}},
+		// The crash/interrupt left this use unanswered; the next turn starts.
+		{Role: llm.RoleUser, Content: []llm.ContentBlock{{Type: llm.BlockText, Text: "go"}}},
+		{Role: llm.RoleAssistant, Content: []llm.ContentBlock{{Type: llm.BlockToolUse, ToolCall: &reused}}},
+		{Role: llm.RoleUser, Content: []llm.ContentBlock{{Type: llm.BlockToolResult, ToolResult: &own}}},
+		// RepairPairs appends the synthetic stub at the transcript tail.
+		{Role: llm.RoleUser, Content: []llm.ContentBlock{{Type: llm.BlockToolResult, ToolResult: &stub}}},
+	}
+	m := newTestModel()
+	simulate(m, m.replay(msgs, 3, nil))
+	first, _ := m.items.Get(1)
+	second, _ := m.items.Get(2)
+	if first.Body != "" {
+		t.Fatalf("the repaired use must not borrow the next occurrence's result: %q", first.Body)
+	}
+	if second.Body != "LATER-TURN" {
+		t.Fatalf("the second use keeps its own result: %q", second.Body)
+	}
+	if !strings.HasPrefix(first.Line, "▸ #1 read a.go") {
+		t.Fatalf("the repaired use keeps its own row and mark: %q", first.Line)
+	}
+	if !strings.HasPrefix(second.Line, "▸ #2 read b.go") {
+		t.Fatalf("the second use keeps its own row and success mark: %q", second.Line)
+	}
+}
+
+// A replayed codemode item shows the stored receipt's facts plus the not-saved
+// notice, and its row says the same thing (V3-12, V4-2).
+func TestReplayCodemodeReceipt(t *testing.T) {
+	const envelope = `{"version":1,"value":{"n":1},"text":["done"],"calls":2,"ms":28,` +
+		`"applied":[{"path":"config.go","bytes":120,"sha256":"ab","created":false}]}`
+	calls := []llm.ToolCall{{ID: "cm1", Name: "codemode", Input: []byte(`{"program":"return 1","lane":"stage"}`)}}
+	msgs := replayMessages(calls, []llm.ToolResult{{CallID: "cm1", Content: envelope}})
+	m := newTestModel()
+	out, _ := simulate(m, m.replay(msgs, 3, nil))
+	out = ansi.Strip(out)
+	if !strings.Contains(out, "▸ #1 codemode · receipt only (2 calls, 28ms)") {
+		t.Fatalf("replay row: %q", out)
+	}
+	it, ok := m.items.Get(1)
+	if !ok || it.Display != nil || it.Failed {
+		t.Fatalf("a replayed call has no live record or outer status: %+v", it)
+	}
+	for _, want := range []string{"status: ok", "calls: 2", "elapsed: 28ms", "applied: config.go", "Full command details were not saved."} {
+		if !strings.Contains(it.Body, want) {
+			t.Errorf("receipt body lacks %q:\n%s", want, it.Body)
+		}
+	}
+	// The pager pages the receipt, not the raw envelope JSON.
+	m.openPager(it)
+	if got := m.pager.vp.GetContent(); got != it.Body {
+		t.Fatalf("pager body = receipt body:\n%s", got)
+	}
+}
+
+// A missing, malformed or older receipt says so instead of inventing facts.
+func TestReplayCodemodeReceiptUnavailable(t *testing.T) {
+	calls := []llm.ToolCall{{ID: "cm1", Name: "codemode", Input: []byte(`{"program":"x","lane":"live"}`)}}
+	for _, c := range []struct {
+		name    string
+		results []llm.ToolResult
+	}{
+		{"missing", nil},
+		{"malformed", []llm.ToolResult{{CallID: "cm1", Content: "{not json"}}},
+		{"older", []llm.ToolResult{{CallID: "cm1", Content: `{"status":"error","message":"boom"}`}}},
+		{"older version", []llm.ToolResult{{CallID: "cm1", Content: fmt.Sprintf(`{"version":%d,"status":"failed","message":"boom"}`, tools.CodemodeEnvelopeVersion-1)}}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			m := newTestModel()
+			out, _ := simulate(m, m.replay(replayMessages(calls, c.results), 3, nil))
+			if !strings.Contains(ansi.Strip(out), "codemode · receipt only (details unavailable)") {
+				t.Fatalf("row: %q", ansi.Strip(out))
+			}
+			if it, _ := m.items.Get(1); it.Body != "details unavailable" {
+				t.Fatalf("body: %q", it.Body)
+			}
+		})
 	}
 }

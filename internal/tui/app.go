@@ -1398,7 +1398,7 @@ func (m *model) handleAgent(e agent.Event) tea.Cmd {
 		return m.flushThinking()
 	case agent.ToolEnd:
 		m.toolBusy, m.toolArg = "", ""
-		it := m.items.AddTool(e.Call, e.Result)
+		it := m.items.AddTool(e.Call, e.Result, m.width)
 		m.refreshStatus()
 		item := m.printItem(it.Line, e.Result.IsError)
 		if e.Call.Name == "edit" && !e.Result.IsError {

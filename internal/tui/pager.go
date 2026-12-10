@@ -22,15 +22,39 @@ type pagerModel struct {
 	cur    int    // 0-based current match
 }
 
+// newPager opens one item's body. A live codemode item resolves its record
+// here and now — the body is built only when the pager opens, never at capture
+// time — so /show and ctrl+o open the identical body from the identical item.
+// Every body is sanitized once before it reaches the viewport (V4-10).
 func newPager(it Item, w, h int, accent string) *pagerModel {
+	title, body := it.Line, it.Body
+	if it.Display != nil {
+		title = codemodeHeader(it.N, it.Display, it.Failed)
+		body = codemodeBody(it.Display)
+		// A call that dispatched operations and then failed carries its
+		// reason only in the envelope, so the receipt leads with it.
+		if facts := codemodeFailureFacts(it.Body); facts != "" {
+			if body != "" {
+				facts += "\n\n" + body
+			}
+			body = facts
+		}
+		if ret := codemodeProgramReturn(it.Body); ret != "" {
+			if body != "" {
+				body += "\n"
+			}
+			body += ret
+		}
+	}
+	body = Sanitize(body)
 	vp := viewport.New(viewport.WithWidth(w), viewport.WithHeight(max(3, h-1)))
 	// Reasoning and tool output are long prose lines: wrap them instead of
 	// cutting them off at the right edge.
 	vp.SoftWrap = true
 	vp.HighlightStyle = lipgloss.NewStyle().Reverse(true)
 	vp.SelectedHighlightStyle = lipgloss.NewStyle().Reverse(true).Bold(true).Foreground(lipgloss.Color(accent))
-	vp.SetContent(it.Body)
-	return &pagerModel{vp: vp, title: it.Line, body: it.Body}
+	vp.SetContent(body)
+	return &pagerModel{vp: vp, title: title, body: body}
 }
 
 func (p *pagerModel) resize(w, h int) {

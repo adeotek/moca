@@ -28,12 +28,14 @@ import (
 	"github.com/adeotek/moca/internal/llm"
 )
 
-// codemodeVersion is the outer result envelope's version (§3.2). It is the
-// tool-result shape, separate from the guest completion object the engine
-// validates: {value,text,calls,ms} stay for compatible runs and a program whose
-// return cannot cross the bridge reports status "unserializable" instead of a
-// silent null.
-const codemodeVersion = 1
+// CodemodeEnvelopeVersion is the outer result envelope's version (§3.2). It
+// is the tool-result shape, separate from the guest completion object the
+// engine validates: {value,text,calls,ms} stay for compatible runs and a
+// program whose return cannot cross the bridge reports status
+// "unserializable" instead of a silent null. It is exported because the TUI
+// reads the same envelope: a live pager's return section and a replay
+// receipt must accept exactly the version this package stamps.
+const CodemodeEnvelopeVersion = 1
 
 // codemodeDescription is frozen by internal/tools/codemode_spec_test.go and
 // must stay under 768 UTF-8 bytes (§2). It states the synchronous contract and
@@ -239,7 +241,7 @@ func (codemodeTool) Run(ctx context.Context, env *Env, input json.RawMessage) Re
 		texts = []string{}
 	}
 	b, err := json.Marshal(codemodeOutput{
-		Version: codemodeVersion, Value: value, Text: texts, Log: res.Logs,
+		Version: CodemodeEnvelopeVersion, Value: value, Text: texts, Log: res.Logs,
 		Calls: res.Calls, MS: ms, Applied: applied, Batch: batch, Effects: live.effects(),
 	})
 	if err != nil {
@@ -312,7 +314,7 @@ func codemodeStopped(cause string, res codemode.Result, lane *stageLane, live *l
 		msg += "; a queued user message follows this result"
 	}
 	out := codemodeError{
-		Version: codemodeVersion, Status: "stopped", Class: "cancelled", Message: msg,
+		Version: CodemodeEnvelopeVersion, Status: "stopped", Class: "cancelled", Message: msg,
 		Calls: res.Calls, MS: ms, Discarded: discarded, Unknown: unknown, Landed: landedPaths(lane), Batch: batch, Effects: live.effects(), Stop: cause,
 	}
 	if v := res.Value; len(v) > 0 && string(v) != "null" {
@@ -388,7 +390,7 @@ func codemodeFailed(cerr *codemode.CallError, res codemode.Result, lane *stageLa
 		}
 	}
 	b, err := json.Marshal(codemodeError{
-		Version: codemodeVersion, Status: status, Class: class, Message: cerr.Message,
+		Version: CodemodeEnvelopeVersion, Status: status, Class: class, Message: cerr.Message,
 		Line: cerr.Line, Calls: res.Calls, MS: ms, Discarded: discarded, Unknown: unknown, Landed: landedPaths(lane),
 		Batch: batch, Effects: live.effects(),
 		Text: res.Texts, Log: res.Logs,
