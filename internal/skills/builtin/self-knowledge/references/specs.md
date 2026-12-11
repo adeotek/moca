@@ -4,7 +4,7 @@
 >
 > **This file is the single source of truth for all design, specs, features and constraints** (since 2026-10-13). It absorbed `docs/specs/DESIGN.md` — the retired v1 contract, deleted after its still-current content (threat model, purpose, non-goals) was carried into §11, §1 and §16; everything else lives in git history.
 >
-> Last updated: 2026-12-06 · current version **v0.9.0**: codemode — experimental, opt-in, bulk
+> Last updated: 2026-12-11 · current version **v0.9.1**: the TUI activity/navigation/help train — every `codemode` call leaves a display-only receipt you can open and search, `[`/`]` step through numbered items, `Ctrl+/` and `/help` share one maintained key reference, twenty-one independent TUI defects are fixed, and a hermetic `test/tuigate` gate drives the whole surface in tmux against a scripted provider (§3.5.1, §15). **What v0.9.0 established remains the contract**: codemode — experimental, opt-in, bulk
 > workloads only (§4) — plus the 2026-12-06 re-review fixes: a damaged journal record refuses
 > reconciliation and preserves its bytes, a refused session delete keeps the transcript, singleton
 > and stopped receipts derive their counts from per-target outcomes, a nested read ends at the first
@@ -35,7 +35,7 @@ export PATH="$(mise where go)/bin:$PATH"
 make build                        # bin/moca, version-stamped from `git describe` (or: go build ./...)
 make test                         # go test ./... -race -count=1
 make vet                          # go vet ./... + gofmt -l . (both must be clean)
-./bin/moca --version              # "moca v0.9.0" / "moca <commit>" / "moca <commit>-dirty"
+./bin/moca --version              # "moca v0.9.1" / "moca <commit>" / "moca <commit>-dirty"
 bin/moca update --check           # self-update: compare with the latest GitHub release
 bash install.sh                   # install/update the binary from the latest release package
 make release                      # dist/ cross-compiled (linux amd64+arm64, darwin amd64+arm64, windows amd64+arm64)

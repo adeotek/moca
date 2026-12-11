@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased
+## v0.9.1 (2026-12-11)
 
-### Codemode activity receipts — host-side capture (in progress)
+### TUI train — codemode receipts, item navigation, key reference, defect fixes
 
 A `codemode` call now leaves a display-only trace of what the host actually
 observed — commands with their real output, exit codes and refusals, stage
