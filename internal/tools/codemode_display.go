@@ -48,7 +48,7 @@ type CodemodeDisplay struct {
 
 // DisplayOp is one host operation in dispatch order.
 type DisplayOp struct {
-	Kind    string // "shell" | "read" | "search" | "ls" | "web" | "mcp" (an unserved capability keeps the guest's own name)
+	Kind    string // "shell" | "read" | "search" | "ls" | "web" | "mcp" | "stage" (an unserved capability keeps the guest's own name)
 	Target  string // mcp: server/tool; else the operation's target
 	Command string // shell: the complete submitted command line, redaction applied to this copy only
 	Cwd     string
@@ -258,10 +258,12 @@ func displayShellCommand(raw json.RawMessage) string {
 	return displayText(a.Command)
 }
 
-// displayShellTimeout is the effective timeout the shell tool would use: the
-// requested seconds when in range, else its 30-second default. The shell tool
-// computes the same value (shell.go); the display derives it from the submitted
-// argument because the runner's record does not carry it.
+// displayShellTimeout is the timeout the shell tool would run with: the
+// requested seconds in the documented 1..300 band, else its 30-second default.
+// The runner's record does not carry the value, so the display derives it from
+// the submitted argument; a request outside the band never runs (the shell tool
+// refuses it as invalid arguments), so the fallback only ever labels a block
+// whose outcome already says the command did not start.
 func displayShellTimeout(raw json.RawMessage) time.Duration {
 	var a struct {
 		Timeout *int `json:"timeout"`

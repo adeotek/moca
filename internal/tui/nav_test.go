@@ -559,6 +559,53 @@ func TestPagerGotoKeepsTheCounterAligned(t *testing.T) {
 	}
 }
 
+// G lands on the match its own offset names, with the header counting the same
+// one: the viewport's GotoBottom re-derives its selection (findNearestMatch,
+// the rule matchAt mirrors), so G must not drop that agreement — the next n/N
+// step the bold selection and the `cur/hits` counter together (V3-5). N steps
+// back from there to the first match.
+func TestPagerGotoBottomResyncsTheSelection(t *testing.T) {
+	var body strings.Builder
+	for i := 0; i < 40; i++ {
+		body.WriteString("filler line\n")
+	}
+	body.WriteString("needle one\n")
+	for i := 0; i < 40; i++ {
+		body.WriteString("filler line\n")
+	}
+	body.WriteString("needle two\n")
+	m := newTestModel()
+	m.openPager(Item{N: 1, Kind: "tool", Line: "▸ #1 x", Body: body.String()})
+	m.Update(key("/"))
+	typeText(m, "needle")
+	m.Update(key("enter"))
+	first := m.pager.vp.View() // the first match, selected
+	m.Update(key("n"))
+	second := m.pager.vp.View() // the second match, selected
+	if second == first {
+		t.Fatal("setup: n does not move the rendered selection")
+	}
+	m.Update(key("g"))
+	m.Update(key("G"))
+	if m.pager.cur != 1 {
+		t.Fatalf("G names the last match its offset reaches: cur=%d, want 1", m.pager.cur)
+	}
+	if got := m.pager.vp.View(); got != second {
+		t.Fatalf("G must select the match its offset names (the bold selection):\n got %q\nwant %q",
+			ansi.Strip(strings.Join(strings.Split(got, "\n")[:2], "|")),
+			ansi.Strip(strings.Join(strings.Split(second, "\n")[:2], "|")))
+	}
+	m.Update(key("N"))
+	if m.pager.cur != 0 {
+		t.Fatalf("N steps back from the re-derived selection: cur=%d, want 0", m.pager.cur)
+	}
+	if got := m.pager.vp.View(); got != first {
+		t.Fatalf("N after G renders the first match selected:\n got %q\nwant %q",
+			ansi.Strip(strings.Join(strings.Split(got, "\n")[:2], "|")),
+			ansi.Strip(strings.Join(strings.Split(first, "\n")[:2], "|")))
+	}
+}
+
 // A paste while the query is being typed appends the sanitized one-line query;
 // outside the field it is dropped.
 func TestPagerSearchPaste(t *testing.T) {

@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # TUI gate — drives the built moca TUI in tmux against a scripted provider and
 # asserts the codemode activity, navigation, help, restart and codemode-off
-# contracts end to end (docs/plans/2026-12-08-codemode-activity-navigation-and-help-v5.md,
-# Task 6). Hermetic: no key, no rtk on the child's PATH, no network beyond
+# contracts end to end (the codemode activity/navigation/help plan, Task 6 —
+# its implementation plan is deleted per the repo rule; `git log -- docs/plans/`
+# keeps it). Hermetic: no key, no rtk on the child's PATH, no network beyond
 # loopback. Requires tmux (a clear prerequisite failure, never a skip).
 #
 #   make build && bash test/tuigate/run.sh              # every leg

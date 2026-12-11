@@ -3,10 +3,10 @@
 // Package tuigate drives the built `moca` TUI in tmux against a scripted
 // openai-completions provider and asserts the codemode activity, navigation,
 // help and resume contracts end to end. It is the hermetic gate for the TUI
-// work (docs/plans/2026-12-08-codemode-activity-navigation-and-help-v5.md,
-// Task 6): a real terminal, a real binary, no provider key, no rtk on the
-// child's PATH (the launcher filters it), no network beyond the loopback
-// provider.
+// work (the codemode activity/navigation/help plan, Task 6 — the plan file is
+// deleted at close-out per the repo rule; `git log -- docs/plans/` keeps it): a
+// real terminal, a real binary, no provider key, no rtk on the child's PATH (the
+// launcher filters it), no network beyond the loopback provider.
 //
 // Every leg is checked by a pure function over an observation the drive
 // recorded, so a negative control can feed the same function a mutated

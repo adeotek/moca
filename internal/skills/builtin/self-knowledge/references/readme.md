@@ -308,8 +308,8 @@ written, so a crash is a recorded fact rather than a guess.
 Each call lands in the transcript as one numbered receipt — a one-row summary, a preview, and a pager
 body with the full call detail you can open and search — and the receipt is rebuilt (without the live
 detail) when you resume the session. The receipt is host-observed facts only: the program's tool result
-is what the guest returned, so the display trace stays on your machine and in the session, never in the
-model's prompt.
+is what the guest returned, so the display trace never enters the model's prompt or the session file — it is
+memory-only, and the receipt is rebuilt from the persisted envelope.
 
 **Measured** (2026-12, 336 sessions, $6.66, both arms identical except the switch, 70–98 runs per arm
 per scenario):
