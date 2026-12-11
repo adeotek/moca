@@ -175,6 +175,8 @@ program cannot authorize files or publish state by forging one. Failures carry a
 status rather than a class. `text` and `log` are kept even when the program later throws, and all
 of them are charged to the output budget before being appended.
 
+The receipt the TUI shows (row, preview, pager body, replay) is host-side display data — assembled from these facts and the session — and it never appears in the model's tool result; the `tuigate` capture leg greps the recorded provider request bodies for a runtime marker.
+
 The bounds are build constants, not config keys; only `timeout_ms` changes the deadline (the 1–30 s
 band; the default is 10 s, so a supplied value can lower or raise it).
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os/exec"
+	"strconv"
 	"strings"
 	"time"
 
@@ -26,18 +27,42 @@ func FmtTokens(n int) string {
 	}
 }
 
-// FmtWindow renders a context window: binary multiples of 1024 print in k/M.
+// FmtWindow renders a context window: exact decimal millions/thousands keep
+// their decimal name (1050000 → 1.05M, 128000 → 128k), exact binary multiples
+// read binary (131072 → 128k), and anything else is rounded to k.
 func FmtWindow(n int) string {
 	switch {
-	case n%1_048_576 == 0:
-		return fmt.Sprintf("%dM", n/1_048_576)
+	case n <= 0:
+		return "0"
 	case n%1_000_000 == 0:
-		return fmt.Sprintf("%dM", n/1_000_000)
+		return strconv.Itoa(n/1_000_000) + "M"
+	case n%1000 == 0:
+		// Decimal first: a context window is advertised in decimal units
+		// (128000 is "128k", not "125k"; 1050000 is "1.05M", not "1050k").
+		if n >= 1_000_000 {
+			return decimalM(n)
+		}
+		return strconv.Itoa(n/1000) + "k"
+	case n%1_048_576 == 0:
+		return strconv.Itoa(n/1_048_576) + "M"
 	case n%1024 == 0:
-		return fmt.Sprintf("%dk", n/1024)
-	default:
-		return fmt.Sprintf("%dk", n/1000)
+		return strconv.Itoa(n/1024) + "k"
 	}
+	k := (n + 500) / 1000 // rounded, not truncated
+	if k >= 1000 {
+		return decimalM(k * 1000)
+	}
+	return strconv.Itoa(k) + "k"
+}
+
+// decimalM renders a multiple of 1000 at or above 1M with up to three decimal
+// places, trailing zeros dropped: 1050000 → 1.05M, 1500000 → 1.5M.
+func decimalM(n int) string {
+	q, r := n/1_000_000, n%1_000_000
+	if r == 0 {
+		return strconv.Itoa(q) + "M"
+	}
+	return strconv.Itoa(q) + "." + strings.TrimRight(fmt.Sprintf("%03d", r/1000), "0") + "M"
 }
 
 var effortAbbrev = map[llm.Effort]string{llm.EffortOff: "off", llm.EffortMinimal: "min", llm.EffortLow: "low",
@@ -45,10 +70,20 @@ var effortAbbrev = map[llm.Effort]string{llm.EffortOff: "off", llm.EffortMinimal
 
 func AbbrevEffort(e llm.Effort) string { return effortAbbrev[e] }
 
-// AbbrevHome shortens a path under home to its ~ form.
+// AbbrevHome shortens a path under home to its ~ form. The separator is taken
+// from the strings, not from the host: a Windows home (`C:\Users\bob`) must
+// abbreviate on every build, and mixed separators (git-bash, WSL) work too.
 func AbbrevHome(p, home string) string {
-	if home != "" && (p == home || strings.HasPrefix(p, home+"/")) {
-		return "~" + p[len(home):]
+	if home == "" {
+		return p
+	}
+	if p == home {
+		return "~"
+	}
+	for _, sep := range []string{"/", `\`} {
+		if strings.HasPrefix(p, home+sep) {
+			return "~" + p[len(home):]
+		}
 	}
 	return p
 }

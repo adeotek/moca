@@ -28,12 +28,14 @@ import (
 	"github.com/adeotek/moca/internal/llm"
 )
 
-// codemodeVersion is the outer result envelope's version (§3.2). It is the
-// tool-result shape, separate from the guest completion object the engine
-// validates: {value,text,calls,ms} stay for compatible runs and a program whose
-// return cannot cross the bridge reports status "unserializable" instead of a
-// silent null.
-const codemodeVersion = 1
+// CodemodeEnvelopeVersion is the outer result envelope's version (§3.2). It
+// is the tool-result shape, separate from the guest completion object the
+// engine validates: {value,text,calls,ms} stay for compatible runs and a
+// program whose return cannot cross the bridge reports status
+// "unserializable" instead of a silent null. It is exported because the TUI
+// reads the same envelope: a live pager's return section and a replay
+// receipt must accept exactly the version this package stamps.
+const CodemodeEnvelopeVersion = 1
 
 // codemodeDescription is frozen by internal/tools/codemode_spec_test.go and
 // must stay under 768 UTF-8 bytes (§2). It states the synchronous contract and
@@ -144,10 +146,14 @@ func (codemodeTool) Run(ctx context.Context, env *Env, input json.RawMessage) Re
 	if a.Lane != "stage" && a.Lane != "live" {
 		return errorf("invalid arguments: lane must be \"stage\" or \"live\", not %q", a.Lane)
 	}
+	if d := env.displayOf(); d != nil {
+		d.Lane = a.Lane
+	}
 	// One program cannot start after the run stopped admitting work (§4.2):
 	// the barrier is checked before anything is opened, so a steered or
 	// cancelled run dispatches no host call at all.
 	if cause := Interrupted(ctx, env); cause != "" {
+		env.noteDisplayStop(cause)
 		return codemodeStopped(cause, codemode.Result{}, nil, nil, 0)
 	}
 	local, err := codemode.NewLocal(env.Root)
@@ -174,6 +180,12 @@ func (codemodeTool) Run(ctx context.Context, env *Env, input json.RawMessage) Re
 	}
 	lane := newStageLane(env, a.Lane)
 	live := newLiveLane(env, a.Lane)
+	if d := env.displayOf(); d != nil {
+		// Stage finalize runs on every return path: the lane's own facts (rows,
+		// landed list, single status) are the only source, and the retained
+		// pre/post images supply one final diff per applied path.
+		defer func() { d.Files = lane.displayFiles() }()
+	}
 	// A real interactive permission answer is the first of §3's two waits that
 	// suspend the active budget: the question is a human's turn, not the
 	// program's work. The stage lane's aggregate question runs after the
@@ -201,6 +213,7 @@ func (codemodeTool) Run(ctx context.Context, env *Env, input json.RawMessage) Re
 		stop = Interrupted(ctx, env)
 	}
 	if stop != "" {
+		env.noteDisplayStop(stop)
 		return codemodeStopped(stop, res, lane, live, ms)
 	}
 	if cerr != nil {
@@ -214,6 +227,7 @@ func (codemodeTool) Run(ctx context.Context, env *Env, input json.RawMessage) Re
 		// boundary (a steer in that window): the apply refuses and the result
 		// is the stop, with the batch rows it actually reached.
 		if cause := Interrupted(ctx, env); cause != "" {
+			env.noteDisplayStop(cause)
 			return codemodeStopped(cause, res, lane, live, ms)
 		}
 		return codemodeFailed(aerr, res, lane, live, ms)
@@ -227,7 +241,7 @@ func (codemodeTool) Run(ctx context.Context, env *Env, input json.RawMessage) Re
 		texts = []string{}
 	}
 	b, err := json.Marshal(codemodeOutput{
-		Version: codemodeVersion, Value: value, Text: texts, Log: res.Logs,
+		Version: CodemodeEnvelopeVersion, Value: value, Text: texts, Log: res.Logs,
 		Calls: res.Calls, MS: ms, Applied: applied, Batch: batch, Effects: live.effects(),
 	})
 	if err != nil {
@@ -300,7 +314,7 @@ func codemodeStopped(cause string, res codemode.Result, lane *stageLane, live *l
 		msg += "; a queued user message follows this result"
 	}
 	out := codemodeError{
-		Version: codemodeVersion, Status: "stopped", Class: "cancelled", Message: msg,
+		Version: CodemodeEnvelopeVersion, Status: "stopped", Class: "cancelled", Message: msg,
 		Calls: res.Calls, MS: ms, Discarded: discarded, Unknown: unknown, Landed: landedPaths(lane), Batch: batch, Effects: live.effects(), Stop: cause,
 	}
 	if v := res.Value; len(v) > 0 && string(v) != "null" {
@@ -376,7 +390,7 @@ func codemodeFailed(cerr *codemode.CallError, res codemode.Result, lane *stageLa
 		}
 	}
 	b, err := json.Marshal(codemodeError{
-		Version: codemodeVersion, Status: status, Class: class, Message: cerr.Message,
+		Version: CodemodeEnvelopeVersion, Status: status, Class: class, Message: cerr.Message,
 		Line: cerr.Line, Calls: res.Calls, MS: ms, Discarded: discarded, Unknown: unknown, Landed: landedPaths(lane),
 		Batch: batch, Effects: live.effects(),
 		Text: res.Texts, Log: res.Logs,
@@ -414,11 +428,17 @@ func codemodeDeny(context.Context, Question) Answer { return Deny }
 // tool's implementation and env, with the fail-closed asker above.
 func codemodeDispatcher(env *Env, local *codemode.Local, lane *stageLane, live *liveLane) codemode.DispatchFunc {
 	return func(ctx context.Context, call codemode.Call) (json.RawMessage, *codemode.CallError) {
+		// The display record's clock starts with the dispatch decision: a
+		// refusal that never reaches a lane still gets a block with its cost.
+		began := time.Now()
 		// Every nested admission passes the run's barrier first (§4.2): a
 		// staging call, a command, a read — nothing starts after a queued
 		// message or a cancel, even when the guest catches the refusal and
 		// asks again (the engine latches the same cause).
 		if cause := Interrupted(ctx, env); cause != "" {
+			// The barrier returns before any lane, so the reason is recorded
+			// here: a refused inner call is shown even when the guest caught it.
+			env.recordDispatchRefusal(call, effectCause(cause), stoppedText(cause), time.Since(began))
 			return nil, &codemode.CallError{Class: "cancelled", Message: stoppedText(cause)}
 		}
 		// The engine's active budget becomes a structural hook here: a nested
@@ -447,6 +467,7 @@ func codemodeDispatcher(env *Env, local *codemode.Local, lane *stageLane, live *
 					env.FailingTest = ""
 				}
 			}
+			env.recordDispatchAnswer("read", call, v, cerr, time.Since(began))
 			return v, cerr
 		case "search":
 			v, cerr := local.Dispatch(ctx, call)
@@ -455,13 +476,20 @@ func codemodeDispatcher(env *Env, local *codemode.Local, lane *stageLane, live *
 				// exactly as the direct tool counts it.
 				env.Searched = true
 			}
+			env.recordDispatchAnswer("search", call, v, cerr, time.Since(began))
 			return v, cerr
 		case "ls":
-			return local.Dispatch(ctx, call)
+			v, cerr := local.Dispatch(ctx, call)
+			env.recordDispatchAnswer("ls", call, v, cerr, time.Since(began))
+			return v, cerr
 		case "stage.write":
-			return lane.stageWrite(call.Args)
+			v, cerr := lane.stageWrite(call.Args)
+			env.recordStageFailure(call, cerr, time.Since(began))
+			return v, cerr
 		case "stage.edit":
-			return lane.stageEdit(call.Args)
+			v, cerr := lane.stageEdit(call.Args)
+			env.recordStageFailure(call, cerr, time.Since(began))
+			return v, cerr
 		case "shell":
 			return live.shell(ctx, call.Args)
 		case "mcp.call":
@@ -471,12 +499,20 @@ func codemodeDispatcher(env *Env, local *codemode.Local, lane *stageLane, live *
 		case "mcp.describe":
 			return live.mcpDescribe(ctx, call.Args)
 		case "web.fetch":
-			return codemodeWebFetch(ctx, env, call.Args)
+			v, cerr := codemodeWebFetch(ctx, env, call.Args)
+			env.recordDispatchAnswer("web", call, v, cerr, time.Since(began))
+			return v, cerr
 		case "web.search":
-			return codemodeWebSearch(ctx, env, call.Args)
+			v, cerr := codemodeWebSearch(ctx, env, call.Args)
+			env.recordDispatchAnswer("web", call, v, cerr, time.Since(began))
+			return v, cerr
 		}
-		return nil, &codemode.CallError{Class: "invalid_args", Message: fmt.Sprintf(
+		cerr := &codemode.CallError{Class: "invalid_args", Message: fmt.Sprintf(
 			"%q is not served in this build; the script API is tools.read, tools.search, tools.ls, tools.batchRead, tools.stageWrite, tools.stageEdit, tools.shell, tools.mcp.search, tools.mcp.describe, tools.mcp.call, tools.web.search and tools.web.fetch", call.Name)}
+		// The unknown-name refusal also happens before any lane; the block
+		// names the capability the guest asked for and keeps the reason.
+		env.recordDispatchRefusal(call, "host", cerr.Message, time.Since(began))
+		return nil, cerr
 	}
 }
 
@@ -561,15 +597,42 @@ func (l *liveLane) beginJournal(what string) error {
 // intent before dispatch and the outcome after the join. Nothing is retried.
 func (l *liveLane) shell(ctx context.Context, raw json.RawMessage) (json.RawMessage, *codemode.CallError) {
 	if l.lane != "live" {
-		return nil, &codemode.CallError{Class: "refused", Message: "shell is available only in the live lane; run the command in a separate live program"}
+		msg := "shell is available only in the live lane; run the command in a separate live program"
+		l.refuseShell(raw, msg)
+		return nil, &codemode.CallError{Class: "refused", Message: msg}
 	}
 	id, ok := l.env.nextEffect()
 	if !ok {
-		return nil, &codemode.CallError{Class: "refused", Message: "this call has no persistence identity (no journal-anchored outer tool_use entry), so a live command is refused rather than run unrecorded"}
+		msg := "this call has no persistence identity (no journal-anchored outer tool_use entry), so a live command is refused rather than run unrecorded"
+		l.refuseShell(raw, msg)
+		return nil, &codemode.CallError{Class: "refused", Message: msg}
 	}
 	l.rows = append(l.rows, effectRow{Session: id.Session, Entry: id.Entry, Ordinal: id.Ordinal,
 		Seq: id.Seq, Op: "shell", Outcome: effectNotStarted})
 	idx := len(l.rows) - 1
+	// The display block is this host operation's own facts: the submitted
+	// command line, the effective cwd/timeout, the settle outcome, the exit
+	// when known, the runner's pre-truncation output, and the elapsed time
+	// around the whole invocation (approval included).
+	var (
+		displayOn     = l.env.displayOf() != nil
+		displayCmd    string
+		displayExit   *int
+		displayOutput string
+		displayReply  string
+		displayBegan  time.Time
+	)
+	if displayOn {
+		displayCmd = displayShellCommand(raw)
+		displayBegan = time.Now()
+		defer func() {
+			l.env.recordDisplay(DisplayOp{
+				Kind: "shell", Target: displayCmd, Command: displayCmd, Cwd: l.env.Root,
+				Timeout: displayShellTimeout(raw), Outcome: l.rows[idx].Outcome, Cause: l.rows[idx].Cause,
+				Exit: displayExit, Output: displayOutput, Reply: displayReply, Elapsed: time.Since(displayBegan),
+			})
+		}()
+	}
 	barrier, barrierCause := false, ""
 	rep := (shellTool{}).run(ctx, l.env, raw, func() error {
 		// The last admission: the command's approval question may have been
@@ -595,10 +658,16 @@ func (l *liveLane) shell(ctx context.Context, raw json.RawMessage) (json.RawMess
 		l.intentSeqs[id.Seq] = true
 		return nil
 	})
+	if displayOn {
+		displayOutput = displayText(rep.Output)
+	}
 	if barrier {
 		class := "refused"
 		if barrierCause != "" {
 			class = "cancelled"
+		}
+		if displayOn {
+			displayReply = displayReplyText(rep.Content)
 		}
 		return nil, &codemode.CallError{Class: class, Message: rep.Content}
 	}
@@ -609,6 +678,14 @@ func (l *liveLane) shell(ctx context.Context, raw json.RawMessage) (json.RawMess
 		// A command that actually started is this run's own evidence for the
 		// command-claim rule; a refusal or a failed fork never reaches here.
 		recordExecuted(l.env, llm.ToolCall{Name: "shell", Input: raw})
+	}
+	if displayOn {
+		if outcome == effectCompleted && rep.Started {
+			code := rep.ExitCode
+			displayExit = &code
+		} else {
+			displayReply = displayReplyText(rep.Content)
+		}
 	}
 	switch outcome {
 	case effectCompleted:
@@ -702,7 +779,9 @@ func unknownClass(cause string) string {
 // result; it only records what the proxy's host facts say happened.
 func (l *liveLane) mcpCall(ctx context.Context, raw json.RawMessage) (json.RawMessage, *codemode.CallError) {
 	if l.lane != "live" {
-		return nil, &codemode.CallError{Class: "refused", Message: "tools.mcp.call is available only in the live lane; run the call in a separate live program"}
+		msg := "tools.mcp.call is available only in the live lane; run the call in a separate live program"
+		l.refuseMCP(raw, msg)
+		return nil, &codemode.CallError{Class: "refused", Message: msg}
 	}
 	var a struct {
 		Server string          `json:"server"`
@@ -710,23 +789,43 @@ func (l *liveLane) mcpCall(ctx context.Context, raw json.RawMessage) (json.RawMe
 		Args   json.RawMessage `json:"args"`
 	}
 	if err := json.Unmarshal(raw, &a); err != nil {
-		return nil, &codemode.CallError{Class: "invalid_args", Message: "tools.mcp.call: " + err.Error()}
+		msg := "tools.mcp.call: " + err.Error()
+		l.refuseMCP(raw, msg)
+		return nil, &codemode.CallError{Class: "invalid_args", Message: msg}
 	}
 	if a.Server == "" || a.Tool == "" {
-		return nil, &codemode.CallError{Class: "invalid_args", Message: "tools.mcp.call needs server and tool"}
+		msg := "tools.mcp.call needs server and tool"
+		l.refuseMCP(raw, msg)
+		return nil, &codemode.CallError{Class: "invalid_args", Message: msg}
 	}
 	if l.env.MCP == nil {
-		return nil, &codemode.CallError{Class: "refused", Message: "no MCP servers are configured for this session, so there is nothing to call"}
+		msg := "no MCP servers are configured for this session, so there is nothing to call"
+		l.refuseMCP(raw, msg)
+		return nil, &codemode.CallError{Class: "refused", Message: msg}
 	}
 	// An MCP call is an external, unverifiable effect: it gets the same host
 	// identity and crash-journal intent a live command gets.
 	id, ok := l.env.nextEffect()
 	if !ok {
-		return nil, &codemode.CallError{Class: "refused", Message: "this call has no persistence identity (no journal-anchored outer tool_use entry), so a live MCP call is refused rather than run unrecorded"}
+		msg := "this call has no persistence identity (no journal-anchored outer tool_use entry), so a live MCP call is refused rather than run unrecorded"
+		l.refuseMCP(raw, msg)
+		return nil, &codemode.CallError{Class: "refused", Message: msg}
 	}
 	l.rows = append(l.rows, effectRow{Session: id.Session, Entry: id.Entry, Ordinal: id.Ordinal,
 		Seq: id.Seq, Op: "mcp", Outcome: effectNotStarted})
 	idx := len(l.rows) - 1
+	// The display block records the proxy fact (outcome/cause) and the supplied
+	// arguments — never the remote text, which is the server's answer, not host
+	// observation.
+	if l.env.displayOf() != nil {
+		began := time.Now()
+		target := displayText(a.Server) + "/" + displayText(a.Tool)
+		args := displayArgs(raw)
+		defer func() {
+			l.env.recordDisplay(DisplayOp{Kind: "mcp", Target: target, Args: args,
+				Outcome: l.rows[idx].Outcome, Cause: l.rows[idx].Cause, Elapsed: time.Since(began)})
+		}()
+	}
 	if err := l.beginJournal("MCP call"); err != nil {
 		l.rows[idx].Outcome, l.rows[idx].Cause = effectRefused, "journal"
 		return nil, &codemode.CallError{Class: "refused", Message: err.Error()}
@@ -827,7 +926,15 @@ func (l *liveLane) mcpIndex(what string) (MCPIndex, *codemode.CallError) {
 // question, and a cold start is the manager's own ensure→start handshake,
 // which pauses the active clock itself — the live lane adds no second pause
 // and no journal row (nothing was invoked, so there is no effect to reconcile).
-func (l *liveLane) mcpSearch(ctx context.Context, raw json.RawMessage) (json.RawMessage, *codemode.CallError) {
+func (l *liveLane) mcpSearch(ctx context.Context, raw json.RawMessage) (v json.RawMessage, cerr *codemode.CallError) {
+	displayOn := l.env.displayOf() != nil
+	var began time.Time
+	if displayOn {
+		began = time.Now()
+		defer func() {
+			l.recordMCPAnswer("mcp.search", raw, v, cerr, began)
+		}()
+	}
 	if l.lane != "live" {
 		return nil, &codemode.CallError{Class: "refused", Message: "tools.mcp.search is available only in the live lane; run the search in a separate live program"}
 	}
@@ -868,7 +975,15 @@ func (l *liveLane) mcpSearch(ctx context.Context, raw json.RawMessage) (json.Raw
 // mcpDescribe reads one tool's description and input schema from the same
 // index operation the proxy's action=describe uses. No approval question is
 // asked and no effect is journaled.
-func (l *liveLane) mcpDescribe(ctx context.Context, raw json.RawMessage) (json.RawMessage, *codemode.CallError) {
+func (l *liveLane) mcpDescribe(ctx context.Context, raw json.RawMessage) (v json.RawMessage, cerr *codemode.CallError) {
+	displayOn := l.env.displayOf() != nil
+	var began time.Time
+	if displayOn {
+		began = time.Now()
+		defer func() {
+			l.recordMCPAnswer("mcp.describe", raw, v, cerr, began)
+		}()
+	}
 	if l.lane != "live" {
 		return nil, &codemode.CallError{Class: "refused", Message: "tools.mcp.describe is available only in the live lane; run the describe in a separate live program"}
 	}

@@ -5,6 +5,7 @@ package secret
 
 import (
 	"regexp"
+	"sort"
 	"strings"
 )
 
@@ -98,6 +99,69 @@ func Match(s string) (class string, ok bool) {
 		}
 	}
 	return "", false
+}
+
+// RedactSpans replaces every recognised credential span in text with
+// "[redacted:<class>]" and reports how many spans it replaced. It is the
+// display trace's value-span policy: the same recognition classes and the same
+// exclusions as Match (variable references, prose schemes, prefixes inside a
+// word), but it walks the whole string instead of stopping at the first hit and
+// returns offsets rather than a class name.
+//
+// A span that overlaps one already replaced is one replacement, not two: the
+// earlier (and, at the same start, wider) span wins, so "://user:pw@" and a
+// token inside it never produce two markers for one secret.
+func RedactSpans(text string) (string, int) {
+	if text == "" {
+		return text, 0
+	}
+	type span struct {
+		start, end int
+		class      string
+	}
+	var spans []span
+	for _, c := range matchClasses {
+		for _, loc := range c.re.FindAllStringIndex(text, -1) {
+			if c.wordStart && loc[0] > 0 && wordChar(text[loc[0]-1]) {
+				continue // the prefix sits inside a longer word
+			}
+			m := text[loc[0]:loc[1]]
+			if onlyVarRef(m) {
+				continue
+			}
+			if c.re == userinfo && onlyVarRef(userinfoSecret(m)) {
+				continue
+			}
+			if c.re == tokenish && schemeProse(m) {
+				continue
+			}
+			spans = append(spans, span{loc[0], loc[1], c.name})
+		}
+	}
+	if len(spans) == 0 {
+		return text, 0
+	}
+	sort.SliceStable(spans, func(i, j int) bool {
+		if spans[i].start != spans[j].start {
+			return spans[i].start < spans[j].start
+		}
+		return spans[i].end > spans[j].end
+	})
+	var b strings.Builder
+	pos, n := 0, 0
+	for _, s := range spans {
+		if s.start < pos {
+			continue // covered by a span already replaced
+		}
+		b.WriteString(text[pos:s.start])
+		b.WriteString("[redacted:")
+		b.WriteString(s.class)
+		b.WriteString("]")
+		pos = s.end
+		n++
+	}
+	b.WriteString(text[pos:])
+	return b.String(), n
 }
 
 // matchClasses is Match's table, built once.

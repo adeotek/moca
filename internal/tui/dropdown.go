@@ -21,6 +21,7 @@ import (
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/adeotek/moca/internal/llm"
 	"github.com/adeotek/moca/internal/provider"
@@ -43,8 +44,9 @@ type dropState struct {
 	cursor    int
 	dismissed bool
 	hist      bool // ctrl+r history search
-	mention   bool // @file completion of the draft's last word
+	mention   bool // @file completion of the word the caret is in
 	start     int  // mention: byte offset of the `@` in the draft
+	end       int  // mention: byte offset of the caret the list was built for
 }
 
 // slashQuery returns the command word being typed when the draft is exactly
@@ -137,9 +139,12 @@ func exactCursor(items []dropItem, word string) int {
 // dropdown returns the active autocomplete state for the current draft, or
 // nil. It is hidden whenever enter would be refused or the screen is owned by
 // something else: a run (typed text steers the model), a compaction, a `!`
-// command, the login wizard, or the pager.
+// command, the login wizard, the picker, the pager, the Ctrl+/ key list or a
+// pending approval (whose letters answer the question, so a completing tab
+// would rewrite the draft under it).
 func (m *model) dropdown() *dropState {
-	if m.login != nil || m.pick != nil || m.pager != nil || m.running || m.compacting || m.shellBusy {
+	if m.login != nil || m.pick != nil || m.pager != nil || m.help != nil || m.approval != nil ||
+		m.running || m.compacting || m.shellBusy {
 		return nil
 	}
 	buf := m.input.Buffer()
@@ -169,15 +174,16 @@ func (m *model) dropdown() *dropState {
 	return m.drop
 }
 
-// mentionDropdown is the `@file` completion for the draft's last word (nil
+// mentionDropdown is the `@file` completion for the word the caret is in (nil
 // when it is not a mention, the index is not loaded yet, or nothing matches).
 func (m *model) mentionDropdown(buf string) *dropState {
-	q, start, ok := mentionQuery(buf)
+	caret := m.caretOffset()
+	q, start, ok := mentionQuery(buf, caret)
 	if !ok || len(m.files) == 0 {
 		return nil
 	}
-	if m.drop == nil || !m.drop.mention || m.drop.q != buf {
-		m.drop = &dropState{q: buf, word: q, mention: true, start: start, items: mentionMatches(m.files, q)}
+	if m.drop == nil || !m.drop.mention || m.drop.q != buf || m.drop.end != caret {
+		m.drop = &dropState{q: buf, word: q, mention: true, start: start, end: caret, items: mentionMatches(m.files, q)}
 	}
 	if m.drop.dismissed || len(m.drop.items) == 0 {
 		return nil
@@ -249,8 +255,11 @@ func (m *model) argHints(cmd, arg string) []dropItem {
 	case "show":
 		for i := len(m.items.list) - 1; i >= 0; i-- { // newest first
 			it := m.items.list[i]
+			// The name quotes the item's own number — the preserved counter
+			// after a Reset, not its position — and the hint leaves the
+			// number out, because the name already carries it.
 			if n := strconv.Itoa(it.N); prefix(n) {
-				out = append(out, dropItem{name: n, hint: it.Line})
+				out = append(out, dropItem{name: n, hint: itemText(it.Line, it.N)})
 			}
 		}
 	case "resume":
@@ -294,8 +303,21 @@ func (m *model) completeFromDrop() tea.Cmd {
 	}
 	switch {
 	case d.mention:
-		// Replace the `@fragment` with the path and move on to the next word.
-		m.input.SetBuffer(m.input.Buffer()[:d.start] + "@" + d.items[d.cursor].name + " ")
+		// Replace the `@fragment` under the caret with the path and move on to
+		// the next word — the rest of the sentence stays.
+		buf, end := m.input.Buffer(), d.end
+		if end < d.start || end > len(buf) {
+			end = len(buf)
+		}
+		if i := strings.IndexAny(buf[end:], " 	\n"); i >= 0 {
+			end += i // the rest of the typed fragment belongs to the replacement
+		} else {
+			end = len(buf)
+		}
+		if end < len(buf) && buf[end] == ' ' {
+			end++ // the word's own separator stays one space
+		}
+		m.input.SetBuffer(buf[:d.start] + "@" + d.items[d.cursor].name + " " + buf[end:])
 	case d.hist:
 		// The remembered message replaces the query; it is not sent.
 		m.histSearch = false
@@ -358,14 +380,11 @@ func (m *model) dropdownKey(d *dropState, k tea.KeyPressMsg) (tea.Cmd, bool) {
 // most dropVisibleRows rows plus a dim key legend.
 func (m *model) dropdownPanel(d *dropState) string {
 	width := max(20, m.width)
-	limit := dropVisibleRows
-	if m.height > 0 {
-		limit = min(limit, max(3, m.height-11))
-	}
+	limit := m.listLimit(dropVisibleRows)
 	start, end := windowRange(d.cursor, len(d.items), limit)
 	var b strings.Builder
 	if d.hist && len(d.items) == 0 {
-		b.WriteString("  " + dim.Render("no history matches") + "\n")
+		b.WriteString("  " + m.th.mutedStyle(m.darkBG).Render("no history matches") + "\n")
 	}
 	for i := start; i < end; i++ {
 		it := d.items[i]
@@ -373,42 +392,26 @@ func (m *model) dropdownPanel(d *dropState) string {
 		if i == d.cursor {
 			mark = "❯ "
 		}
-		name := clampRunes(Sanitize(it.name), max(4, width-4))
+		name := clampCells(Sanitize(it.name), max(4, width-4))
 		line := mark + name
 		if hint := Sanitize(it.hint); hint != "" {
-			room := width - 5 - len([]rune(name))
+			room := width - 5 - ansi.StringWidth(name)
 			if room > 8 {
-				line += "  " + dim.Render(clampRunes(hint, room))
+				line += "  " + m.th.mutedStyle(m.darkBG).Render(clampCells(hint, room))
 			}
 		}
 		b.WriteString(line + "\n")
 	}
-	legend := "↑/↓ select · tab complete · esc dismiss"
+	legend := "↑/↓ select · tab complete · esc cancel"
 	if d.hist {
 		legend = "history — type to filter · ↑/↓ select · enter/tab use · esc cancel"
 	}
 	if d.mention {
-		legend = "↑/↓ select · tab/enter insert path · esc dismiss"
+		legend = "↑/↓ select · tab/enter insert path · esc cancel"
 	}
 	if len(d.items) > limit {
 		legend = fmt.Sprintf("%d/%d · ", d.cursor+1, len(d.items)) + legend
 	}
-	b.WriteString(dim.Render("  " + legend))
+	b.WriteString(m.th.mutedStyle(m.darkBG).Render(clampCells("  "+legend, max(1, width))))
 	return b.String()
-}
-
-// clampRunes cuts s to at most n runes, ellipsized (a plain rune count is
-// enough for one-line hints).
-func clampRunes(s string, n int) string {
-	if n <= 0 {
-		return ""
-	}
-	r := []rune(s)
-	if len(r) <= n {
-		return s
-	}
-	if n == 1 {
-		return "…"
-	}
-	return string(r[:n-1]) + "…"
 }

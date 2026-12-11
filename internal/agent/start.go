@@ -63,6 +63,12 @@ type StartOptions struct {
 	// front end that validates the model before starting (ACP's checkModel)
 	// hands it over, so the session does not build and discover a second one.
 	Registry *provider.Registry
+	// CaptureCodemodeDisplay asks the tool layer to record the display-only
+	// trace of each codemode call (the TUI's preview row and pager). It is off
+	// by default and set only by tui.Run: -p, ACP and `moca execute` leave it
+	// off, so the trace never widens what a non-interactive front end
+	// discloses.
+	CaptureCodemodeDisplay bool
 }
 
 // setup is what Start and Resume need before a session exists: the config
@@ -400,7 +406,8 @@ func build(o StartOptions, st *setup, w *session.Writer, system, model string, e
 		Trusted: o.Trusted, Headless: o.Headless, Mode: string(m),
 		ShellEnv:    tools.ShellEnv(os.Environ(), config.EnvRefs(cfg)),
 		WebProvider: cfg.Web.Search.Provider, WebKey: webKey,
-		SpillDir: st.spillDir, SpillPrefix: w.ID8() + "-"}
+		SpillDir: st.spillDir, SpillPrefix: w.ID8() + "-",
+		CaptureCodemodeDisplay: o.CaptureCodemodeDisplay}
 	shellRules, err := rules(cfg, o.Trusted)
 	if err != nil {
 		return nil, err

@@ -1,5 +1,42 @@
 # Changelog
 
+## v0.9.1 (2026-12-11)
+
+### TUI train — codemode receipts, item navigation, key reference, defect fixes
+
+A `codemode` call now leaves a display-only trace of what the host actually
+observed — commands with their real output, exit codes and refusals, stage
+rows with final pre→post diffs — recorded in memory, redacted and size-capped,
+reachable only by the interactive TUI. `-p`, ACP and `moca execute` never
+enable it, and it never enters sessions, journals or logs.
+
+The TUI renders it: a one-line scrollback row per call (file applies or
+commands first, operands in dispatch order, durations, fitted to the terminal
+width and sanitized) and a full pager body behind `/show N` and `ctrl+o` —
+the complete commands with their pre-truncation output, per-op outcomes, stage
+file rows with their diffs, and the program's return. A rejected program says
+why; a steered stop reads `stopped (cause)`. A replayed call shows its stored
+receipt facts plus a not-saved notice, never a fabricated trace; a reused call
+ID pairs with its own use, and a repaired crash's stub is never borrowed. A
+failed call pages a `failed` header with the envelope's status, class and
+message leading the body — never a success word. Item navigation is in:
+`[`/`]` step through numbered items (numbers survive `/clear` and resume),
+the pager header fits itself to the width, search folds case properly and
+its match counter follows the selection, `ctrl+c` closes the pager without
+touching the draft, and the pager owns the keyboard even when a modal sits
+behind it. The keyboard catalog is in: `Ctrl+/` (or `ctrl+_`) opens a
+searchable key-reference overlay anywhere, and `/help` ends with the same
+complete section — every key, per context, from one maintained list that
+states what the keys actually do. Twenty-one independent defects are fixed
+alongside: session deletion deletes on `y` only, `/copy` follows the
+session, `Ctrl+V` pastes through moca's own path, `/help` wraps to your
+terminal, a refused prompt keeps your draft, the frame stays inside the
+screen, and the `/show`, `@` and status-line nits are gone. The train closes
+with a hermetic TUI gate (`test/tuigate`): the built TUI runs in tmux against
+a scripted provider through the receipt, navigation, help, restart and
+codemode-off legs — each with a negative control — with no key, no network
+and no model spend.
+
 ## v0.9.0 (2026-12-02)
 
 ### codemode — experimental, opt-in

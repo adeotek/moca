@@ -9,10 +9,12 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"charm.land/bubbles/v2/textarea"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	"github.com/atotto/clipboard"
 	"github.com/charmbracelet/colorprofile"
 
 	"github.com/adeotek/moca/internal/agent"
@@ -105,11 +107,26 @@ type model struct {
 	histSearch bool
 	// drop is the live /command autocomplete state (derived from the draft;
 	// see dropdown.go).
-	drop   *dropState
-	pager  *pagerModel
-	status StatusInfo
-	width  int
-	height int
+	drop  *dropState
+	pager *pagerModel
+	// help is the Ctrl+/ key list: the catalog alone on the alt screen, above
+	// every other layer (see helpModel). While it is open, keys, pastes and
+	// held scrollback belong to it.
+	help *helpModel
+	// pendingModels is a model refresh that landed while an alt-screen view
+	// owned the screen. Its picker opens when the last such view closes, so a
+	// list the user cannot see never owns the keyboard (Task 5 row 2).
+	pendingModels *modelsRefreshedMsg
+	// pasteGen tags asynchronous clipboard reads: a session switch or a lost
+	// focus invalidates a read that started before it (Task 5 row 4).
+	pasteGen int
+	// emptyHints remembers which empty-list one-liners this session already
+	// printed (ctrl+o, alt+t): repeating the key must not flood the
+	// scrollback (Task 5 row 20).
+	emptyHints map[string]bool
+	status     StatusInfo
+	width      int
+	height     int
 	// darkBG: the terminal's reported background (defaults dark) — picks the
 	// scrollback message background variants (tea.BackgroundColorMsg).
 	darkBG bool
@@ -226,6 +243,14 @@ const approvalIdle = 700 * time.Millisecond
 // this, so the frame always fits and the top of the scrollback stays visible.
 // Longer drafts scroll inside the box.
 const inputChrome = 8
+
+// frameChrome is what every frame spends outside the panel, the live region
+// and the draft box: the two input rules and the two status rows. draftFloor
+// is the draft box's floor — the input never disappears, it only scrolls.
+const (
+	frameChrome = 4
+	draftFloor  = 1
+)
 
 // guardWindow is the gap between Views that proves the renderer flushed the
 // earlier frame: frames are drawn at most one frame interval apart, so after
@@ -493,13 +518,16 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.width, m.height = msg.Width, msg.Height
 		m.ta.MaxHeight = max(1, msg.Height-inputChrome)
 		m.ta.SetWidth(max(10, msg.Width)) // also re-fits the box height
+		if m.help != nil {
+			m.help.resize(msg.Width, msg.Height)
+		}
 		if m.pager != nil {
 			m.pager.resize(msg.Width, msg.Height)
 		}
 		return m, nil
 	case releaseMsg:
-		if m.pager != nil {
-			return m, nil // reopened meanwhile: keep holding
+		if m.altScreen() {
+			return m, nil // reopened, or another alt-screen view is still up: keep holding
 		}
 		return m, m.release()
 	case settleMsg:
@@ -524,6 +552,10 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case tea.BlurMsg:
 		m.blurred = true
+		// A clipboard read still in flight belongs to the window the user
+		// just left: drop it rather than paste into a draft they did not see
+		// (Task 5 row 4).
+		m.pasteGen++
 		return m, nil
 	case tea.KeyboardEnhancementsMsg:
 		m.kbdEnhanced = msg.SupportsKeyDisambiguation()
@@ -546,6 +578,18 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		markHint(m.opts.HintsPath, "shiftEnter")
 		return m, m.hold(m.printlnMuted("hint: this terminal can't report shift+enter; use alt+enter or ctrl+j for a newline (shown once)"))
 	case tea.PasteMsg:
+		if m.help != nil {
+			// The key list owns the keyboard: a paste lands in its query field
+			// only while that is being typed, never in the draft behind it.
+			m.help.paste(msg.Content)
+			return m, nil
+		}
+		if m.pager != nil {
+			// The pager owns the keyboard; a paste lands in the query field
+			// only while it is being typed, as one sanitized line.
+			m.pager.paste(msg.Content)
+			return m, nil
+		}
 		if m.login != nil {
 			switch m.login.step {
 			case loginEnterKey:
@@ -558,7 +602,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 		}
-		if m.pager == nil && m.pick == nil {
+		if m.pick == nil {
 			// Insert at the cursor like typed text; a chip's marker goes there too.
 			m.ta.InsertString(m.input.Prepare(msg.Content))
 			m.pullTextarea()
@@ -566,6 +610,23 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	case tea.KeyPressMsg:
+		if helpChord(msg) {
+			// Intercepted before every modal layer (picker, login, approval,
+			// pager): the chord is the one key that works everywhere, and the
+			// list it toggles is a static modal over whatever is behind it.
+			return m, m.toggleHelp()
+		}
+		if m.help != nil {
+			// The overlay is the topmost layer: it owns the keyboard until it
+			// closes, and nothing behind it is answered meanwhile.
+			return m, m.helpKey(msg)
+		}
+		if m.pager != nil {
+			// Routed before every modal state: View draws the pager alone
+			// over the alt screen, so it is the layer the user sees and the
+			// one that must own the keyboard (Task 5 row 2, minimal form).
+			return m, m.pagerKey(msg)
+		}
 		if m.login != nil {
 			return m, m.loginKey(msg)
 		}
@@ -575,6 +636,8 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.handleKey(msg)
 	case agentEventMsg:
 		return m, m.hold(m.handleAgent(msg.e))
+	case clipboardPasteMsg:
+		return m, m.applyClipboard(msg)
 	case runDoneMsg:
 		took := m.now().Sub(m.runStart)
 		cmd := m.hold(m.handleRunDone(msg))
@@ -584,6 +647,11 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, cmd
 	case approvalMsg:
 		m.approval = &approvalState{approvalMsg: msg}
+		// The prompt takes the keyboard: a history search or an open dropdown
+		// from the composer is not carried into it (Task 5 row 6), where esc
+		// means "deny" and tab would rewrite an invisible draft.
+		m.histSearch = false
+		m.drop = nil
 		return m, m.notify("moca: approval needed — allow `" + Sanitize(msg.q.Subject) + "`?")
 	case loginProgressMsg:
 		if m.login == nil {
@@ -596,20 +664,15 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.hold(m.handleLogoutDone(msg))
 	case modelsRefreshedMsg:
 		m.status.Transient = ""
-		if m.busy() || m.pick != nil || m.login != nil {
+		if m.altScreen() {
+			// The pager (or the key list) owns the screen: a picker opened now
+			// would be invisible yet own the keys. Hold the refresh until the
+			// last alt-screen view closes (Task 5 row 2).
+			pending := msg
+			m.pendingModels = &pending
 			return m, nil
 		}
-		var warn tea.Cmd
-		if msg.err != nil {
-			// The listing still opens: cloud models and declared ones work.
-			warn = m.printlnWarn("warning: " + msg.err.Error())
-		}
-		if m.unconfigured() {
-			// Setup mode: the discovery refreshed m.setupReg.
-			return m, tea.Batch(m.hold(warn), m.openSetupModelPicker())
-		}
-		m.openModelPicker(m.agent.Status().Model.Qualified())
-		return m, m.hold(warn)
+		return m, m.applyModelsRefreshed(msg)
 	case modelsClearedMsg:
 		m.status.Transient = ""
 		return m, m.hold(m.modelsClearedReport(msg))
@@ -633,9 +696,14 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-// hold defers a scrollback print while the pager (alt-screen) is open.
+// altScreen reports an alt-screen body view on screen: the pager or the Ctrl+/
+// key list. Held scrollback output is released only when the last one closes.
+func (m *model) altScreen() bool { return m.pager != nil || m.help != nil }
+
+// hold defers a scrollback print while an alt-screen view is open: Bubble Tea
+// writes tea.Println into the alt buffer, where it is lost.
 func (m *model) hold(cmd tea.Cmd) tea.Cmd {
-	if m.pager == nil || cmd == nil {
+	if !m.altScreen() || cmd == nil {
 		return cmd
 	}
 	m.held = append(m.held, cmd)
@@ -692,19 +760,15 @@ func (m *model) forward(k tea.KeyPressMsg) tea.Cmd {
 }
 
 func (m *model) handleKey(k tea.KeyPressMsg) tea.Cmd {
+	if m.help != nil {
+		// Defensive like the pager branch below: Update routes a visible key
+		// list first, so a direct caller must not reach the composer either.
+		return m.helpKey(k)
+	}
 	if m.pager != nil {
-		if k.String() == "ctrl+c" {
-			return m.ctrlC()
-		}
-		open, cmd := m.pager.update(k)
-		if !open {
-			m.pager = nil
-			// Not released at once: the renderer leaves the alt screen on its
-			// next flush, and a Println that lands before that is written to
-			// the alt screen and lost (see releaseMsg).
-			return tea.Batch(cmd, tea.Tick(pagerSettle, func(time.Time) tea.Msg { return releaseMsg{} }))
-		}
-		return cmd
+		// Defensive: Update routes a visible pager first; a direct caller must
+		// not fall through to the composer either.
+		return m.pagerKey(k)
 	}
 	if m.approval != nil {
 		if cmd, handled := m.approvalKey(k); handled {
@@ -719,6 +783,10 @@ func (m *model) handleKey(k tea.KeyPressMsg) tea.Cmd {
 		}
 	}
 	switch k.String() {
+	case "ctrl+v":
+		// The clipboard belongs to the composer: read it here, insert at the
+		// cursor through the paste path (Task 5 row 4).
+		return m.pasteClipboard()
 	case "enter":
 		return m.submit()
 	case "shift+enter", "alt+enter", "ctrl+j":
@@ -748,13 +816,17 @@ func (m *model) handleKey(k tea.KeyPressMsg) tea.Cmd {
 		}
 		if it, ok := m.items.Last(); ok {
 			m.openPager(it)
+			return nil
 		}
-		return nil
+		// A key that looks dead is a bug: say what there is to see, once —
+		// a held key must not flood the scrollback (Task 5 row 20).
+		return m.emptyNotice("tools", "No tool output yet")
 	case "alt+t":
 		if it, ok := m.items.LastOfKind("thinking"); ok {
 			m.openPager(it)
+			return nil
 		}
-		return nil
+		return m.emptyNotice("thinking", "No thinking block in this session")
 	case "shift+tab":
 		return m.cycleMode()
 	case "ctrl+t":
@@ -786,6 +858,20 @@ func (m *model) handleKey(k tea.KeyPressMsg) tea.Cmd {
 	return m.forward(k)
 }
 
+// emptyNotice prints a muted one-liner for a key whose list is empty, at most
+// once per session and kind: the mode badge and the panel above the input are
+// never touched, the note only lands in the scrollback above them.
+func (m *model) emptyNotice(kind, text string) tea.Cmd {
+	if m.emptyHints == nil {
+		m.emptyHints = map[string]bool{}
+	}
+	if m.emptyHints[kind] {
+		return nil
+	}
+	m.emptyHints[kind] = true
+	return m.printlnMuted(text)
+}
+
 // ctrlC clears a non-empty draft, or arms quit on an empty one (a second
 // press within a second quits); the armed state shows a hint until it
 // expires.
@@ -805,24 +891,179 @@ func (m *model) openPager(it Item) {
 	m.pager = newPager(it, max(20, m.width), max(6, m.height), m.th.colors(m.darkBG).Accent)
 }
 
+// pagerKey routes a key to the visible pager. The pager is the topmost input
+// layer — View draws it alone, over the alt screen — so it owns the keyboard
+// even while a picker or login state exists behind it. `[`/`]` switch items
+// only outside the search field: while the query is being typed they are
+// literal characters.
+func (m *model) pagerKey(k tea.KeyPressMsg) tea.Cmd {
+	if !m.pager.typing {
+		switch k.String() {
+		case keyItemPrev:
+			m.switchItem(-1)
+			return nil
+		case keyItemNext:
+			m.switchItem(+1)
+			return nil
+		}
+	}
+	open, cmd := m.pager.update(k)
+	if !open {
+		m.pager = nil
+		return m.closeAltScreen(cmd)
+	}
+	return cmd
+}
+
+// closeAltScreen ends an alt-screen view: it schedules the release of the
+// held scrollback — not at once, because the renderer leaves the alt screen on
+// its next flush and a Println that lands before that is written to the alt
+// screen and lost (see releaseMsg; the release is a no-op while another
+// alt-screen view is up) — and consumes a model refresh deferred while the
+// view owned the screen, so its picker opens on the way back (Task 5 row 2).
+// Every close path shares it: the pager's keys, the key list's keys and the
+// ctrl+/ toggle, so no close can leak the request to an unrelated one.
+func (m *model) closeAltScreen(cmd tea.Cmd) tea.Cmd {
+	return tea.Batch(cmd, tea.Tick(pagerSettle, func(time.Time) tea.Msg { return releaseMsg{} }), m.releasePendingModels())
+}
+
+// helpChord reports the key-list toggle in both wire spellings the decoder
+// produces for the chord (F9): `ESC[47;5u` arrives as ctrl+/, `ESC[95;5u` and
+// the legacy 0x1f byte as ctrl+_. Bare /, ? and _ are ordinary typing and are
+// never matched — nor is ctrl+o.
+func helpChord(k tea.KeyPressMsg) bool {
+	switch k.String() {
+	case "ctrl+/", "ctrl+_":
+		return true
+	}
+	return false
+}
+
+// helpModel is the Ctrl+/ key list: the catalog alone on the alt screen. It is
+// a pagerModel with n == 0 — unnumbered, so its header drops the `[/] prev/next`
+// hint — and the two views share one search, one scroll and one close
+// implementation. `[`/`]` do nothing over it: the item route is pagerKey's
+// switch, which helpKey never calls, not a branch pagerModel.update has.
+// Nothing behind it is touched (a pager's offset and query, a picker's
+// selection, an approval), so closing restores the origin exactly.
+type helpModel struct{ pagerModel }
+
+// helpPendingHint is the overlay's pending-approval segment. Unlike the pager's
+// it names its own chord, because the chord is what returns to the question.
+const helpPendingHint = "⚠ approval pending — ctrl+/ or q returns"
+
+// newHelpOverlay builds the key list for the current size. Its body is the
+// catalog /help ends with (keyBindingsText) — the same content, /help wrapped
+// at the terminal width and this one left for the viewport's soft wrap — so
+// the two surfaces cannot disagree.
+func newHelpOverlay(km keyMaps, w, h int, accent string) *helpModel {
+	body := keyBindingsText(keyCatalog(km))
+	// The same body view the pager builds: one constructor, so the two
+	// alt-screen views cannot drift.
+	vp := newBodyView(w, h, accent)
+	vp.SetContent(body)
+	return &helpModel{pagerModel{vp: vp, title: "Key bindings", body: body, pendingHint: helpPendingHint}}
+}
+
+// toggleHelp opens or closes the key list. Opening costs nothing behind it:
+// the catalog is static binding data, so a draft, a picker or an approval is
+// left exactly as it was.
+func (m *model) toggleHelp() tea.Cmd {
+	if m.help != nil {
+		m.help = nil
+		return m.closeAltScreen(nil)
+	}
+	m.help = newHelpOverlay(m.keyMaps(), max(20, m.width), max(6, m.height), m.th.colors(m.darkBG).Accent)
+	return nil
+}
+
+// helpKey routes a key to the key list. The body keys are pagerModel.update's
+// (search, n/N, g/G, q/esc); `ctrl+c` closes there like q and never reaches
+// m.ctrlC() behind the screen, where it would clear or quit a draft the user
+// cannot see (V2-11).
+func (m *model) helpKey(k tea.KeyPressMsg) tea.Cmd {
+	open, cmd := m.help.update(k)
+	if !open {
+		m.help = nil
+		return m.closeAltScreen(cmd)
+	}
+	return cmd
+}
+
+// switchItem opens the item delta places away in the live list, resolved at
+// keypress time so an item appended while the pager is open is reachable. A
+// boundary — or an unnumbered approval pager — is a no-op that leaves scroll
+// and search state intact. The switch reuses openPager: a fresh pager starts
+// at the top with no query, the alt screen stays, and held scrollback prints
+// keep holding (only a close releases them).
+func (m *model) switchItem(delta int) {
+	if m.pager == nil || m.pager.n == 0 {
+		return
+	}
+	it, ok := m.items.Get(m.pager.n + delta)
+	if !ok {
+		return
+	}
+	m.openPager(it)
+}
+
 // submit classifies and dispatches the input line (enter).
+//
+// Classification comes first: a refusal must never destroy what the user
+// wrote. The composer is cleared and the line remembered only once the input
+// is actually accepted — a draft (paste chips included) refused during a
+// /compact or a `!` command stays editable, and a `!` line refused while a
+// run, a /compact or another shell command is in flight is never consumed or
+// echoed either (Task 5 row 7).
 func (m *model) submit() tea.Cmd {
 	text := m.input.Text()
 	if strings.TrimSpace(text) == "" {
 		return nil
 	}
 	parsed, err := ParseInput(text, m.opts.Prompts, m.agentSkills())
-	m.input.Submit()
-	m.histSearch = false
-	appendHistory(m.opts.HistoryPath, m.opts.Start.Workdir, text)
-	m.syncTextarea()
 	if err != nil {
 		return m.printlnError("error: " + err.Error())
 	}
+	if parsed.Kind == KindText || parsed.Kind == KindPrompt || parsed.Kind == KindSkill {
+		// Text is refused here, before the composer is touched. A run
+		// accepts it as steering instead, so only the two idle refusals
+		// count.
+		if !m.running {
+			if m.compacting {
+				return m.println("a /compact is still running — wait for it to finish")
+			}
+			if m.shellBusy {
+				return m.refuseBusy()
+			}
+		}
+	}
+	if parsed.Kind == KindShell {
+		// The shell arm refuses here for the same reason, before the same
+		// clear: a refused `!` keeps its draft, its history and a quiet
+		// scrollback, and only an accepted submission is consumed and
+		// echoed (Task 5 row 7). `!!` is local-only and always runs.
+		if m.running {
+			// `!` output enters the transcript; appending it between a tool
+			// batch's results would diverge from the wire ordering the
+			// rebuild guarantees.
+			return m.printlnContent("finish or interrupt the run first (esc) — !! runs locally now")
+		}
+		if m.compacting {
+			// A note appended while a compaction summarizes could be excluded
+			// from the summary (and land before the cut boundary, vanishing
+			// from the rebuilt context).
+			return m.println("a /compact is still running — wait for it to finish")
+		}
+		if m.shellBusy {
+			return m.refuseBusy()
+		}
+	}
+	m.acceptInput(text)
 	switch parsed.Kind {
 	case KindText, KindPrompt, KindSkill:
 		if m.unconfigured() {
-			// Nothing can run yet; the red notice says how to fix it.
+			// Nothing can run yet; the red notice says how to fix it. The
+			// input is consumed: the notice is the answer to it.
 			return m.printlnSetupNotice()
 		}
 		typed := typedText(parsed) // a template body or a skill message is not what the user typed
@@ -831,12 +1072,6 @@ func (m *model) submit() tea.Cmd {
 				m.agent.Steer(parsed.Text, typed)
 			}
 			return m.printlnMuted("↳ queued: " + firstLineOf(parsed.Text))
-		}
-		if m.compacting {
-			return m.println("a /compact is still running — wait for it to finish")
-		}
-		if m.shellBusy {
-			return m.refuseBusy()
 		}
 		return m.startRunTyped(parsed.Text, typed)
 	case KindCommand:
@@ -852,25 +1087,22 @@ func (m *model) submit() tea.Cmd {
 	return nil
 }
 
-// submitShell starts (or refuses) a `!` / `!!` command.
+// acceptInput consumes the submitted draft: it clears the composer (and its
+// paste chips), remembers the line for ↑ and persists it. Only an accepted
+// input reaches this point.
+func (m *model) acceptInput(text string) {
+	m.input.Submit()
+	m.histSearch = false
+	appendHistory(m.opts.HistoryPath, m.opts.Start.Workdir, text)
+	m.syncTextarea()
+}
+
+// submitShell starts an accepted `!` / `!!` command. The refusals live in
+// submit, before the composer is touched: by the time this runs the line has
+// been accepted.
 func (m *model) submitShell(parsed Parsed) tea.Cmd {
 	switch parsed.Kind {
 	case KindShell:
-		if m.running {
-			// `!` output enters the transcript; appending it between a tool
-			// batch's results would diverge from the wire ordering the
-			// rebuild guarantees. `!!` (local-only) stays available.
-			return m.printlnContent("finish or interrupt the run first (esc) — !! runs locally now")
-		}
-		if m.compacting {
-			// A note appended while a compaction summarizes could be excluded
-			// from the summary (and land before the cut boundary, vanishing
-			// from the rebuilt context).
-			return m.println("a /compact is still running — wait for it to finish")
-		}
-		if m.shellBusy {
-			return m.refuseBusy()
-		}
 		m.shellBusy, m.shellText = true, parsed.Text
 		return tea.Batch(m.shellCmd(false, parsed.Text), m.beginActivity())
 	case KindShellLocal:
@@ -913,14 +1145,16 @@ func (m *model) runCommand(c Parsed) tea.Cmd {
 		// The command column reads in the theme's help blue; the descriptions
 		// stay at the terminal's default foreground (§3.5).
 		st := m.th.helpCmdStyle(m.darkBG)
-		return m.println(StyledHelpText(m.opts.Prompts, m.allSkills(), func(s string) string { return st.Render(s) }))
+		return m.println(helpTextAt(m.opts.Prompts, m.allSkills(), m.keyMaps(), func(s string) string { return st.Render(s) }, m.width))
 	case "exit":
 		return m.quit()
 	case "copy":
 		if m.lastAssistant == "" {
 			return m.printlnMuted("nothing to copy yet")
 		}
-		return tea.Sequence(tea.SetClipboard(m.lastAssistant), m.printlnMuted(fmt.Sprintf("copied %d chars (OSC 52)", len(m.lastAssistant))))
+		// Rune count, not bytes: a non-ASCII answer must not claim a bigger
+		// clipboard payload than it has (Task 5 row 3).
+		return tea.Sequence(tea.SetClipboard(m.lastAssistant), m.printlnMuted(fmt.Sprintf("copied %d chars (OSC 52)", utf8.RuneCountInString(m.lastAssistant))))
 	case "show":
 		n, err := strconv.Atoi(c.Args)
 		if err != nil {
@@ -1077,7 +1311,8 @@ func (m *model) runCommand(c Parsed) tea.Cmd {
 			return cmd
 		}
 		m.compacting = true
-		m.status.Transient = "compacting…"
+		// The activity row already says "compacting… · esc to cancel": a
+		// transient in the cost field would say it twice (Task 5 row 17).
 		return tea.Batch(m.compactCmd(), m.beginActivity())
 	case "cost":
 		u := st.Usage
@@ -1093,6 +1328,12 @@ func (m *model) runCommand(c Parsed) tea.Cmd {
 		return m.println(fmt.Sprintf("in %s (fresh %s · cache read %s · cache write %s) · out %s · %s",
 			FmtTokens(u.Input+u.CacheRead+u.CacheWrite), FmtTokens(u.Input), FmtTokens(u.CacheRead), FmtTokens(u.CacheWrite), FmtTokens(u.Output), cost))
 	case "undo":
+		// /undo writes the worktree: it belongs with every other mutating
+		// command behind the mid-run refusal (Task 5 row 8). A run's own
+		// edits must not be rolled back under it.
+		if cmd, refused := m.refuseRunning(); refused {
+			return cmd
+		}
 		msg, err := m.agent.Undo()
 		if err != nil {
 			return m.printlnError("error: " + err.Error())
@@ -1164,6 +1405,90 @@ func (m *model) modelList(cur string) string {
 		lines = append(lines, mark+mo.Qualified())
 	}
 	return strings.Join(lines, "\n")
+}
+
+// clipboardPasteMsg carries the result of a clipboard read off the UI
+// goroutine. The composer reads the clipboard itself (ctrl+v): Bubbles'
+// textarea answers the same key with a private pasteMsg the app never sees, so
+// the paste used to vanish (Task 5 row 4).
+type clipboardPasteMsg struct {
+	text string
+	err  error
+	gen  int
+}
+
+// readClipboard reads the system clipboard — atotto/clipboard, the reader
+// Bubbles' textarea already uses (a direct require since Task 5 row 4). Tests
+// replace it with a fake: no unit test touches the real clipboard.
+var readClipboard = clipboard.ReadAll
+
+// pasteClipboard starts a clipboard read off the UI goroutine, tagged with the
+// paste generation it was started in.
+func (m *model) pasteClipboard() tea.Cmd {
+	read, gen := readClipboard, m.pasteGen
+	return func() tea.Msg {
+		s, err := read()
+		return clipboardPasteMsg{text: s, err: err, gen: gen}
+	}
+}
+
+// applyClipboard inserts a finished read at the cursor through the same
+// Prepare/paste-chip path a bracketed paste takes. The read is asynchronous,
+// so it is dropped when the draft's context changed while it ran — a session
+// switch or a lost focus (pasteGen), or a layer that hides the draft (the key
+// list, the pager, the login wizard, a picker): pasting into a draft the user
+// cannot see is exactly what the guard prevents. A pending approval is not
+// such a layer — the draft stays visible and editable under the prompt, so a
+// paste lands there like typing does. A failed read keeps the draft and names
+// the terminal's own paste, which still works where no clipboard helper is
+// installed.
+func (m *model) applyClipboard(msg clipboardPasteMsg) tea.Cmd {
+	if msg.gen != m.pasteGen || m.help != nil || m.pager != nil || m.login != nil || m.pick != nil {
+		return nil
+	}
+	if msg.err != nil {
+		return m.printlnMuted("clipboard read failed (" + msg.err.Error() + ") — paste with your terminal's own paste (ctrl+shift+v or the middle button)")
+	}
+	if msg.text == "" {
+		return nil
+	}
+	m.ta.InsertString(m.input.Prepare(msg.text))
+	m.pullTextarea()
+	m.lastTyped = m.now()
+	return nil
+}
+
+// applyModelsRefreshed reports a finished model refresh: the warning (a
+// provider that could not be listed) and the picker. Callers route it here
+// only when no modal owns the keys.
+func (m *model) applyModelsRefreshed(msg modelsRefreshedMsg) tea.Cmd {
+	if m.busy() || m.pick != nil || m.login != nil {
+		return nil
+	}
+	var warn tea.Cmd
+	if msg.err != nil {
+		// The listing still opens: cloud models and declared ones work.
+		warn = m.printlnWarn("warning: " + msg.err.Error())
+	}
+	if m.unconfigured() {
+		// Setup mode: the discovery refreshed m.setupReg.
+		return tea.Batch(m.hold(warn), m.openSetupModelPicker())
+	}
+	m.openModelPicker(m.agent.Status().Model.Qualified())
+	return m.hold(warn)
+}
+
+// releasePendingModels opens the picker of a refresh deferred by an
+// alt-screen view. It runs when such a view closes: while another one still
+// covers the screen the request keeps waiting, and a layer the user has
+// entered since (a picker, a login, an approval, a run) supersedes it.
+func (m *model) releasePendingModels() tea.Cmd {
+	if m.pendingModels == nil || m.altScreen() {
+		return nil
+	}
+	msg := *m.pendingModels
+	m.pendingModels = nil
+	return m.applyModelsRefreshed(msg)
 }
 
 // openModelPicker lists every model, the current one preselected; models of
@@ -1298,10 +1623,21 @@ func (m *model) restartSession() tea.Cmd {
 	m.agent = a
 	m.start = opts
 	m.sessionUsed = false
-	m.items = Items{}
+	m.items.Reset()
 	m.live.Reset()
 	m.md = mdState{}
 	m.thinking.Reset()
+	// /copy names the *open* session's answer: a new, empty session has
+	// nothing to copy until it answers something itself (Task 5 row 3).
+	m.lastAssistant = ""
+	// A clipboard read started in the old session must not land here, the
+	// one-time empty-list notes belong to the session they were shown in, and
+	// a model refresh held for an alt-screen close is dropped: it names the
+	// session it was requested in, and its picker must not pop over the new
+	// one's transcript (Task 5 row 2).
+	m.pasteGen++
+	m.emptyHints = nil
+	m.pendingModels = nil
 	m.status.Transient = ""
 	m.refreshStatus()
 	// The bar's branch survives /clear; re-resolve it for the new session.
@@ -1398,7 +1734,7 @@ func (m *model) handleAgent(e agent.Event) tea.Cmd {
 		return m.flushThinking()
 	case agent.ToolEnd:
 		m.toolBusy, m.toolArg = "", ""
-		it := m.items.AddTool(e.Call, e.Result)
+		it := m.items.AddTool(e.Call, e.Result, m.width)
 		m.refreshStatus()
 		item := m.printItem(it.Line, e.Result.IsError)
 		if e.Call.Name == "edit" && !e.Result.IsError {
@@ -1432,19 +1768,22 @@ func (m *model) handleAgent(e agent.Event) tea.Cmd {
 		return m.printlnWarn("warning: " + e.Text)
 	case agent.ContextPressure:
 		m.refreshStatus()
-		return m.printlnMuted(fmt.Sprintf("⋯ context pressure: %d/%d tokens (trigger %d) — continuing below the ceiling", e.Input, e.Ceiling, e.Threshold))
+		return m.printlnMuted(fmt.Sprintf("⋯ context pressure: %s/%s tokens (trigger %s) — continuing below the ceiling", FmtTokens(e.Input), FmtTokens(e.Ceiling), FmtTokens(e.Threshold)))
 	case agent.Note:
 		return m.printlnMuted(e.Text)
 	case agent.Compacted:
 		m.status.Transient = ""
 		m.refreshStatus()
-		return m.printlnMuted(fmt.Sprintf("⋯ compacted: %d → %d tokens", e.TokensBefore, e.TokensAfter))
+		return m.printlnMuted(fmt.Sprintf("⋯ compacted: %s → %s tokens", FmtTokens(e.TokensBefore), FmtTokens(e.TokensAfter)))
 	case agent.Resumed:
 		m.sessionUsed = true
 		head := m.printlnMuted(fmt.Sprintf("resumed %s (%d messages)", e.ID8, e.Messages))
 		if m.agent == nil {
 			return head
 		}
+		// /copy follows the session: seed the last answer from the whole
+		// history, not the replayed window (which is cut at replayTurns).
+		m.lastAssistant = lastAssistantText(m.agent.History())
 		return tea.Sequence(head, m.replay(m.agent.History(), replayTurns, m.agent.NudgeTexts()))
 	case agent.SteeringApplied:
 		return m.printlnMuted("↳ sent: " + strings.Join(e.Texts, " · "))
@@ -1535,33 +1874,79 @@ func (m *model) View() tea.View {
 		rows := strings.Count(body, "\n") + 1
 		return tea.NewView(body + m.padForShrink(rows, rows-1))
 	}
+	if m.help != nil {
+		// The key list is the topmost layer: drawn over the alt screen with the
+		// same keyboard flags as the composer and the pager (row 6b's pairing —
+		// every alt-screen view carries them).
+		v := tea.NewView(m.help.view(m.approval != nil))
+		v.AltScreen = true
+		v.KeyboardEnhancements = tea.KeyboardEnhancements{ReportAllKeysAsEscapeCodes: true, ReportAlternateKeys: true}
+		v.ReportFocus = true
+		return v
+	}
 	if m.pager != nil {
 		v := tea.NewView(m.pager.view(m.approval != nil))
 		v.AltScreen = true
+		// The same keyboard flags as the composer view: leaving the alt screen
+		// must not drop the all-keys/alternate-key reporting the composer
+		// asked for (a shifted symbol would lose its shift on the way back).
+		v.KeyboardEnhancements = tea.KeyboardEnhancements{ReportAllKeysAsEscapeCodes: true, ReportAlternateKeys: true}
+		v.ReportFocus = true
 		return v
 	}
 	var sb strings.Builder
+	// The quit-armed hint is a frame row like any other when it is up.
+	quitHint := m.input.QuitArmed(m.now())
+	hintRows := 0
+	if quitHint {
+		hintRows = 1
+	}
+	// One frame budget (Task 5 row 10): the two input rules and the two status
+	// rows are fixed, the quit hint takes its row when armed, and the draft box
+	// never falls below its floor; the panel and the live region share what is
+	// left. The panel is built first — the live region is scrollback that has
+	// not committed yet, so it may only use the rows the panel leaves — and it
+	// is told how many rows it may spend in all: a streaming response reserves
+	// one, so an approval's command detail (the one flexible part of a panel)
+	// gives way before the live text or the draft do. The live region itself
+	// gives way to zero before the draft floor (Task 5 row 9).
+	liveReserve := 0
 	if m.live.Len() > 0 {
-		sb.WriteString(m.liveResponse(m.live.String()))
-		sb.WriteString("\n")
+		liveReserve = 1
 	}
-	if m.login != nil {
-		sb.WriteString(m.panelSeparator() + m.loginPanel() + "\n")
-	} else if m.pick != nil {
-		sb.WriteString(m.panelSeparator() + m.pickerPanel() + "\n")
-	} else if m.approval != nil {
-		rows := approvalDetailRows
+	panelBudget := -1 // no height known yet: the panel keeps its natural rows
+	if m.height > 0 {
+		panelBudget = max(0, m.height-frameChrome-draftFloor-hintRows-liveReserve)
+	}
+	panel := m.panelBlock(panelBudget)
+	panelRows := strings.Count(panel, "\n")
+	liveRows := 0
+	if m.live.Len() > 0 {
+		live := m.liveResponse(m.live.String())
 		if m.height > 0 {
-			// The picker rows sit above the command lines.
-			rows = min(rows, max(1, m.height-inputChrome-4-len(m.approval.options())))
+			live = tailRows(live, max(0, m.height-frameChrome-draftFloor-hintRows-panelRows))
 		}
-		sb.WriteString(m.panelSeparator() + approvalPanel(m.approval, max(20, m.width), rows, m.th, m.darkBG) + "\n")
-	} else if m.busy() {
-		sb.WriteString(m.activityLine() + "\n")
-	} else if d := m.dropdown(); d != nil {
-		sb.WriteString(m.panelSeparator() + m.dropdownPanel(d) + "\n")
+		if live != "" {
+			liveRows = strings.Count(live, "\n") + 1
+			sb.WriteString(live)
+			sb.WriteString("\n")
+		}
 	}
-	if m.input.QuitArmed(m.now()) {
+	if m.height > 0 {
+		// The draft shrinks to what the frame has left (it scrolls inside)
+		// but keeps its floor; the inputChrome cap still keeps a full-height
+		// draft from eating the scrollback.
+		budget := min(max(1, m.height-inputChrome), max(draftFloor, m.height-frameChrome-hintRows-panelRows-liveRows))
+		if budget != m.ta.MaxHeight {
+			m.ta.MaxHeight = budget
+			// The box height is recomputed from MaxHeight on a width or
+			// value change: re-fit it now, or this frame still draws the
+			// old height.
+			m.ta.SetWidth(max(10, m.width))
+		}
+	}
+	sb.WriteString(panel)
+	if quitHint {
 		sb.WriteString(dim.Render("press ctrl+c again to quit") + "\n")
 	}
 	sb.WriteString(m.rule())
@@ -1593,6 +1978,50 @@ func (m *model) View() tea.View {
 	// Focus reports tell us when to notify (see notify).
 	v.ReportFocus = true
 	return v
+}
+
+// panelBlock is the panel above the input — the login wizard, the picker, the
+// approval prompt, the activity row or the dropdown — separator included, or
+// "" when none is up. View renders it after the live region and passes the
+// rows it may draw in all, so an approval's command detail (the only flexible
+// part of a panel) gives way before the rows the frame has already promised
+// the live region and the draft. budget < 0 means the height is not known yet
+// (before the first WindowSizeMsg): the panel keeps its natural rows.
+func (m *model) panelBlock(budget int) string {
+	switch {
+	case m.login != nil:
+		return m.panelSeparator() + m.loginPanel() + "\n"
+	case m.pick != nil:
+		return m.panelSeparator() + m.pickerPanel() + "\n"
+	case m.approval != nil:
+		rows := approvalDetailRows
+		if budget >= 0 {
+			// The separator and the question take two rows, each option one;
+			// the command detail gets the exact remainder.
+			rows = min(rows, max(0, budget-2-len(m.approval.options())))
+		}
+		return m.panelSeparator() + approvalPanel(m.approval, max(20, m.width), rows, m.th, m.darkBG) + "\n"
+	case m.busy():
+		return m.activityLine() + "\n"
+	}
+	if d := m.dropdown(); d != nil {
+		return m.panelSeparator() + m.dropdownPanel(d) + "\n"
+	}
+	return ""
+}
+
+// tailRows keeps the last n rows of s. The live region uses it: when the whole
+// of what is streaming cannot fit above the chrome, the newest rows are the
+// ones worth showing.
+func tailRows(s string, n int) string {
+	if n <= 0 {
+		return ""
+	}
+	lines := strings.Split(s, "\n")
+	if len(lines) <= n {
+		return s
+	}
+	return strings.Join(lines[len(lines)-n:], "\n")
 }
 
 // padForShrink returns the blank rows to append below a frame of the given
@@ -1651,11 +2080,11 @@ func (m *model) activityLine() string {
 	case m.compacting:
 		what, hint = "compacting", "esc to cancel"
 	case m.shellBusy && !m.running:
-		what = "$ " + clampRunes(Sanitize(firstLineOf(m.shellText)), max(10, m.width-40))
+		what = "$ " + clampCells(Sanitize(firstLineOf(m.shellText)), max(10, m.width-40))
 	case m.toolBusy != "":
 		what = Sanitize(m.toolBusy)
 		if m.toolArg != "" {
-			what += " " + clampRunes(m.toolArg, max(10, m.width-50))
+			what += " " + clampCells(m.toolArg, max(10, m.width-50))
 		}
 	case m.thinking.Len() > 0 && m.live.Len() == 0:
 		what = "thinking"
@@ -1731,8 +2160,9 @@ func (m *model) statusLine() string {
 }
 
 // badgeText is the plain badge text for one status-bar badge: a single
-// Title-Case word per state (Default · Auto · Yolo · Plan). Plan is its own
-// badge — it rides only on the default mode, so there is no combined form.
+// Title-Case word per state (Ask · Auto · Yolo · Plan) — the same words the
+// /mode notice and the picker use, capitalised. Plan is its own badge — it
+// rides only on the ask mode, so there is no combined form.
 func badgeText(mode agent.PermMode, plan bool) string {
 	return modeBadgeText(mode, plan)
 }
@@ -1781,6 +2211,10 @@ func Run(ctx context.Context, o AppOptions) error {
 	pipe := newEventPipe()
 	o.Start.Emit = pipe.emit
 	o.Start.Ask = newAsker(func(msg tea.Msg) { p.Send(msg) })
+	// The display-only codemode trace is an interactive-session feature: /clear
+	// and /resume inherit the flag through m.start, and no other front end sets
+	// it.
+	o.Start.CaptureCodemodeDisplay = true
 	var a *agent.Agent
 	var err error
 	switch {

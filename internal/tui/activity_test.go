@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
@@ -146,6 +147,28 @@ func TestViewCursorInsideInputBox(t *testing.T) {
 	}
 }
 
+// The streamed live response has a row budget: a long delta must not push the
+// input box and the status bar off the screen, or hide the frame's head. The
+// newest rows win (Task 5 row 9).
+func TestLiveResponseFitsTheFrame(t *testing.T) {
+	for _, size := range []struct{ w, h int }{{120, 40}, {80, 24}, {80, 12}} {
+		m := newTestModel()
+		m.Update(tea.WindowSizeMsg{Width: size.w, Height: size.h})
+		m.running = true
+		m.Update(agentEventMsg{agent.TextDelta{Text: strings.Repeat("abcdef ", 1000)}}) // 6000+ chars
+		if m.live.Len() == 0 {
+			t.Fatal("setup: the delta must stay live")
+		}
+		v := m.View()
+		if got := strings.Count(v.Content, "\n") + 1; got > size.h {
+			t.Fatalf("%dx%d: a long live delta rendered %d rows", size.w, size.h, got)
+		}
+		if !strings.Contains(v.Content, "abcdef ") {
+			t.Fatal("the newest live text must stay visible")
+		}
+	}
+}
+
 // A frame is never shorter than the cursor row the renderer may still
 // remember (the inline renderer mis-clamps it otherwise and strands the old
 // frame's top rows in the scrollback): after a tall draft is cleared the
@@ -244,7 +267,7 @@ func TestThinkingReadableInPager(t *testing.T) {
 	if got := printed(cmd); !strings.Contains(got, "thinking 1 line · alt+t to read") {
 		t.Fatalf("thinking line lacks the hint: %q", got)
 	}
-	m.items.AddTool(llm.ToolCall{Name: "ls"}, tools.Result{Summary: "2 entries"})
+	m.items.AddTool(llm.ToolCall{Name: "ls"}, tools.Result{Summary: "2 entries"}, 0)
 	m.Update(key("alt+t"))
 	if m.pager == nil {
 		t.Fatal("alt+t must open the pager on the thinking block")
@@ -294,5 +317,125 @@ func TestPagerCloseDefersTheRelease(t *testing.T) {
 	m.pager = &pagerModel{}
 	if _, cmd := m.Update(releaseMsg{}); cmd != nil || len(m.held) != 1 {
 		t.Fatal("a reopened pager keeps the output held")
+	}
+}
+
+// Numbers stay unique for the whole process: /clear and /resume call
+// Items.Reset, which keeps the counter, so the rows left in the scrollback
+// never name a live item again. /show resolves the preserved numbers, `[` from
+// the oldest live item has no predecessor to step to (the reset's numbers are
+// gone) and `]` walks the post-reset items in order (V2-2, V3-11).
+func TestItemNumbersSurviveReset(t *testing.T) {
+	m := newTestModel()
+	m.items.AddThinking("a\n", 0) // #1
+	m.items.AddThinking("b\n", 0) // #2
+	m.items.Reset()
+	m.items.AddThinking("c\n", 0) // #3
+	m.items.AddThinking("d\n", 0) // #4
+	if it, ok := m.items.Get(4); !ok || it.N != 4 {
+		t.Fatalf("Get is number-keyed: %+v %v", it, ok)
+	}
+	if _, ok := m.items.Get(2); ok {
+		t.Fatal("a cleared number names nothing")
+	}
+	if last, ok := m.items.Last(); !ok || last.N != 4 {
+		t.Fatalf("Last reads the list tail: %+v", last)
+	}
+	show := func(n string) {
+		m.pager = nil
+		m.input.SetBuffer("/show " + n)
+		m.syncTextarea()
+		_, cmd := m.Update(key("enter"))
+		simulate(m, cmd)
+	}
+	show("4") // above the list length: only the number finds it
+	if m.pager == nil || m.pager.n != 4 || !strings.Contains(m.pager.vp.GetContent(), "d") {
+		t.Fatalf("/show 4 opens the fourth item: %q", pagerTitle(m))
+	}
+	show("3")
+	m.Update(key("["))
+	if m.pager == nil || m.pager.n != 3 {
+		t.Fatalf("[ at the oldest live item is a no-op: %q", pagerTitle(m))
+	}
+	m.Update(key("]"))
+	if m.pager == nil || m.pager.n != 4 {
+		t.Fatalf("] walks the post-reset items in order: %q", pagerTitle(m))
+	}
+	m.Update(key("]"))
+	if m.pager.n != 4 {
+		t.Fatal("] at the newest live item is a no-op")
+	}
+	// The /show completions quote Item.N, and their hint does not repeat it.
+	m.pager = nil
+	m.input.SetBuffer("/show ")
+	m.syncTextarea()
+	d := m.dropdown()
+	if d == nil || len(d.items) != 2 || dropNames(d)[0] != "4" || dropNames(d)[1] != "3" {
+		t.Fatalf("completions quote the live numbers: %+v", d)
+	}
+	if strings.Contains(d.items[0].hint, "#4") {
+		t.Fatalf("the completion hint does not repeat the number: %q", d.items[0].hint)
+	}
+}
+
+// A tool call that ends while the pager is open appends and numbers its item
+// (the scrollback line is held), `]` reaches it at once, the switch keeps the
+// print held, and only the normal close releases it (Step 7).
+func TestPagerNavReachesALiveItemAndKeepsTheHold(t *testing.T) {
+	m := newTestModel()
+	m.items.AddThinking("reasoning", 0) // #1
+	m.Update(key("alt+t"))
+	if m.pager == nil || m.pager.n != 1 {
+		t.Fatal("the pager opens on the thinking item")
+	}
+	_, cmd := m.Update(agentEventMsg{agent.ToolEnd{Call: llm.ToolCall{Name: "read"}, Result: tools.Result{Summary: "b.go"}}})
+	if cmd != nil || len(m.held) != 1 {
+		t.Fatalf("the new item's line is held while the pager is open (held %d, cmd=%v)", len(m.held), cmd != nil)
+	}
+	m.Update(key("]"))
+	if m.pager == nil || m.pager.n != 2 || m.pager.title != "#2 · read b.go" {
+		t.Fatalf("] reaches the item that landed while open: %q", pagerTitle(m))
+	}
+	if !m.View().AltScreen {
+		t.Fatal("a switch keeps the alt screen")
+	}
+	if len(m.held) != 1 {
+		t.Fatal("a switch must not release the held print")
+	}
+	m.Update(key("q"))
+	if m.pager != nil || len(m.held) != 1 {
+		t.Fatal("closing the pager does not release at once")
+	}
+	if _, rel := m.Update(releaseMsg{}); !strings.Contains(printed(rel), "read b.go") {
+		t.Fatalf("the release prints the held line: %q", printed(rel))
+	}
+	if len(m.held) != 0 {
+		t.Fatal("the hold is emptied by the release")
+	}
+}
+
+// /resume starts a fresh numbering epoch too: the replayed items continue the
+// counter, so a replayed #n can never collide with a row the previous session
+// left in the scrollback (F7). /clear is the same path.
+func TestResumeContinuesTheItemNumbers(t *testing.T) {
+	m := newAgentModel(t)
+	if _, err := m.agent.Run(context.Background(), "first question"); err != nil {
+		t.Fatal(err)
+	}
+	old := m.agent.Session().ID8()
+	m.items.AddThinking("before clear", 0) // #1
+	m.items.AddThinking("before clear", 0) // #2
+	simulate(m, m.restartSession())
+	if m.agent.Session().ID8() == old {
+		t.Fatal("restart made a new session")
+	}
+	if last, ok := m.items.Last(); ok {
+		t.Fatalf("/clear must empty the live list, kept %+v", last)
+	}
+	simulate(m, m.runResume(old))
+	simulate(m, m.handleAgent(agent.Resumed{ID8: old, Messages: 2}))
+	m.items.AddThinking("after resume", 0)
+	if last, ok := m.items.Last(); !ok || last.N != 3 {
+		t.Fatalf("the post-resume list continues the counter at #3: last=%+v", last)
 	}
 }

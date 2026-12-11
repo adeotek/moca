@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"context"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/adeotek/moca/internal/agent"
 	"github.com/adeotek/moca/internal/llm"
+	"github.com/adeotek/moca/internal/session"
 	"github.com/adeotek/moca/internal/tools"
 )
 
@@ -37,17 +39,69 @@ func TestCtrlCQuitHint(t *testing.T) {
 	}
 }
 
-// ctrl+c inside the pager clears the draft in both the input state and the
-// textarea (they used to diverge, resurrecting the text on the next key).
-func TestPagerCtrlCClearsTextarea(t *testing.T) {
+// ctrl+c inside the pager closes the pager like q/esc. It must never reach
+// the composer's clear/quit (F6): View draws the pager alone, so the draft it
+// would destroy is invisible. The composer keeps its own ctrl+c meaning.
+func TestPagerCtrlCClosesThePager(t *testing.T) {
 	m := newTestModel()
 	for _, r := range "draft" {
 		m.Update(keyMsg(string(r)))
 	}
 	openPager(m)
+	_, cmd := m.Update(key("ctrl+c"))
+	if m.pager != nil {
+		t.Fatal("ctrl+c must close the pager")
+	}
+	if cmd == nil {
+		t.Fatal("closing schedules the scrollback release")
+	}
+	if m.ta.Value() != "draft" || m.input.Buffer() != "draft" {
+		t.Fatalf("the draft must survive ctrl+c in the pager: ta=%q buf=%q", m.ta.Value(), m.input.Buffer())
+	}
+	if m.quitting || m.input.QuitArmed(m.now()) {
+		t.Fatal("ctrl+c in the pager must neither quit nor arm quit")
+	}
+	// Composer ctrl+c is unchanged: clear a draft, then arm quit on an empty one.
 	m.Update(key("ctrl+c"))
 	if m.ta.Value() != "" || m.input.Buffer() != "" {
-		t.Fatalf("draft survived ctrl+c: ta=%q buf=%q", m.ta.Value(), m.input.Buffer())
+		t.Fatalf("composer ctrl+c clears the draft: ta=%q buf=%q", m.ta.Value(), m.input.Buffer())
+	}
+	_, cmd = m.Update(key("ctrl+c"))
+	if cmd == nil || !m.input.QuitArmed(m.now()) {
+		t.Fatalf("composer ctrl+c on an empty draft arms quit: cmd=%v armed=%v",
+			cmd != nil, m.input.QuitArmed(m.now()))
+	}
+}
+
+// The pager is the topmost input layer: View draws it alone over the alt
+// screen, so keys must reach it even while a modal state exists behind it
+// (Task 5 row 2's minimal form). The state behind survives the close.
+func TestPagerOwnsTheKeyboardOverAPicker(t *testing.T) {
+	m := newTestModel()
+	m.pick = &pickState{title: "pick", items: []pickItem{{key: "a", label: "a"}}, onChoose: func(string) tea.Cmd { return nil }}
+	openPager(m)
+	m.Update(key("q"))
+	if m.pager != nil {
+		t.Fatal("q must close the visible pager, not feed the picker")
+	}
+	if m.pick == nil || m.pick.title != "pick" {
+		t.Fatal("closing the pager must not dismiss the picker behind it")
+	}
+	openPager(m)
+	m.Update(key("ctrl+c"))
+	if m.pager != nil {
+		t.Fatal("ctrl+c follows the same precedence")
+	}
+	if m.pick == nil {
+		t.Fatal("ctrl+c in the pager must not reach the picker")
+	}
+	openPager(m)
+	m.items.AddThinking("first", 0)
+	m.items.AddThinking("second", 0)
+	m.openPager(Item{N: 2, Kind: "thinking", Line: "⋯ #2 thinking 1 line", Body: "second"})
+	m.Update(key("["))
+	if m.pager == nil || m.pager.n != 1 {
+		t.Fatal("item navigation is the pager's, not the picker's")
 	}
 }
 
@@ -71,6 +125,344 @@ func TestToolErrorMarkRed(t *testing.T) {
 	}
 }
 
+// A tab-bearing item line is measured after the tab is expanded: a width
+// function counts a tab as zero cells while the terminal draws it, so the row
+// used to measure short and overflow once the terminal expanded it
+// (Task 5 row 12).
+func TestItemLineWithTabsFits(t *testing.T) {
+	m := newTestModel() // 120 cells
+	line := "▸ #1 edit src/a.go\t" + strings.Repeat("x", 100)
+	out := printed(m.printItem(line, false))
+	if strings.Contains(out, "	") {
+		t.Fatalf("the row must not carry a raw tab: %q", out)
+	}
+	// printed() hands back the renderer's message (body in braces); measure
+	// the body itself.
+	row := strings.Trim(out, "{}")
+	if w := ansi.StringWidth(row); w > m.width {
+		t.Fatalf("the row is %d cells wide on a %d-cell screen: %q", w, m.width, row)
+	}
+	if !strings.Contains(row, "…") {
+		t.Fatalf("the row must be clamped at the width: %q", row)
+	}
+}
+
+// Task 5 row 17, reproduced before the fix: one surface for a compaction, no
+// zeroes before the first request, and human numbers in the notices.
+func TestCompactingHasOneSurface(t *testing.T) {
+	m := newAgentModel(t)
+	m.input.SetBuffer("/compact")
+	m.syncTextarea()
+	m.Update(key("enter"))
+	if !m.compacting {
+		t.Fatal("setup: compaction in flight")
+	}
+	v := ansi.Strip(m.View().Content)
+	if n := strings.Count(v, "compacting…"); n != 1 {
+		t.Fatalf("compacting… appears %d times in the frame:\n%s", n, v)
+	}
+	m.Update(compactDoneMsg{err: context.Canceled})
+}
+
+// Before the first request the bar says there is nothing yet instead of
+// showing a zero usage and a zero cost as if they were measured.
+func TestStatusBeforeTheFirstRequest(t *testing.T) {
+	m := newAgentModel(t)
+	// The status bar's second line is the frame's last row (padding aside).
+	lastLine := func() string {
+		lines := strings.Split(strings.TrimRight(ansi.Strip(m.View().Content), "\n"), "\n")
+		return lines[len(lines)-1]
+	}
+	l2 := lastLine()
+	if strings.Contains(l2, "0/0") || strings.Contains(l2, "$0.0000") {
+		t.Fatalf("no request yet, but the bar reports zeroes: %q", l2)
+	}
+	if !strings.Contains(l2, "—") {
+		t.Fatalf("the bar must say the usage is not measured yet: %q", l2)
+	}
+	// Once a request has run, the numbers are real and shown.
+	m.running = true
+	m.Update(agentEventMsg{agent.TurnEnd{Message: llm.Message{Role: llm.RoleAssistant,
+		Content: []llm.ContentBlock{{Type: llm.BlockText, Text: "ok"}}}}})
+	m.refreshStatus()
+	m.status.In, m.status.Out, m.status.Cost = 12000, 340, 0.0123
+	l2 = lastLine()
+	if !strings.Contains(l2, "12k/340") || !strings.Contains(l2, "$0.0123") {
+		t.Fatalf("a measured bar keeps its numbers: %q", l2)
+	}
+}
+
+// Pressure and compaction notices print the same abbreviated numbers as the
+// status bar, never raw integers.
+func TestNoticesUseFmtTokens(t *testing.T) {
+	m := newTestModel()
+	out := drained(m, m.handleAgent(agent.ContextPressure{Input: 48000, Ceiling: 64000, Threshold: 57600}))
+	if strings.Contains(out, "48000") || !strings.Contains(out, "48k/64k") || !strings.Contains(out, "trigger 57k") {
+		t.Fatalf("pressure notice: %q", out)
+	}
+	out = drained(m, m.handleAgent(agent.Compacted{TokensBefore: 12000, TokensAfter: 3000}))
+	if strings.Contains(out, "12000") || !strings.Contains(out, "12k → 3k") {
+		t.Fatalf("compaction notice: %q", out)
+	}
+}
+
+// A preview that shows only one side of a change misrepresents it: when a
+// hunk has both additions and deletions, both reach the preview.
+func TestDiffPreviewKeepsBothSides(t *testing.T) {
+	var lines []string
+	lines = append(lines, "@@ -1,20 +1,20 @@")
+	for i := 0; i < 20; i++ {
+		lines = append(lines, fmt.Sprintf("-old %d", i))
+	}
+	lines = append(lines, "+new")
+	prev := ansi.Strip(diffPreview(DefaultTheme(), true, strings.Join(lines, "\n"), 120, diffPreviewRows))
+	if !strings.Contains(prev, "+new") {
+		t.Fatalf("the preview dropped its only addition:\n%s", prev)
+	}
+	if !strings.Contains(prev, "-old 0") {
+		t.Fatalf("the preview dropped the deletions:\n%s", prev)
+	}
+	if !strings.Contains(prev, "more changed") {
+		t.Fatalf("the preview must count the rest:\n%s", prev)
+	}
+	// The reservation's floor: three rows have the two changed slots both
+	// sides need (and the count row). Two rows have one slot — one side only,
+	// which the caller's diffPreviewRows = 8 never asks for.
+	three := ansi.Strip(diffPreview(DefaultTheme(), true, strings.Join(lines, "\n"), 120, 3))
+	if !strings.Contains(three, "+new") || !strings.Contains(three, "-old 0") {
+		t.Errorf("three rows must still show both sides:\n%s", three)
+	}
+	two := ansi.Strip(diffPreview(DefaultTheme(), true, strings.Join(lines, "\n"), 120, 2))
+	if strings.Contains(two, "+new") {
+		t.Errorf("two rows have a single changed slot — no room for both sides:\n%s", two)
+	}
+}
+
+// ctrl+o and alt+t never look dead (Task 5 row 20): an empty list answers with
+// a muted one-liner, once per session — a held key must not flood the
+// scrollback, and the note never replaces the approval panel or the mode badge.
+func TestEmptyPagerKeysSaySoOnce(t *testing.T) {
+	m := newTestModel()
+	out := drained(m, m.handleKey(keyMsg("ctrl+o")))
+	if !strings.Contains(out, "No tool output yet") || m.pager != nil {
+		t.Fatalf("an empty ctrl+o must say so: %q", out)
+	}
+	if out := drained(m, m.handleKey(keyMsg("ctrl+o"))); out != "" {
+		t.Fatalf("a repeated ctrl+o must not repeat the note: %q", out)
+	}
+	out = drained(m, m.handleKey(keyMsg("alt+t")))
+	if !strings.Contains(out, "No thinking block in this session") || m.pager != nil {
+		t.Fatalf("an empty alt+t must say so: %q", out)
+	}
+	if out := drained(m, m.handleKey(keyMsg("alt+t"))); out != "" {
+		t.Fatalf("a repeated alt+t must not repeat the note: %q", out)
+	}
+	// A tool item now opens, with no note.
+	m.items.AddTool(llm.ToolCall{Name: "read"}, tools.Result{Summary: "a.go"}, 0)
+	if out := drained(m, m.handleKey(keyMsg("ctrl+o"))); out != "" || m.pager == nil {
+		t.Fatalf("a non-empty list opens the pager silently: %q", out)
+	}
+}
+
+// One frame budget (Task 5 row 10): a tall draft plus a panel must still fit
+// the screen — the draft scrolls inside its box, the panel keeps its rows,
+// and the live region gives way before either. The approval fixture is the
+// widest one: four options (CanAlways, the ordinary shell/mcp question with a
+// learnable name) and a long detail, with and without a streaming delta.
+func TestFrameNeverExceedsTheScreen(t *testing.T) {
+	for _, h := range []int{12, 24, 40} {
+		for _, live := range []bool{false, true} {
+			for _, panel := range []string{"picker", "login", "approval", "activity", "dropdown"} {
+				m := newTestModel()
+				m.Update(tea.WindowSizeMsg{Width: 80, Height: h})
+				for i := 0; i < 30; i++ {
+					m.Update(key("alt+enter"))
+				}
+				switch panel {
+				case "picker":
+					var items []pickItem
+					for i := 0; i < 30; i++ {
+						items = append(items, pickItem{key: fmt.Sprint(i), label: fmt.Sprintf("row %d", i)})
+					}
+					m.pick = &pickState{title: "pick", items: items, onChoose: func(string) tea.Cmd { return nil }}
+				case "login":
+					var items []loginChoice
+					for i := 0; i < 30; i++ {
+						items = append(items, loginChoice{key: fmt.Sprint(i), label: fmt.Sprintf("provider %d", i)})
+					}
+					m.login = &loginState{step: loginPickProvider, items: items}
+				case "approval":
+					m.approval = &approvalState{approvalMsg: approvalMsg{
+						q:     tools.Question{Kind: "shell", Subject: "python3", CanAlways: true, Detail: strings.Repeat("line of the command\n", 40)},
+						reply: make(chan tools.Answer, 1)}}
+				case "activity":
+					m.running = true
+				case "dropdown":
+					m.input.SetBuffer("/")
+					m.syncTextarea()
+				}
+				if live {
+					m.Update(agentEventMsg{agent.TextDelta{Text: "streaming partial line"}})
+				}
+				if got := strings.Count(m.View().Content, "\n") + 1; got > h {
+					t.Fatalf("80x%d live=%v %s: the frame is %d rows", h, live, panel, got)
+				}
+			}
+		}
+	}
+}
+
+// The quit-armed hint is a frame row too: a long live region with the hint up
+// must still fit the screen (row 9/10's one budget). Before the hint was
+// counted, an armed 80x12 frame was 13 rows.
+func TestArmedQuitHintFitsTheFrame(t *testing.T) {
+	for _, h := range []int{12, 24, 40} {
+		m := newTestModel()
+		m.Update(tea.WindowSizeMsg{Width: 80, Height: h})
+		m.running = true
+		m.Update(agentEventMsg{agent.TextDelta{Text: strings.Repeat("abcdef ", 1000)}})
+		m.running = false
+		m.input.CtrlC(m.now()) // arms quit on an empty draft
+		if !m.input.QuitArmed(m.now()) {
+			t.Fatal("setup: quit not armed")
+		}
+		if got := strings.Count(m.View().Content, "\n") + 1; got > h {
+			t.Fatalf("80x%d armed: the frame is %d rows", h, got)
+		}
+	}
+}
+
+// Task 5 row 18, rendered at two widths: every panel row fits the screen, the
+// approval keys sit in one column, and the chrome is the theme's muted role —
+// not the terminal's faint attribute, which every theme ignores.
+func TestPanelChromeSnapshots(t *testing.T) {
+	th := DefaultTheme()
+	muted, faint := strings.TrimSuffix(th.mutedStyle(true).Render("x"), "x\x1b[m"), "\x1b[2m"
+	for _, w := range []int{40, 100} {
+		q := tools.Question{Kind: "shell", Subject: "python3", CanAlways: true,
+			Detail: "python3 - <<'EOF'\nprint(1)\nEOF"}
+		appr := approvalPanel(&approvalState{approvalMsg: approvalMsg{q: q}}, w, 6, th, true)
+		if strings.Contains(appr, faint) || !strings.Contains(appr, muted) {
+			t.Errorf("%d: approval chrome must use the muted role: %q", w, appr)
+		}
+		// The keys lead every row in one column: `  <key padded to "d · esc">  <label>`,
+		// so every label starts at the same cell (Task 5 row 18).
+		rows := map[string]string{"Allow once": "o", "Allow for this session": "s", "Allow always": "a", "Deny": "d · esc"}
+		const col = 2 + 7 + 2
+		for label, key := range rows {
+			for _, line := range strings.Split(ansi.Strip(appr), "\n") {
+				i := strings.Index(line, label)
+				if i < 0 {
+					continue
+				}
+				if got := ansi.StringWidth(line[:i]); got != col || !strings.Contains(line[:i], key) {
+					t.Errorf("%d: %q row starts at cell %d (want %d, key %q): %q", w, label, got, col, key, line)
+				}
+				break
+			}
+		}
+
+		m := newTestModel()
+		m.Update(tea.WindowSizeMsg{Width: w, Height: 40})
+		m.pick = &pickState{title: "switch to which model?", items: []pickItem{
+			{key: "a", label: "provider/one"}, {key: "b", label: "provider/two"}}}
+		for name, panel := range map[string]string{"picker": m.pickerPanel()} {
+			if strings.Contains(panel, faint) || !strings.Contains(panel, muted) {
+				t.Errorf("%d %s: chrome must use the muted role: %q", w, name, panel)
+			}
+			for _, line := range strings.Split(panel, "\n") {
+				if got := ansi.StringWidth(line); got > w {
+					t.Errorf("%d %s: row is %d cells: %q", w, name, got, line)
+				}
+			}
+		}
+		m.pick = nil
+		m.input.SetBuffer("/mod")
+		m.syncTextarea()
+		if d := m.dropdown(); d != nil {
+			panel := m.dropdownPanel(d)
+			if strings.Contains(panel, faint) || !strings.Contains(panel, muted) {
+				t.Errorf("%d dropdown: chrome must use the muted role: %q", w, panel)
+			}
+			for _, line := range strings.Split(panel, "\n") {
+				if got := ansi.StringWidth(line); got > w {
+					t.Errorf("%d dropdown: row is %d cells: %q", w, got, line)
+				}
+			}
+		}
+	}
+}
+
+// Task 5 row 21: one wording table. Every modal legend names its arrows
+// "↑/↓ select" and its way out "esc cancel" (never "dismiss"/"cancels"/"pick"),
+// and the mode's word agrees across the badge, the notice and the picker rows.
+func TestOneWordingTable(t *testing.T) {
+	m := newTestModel()
+	m.pick = &pickState{title: "pick", items: []pickItem{{key: "a", label: "a"}}, onChoose: func(string) tea.Cmd { return nil }}
+	legends := map[string]string{"picker": m.pickerPanel()}
+	m.pick = nil
+	m.input.SetBuffer("/mod")
+	m.syncTextarea()
+	if d := m.dropdown(); d != nil {
+		legends["dropdown"] = m.dropdownPanel(d)
+	}
+	m.input.SetBuffer("")
+	m.syncTextarea()
+	m.histSearch, m.drop = true, nil
+	if d := m.dropdown(); d != nil {
+		legends["history"] = m.dropdownPanel(d)
+	}
+	m.histSearch, m.drop = false, nil
+	m.login = &loginState{step: loginPickProvider, items: []loginChoice{{key: "a", label: "a"}}}
+	legends["login"] = m.loginPanel()
+	for name, panel := range legends {
+		plain := ansi.Strip(panel)
+		if !strings.Contains(plain, "esc cancel") {
+			t.Errorf("%s legend must say esc cancel: %q", name, plain)
+		}
+		for _, drift := range []string{"esc dismiss", "esc cancels", "↑/↓ pick"} {
+			if strings.Contains(plain, drift) {
+				t.Errorf("%s legend drifts (%q): %q", name, drift, plain)
+			}
+		}
+	}
+	// The mode surfaces: the badge's word is the notice's word is the picker
+	// row's word.
+	for _, c := range []struct {
+		mode agent.PermMode
+		plan bool
+		word string
+	}{
+		{agent.ModeAsk, false, "Ask"}, {agent.ModeAuto, false, "Auto"},
+		{agent.ModeYolo, false, "Yolo"}, {agent.ModeAsk, true, "Plan"},
+	} {
+		badge := badgeText(c.mode, c.plan)
+		if badge != c.word {
+			t.Errorf("badge for %v/%v = %q, want %q", c.mode, c.plan, badge, c.word)
+		}
+		if notice, _ := modeNotice(c.mode, c.plan); !strings.Contains(strings.ToLower(notice), "mode: "+strings.ToLower(c.word)) {
+			t.Errorf("notice for %v/%v = %q, want it to name %q", c.mode, c.plan, notice, c.word)
+		}
+		items, _ := modePickItems(c.mode, c.plan)
+		if !strings.HasPrefix(items[modeRowOf(c.mode, c.plan)].label, strings.ToLower(c.word)+" ") {
+			t.Errorf("picker row for %v/%v = %q, want it to start %q", c.mode, c.plan, items[modeRowOf(c.mode, c.plan)].label, strings.ToLower(c.word))
+		}
+	}
+}
+
+// modeRowOf is the picker row a state selects (ask/auto/yolo/plan order).
+func modeRowOf(mode agent.PermMode, plan bool) int {
+	switch {
+	case plan:
+		return 3
+	case mode == agent.ModeAuto:
+		return 1
+	case mode == agent.ModeYolo:
+		return 2
+	}
+	return 0
+}
+
 // A final turn without text keeps the previous answer for /copy.
 func TestCopyKeepsLastText(t *testing.T) {
 	m := newTestModel()
@@ -78,6 +470,82 @@ func TestCopyKeepsLastText(t *testing.T) {
 	m.handleAgent(agent.TurnEnd{Message: llm.Message{Role: llm.RoleAssistant}})
 	if m.lastAssistant != "answer" {
 		t.Fatalf("lastAssistant = %q", m.lastAssistant)
+	}
+}
+
+// seedTurns stores a session for workdir with one user turn and one assistant
+// message per answer; an empty answer stores a tool-use-only assistant
+// message (no text), the shape a turn with no prose leaves behind.
+func seedTurns(t *testing.T, workdir string, answers []string) string {
+	t.Helper()
+	time.Sleep(20 * time.Millisecond) // distinct mtimes, like TestFind
+	canon, err := filepath.EvalSymlinks(workdir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := session.Create(sessionsDir(), session.Header{Workdir: canon, Provider: "fake", Model: "fake/m",
+		Effort: "medium", SystemPrompt: "you are a test"}, "t")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, ans := range answers {
+		u := llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{{Type: llm.BlockText, Text: fmt.Sprintf("q%d", i)}}}
+		if _, err := w.Append(session.Entry{Type: session.TypeMessage, Message: &u}); err != nil {
+			t.Fatal(err)
+		}
+		a := llm.Message{Role: llm.RoleAssistant}
+		if ans != "" {
+			a.Content = []llm.ContentBlock{{Type: llm.BlockText, Text: ans}}
+		} else {
+			a.Content = []llm.ContentBlock{{Type: llm.BlockToolUse, ToolCall: &llm.ToolCall{ID: "c" + fmt.Sprint(i), Name: "read"}}}
+		}
+		if _, err := w.Append(session.Entry{Type: session.TypeMessage, Message: &a}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return w.Path()
+}
+
+// /copy is the open session's clipboard, never the previous session's
+// (Task 5 row 3): /clear resets it, a resume seeds it from the last non-empty
+// answer anywhere in the history (not just the replayed window), a failed
+// switch leaves it alone, and "chars" counts runes.
+func TestCopyFollowsTheSession(t *testing.T) {
+	m := newAgentModel(t)
+	m.handleAgent(agent.TurnEnd{Message: llm.Message{Role: llm.RoleAssistant,
+		Content: []llm.ContentBlock{{Type: llm.BlockText, Text: "héllo"}}}})
+	copyCmd := func() string {
+		return drained(m, m.runCommand(Parsed{Kind: KindCommand, Name: "copy"}))
+	}
+	if out := copyCmd(); !strings.Contains(out, "copied 5 chars") {
+		t.Fatalf("the copy counts runes, not bytes: %q", out)
+	}
+	// /clear opens an empty session: nothing of the old one may be copied.
+	simulate(m, m.restartSession())
+	if m.lastAssistant != "" {
+		t.Fatalf("a new session starts with no answer to copy: %q", m.lastAssistant)
+	}
+	if out := copyCmd(); !strings.Contains(out, "nothing to copy yet") {
+		t.Fatalf("an empty session copies nothing: %q", out)
+	}
+	// A failed switch preserves the old value.
+	m.lastAssistant = "keep me"
+	out := drained(m, m.runResume("zzzzzzzz"))
+	if !strings.Contains(out, "error") || m.lastAssistant != "keep me" {
+		t.Fatalf("a failed resume must not touch the clipboard: %q / %q", out, m.lastAssistant)
+	}
+	// A resume seeds the last non-empty answer even when it is older than the
+	// replayed window (the display cutoff is three turns).
+	old := seedTurns(t, m.opts.Start.Workdir, []string{"the old answer", "", "", "", "", ""})
+	simulate(m, m.runResume(sessionIDOf(old)))
+	if m.lastAssistant != "the old answer" {
+		t.Fatalf("resume seeds the last non-empty answer: %q", m.lastAssistant)
+	}
+	if out := copyCmd(); !strings.Contains(out, "copied 14 chars") {
+		t.Fatalf("copy after resume: %q", out)
 	}
 }
 
@@ -139,7 +607,9 @@ func TestQuittingFrame(t *testing.T) {
 	m.pullTextarea()
 	m.quit()
 	v := m.View().Content
-	if strings.Contains(v, "draft") || !strings.Contains(v, "$0.0000") {
+	// No request ran, so the cost field is the not-measured dash, not $0.0000
+	// (Task 5 row 17); the model row still proves the bar survived.
+	if strings.Contains(v, "draft") || !strings.Contains(v, "fake/m") || strings.Contains(v, "$0.0000") {
 		t.Fatalf("exit frame: %q", v)
 	}
 }
@@ -190,6 +660,44 @@ func TestItemLineClamped(t *testing.T) {
 	body := strings.Trim(got, "{}\n")
 	if strings.Contains(body, "\n") || lipgloss.Width(body) > 30 || !strings.HasSuffix(body, "…") {
 		t.Fatalf("item line: %q", body)
+	}
+}
+
+// A codemode row is fitted once, inside Items.add; printItem's clamp is a
+// no-op for it, so the scrollback row is byte-identical to the stored line at
+// every width (one clamp, not two).
+func TestPrintItemLeavesFittedCodemodeLineUntouched(t *testing.T) {
+	m := newTestModel()
+	for _, w := range []int{20, 40, 80, 120} {
+		m.Update(tea.WindowSizeMsg{Width: w, Height: 40})
+		var s Items
+		it := s.AddTool(codemodeCall(), tools.Result{CodemodeDisplay: codemodePagerRecord()}, w)
+		got := strings.Trim(ansi.Strip(printed(m.printItem(it.Line, false))), "{}\n")
+		if got != it.Line {
+			t.Fatalf("width %d: printItem changed the fitted row:\n got %q\nwant %q", w, got, it.Line)
+		}
+		settle(m)
+	}
+}
+
+// A codemode item arriving through agent.ToolEnd prints the record's row — the
+// path the TUI actually takes, width included — and its pager opens the
+// record's body.
+func TestCodemodeToolEndRowThroughTheApp(t *testing.T) {
+	m := newTestModel()
+	rec := codemodePagerRecord()
+	out := ansi.Strip(printed(m.handleAgent(agent.ToolEnd{Call: codemodeCall(),
+		Result: tools.Result{CodemodeDisplay: rec, Summary: "codemode: program ok (2 calls, 28ms)"}})))
+	if !strings.Contains(out, "▸ #1 codemode partial · applied 1 file · ran 1 command (config.go) (28ms)") {
+		t.Fatalf("tool end row: %q", out)
+	}
+	it, ok := m.items.Last()
+	if !ok || it.Display != rec {
+		t.Fatalf("the stored item carries the record: %+v", it)
+	}
+	m.Update(key("ctrl+o"))
+	if m.pager == nil || !strings.Contains(m.pager.vp.GetContent(), "command: go test ./...") {
+		t.Fatal("ctrl+o pages the record's body")
 	}
 }
 

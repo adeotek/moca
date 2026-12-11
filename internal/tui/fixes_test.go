@@ -186,14 +186,22 @@ func TestShellBusyBlocksRunAndClear(t *testing.T) {
 	}
 }
 
+// A `!` refused mid-run is not consumed and not echoed: the refusal is the
+// only output and the draft stays (Task 5 row 7). `!!` remains available, as
+// the refusal says.
 func TestShellRefusedWhileRunning(t *testing.T) {
 	m := newAgentModel(t)
 	m.running = true
 	m.input.SetBuffer("!ls")
 	m.syncTextarea()
 	_, cmd := m.Update(key("enter"))
-	if out, _ := simulate(m, cmd); m.shellBusy || !strings.Contains(out, "!!") || !strings.Contains(out, "› !ls") {
-		t.Fatalf("`!` echoes, then is refused mid-run: %q", out)
+	out, _ := simulate(m, cmd)
+	if m.shellBusy || !strings.Contains(out, "!!") {
+		t.Fatalf("`!` is refused mid-run: %q", out)
+	}
+	if strings.Contains(out, "› !ls") || m.input.Buffer() != "!ls" || len(m.input.History()) != 0 {
+		t.Fatalf("a refused `!` must keep its draft and stay un-echoed: buffer=%q history=%v out=%q",
+			m.input.Buffer(), m.input.History(), out)
 	}
 }
 
@@ -239,19 +247,141 @@ func TestPasteInsertsAtCursor(t *testing.T) {
 	}
 }
 
+// ctrl+v is the composer's own clipboard read (Task 5 row 4): Bubbles'
+// textarea answers the key with a private message the app never received, so
+// the paste silently vanished. The read lands at the cursor through the same
+// Prepare/paste-chip path a bracketed paste takes, and a read whose context
+// changed while it ran is dropped.
+func TestCtrlVPastesFromTheClipboard(t *testing.T) {
+	m := newTestModel()
+	old := readClipboard
+	t.Cleanup(func() { readClipboard = old })
+	readClipboard = func() (string, error) { return "clip", nil }
+	for _, r := range "ab" {
+		m.Update(keyMsg(string(r)))
+	}
+	m.Update(tea.KeyPressMsg(tea.Key{Code: tea.KeyLeft}))
+	_, cmd := m.Update(keyMsg("ctrl+v"))
+	if cmd == nil {
+		t.Fatal("ctrl+v must start a clipboard read")
+	}
+	m.Update(cmd())
+	if got := m.input.Buffer(); got != "aclipb" {
+		t.Fatalf("ctrl+v must insert at the cursor: %q", got)
+	}
+
+	// Multiline text arrives as text, and a big paste becomes a chip whose
+	// marker expands on send — the same path a bracketed paste takes.
+	big := strings.Repeat("x\n", 60)
+	readClipboard = func() (string, error) { return big, nil }
+	m2 := newTestModel()
+	_, cmd = m2.Update(keyMsg("ctrl+v"))
+	m2.Update(cmd())
+	if got := m2.input.Buffer(); got != "[paste 60 lines #1]" {
+		t.Fatalf("a big clipboard paste must chip: %q", got)
+	}
+	if got := m2.input.Text(); !strings.HasPrefix(got, "x\n") || !strings.HasSuffix(got, "x\n") {
+		t.Fatalf("the chip must expand on send: %q", got)
+	}
+
+	// A failed read keeps the draft and names the terminal's own paste.
+	readClipboard = func() (string, error) { return "", errors.New("xclip not found") }
+	m3 := newTestModel()
+	m3.input.SetBuffer("draft")
+	m3.syncTextarea()
+	_, cmd = m3.Update(keyMsg("ctrl+v"))
+	_, printCmd := m3.Update(cmd())
+	out := printed(printCmd)
+	if m3.input.Buffer() != "draft" || !strings.Contains(out, "xclip not found") || !strings.Contains(out, "terminal's own paste") {
+		t.Fatalf("a failed read keeps the draft and says how to paste: %q / %q", m3.input.Buffer(), out)
+	}
+
+	// A modal that opened mid-read owns the keyboard: the paste is dropped.
+	readClipboard = func() (string, error) { return "late", nil }
+	m4 := newTestModel()
+	_, cmd = m4.Update(keyMsg("ctrl+v"))
+	late := cmd()
+	m4.pick = &pickState{title: "pick", items: []pickItem{{key: "a", label: "a"}}}
+	m4.Update(late)
+	if got := m4.input.Buffer(); got != "" {
+		t.Fatalf("a paste behind a modal must be dropped: %q", got)
+	}
+	// A session switch invalidates the read the same way.
+	m5 := newAgentModel(t)
+	_, cmd = m5.Update(keyMsg("ctrl+v"))
+	late = cmd()
+	simulate(m5, m5.restartSession())
+	m5.Update(late)
+	if got := m5.input.Buffer(); got != "" {
+		t.Fatalf("a paste from the previous session must be dropped: %q", got)
+	}
+}
+
+// The focus half of the same stale guard (Task 5 row 4): a read still in
+// flight when the terminal loses focus belongs to the window the user left,
+// so it must not land in the draft they no longer see.
+func TestBlurDropsTheInflightPaste(t *testing.T) {
+	m := newTestModel()
+	old := readClipboard
+	t.Cleanup(func() { readClipboard = old })
+	readClipboard = func() (string, error) { return "late", nil }
+	m.input.SetBuffer("draft")
+	m.syncTextarea()
+	_, cmd := m.Update(keyMsg("ctrl+v"))
+	if cmd == nil {
+		t.Fatal("ctrl+v must start a clipboard read")
+	}
+	m.Update(tea.BlurMsg{})
+	m.Update(cmd())
+	if got := m.input.Buffer(); got != "draft" {
+		t.Fatalf("a paste from the window the user left must be dropped: %q", got)
+	}
+}
+
+// A pending approval does not hide the draft — the composer stays visible and
+// editable under the prompt — so a clipboard paste lands in it like typing
+// does. The stale-read guard only drops pastes behind a layer that hides the
+// draft (Task 5 row 4).
+func TestPasteLandsUnderAnApproval(t *testing.T) {
+	m := newTestModel()
+	m.approval = &approvalState{approvalMsg: approvalMsg{
+		q:     tools.Question{Kind: "shell", Subject: "python3"},
+		reply: make(chan tools.Answer, 1)}}
+	old := readClipboard
+	t.Cleanup(func() { readClipboard = old })
+	readClipboard = func() (string, error) { return "clip", nil }
+	_, cmd := m.Update(keyMsg("ctrl+v"))
+	if cmd == nil {
+		t.Fatal("ctrl+v must start a clipboard read under an approval")
+	}
+	m.Update(cmd())
+	if got := m.input.Buffer(); got != "clip" {
+		t.Fatalf("the visible draft must take the paste under an approval: %q", got)
+	}
+}
+
 func TestQuitCancelsRun(t *testing.T) {
-	for _, inPager := range []bool{false, true} {
-		m := newTestModel()
-		cancelled := false
-		m.running, m.cancel = true, func() { cancelled = true }
-		if inPager {
-			openPager(m)
-		}
-		m.Update(key("ctrl+c"))
-		_, cmd := m.Update(key("ctrl+c"))
-		if cmd == nil || !cancelled {
-			t.Fatalf("pager=%v: quitting must cancel the run (cancelled=%v)", inPager, cancelled)
-		}
+	m := newTestModel()
+	cancelled := false
+	m.running, m.cancel = true, func() { cancelled = true }
+	m.Update(key("ctrl+c"))
+	_, cmd := m.Update(key("ctrl+c"))
+	if cmd == nil || !cancelled {
+		t.Fatalf("the composer's quit must cancel the run (cancelled=%v)", cancelled)
+	}
+
+	// ctrl+c inside the pager closes the pager and nothing else: the run keeps
+	// going and the composer behind the alt screen never sees the key (F6).
+	hidden := newTestModel()
+	hiddenCancelled := false
+	hidden.running, hidden.cancel = true, func() { hiddenCancelled = true }
+	openPager(hidden)
+	hidden.Update(key("ctrl+c"))
+	if hidden.pager != nil {
+		t.Fatal("ctrl+c in the pager closes it")
+	}
+	if hiddenCancelled || hidden.quitting {
+		t.Fatal("ctrl+c in the pager must not quit the app or cancel the run")
 	}
 }
 

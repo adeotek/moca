@@ -122,6 +122,24 @@ func TestSessionsDeleteFlow(t *testing.T) {
 	if m.pick.confirm {
 		t.Fatal("n must back out of the confirmation")
 	}
+	// Enter is not a delete key: the panel says `[y] delete · [n] back`, so a
+	// bare enter (the muscle-memory "confirm") must cancel and leave the file
+	// alone. Esc and ctrl+c are the same way out.
+	for _, k := range []string{"enter", "esc", "ctrl+c"} {
+		if cmd := m.pickKey(keyMsg("ctrl+d")); cmd != nil || !m.pick.confirm {
+			t.Fatalf("ctrl+d must re-arm the confirmation before %s", k)
+		}
+		m.pickKey(keyMsg(k))
+		if m.pick.confirm {
+			t.Fatalf("%s must back out of the confirmation", k)
+		}
+		if _, err := os.Stat(other); err != nil {
+			t.Fatalf("%s must not delete the session: %v", k, err)
+		}
+		if m.pick == nil {
+			t.Fatalf("%s must leave the picker open", k)
+		}
+	}
 	if cmd := m.pickKey(keyMsg("ctrl+d")); cmd != nil || !m.pick.confirm {
 		t.Fatal("ctrl+d must re-arm the confirmation")
 	}

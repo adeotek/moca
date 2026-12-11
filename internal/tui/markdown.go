@@ -25,9 +25,30 @@ import (
 
 const (
 	sgrBoldOn  = "\x1b[1m"
-	sgrBoldOff = "\x1b[22m"
+	sgrBoldOff = "\x1b[22m" // normal intensity: clears bold and faint
 	sgrFgOff   = "\x1b[39m"
+	// Heading levels (Task 5 row 16).
+	sgrDimOn        = "\x1b[2m"
+	sgrUnderlineOn  = "\x1b[4m"
+	sgrUnderlineOff = "\x1b[24m"
 )
+
+// headingStyle is the raw SGR pair for a heading level: h1 bold + underlined,
+// h2 bold, h3 dim bold, h4-h6 dim. Every level reads differently, so a
+// document's structure survives instead of collapsing into one bold style.
+// The pairs are raw toggles, never a full reset: the response band's
+// background must survive them.
+func headingStyle(level int) (on, off string) {
+	switch {
+	case level <= 1:
+		return sgrBoldOn + sgrUnderlineOn, sgrUnderlineOff + sgrBoldOff
+	case level == 2:
+		return sgrBoldOn, sgrBoldOff
+	case level == 3:
+		return sgrDimOn + sgrBoldOn, sgrBoldOff
+	}
+	return sgrDimOn, sgrBoldOff
+}
 
 // The inline-code foreground and the code band's colors live in theme.go
 // (§3.5.1): codeBandStyle/codeFg are Theme methods; this file renders.
@@ -36,7 +57,7 @@ const (
 type mdState struct{ inFence bool }
 
 var (
-	headingRe = regexp.MustCompile(`^\s{0,3}#{1,6}\s+(.*)$`)
+	headingRe = regexp.MustCompile(`^\s{0,3}(#{1,6})\s+(.*)$`)
 	bulletRe  = regexp.MustCompile(`^(\s*)[-*+]\s+(.*)$`)
 	quoteRe   = regexp.MustCompile(`^\s{0,3}>\s?(.*)$`)
 )
@@ -121,10 +142,11 @@ func renderMarkdown(t Theme, st *mdState, s string, width int, dark bool) string
 			band(code, rows)
 			continue
 		}
-		bold := false
+		level := 0
 		switch {
 		case headingRe.MatchString(l):
-			l, bold = headingRe.FindStringSubmatch(l)[1], true
+			m := headingRe.FindStringSubmatch(l)
+			level, l = len(m[1]), m[2]
 		case bulletRe.MatchString(l):
 			m := bulletRe.FindStringSubmatch(l)
 			l = m[1] + "• " + m[2]
@@ -132,8 +154,9 @@ func renderMarkdown(t Theme, st *mdState, s string, width int, dark bool) string
 			l = "│ " + quoteRe.FindStringSubmatch(l)[1]
 		}
 		l = renderInline(l, codeFg, bandFg)
-		if bold {
-			l = sgrBoldOn + l + sgrBoldOff
+		if level > 0 {
+			on, off := headingStyle(level)
+			l = on + l + off
 		}
 		if width > 2 {
 			l = lipgloss.Wrap(l, width-2, "")

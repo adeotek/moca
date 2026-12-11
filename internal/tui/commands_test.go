@@ -340,6 +340,77 @@ func TestHelpTextNeutralizesSkillControlBytes(t *testing.T) {
 	}
 }
 
+// /help's rows wrap at the terminal width: NO line of the whole listing —
+// the commands block and the key catalog it ends with — runs past the width,
+// and a long description continues under its own column instead of wrapping
+// under the command (Task 5 row 18). The narrow widths are the ones the key
+// column has to give way for: 50 is where the 30-cell column and the 20-cell
+// description guard used to stop wrapping, 30 is the two-column layout's
+// floor (keys on their own wrapped line, the description under them).
+func TestHelpWrapsRowsAtTheWidth(t *testing.T) {
+	m := newTestModel()
+	collapse := func(s string) string { return strings.Join(strings.Fields(s), " ") }
+	unwrapped := keyBindingsText(keyCatalog(m.keyMaps()))
+	for _, width := range []int{30, 50, 60, 80} {
+		plain := helpTextAt(nil, nil, m.keyMaps(), nil, width)
+		for _, line := range strings.Split(plain, "\n") {
+			if got := ansi.StringWidth(line); got > width {
+				t.Errorf("width %d: row is %d cells: %q", width, got, line)
+			}
+		}
+		// The /help key section is the overlay's text pre-wrapped: the same
+		// content, whitespace aside. (The overlay hands the unwrapped lines to
+		// the body viewport, which soft-wraps them on screen; /help prints
+		// plain text, so it wraps here — the pin holds the two to one content.)
+		// The heading itself wraps at the narrow widths, so the section is
+		// located by its first words, not by the whole line. At 50 and up the
+		// wrap only breaks between words, so the side-by-side text collapses
+		// back exactly; at 30 a hyphen or a long token can break inside a word
+		// (the wrapper's own rule), which inserts whitespace there — compare
+		// with all whitespace removed, so not one character may be lost,
+		// duplicated or reordered.
+		idx := strings.Index(plain, "Key bindings ·")
+		if idx < 0 {
+			t.Fatalf("width %d: /help no longer ends with the key section", width)
+		}
+		if width >= 50 {
+			if got, want := collapse(plain[idx:]), collapse(unwrapped); got != want {
+				t.Errorf("width %d: the wrapped key section changed content:\n%q\n---\n%q", width, got, want)
+			}
+			continue
+		}
+		if got, want := strings.Join(strings.Fields(plain[idx:]), ""), strings.Join(strings.Fields(unwrapped), ""); got != want {
+			t.Errorf("width %d: the wrapped key section changed content:\n%q\n---\n%q", width, got, want)
+		}
+	}
+	// `/mode`'s description is far longer than one row at this width: it
+	// wraps, and the continuation is indented to the description column.
+	cmds, _, _ := strings.Cut(helpTextAt(nil, nil, m.keyMaps(), nil, 60), keyHeading)
+	lines := strings.Split(cmds, "\n")
+	col := -1
+	for _, l := range lines {
+		if strings.HasPrefix(l, "/mode") {
+			if i := strings.Index(l, "[ask|auto"); i >= 0 {
+				col = i
+			}
+		}
+	}
+	if col < 0 {
+		t.Fatal("no /mode row")
+	}
+	wrapped := false
+	for _, l := range lines {
+		if strings.HasPrefix(l, strings.Repeat(" ", col)) && strings.TrimSpace(l) != "" &&
+			!strings.HasPrefix(strings.TrimSpace(l), "/") {
+			wrapped = true
+			break
+		}
+	}
+	if !wrapped {
+		t.Fatalf("the /mode description must wrap under its column at 60:\n%s", cmds)
+	}
+}
+
 // The /help command prints through the trusted path (println), so the color
 // reaches the scrollback; the content path would Sanitize it into literal text.
 func TestHelpCommandPrintsStyled(t *testing.T) {
@@ -350,7 +421,7 @@ func TestHelpCommandPrintsStyled(t *testing.T) {
 	}
 	// printed() renders tea.Println's message, whose body sits inside braces.
 	got := strings.TrimSuffix(strings.TrimPrefix(ansi.Strip(out), "{"), "}")
-	if want := HelpText(m.opts.Prompts, m.allSkills()); got != want {
+	if want := helpTextAt(m.opts.Prompts, m.allSkills(), m.keyMaps(), nil, m.width); got != want {
 		t.Fatalf("/help text lost a row or an escape leaked:\n%q\n---\n%q", got, want)
 	}
 }
@@ -389,5 +460,86 @@ func TestCreateCommandReservesEveryBuiltin(t *testing.T) {
 		if !reserved[name] {
 			t.Errorf("create-command's reserved list omits the built-in /%s", name)
 		}
+	}
+}
+
+// The exported help functions take no keyMaps: an outside caller has no model
+// to read, so they must fill the widget rows from the same constructor newModel
+// installs. A zero keyMaps{} would silently truncate the list to the app rows
+// (a zero key.Binding is not Enabled()), which is why the type stays in the
+// package and the default is applied here.
+func TestHelpTextDefaultsToTheLiveWidgetKeyMaps(t *testing.T) {
+	want := keyBindingsText(keyCatalog(defaultKeyMaps()))
+	plain := HelpText(nil, nil)
+	if !strings.HasSuffix(plain, want) {
+		t.Fatalf("the exported HelpText must end with the default catalog:\n%q\n---\n%q", plain, want)
+	}
+	if !strings.Contains(plain, "copy the selection to the system clipboard") {
+		t.Fatal("the exported HelpText dropped the composer's widget rows — a zero keyMaps truncates the list")
+	}
+	if styled := ansi.Strip(StyledHelpText(nil, nil, func(s string) string { return s })); styled != plain {
+		t.Fatalf("the exported StyledHelpText must render the same rows:\n%q\n---\n%q", styled, plain)
+	}
+}
+
+// /help keeps the commands, templates, skills and the !/!! row first and then
+// appends the complete headed Key bindings section — and the Ctrl+/ overlay's
+// standalone text is exactly that suffix, so the two surfaces cannot drift
+// (Task 4 Steps 2 and 5). The byte-equality below is the width-agnostic form
+// (/help at width 0, the exported HelpText); at a terminal width /help
+// pre-wraps the same catalog for the scrollback while the overlay soft-wraps
+// it in the viewport, and TestHelpWrapsRowsAtTheWidth holds those two to one
+// content by a whitespace-collapsed comparison (Task 5 row 18).
+func TestHelpTextEndsWithTheKeyBindings(t *testing.T) {
+	m := newTestModel()
+	m.opts.Prompts = []skills.Prompt{{Name: "review", Description: "review a diff"}}
+	sk := []skills.Skill{{Name: "tidy", Description: "tidy up"}}
+	plain := helpText(m.opts.Prompts, sk, m.keyMaps())
+	section := keyBindingsText(keyCatalog(m.keyMaps()))
+	if !strings.HasSuffix(plain, section) {
+		t.Fatalf("/help must end with the key catalog:\n%q\n---\n%q", plain, section)
+	}
+	// Commands first: the last command row and the shell row precede the
+	// heading, and the heading occurs exactly once.
+	head := strings.Index(plain, keyHeading)
+	if head < 0 || strings.Count(plain, keyHeading) != 1 {
+		t.Fatalf("the Key bindings heading must appear once: %q", plain)
+	}
+	for _, before := range []string{"/exit", "/review", "/tidy", "!cmd"} {
+		if i := strings.Index(plain, before); i < 0 || i > head {
+			t.Fatalf("%q must precede the Key bindings section (%d > %d)", before, i, head)
+		}
+	}
+	// The groups keep the catalog's order.
+	prev := head
+	for _, ctx := range keyCatalog(m.keyMaps()) {
+		i := strings.Index(plain[head:], "\n"+ctx.name+"\n")
+		if i < 0 {
+			t.Fatalf("the %q group is missing from /help", ctx.name)
+		}
+		if head+i < prev {
+			t.Fatalf("the %q group is out of order", ctx.name)
+		}
+		prev = head + i
+	}
+	// The standalone surface is the suffix itself, unstyled.
+	m.Update(keyMsg("ctrl+/"))
+	if m.help == nil {
+		t.Fatal("ctrl+/ must open the key list")
+	}
+	standalone := m.help.vp.GetContent()
+	if standalone != section {
+		t.Fatalf("the standalone list must be the /help suffix:\n%q\n---\n%q", standalone, section)
+	}
+	if !strings.HasSuffix(plain, standalone) {
+		t.Fatal("the standalone text is not a suffix of /help")
+	}
+	// The styled listing still strips back to the plain one, key section
+	// included (the alignment/color pins hold for the new rows too).
+	styled := styledHelpText(m.opts.Prompts, sk, m.keyMaps(), func(s string) string {
+		return m.th.helpCmdStyle(true).Render(s)
+	})
+	if got := ansi.Strip(styled); got != plain {
+		t.Fatalf("styled /help must strip back to the plain listing:\n%q\n---\n%q", got, plain)
 	}
 }

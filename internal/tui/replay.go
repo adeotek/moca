@@ -61,15 +61,16 @@ func (m *model) replay(msgs []llm.Message, turns int, nudges map[string]string) 
 		from = starts[len(starts)-turns]
 		cmds = append(cmds, m.printlnMuted(fmt.Sprintf("… %d earlier %s not shown — the session file has them", len(starts)-turns, plural(len(starts)-turns, "turn"))))
 	}
-	results := map[string]llm.ToolResult{}
-	for _, msg := range msgs[from:] {
-		for _, b := range msg.Content {
-			if b.Type == llm.BlockToolResult && b.ToolResult != nil {
-				results[b.ToolResult.CallID] = *b.ToolResult
-			}
-		}
-	}
-	for _, msg := range msgs[from:] {
+	// Results pair with their own call by protocol adjacency: a tool use is
+	// answered by the tool-result blocks of the immediately following message,
+	// in block order (a provider may reuse a call ID, F4). A per-ID queue over
+	// the whole window would let an unanswered use consume the next
+	// occurrence's result — the crash/resume path appends its synthetic stub
+	// at the transcript tail, after a later turn's real result — so the window
+	// is the following message alone: a use with no result never borrows
+	// another turn's.
+	window := msgs[from:]
+	for i, msg := range window {
 		switch msg.Role {
 		case llm.RoleUser:
 			if !isUserTurn(msg) {
@@ -93,6 +94,28 @@ func (m *model) replay(msgs []llm.Message, turns int, nudges map[string]string) 
 			}
 			cmds = append(cmds, m.printlnUser(userMarker+text))
 		case llm.RoleAssistant:
+			// The following message's tool results, each usable once and in
+			// block order: a reused ID's next occurrence is a later use's
+			// result, never this use's.
+			var pending []llm.ToolResult
+			var taken []bool
+			if i+1 < len(window) {
+				for _, b := range window[i+1].Content {
+					if b.Type == llm.BlockToolResult && b.ToolResult != nil {
+						pending = append(pending, *b.ToolResult)
+						taken = append(taken, false)
+					}
+				}
+			}
+			take := func(id string) (llm.ToolResult, bool) {
+				for j := range pending {
+					if !taken[j] && pending[j].CallID == id {
+						taken[j] = true
+						return pending[j], true
+					}
+				}
+				return llm.ToolResult{}, false
+			}
 			for _, b := range msg.Content {
 				switch b.Type {
 				case llm.BlockThinking:
@@ -108,8 +131,16 @@ func (m *model) replay(msgs []llm.Message, turns int, nudges map[string]string) 
 					if b.ToolCall == nil {
 						continue
 					}
-					r := results[b.ToolCall.ID]
-					it := m.items.AddTool(*b.ToolCall, tools.Result{Content: r.Content, IsError: r.IsError, Summary: toolArgSummary(*b.ToolCall)})
+					r, _ := take(b.ToolCall.ID)
+					res := tools.Result{Content: r.Content, IsError: r.IsError, Summary: toolArgSummary(*b.ToolCall)}
+					if b.ToolCall.Name == "codemode" {
+						// No display record survives a session: the stored envelope
+						// is the receipt's only source, and the row says so rather
+						// than inventing commands (V4-2, V3-12).
+						res.Summary = codemodeReceiptRow(r.Content)
+						res.Detail = codemodeReceiptBody(r.Content)
+					}
+					it := m.items.AddTool(*b.ToolCall, res, m.width)
 					cmds = append(cmds, m.printItem(it.Line, r.IsError))
 				}
 			}
@@ -150,6 +181,22 @@ func fmtAge(d time.Duration) string {
 		return fmt.Sprintf("%dd ago", int(d.Hours()/24))
 	}
 	return fmt.Sprintf("%dw ago", int(d.Hours()/24/7))
+}
+
+// lastAssistantText is the last non-empty assistant answer in a session's
+// history — what /copy copies after a resume. It scans the whole history, not
+// the replayed window: the display cutoff (replayTurns) must not change what
+// the clipboard holds.
+func lastAssistantText(msgs []llm.Message) string {
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].Role != llm.RoleAssistant {
+			continue
+		}
+		if t := llm.TextOf(msgs[i]); strings.TrimSpace(t) != "" {
+			return t
+		}
+	}
+	return ""
 }
 
 // runResume is `/resume [id8]`: with an id, resume that session; without,
@@ -208,13 +255,100 @@ func (m *model) resumeSession(path string) tea.Cmd {
 		m.agent.Close()
 	}
 	m.agent = a
-	m.items = Items{}
+	m.items.Reset()
 	m.live.Reset()
 	m.thinking.Reset()
 	m.md = mdState{}
 	m.sessionUsed = true
+	// /copy follows the resumed session, not the one it replaced (Task 5
+	// row 3; the Resumed event seeds the same value — this path is what makes
+	// it hold even when events are not wired, as in tests).
+	m.lastAssistant = lastAssistantText(a.History())
+	// A clipboard read started in the session being replaced must not land,
+	// the empty-list notes belong to the session they were shown in, and a
+	// model refresh held for an alt-screen close is dropped with the session
+	// that asked for it (Task 5 row 2).
+	m.pasteGen++
+	m.emptyHints = nil
+	m.pendingModels = nil
 	m.status.Transient = ""
 	m.refreshStatus()
 	// The Resumed event (through the pipe) prints the header and the replay.
 	return m.branchCmd()
+}
+
+// codemodeReceiptBody renders a replayed codemode call from the stored
+// model-facing envelope: the receipt's own facts — status, counts, confirmed
+// paths and duration — plus the not-saved notice. A missing, malformed or
+// older receipt says only that the details are unavailable: the live record
+// was never persisted, and nothing here may reconstruct a command from JS.
+func codemodeReceiptBody(content string) string {
+	e, ok := codemodeParseEnvelope(content)
+	if !ok {
+		return "details unavailable"
+	}
+	status := e.Status
+	if status == "" {
+		status = "ok"
+	}
+	lines := []string{"status: " + status}
+	if e.Class != "" {
+		lines = append(lines, "class: "+e.Class)
+	}
+	if e.Message != "" {
+		lines = append(lines, "message: "+e.Message)
+	}
+	lines = append(lines, fmt.Sprintf("calls: %d", e.Calls), fmt.Sprintf("elapsed: %dms", e.MS))
+	if e.Discarded > 0 {
+		lines = append(lines, fmt.Sprintf("discarded: %d", e.Discarded))
+	}
+	if e.Unknown > 0 {
+		lines = append(lines, fmt.Sprintf("unknown: %d", e.Unknown))
+	}
+	if paths := codemodeConfirmedPaths(e); len(paths) > 0 {
+		lines = append(lines, "applied: "+strings.Join(paths, ", "))
+	}
+	lines = append(lines, "Full command details were not saved.")
+	return strings.Join(lines, "\n")
+}
+
+// codemodeConfirmedPaths is what the receipt proves landed: the applied array
+// when present, else the landed list, else the batch's applied rows.
+func codemodeConfirmedPaths(e codemodeEnvelope) []string {
+	var out []string
+	for _, f := range e.Applied {
+		if f.Path != "" {
+			out = append(out, fmt.Sprintf("%s (%d bytes)", f.Path, f.Bytes))
+		}
+	}
+	if len(out) > 0 {
+		return out
+	}
+	for _, p := range e.Landed {
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	if len(out) > 0 {
+		return out
+	}
+	if e.Batch != nil {
+		for _, t := range e.Batch.Targets {
+			if t.Status == "applied" && t.Path != "" {
+				out = append(out, fmt.Sprintf("%s (%d bytes)", t.Path, t.Bytes))
+			}
+		}
+	}
+	return out
+}
+
+// codemodeReceiptRow is the replayed call's one-line tail: what the row can
+// still say once the commands were never saved. It reads the same envelope as
+// the body, so row and pager agree.
+func codemodeReceiptRow(content string) string {
+	e, ok := codemodeParseEnvelope(content)
+	if !ok {
+		return "· receipt only (details unavailable)"
+	}
+	return fmt.Sprintf("· receipt only (%d %s, %dms)", e.Calls, plural(e.Calls, "call"), e.MS)
 }
