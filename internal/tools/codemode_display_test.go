@@ -573,6 +573,53 @@ func TestCodemodeDisplayRedactsCommandsOutputAndReplies(t *testing.T) {
 	}
 }
 
+// Every field of the record is guest text, so every one of them is built
+// through the same choke point: a credential-shaped staged path, an object key
+// in a capability's arguments and an unserved capability's own name are redacted
+// exactly like the command and the reply beside them.
+func TestCodemodeDisplayRedactsPathsKeysAndUnknownKinds(t *testing.T) {
+	token := "ghp_" + strings.Repeat("A1b2c3d4", 3)
+	env, root, _, _ := batchEnv(t)
+	name := "cfg-" + token + ".txt"
+	if err := os.WriteFile(filepath.Join(root, name), []byte("old\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r := displayRun(t, env, map[string]any{
+		"lane": "stage",
+		"program": `await tools.read({path: "` + name + `"});` +
+			` await tools.stageEdit({path: "` + name + `", old_string: "old", new_string: "new"});` +
+			` return "ok";`,
+	})
+	if r.IsError {
+		t.Fatalf("program failed: %s", r.Content)
+	}
+	d := record(t, r)
+	if len(d.Files) != 1 || d.Files[0].Status != "applied" {
+		t.Fatalf("files = %+v", d.Files)
+	}
+	if strings.Contains(d.Files[0].Path, token) {
+		t.Fatalf("DisplayFile.Path leaked the credential: %q", d.Files[0].Path)
+	}
+	// The same string in the diff header is redacted: the two must agree.
+	if !strings.Contains(d.Files[0].Path, "[redacted:credential token]") ||
+		!strings.Contains(d.Files[0].Diff, "[redacted:credential token]") {
+		t.Fatalf("path/diff = %q / %q, want both redacted", d.Files[0].Path, d.Files[0].Diff)
+	}
+	// An unserved capability keeps the guest's name — redacted.
+	if got := displayKind(token); strings.Contains(got, token) || !strings.Contains(got, "[redacted:credential token]") {
+		t.Fatalf("displayKind = %q, want the name redacted", got)
+	}
+	// A token-named object key is redacted, and a number keeps its precision
+	// past 2^53 (float64 would render 9007199254740992).
+	args := string(displayArgs(json.RawMessage(`{"` + token + `":"v","n":9007199254740993,"note":"` + token + `"}`)))
+	if strings.Contains(args, token) || !strings.Contains(args, "[redacted:credential token]") {
+		t.Fatalf("args = %q, want key and value redacted", args)
+	}
+	if !strings.Contains(args, "9007199254740993") {
+		t.Fatalf("args = %q, want the exact integer", args)
+	}
+}
+
 // The generated file diff is the last display string to reach free text, and it
 // is redacted on the copy: the record carries the marker while the applied file
 // keeps the raw token.
@@ -702,15 +749,18 @@ func TestCodemodeDisplayCapsFileDiffs(t *testing.T) {
 	}
 }
 
-// The program's diffs are capped at 256 KiB in total, with every later diff
-// keeping a visible marker inside the budget.
+// The program's diffs are capped at 256 KiB in total. Every row keeps either
+// its (per-file-capped) diff or the omission marker alone — never a fragment
+// too short to read and never an empty row, which would share the shape of a
+// file with no diff at all.
 func TestCodemodeDisplayCapsProgramDiffs(t *testing.T) {
 	env, root, _, _ := batchEnv(t)
-	for i := 0; i < 5; i++ {
+	const files = 8 // 4 capped diffs fill the budget; the rest must say so
+	for i := 0; i < files; i++ {
 		writeAndRead(t, env, root, fmt.Sprintf("big%d.txt", i), displayBigFile(9000))
 	}
 	r := displayRun(t, env, map[string]any{
-		"program": `for (let i = 0; i < 5; i++) {` +
+		"program": `for (let i = 0; i < ` + strconv.Itoa(files) + `; i++) {` +
 			` await tools.stageEdit({path: "big" + i + ".txt", old_string: "old", new_string: "new", replace_all: true});` +
 			` } return "ok";`,
 		"timeout_ms": 30000,
@@ -719,10 +769,10 @@ func TestCodemodeDisplayCapsProgramDiffs(t *testing.T) {
 		t.Fatalf("large batch failed: %s", r.Content)
 	}
 	d := record(t, r)
-	if len(d.Files) != 5 {
-		t.Fatalf("files = %d, want 5", len(d.Files))
+	if len(d.Files) != files {
+		t.Fatalf("files = %d, want %d", len(d.Files), files)
 	}
-	total, marked := 0, 0
+	total, capped, omitted := 0, 0, 0
 	for _, f := range d.Files {
 		if f.Status != "applied" {
 			t.Fatalf("file %+v, want applied", f)
@@ -733,18 +783,23 @@ func TestCodemodeDisplayCapsProgramDiffs(t *testing.T) {
 		if len(f.Diff) > maxDisplayDiff {
 			t.Fatalf("%s diff = %d bytes, want ≤ %d", f.Path, len(f.Diff), maxDisplayDiff)
 		}
-		if strings.Contains(f.Diff, "bytes omitted") {
-			marked++
+		switch {
+		case strings.Contains(f.Diff, "bytes omitted"):
+			capped++
+		case strings.HasPrefix(f.Diff, "(diff omitted: ") && len(f.Diff) < 200:
+			omitted++
+		default:
+			t.Fatalf("%s diff (%d bytes) is neither a capped diff nor the omission marker: %.80q", f.Path, len(f.Diff), f.Diff)
 		}
 		total += len(f.Diff)
 	}
 	if total > maxDisplayDiffTotal {
 		t.Fatalf("diffs total %d bytes, want ≤ %d", total, maxDisplayDiffTotal)
 	}
-	// Every file in this fixture exceeds the per-file cap, so each one must show
-	// its omission marker — a row without one was dropped, not capped.
-	if marked != len(d.Files) {
-		t.Fatalf("%d of %d diffs carry the omission marker, want every one", marked, len(d.Files))
+	// This fixture's per-file diffs exceed the per-file cap, so the first ones
+	// are capped and the budget runs out — both markers have to appear.
+	if capped == 0 || omitted == 0 {
+		t.Fatalf("%d capped / %d omitted diffs: the fixture must exercise both", capped, omitted)
 	}
 }
 

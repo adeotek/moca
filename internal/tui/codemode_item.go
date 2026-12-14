@@ -329,10 +329,33 @@ type codemodeEnvelope struct {
 	Landed    []string            `json:"landed"`
 	Applied   []codemodeEnvTarget `json:"applied"`
 	Batch     *codemodeEnvBatch   `json:"batch"`
+	Effects   []codemodeEnvEffect `json:"effects"`
 	Value     json.RawMessage     `json:"value"`
 	Text      []string            `json:"text"`
 	Log       []string            `json:"log"`
 }
+
+// codemodeEnvEffect is one live effect row as the envelope carries it: the
+// call's sequence, its operation, its typed outcome and — for an unknown
+// outcome — the cause. It is content-free by construction (internal/tools'
+// effectRow carries no command, arguments or output), so a replay may show it
+// verbatim: it is the only place the durable "an effect may have run" fact
+// survives a session.
+type codemodeEnvEffect struct {
+	Seq     int    `json:"seq"`
+	Op      string `json:"op"`
+	Outcome string `json:"outcome"`
+	Cause   string `json:"cause"`
+}
+
+// The effect outcomes the producer stamps (internal/tools' effect rows). An
+// unknown outcome is the one that must never be summarized as a success: the
+// command may have run, so the receipt says so.
+const (
+	effectOutcomeCompleted = "completed"
+	effectOutcomeRefused   = "refused"
+	effectOutcomeUnknown   = "outcome_unknown"
+)
 
 type codemodeEnvTarget struct {
 	Op      string `json:"op"`

@@ -278,18 +278,34 @@ func (m *model) resumeSession(path string) tea.Cmd {
 }
 
 // codemodeReceiptBody renders a replayed codemode call from the stored
-// model-facing envelope: the receipt's own facts — status, counts, confirmed
-// paths and duration — plus the not-saved notice. A missing, malformed or
-// older receipt says only that the details are unavailable: the live record
-// was never persisted, and nothing here may reconstruct a command from JS.
+// model-facing envelope: the receipt's own facts — status, counts, the live
+// effect ledger, confirmed paths and duration — plus the not-saved notice.
+//
+// Two stored shapes are not envelopes. A crash-recovered call's content is the
+// journal's own plain-text receipt, which is the ONLY durable fact about that
+// call ("an effect may have run; check it before continuing") — it is paged as
+// written under its own heading, because dropping it to "details unavailable"
+// would remove the safety sentence exactly when a person needs it. A
+// receipt-shaped payload this build cannot read (malformed, or an older
+// version) still says only that the details are unavailable: nothing here may
+// reconstruct a command from JS.
 func codemodeReceiptBody(content string) string {
 	e, ok := codemodeParseEnvelope(content)
 	if !ok {
+		if isPlainReceipt(content) {
+			return "recovered receipt:\n" + strings.TrimRight(content, "\n")
+		}
 		return "details unavailable"
 	}
 	status := e.Status
 	if status == "" {
 		status = "ok"
+	}
+	if unknown := codemodeUnknownEffects(e); unknown > 0 {
+		// Never a bare `ok` over an effect that may have run: the status is
+		// the envelope's own completion word, and the count is the fact that
+		// qualifies it.
+		status = fmt.Sprintf("%s (%d %s outcome unknown)", status, unknown, plural(unknown, "effect"))
 	}
 	lines := []string{"status: " + status}
 	if e.Class != "" {
@@ -305,11 +321,80 @@ func codemodeReceiptBody(content string) string {
 	if e.Unknown > 0 {
 		lines = append(lines, fmt.Sprintf("unknown: %d", e.Unknown))
 	}
+	if fx := codemodeEffectsBlock(e); len(fx) > 0 {
+		lines = append(lines, fx...)
+	}
 	if paths := codemodeConfirmedPaths(e); len(paths) > 0 {
 		lines = append(lines, "applied: "+strings.Join(paths, ", "))
 	}
 	lines = append(lines, "Full command details were not saved.")
 	return strings.Join(lines, "\n")
+}
+
+// isPlainReceipt reports whether a stored codemode result is the journal's
+// own crash receipt rather than a (possibly unreadable) envelope or an
+// ordinary rejection. The test is the receipt's own opening sentence — the
+// only prose the recovery path writes for a call — not "anything that is not
+// JSON": a call refused before the guest ran (invalid arguments, an unknown
+// tool) and a recovered panic both answer with a plain error string, and
+// neither is evidence that moca restarted and left a journal.
+func isPlainReceipt(content string) bool {
+	return strings.HasPrefix(strings.TrimSpace(content), "moca restarted before this call's result was recorded.")
+}
+
+// codemodeUnknownEffects counts the ledger rows whose outcome is unknown: each
+// one may have run.
+func codemodeUnknownEffects(e codemodeEnvelope) int {
+	n := 0
+	for _, f := range e.Effects {
+		if f.Outcome == effectOutcomeUnknown {
+			n++
+		}
+	}
+	return n
+}
+
+// codemodeEffectsBlock renders the ledger rows that are not plain completions:
+// an effect that did not complete is a fact the reader has to act on, and a
+// completed one is already counted by `calls`. The text is content-free — op,
+// sequence, outcome, cause — and the unknown row carries the same sentence the
+// model's own receipt and the live display use.
+func codemodeEffectsBlock(e codemodeEnvelope) []string {
+	out := make([]string, 0, len(e.Effects)+1)
+	for _, f := range e.Effects {
+		if f.Outcome == effectOutcomeCompleted || f.Outcome == "" {
+			continue
+		}
+		op := f.Op
+		if op == "" {
+			op = "effect"
+		}
+		cause := ""
+		if f.Cause != "" {
+			cause = ", cause " + f.Cause
+		}
+		var line string
+		switch f.Outcome {
+		case effectOutcomeUnknown:
+			line = fmt.Sprintf("effect %d: %s outcome unknown (cause %s) — it may have run; check its effects", f.Seq, op, causeOr(f.Cause, "no outcome"))
+		case effectOutcomeRefused:
+			line = fmt.Sprintf("effect %d: %s refused%s — it was not dispatched", f.Seq, op, cause)
+		default:
+			line = fmt.Sprintf("effect %d: %s %s%s", f.Seq, op, f.Outcome, cause)
+		}
+		out = append(out, line)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return append([]string{"effects:"}, out...)
+}
+
+func causeOr(cause, fallback string) string {
+	if cause == "" {
+		return fallback
+	}
+	return cause
 }
 
 // codemodeConfirmedPaths is what the receipt proves landed: the applied array
@@ -344,11 +429,22 @@ func codemodeConfirmedPaths(e codemodeEnvelope) []string {
 
 // codemodeReceiptRow is the replayed call's one-line tail: what the row can
 // still say once the commands were never saved. It reads the same envelope as
-// the body, so row and pager agree.
+// the body, so row and pager agree, and a crash-recovered receipt says so
+// instead of claiming its details are unavailable.
 func codemodeReceiptRow(content string) string {
 	e, ok := codemodeParseEnvelope(content)
 	if !ok {
+		if isPlainReceipt(content) {
+			return "· receipt only (recovered)"
+		}
 		return "· receipt only (details unavailable)"
 	}
-	return fmt.Sprintf("· receipt only (%d %s, %dms)", e.Calls, plural(e.Calls, "call"), e.MS)
+	row := fmt.Sprintf("· receipt only (%d %s, %dms)", e.Calls, plural(e.Calls, "call"), e.MS)
+	if unknown := codemodeUnknownEffects(e); unknown > 0 {
+		// The row is the only part of a receipt a collapsed item shows, so the
+		// ambiguity rides here too — never a clean count over an effect that
+		// may have run.
+		row += fmt.Sprintf(" · %d %s unknown", unknown, plural(unknown, "effect"))
+	}
+	return row
 }

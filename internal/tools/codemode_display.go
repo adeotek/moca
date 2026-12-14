@@ -12,12 +12,16 @@ package tools
 //     the JS source, never from ExecutedSegments.
 //   - One redaction choke point. Every display copy is built through
 //     displayText (the secret package's span recognizer) and, for structured
-//     arguments, the secret.Key predicate; the executed command and the model
-//     result are never touched.
+//     arguments, the secret.Key predicate — commands, output, replies, argument
+//     values and object keys, staged file paths, the cwd, an unserved
+//     capability's own name and the generated diffs alike; the executed command
+//     and the model result are never touched.
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"time"
 	"unicode/utf8"
 
@@ -151,14 +155,17 @@ func runeFloor(s string, i int) int {
 // redactor), the redacted value is re-marshalled, and only then is the result
 // capped. A cap applied first would leave unparseable JSON, so the key-based
 // pass could never run.
+//
+// Numbers are decoded as json.Number: through float64 an argument like
+// 9007199254740993 came back as 9007199254740992, a display copy that silently
+// disagreed with what the guest sent — exactly the fact a reader checks when a
+// call goes wrong.
 func displayArgs(raw json.RawMessage) json.RawMessage {
 	if len(raw) == 0 || string(raw) == "null" {
 		return nil
 	}
-	var v any
-	if err := json.Unmarshal(raw, &v); err == nil {
-		v = redactDisplayValue(v)
-		if b, err := json.Marshal(v); err == nil {
+	if v, ok := decodeDisplayArgs(raw); ok {
+		if b, err := json.Marshal(redactDisplayValue(v)); err == nil {
 			return json.RawMessage(capDisplay(string(b), maxDisplayArgs))
 		}
 	}
@@ -167,22 +174,44 @@ func displayArgs(raw json.RawMessage) json.RawMessage {
 	return json.RawMessage(capDisplay(displayText(string(raw)), maxDisplayArgs))
 }
 
+// decodeDisplayArgs decodes one argument value without losing number
+// precision, and rejects trailing bytes the way json.Unmarshal does (a
+// decoder alone would accept the first value and ignore the rest).
+func decodeDisplayArgs(raw json.RawMessage) (any, bool) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var v any
+	if dec.Decode(&v) != nil {
+		return nil, false
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, false
+	}
+	return v, true
+}
+
 // redactDisplayValue walks one decoded argument tree. A key matching the
 // sensitive-key table has its whole value replaced (a value that cannot be
-// separated is "[redacted]"); every other string is span-redacted.
+// separated is "[redacted]"); every other string — and every object key — is
+// span-redacted, so a credential pasted into a key name cannot ride through the
+// one field the redactor does not look at.
 func redactDisplayValue(v any) any {
 	switch x := v.(type) {
 	case string:
 		return displayText(x)
+	case json.Number:
+		return x
 	case map[string]any:
+		out := make(map[string]any, len(x))
 		for k, val := range x {
+			key := displayText(k)
 			if secret.Key(k) {
-				x[k] = "[redacted]"
+				out[key] = "[redacted]"
 				continue
 			}
-			x[k] = redactDisplayValue(val)
+			out[key] = redactDisplayValue(val)
 		}
-		return x
+		return out
 	case []any:
 		for i := range x {
 			x[i] = redactDisplayValue(x[i])
@@ -200,7 +229,8 @@ func displayReplyText(s string) string {
 
 // displayKind maps a capability frame name to the record's kind. An unserved
 // capability keeps the guest's own name: there is no enum member for it, and
-// inventing one would hide what was asked for.
+// inventing one would hide what was asked for. The name is guest text, so it
+// goes through the same span redactor as every other display copy.
 func displayKind(name string) string {
 	switch name {
 	case "read", "search", "ls", "shell":
@@ -212,7 +242,7 @@ func displayKind(name string) string {
 	case "stage.write", "stage.edit":
 		return "stage"
 	}
-	return name
+	return displayText(name)
 }
 
 // displayTarget is the operation's target as the guest supplied it.
@@ -313,8 +343,12 @@ func (e *Env) recordDispatchAnswer(kind string, call codemode.Call, v json.RawMe
 // recordDispatchRefusal records a refusal that happened before any lane ran:
 // the dispatcher's admission barrier or an unserved capability. The outcome is
 // refused and the reason rides in Cause/Reply — a refused inner call is shown
-// even when the guest caught the error.
+// even when the guest caught the error. Capture off is the model's own path
+// (-p, ACP, `moca execute`, trust), so no copy is built there.
 func (e *Env) recordDispatchRefusal(call codemode.Call, cause, reason string, elapsed time.Duration) {
+	if e.displayOf() == nil {
+		return
+	}
 	op := DisplayOp{
 		Kind: displayKind(call.Name), Target: displayTarget(call), Outcome: effectRefused,
 		Cause: cause, Reply: displayReplyText(reason), Elapsed: elapsed,
@@ -329,24 +363,35 @@ func (e *Env) recordDispatchRefusal(call codemode.Call, cause, reason string, el
 
 // refuseShell records a shell call the lane refused before it could dispatch
 // anything: the requested command is shown, the outcome is refused, and the
-// reason rides in Reply.
+// reason rides in Reply. Capture off is the model's own path (-p, ACP,
+// `moca execute`, trust), so the copies are not built at all there.
 func (l *liveLane) refuseShell(raw json.RawMessage, msg string) {
+	if l.env.displayOf() == nil {
+		return
+	}
 	cmd := displayShellCommand(raw)
-	l.env.recordDisplay(DisplayOp{Kind: "shell", Target: cmd, Command: cmd, Cwd: l.env.Root,
+	l.env.recordDisplay(DisplayOp{Kind: "shell", Target: cmd, Command: cmd, Cwd: displayText(l.env.Root),
 		Timeout: displayShellTimeout(raw), Outcome: effectRefused, Cause: "host", Reply: displayReplyText(msg)})
 }
 
 // refuseMCP records an MCP call the lane refused before it could reach the
 // proxy. The remote text never exists here; the reason is the host's.
 func (l *liveLane) refuseMCP(raw json.RawMessage, msg string) {
+	if l.env.displayOf() == nil {
+		return
+	}
 	l.env.recordDisplay(DisplayOp{Kind: "mcp", Target: displayTarget(codemode.Call{Name: "mcp.call", Args: raw}),
 		Outcome: effectRefused, Cause: "host", Reply: displayReplyText(msg), Args: displayArgs(raw)})
 }
 
 // recordMCPAnswer records an MCP index read (search/describe): the operation,
 // its supplied arguments and the host reply or typed error. Unlike a call, an
-// index read's answer is host-read data, not another server's text.
+// index read's answer is host-read data, not another server's text. Capture
+// off builds no copy at all, like every other recorder.
 func (l *liveLane) recordMCPAnswer(name string, raw, v json.RawMessage, cerr *codemode.CallError, began time.Time) {
+	if l.env.displayOf() == nil {
+		return
+	}
 	op := DisplayOp{Kind: "mcp", Target: displayTarget(codemode.Call{Name: name, Args: raw}),
 		Args: displayArgs(raw), Elapsed: time.Since(began)}
 	if cerr != nil {

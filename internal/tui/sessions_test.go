@@ -160,6 +160,24 @@ func TestSessionsDeleteFlow(t *testing.T) {
 			t.Fatal("the deleted row is still listed")
 		}
 	}
+
+	// Shift is not a safer key: `y` and `Y` are the same answer, and the panel
+	// says so. Both spellings are driven here so a change that keeps only the
+	// lowercase one — while the catalog and the release note say y/Y — fails.
+	upper := seedSession(t, m.opts.Start.Workdir, "delete me with shift")
+	openSessionPicker(t, m)
+	pickRow(t, m, upper)
+	if cmd := m.pickKey(keyMsg("ctrl+d")); cmd != nil || !m.pick.confirm {
+		t.Fatal("ctrl+d must re-arm the confirmation for the uppercase spelling")
+	}
+	out = printed(m.pickKey(keyMsg("Y")))
+	settle(m)
+	if !strings.Contains(out, "deleted session "+sessionIDOf(upper)) {
+		t.Fatalf("uppercase Y out: %q", out)
+	}
+	if _, err := os.Stat(upper); !os.IsNotExist(err) {
+		t.Fatal("Y must delete the session too")
+	}
 }
 
 func TestSessionsCurrentCannotBeDeleted(t *testing.T) {

@@ -627,7 +627,7 @@ func (l *liveLane) shell(ctx context.Context, raw json.RawMessage) (json.RawMess
 		displayBegan = time.Now()
 		defer func() {
 			l.env.recordDisplay(DisplayOp{
-				Kind: "shell", Target: displayCmd, Command: displayCmd, Cwd: l.env.Root,
+				Kind: "shell", Target: displayCmd, Command: displayCmd, Cwd: displayText(l.env.Root),
 				Timeout: displayShellTimeout(raw), Outcome: l.rows[idx].Outcome, Cause: l.rows[idx].Cause,
 				Exit: displayExit, Output: displayOutput, Reply: displayReply, Elapsed: time.Since(displayBegan),
 			})

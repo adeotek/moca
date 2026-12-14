@@ -606,6 +606,119 @@ func TestPagerGotoBottomResyncsTheSelection(t *testing.T) {
 	}
 }
 
+// wrappedProse is n lines of exactly cells ASCII cells. At a pager width that
+// does not divide cells, every one of them is more than one visual row — the
+// only fixture shape that tells the viewport's row offset apart from a
+// content line number.
+func wrappedProse(n, cells int) string {
+	return strings.Repeat(strings.Repeat("l", cells)+"\n", n)
+}
+
+// A soft-wrapped body scrolls in rows, not lines: the viewport's offset counts
+// visual rows, so search must land on the matched line's row or the header
+// names a hit the screen does not show. A 150-cell body line at width 60 is
+// three rows, so a match 80 lines down sits 240 rows down.
+func TestPagerSearchRevealsTheMatchOnAWrappedBody(t *testing.T) {
+	body := wrappedProse(80, 150) + "the WRAPPEDNEEDLE lands here\n" + wrappedProse(10, 150)
+	p := newPager(Item{N: 1, Kind: "tool", Line: "▸ #1 x", Body: body}, 60, 24, "#00ff00")
+	p.query = "wrappedneedle"
+	p.search()
+	if p.hits != 1 || p.cur != 0 {
+		t.Fatalf("one hit, selected: hits=%d cur=%d", p.hits, p.cur)
+	}
+	view := ansi.Strip(p.view(false))
+	if !strings.Contains(view, "WRAPPEDNEEDLE") {
+		t.Fatalf("the match must be on screen (yoff=%d, the line number):\n%s", p.vp.YOffset(), view)
+	}
+	if head := strings.Split(view, "\n")[0]; !strings.Contains(head, "/wrappedneedle 1/1") {
+		t.Fatalf("counter: %q", head)
+	}
+}
+
+// G means the end of the body, and with a query applied it names the last
+// match — never 0/N with the last match in view — and n steps on from there to
+// the first, scrolled into view. A wrapped body is where the counter and the
+// viewport's own selection part company.
+func TestPagerGotoBottomNamesTheLastMatchOnAWrappedBody(t *testing.T) {
+	body := "needle one\n" + wrappedProse(40, 150) + "needle two\n" +
+		wrappedProse(40, 150) + "needle three\n" + wrappedProse(20, 150)
+	p := newPager(Item{N: 1, Kind: "tool", Line: "▸ #1 x", Body: body}, 60, 24, "#00ff00")
+	p.query = "needle"
+	p.search()
+	if p.hits != 3 || p.cur != 0 {
+		t.Fatalf("apply: hits=%d cur=%d", p.hits, p.cur)
+	}
+	p.update(key("G"))
+	if p.cur != 2 {
+		t.Fatalf("G names the last match: cur=%d, want 2", p.cur)
+	}
+	if head := strings.Split(ansi.Strip(p.view(false)), "\n")[0]; !strings.Contains(head, "/needle 3/3") {
+		t.Fatalf("counter after G: %q", head)
+	}
+	p.update(key("n"))
+	if p.cur != 0 {
+		t.Fatalf("n wraps to the first match: cur=%d", p.cur)
+	}
+	if view := ansi.Strip(p.view(false)); !strings.Contains(view, "needle one") {
+		t.Fatalf("n scrolls the first match into view:\n%s", view)
+	}
+}
+
+// A step is computed from the pager's own counter, never from the viewport's
+// selection index: that index is re-derived from the offset on every scroll —
+// and lost (-1) once the offset passes the last match — so stepping beside it
+// used to highlight a different match than the header named, leaving the bold
+// hit off screen while the counter said 2/3. The plain highlight is reverse
+// only and the selected one carries the accent, so the rendered row is what
+// tells the two apart.
+func TestPagerStepAfterScrollSelectsTheCountedMatch(t *testing.T) {
+	body := "needle ALPHA\n" + wrappedProse(30, 150) + "needle BRAVO\n" +
+		wrappedProse(30, 150) + "needle CHARLIE\n" + wrappedProse(30, 150)
+	p := newPager(Item{N: 1, Kind: "tool", Line: "▸ #1 x", Body: body}, 60, 12, "#00ff00")
+	sel := p.vp.SelectedHighlightStyle.Render("needle")
+	if sel == "needle" {
+		t.Fatal("the fixture renders no selected-match styling to look for")
+	}
+	selected := func() string {
+		for _, row := range strings.Split(p.view(false), "\n") {
+			if strings.Contains(row, sel) {
+				return ansi.Strip(row)
+			}
+		}
+		return ""
+	}
+	counter := func() string { return ansi.Strip(strings.Split(p.view(false), "\n")[0]) }
+	p.query = "needle"
+	p.search()
+	if got := selected(); !strings.Contains(got, "ALPHA") {
+		t.Fatalf("the search must select the first match: %q", got)
+	}
+	// Scroll past every match; the viewport's own index is none after this.
+	for i := 0; i < 10; i++ {
+		p.update(key("pgdown"))
+	}
+	p.update(key("n"))
+	if p.cur != 1 || !strings.Contains(counter(), "/needle 2/3") {
+		t.Fatalf("counter: cur=%d head=%q", p.cur, counter())
+	}
+	if got := selected(); !strings.Contains(got, "BRAVO") {
+		t.Fatalf("the selected match must be the one the counter names (2/3, BRAVO): %q", got)
+	}
+	p.update(key("N"))
+	if got := selected(); !strings.Contains(got, "ALPHA") {
+		t.Fatalf("N must step back to the counted match (1/3, ALPHA): %q", got)
+	}
+	// G names the last match even from a scrolled window; n then wraps.
+	p.update(key("G"))
+	if !strings.Contains(counter(), "/needle 3/3") {
+		t.Fatalf("after G: %q", counter())
+	}
+	p.update(key("n"))
+	if got := selected(); !strings.Contains(got, "ALPHA") {
+		t.Fatalf("n after G must wrap to the first match, selected: %q", got)
+	}
+}
+
 // A paste while the query is being typed appends the sanitized one-line query;
 // outside the field it is dropped.
 func TestPagerSearchPaste(t *testing.T) {
@@ -680,6 +793,37 @@ func TestPagerHeaderBudget(t *testing.T) {
 	p := newPager(Item{N: 3, Line: "▸ #3 x", Body: "b"}, 40, 24, "#00ff00")
 	if head := strings.Split(p.view(true), "\n")[0]; !strings.Contains(ansi.Strip(head), "approval pending") || lipgloss.Width(head) > 40 {
 		t.Fatalf("pending: %q", ansi.Strip(head))
+	}
+}
+
+// The suffix's segment order is part of the spec (SPECS §3.5: richest first —
+// the close hint, then the search state, then item navigation), and a width
+// check cannot see a reordering: the row still fits at every width.
+func TestPagerHeaderSegmentOrder(t *testing.T) {
+	body := strings.Repeat("needle line\n", 40)
+	p := newPager(Item{N: 3, Kind: "tool", Line: "▸ #3 edit a.go", Body: body}, 80, 24, "#00ff00")
+	head := ansi.Strip(strings.Split(p.view(false), "\n")[0])
+	// The idle state: the close hint, then the scroll position and the way
+	// into search, then the item keys.
+	at := -1
+	for _, seg := range []string{"q close", "% · / search", keyItemPrev + "/" + keyItemNext + " prev/next"} {
+		i := strings.Index(head, seg)
+		if i < 0 {
+			t.Fatalf("the header lacks %q: %q", seg, head)
+		}
+		if i < at {
+			t.Fatalf("%q is out of order in %q", seg, head)
+		}
+		at = i
+	}
+	// An applied query takes the same slot: the counter between the close
+	// hint and the navigation keys.
+	p.query = "needle"
+	p.search()
+	head = ansi.Strip(strings.Split(p.view(false), "\n")[0])
+	q, c, n := strings.Index(head, "q close"), strings.Index(head, "/needle 1/40"), strings.Index(head, "prev/next")
+	if q < 0 || c < 0 || n < 0 || !(q < c && c < n) {
+		t.Fatalf("query segments out of order: %q", head)
 	}
 }
 
@@ -1185,7 +1329,7 @@ func TestReplayCodemodeReceiptUnavailable(t *testing.T) {
 		results []llm.ToolResult
 	}{
 		{"missing", nil},
-		{"malformed", []llm.ToolResult{{CallID: "cm1", Content: "{not json"}}},
+		{"malformed", []llm.ToolResult{{CallID: "cm1", Content: `{"version":1,`}}},
 		{"older", []llm.ToolResult{{CallID: "cm1", Content: `{"status":"error","message":"boom"}`}}},
 		{"older version", []llm.ToolResult{{CallID: "cm1", Content: fmt.Sprintf(`{"version":%d,"status":"failed","message":"boom"}`, tools.CodemodeEnvelopeVersion-1)}}},
 	} {
@@ -1199,6 +1343,90 @@ func TestReplayCodemodeReceiptUnavailable(t *testing.T) {
 				t.Fatalf("body: %q", it.Body)
 			}
 		})
+	}
+}
+
+// An envelope whose effect ledger carries an outcome_unknown replays as the
+// ambiguity it is: the status is never a bare ok, the content-free ledger row
+// names the op and the cause with the "may have run" sentence, and the
+// one-line tail carries it too (a collapsed item shows only that row).
+func TestReplayCodemodeReceiptUnknownEffect(t *testing.T) {
+	const envelope = `{"version":1,"value":null,"text":[],"calls":1,"ms":42,` +
+		`"effects":[{"seq":1,"op":"shell","outcome":"outcome_unknown","cause":"timeout"}]}`
+	calls := []llm.ToolCall{{ID: "cm1", Name: "codemode", Input: []byte(`{"program":"x","lane":"live"}`)}}
+	m := newTestModel()
+	mlsgs := replayMessages(calls, []llm.ToolResult{{CallID: "cm1", Content: envelope}})
+	out, _ := simulate(m, m.replay(mlsgs, 3, nil))
+	it, ok := m.items.Get(1)
+	if !ok {
+		t.Fatal("no replayed item")
+	}
+	for _, want := range []string{
+		"status: ok (1 effect outcome unknown)",
+		"effects:",
+		"effect 1: shell outcome unknown (cause timeout)",
+		"it may have run",
+	} {
+		if !strings.Contains(it.Body, want) {
+			t.Errorf("receipt body lacks %q:\n%s", want, it.Body)
+		}
+	}
+	if strings.Contains(it.Body, "status: ok\n") {
+		t.Errorf("the status line is a bare ok over an unknown effect:\n%s", it.Body)
+	}
+	if !strings.Contains(ansi.Strip(out), "1 effect unknown") {
+		t.Errorf("the replayed row must carry the ambiguity: %q", ansi.Strip(out))
+	}
+}
+
+// A crash-recovered call's stored content is the journal's plain-text receipt,
+// not an envelope. It is the only durable fact about that call and it carries
+// the safety sentence, so the replay pages it — a versioned-but-unreadable
+// payload stays "details unavailable", prose does not.
+func TestReplayCodemodeRecoveredReceipt(t *testing.T) {
+	const receipt = "moca restarted before this call's result was recorded. Its command left a journal: " +
+		"0 completed, 0 refused, 0 not started, 1 outcome unknown.\n" +
+		"- outcome unknown: shell (effect 1, cause timeout) — it may have run; check its effects before continuing\n" +
+		"No command was re-executed or retried: an unknown outcome is not evidence that a command did not run."
+	calls := []llm.ToolCall{{ID: "cm1", Name: "codemode", Input: []byte(`{"program":"x","lane":"live"}`)}}
+	m := newTestModel()
+	mlsgs := replayMessages(calls, []llm.ToolResult{{CallID: "cm1", Content: receipt}})
+	out, _ := simulate(m, m.replay(mlsgs, 3, nil))
+	it, ok := m.items.Get(1)
+	if !ok {
+		t.Fatal("no replayed item")
+	}
+	if !strings.HasPrefix(it.Body, "recovered receipt:") || !strings.Contains(it.Body, "it may have run") {
+		t.Fatalf("the recovered receipt must keep its warning:\n%s", it.Body)
+	}
+	if strings.Contains(it.Body, "details unavailable") {
+		t.Fatalf("a plain receipt is not unreadable:\n%s", it.Body)
+	}
+	if !strings.Contains(ansi.Strip(out), "codemode · receipt only (recovered)") {
+		t.Fatalf("row: %q", ansi.Strip(out))
+	}
+}
+
+// Plain prose is not a crash receipt. A call refused before the guest ran (an
+// invalid argument list) answers with a plain error string, and a recovered
+// panic answers with one too: neither may be paged as `recovered receipt:`,
+// which claims moca restarted and left a journal. They keep the unavailable
+// wording; only the recovery path's own opening sentence is paged as written.
+func TestReplayCodemodePlainErrorIsNotARecoveredReceipt(t *testing.T) {
+	for _, content := range []string{
+		`invalid arguments for codemode: json: cannot unmarshal string into Go value of type codemode.Input`,
+		`internal error in codemode: runtime error: index out of range — this is a moca bug, not your input`,
+		`{"version":1,"status":"failed"`,
+	} {
+		if isPlainReceipt(content) {
+			t.Fatalf("isPlainReceipt(%q) = true", content)
+		}
+		if got := codemodeReceiptBody(content); got != "details unavailable" {
+			t.Fatalf("codemodeReceiptBody(%q) = %q, want the unavailable wording", content, got)
+		}
+		if got := codemodeReceiptRow(content); got != "· receipt only (details unavailable)" {
+			t.Fatalf("codemodeReceiptRow(%q) = %q", content, got)
+		}
 	}
 }
 

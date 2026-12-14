@@ -240,7 +240,9 @@ func renderHelp(prompts []skills.Prompt, sk []skills.Skill, km keyMaps, cmdStyle
 			// Narrow terminal: no description column is left beside the
 			// command, so the command keeps its own row and the description
 			// wraps under a two-cell indent — a /help row never runs past
-			// the width.
+			// the width. The command itself is clamped: a skill's name is
+			// user-written and can be longer than the terminal.
+			cmd = clampCells(cmd, wrap)
 			first := cmd
 			if cmdStyle != nil {
 				first = cmdStyle(cmd)
@@ -257,9 +259,21 @@ func renderHelp(prompts []skills.Prompt, sk []skills.Skill, km keyMaps, cmdStyle
 		pad := strings.Repeat(" ", max(width+2-lipgloss.Width(cmd), 1))
 		sb.WriteString(cmd + pad + desc + "\n")
 	}
+	// block writes a line that is not a row — a block heading, the built-in
+	// provenance note, the auto-skills list — at the width the rows around it
+	// keep. Without it those three sentences were the only lines in /help that
+	// could run past the terminal, which is exactly the block whose text is
+	// longest (a skill name and a provenance command are user-visible prose,
+	// not a measured column).
+	block := func(s string) {
+		if wrap > 0 {
+			s = lipgloss.Wrap(s, wrap, "")
+		}
+		sb.WriteString(s + "\n")
+	}
 	// The commands open their own block, headed like the skills one: /help is
 	// a list of blocks, not one undifferentiated run of rows (Task 5 row 18).
-	sb.WriteString("commands:\n")
+	block("commands:")
 	for _, c := range BuiltinCommands {
 		row(w, "/"+c, builtinHelp[c])
 	}
@@ -273,7 +287,7 @@ func renderHelp(prompts []skills.Prompt, sk []skills.Skill, km keyMaps, cmdStyle
 		for _, k := range listedSkills {
 			sw = max(sw, lipgloss.Width(k.Name))
 		}
-		sb.WriteString("skills (invoke with /name — the agent loads and follows them):\n")
+		block("skills (invoke with /name — the agent loads and follows them):")
 		builtins := 0
 		for _, k := range listedSkills {
 			row(sw, "/"+k.Name, k.Description)
@@ -285,13 +299,13 @@ func renderHelp(prompts []skills.Prompt, sk []skills.Skill, km keyMaps, cmdStyle
 		// the binary, so an edit to its file does not survive an update. The
 		// fork command is the way to own one, and /help is where a user looks.
 		if builtins > 0 {
-			sb.WriteString("  built-in skills follow the binary — `moca skills fork <name>` copies one into your own skills dir\n")
+			block("  built-in skills follow the binary — `moca skills fork <name>` copies one into your own skills dir")
 		}
 	}
 	if len(autoNames) > 0 {
 		// Not a row, so sanitized here: /help prints with println, and an auto
 		// skill's name is repo- or agent-written text.
-		sb.WriteString("auto skills: " + Sanitize(strings.Join(autoNames, ", ")) + "\n")
+		block("auto skills: " + Sanitize(strings.Join(autoNames, ", ")))
 	}
 	row(w, "!cmd", "run cmd, output goes to the model   !!cmd  run cmd locally only")
 	hint := "type / for the command dropdown — ↑/↓ select · tab complete · enter on an exact name sends"

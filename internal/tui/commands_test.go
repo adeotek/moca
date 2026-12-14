@@ -351,11 +351,26 @@ func TestHelpWrapsRowsAtTheWidth(t *testing.T) {
 	m := newTestModel()
 	collapse := func(s string) string { return strings.Join(strings.Fields(s), " ") }
 	unwrapped := keyBindingsText(keyCatalog(m.keyMaps()))
+	// The skills block carries the longest text in /help — a heading, a
+	// provenance note with a command in it, an auto list and a user-written
+	// name longer than a narrow terminal — and none of those goes through
+	// row(), so each has to be measured too.
+	sk := []skills.Skill{
+		{Name: "tidy", Description: "tidy up the working tree", Source: "builtin"},
+		{Name: "a-very-long-skill-name-for-narrow-terminals", Description: "does the thing", Source: "user"},
+		{Name: "auto-skill", Description: "never a command", Auto: true},
+	}
 	for _, width := range []int{30, 50, 60, 80} {
 		plain := helpTextAt(nil, nil, m.keyMaps(), nil, width)
-		for _, line := range strings.Split(plain, "\n") {
-			if got := ansi.StringWidth(line); got > width {
-				t.Errorf("width %d: row is %d cells: %q", width, got, line)
+		withSkills := helpTextAt(nil, sk, m.keyMaps(), nil, width)
+		if !strings.Contains(withSkills, "skills (invoke") {
+			t.Fatalf("width %d: the fixture no longer emits a skills block", width)
+		}
+		for _, listing := range []string{plain, withSkills} {
+			for _, line := range strings.Split(listing, "\n") {
+				if got := ansi.StringWidth(line); got > width {
+					t.Errorf("width %d: row is %d cells: %q", width, got, line)
+				}
 			}
 		}
 		// The /help key section is the overlay's text pre-wrapped: the same

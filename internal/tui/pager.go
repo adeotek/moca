@@ -29,7 +29,12 @@ type pagerModel struct {
 	query  string  // the query being typed / last applied
 	ranges [][]int // byte ranges of the applied query in body, in order
 	hits   int     // matches of the applied query
-	cur    int     // 0-based index into ranges of the selected match (-1 = none)
+	cur    int     // 0-based index into ranges of the selected match
+	// synced reports that the viewport's own selection (hiIdx) still names
+	// cur. Any forwarded scroll re-derives it from the offset — and loses it
+	// past the last match — so it is cleared there and re-established by
+	// selectMatch, which never trusts an offset it did not set.
+	synced bool
 }
 
 // newPager opens one item's body. A live codemode item resolves its record
@@ -95,6 +100,9 @@ func itemText(line string, n int) string {
 func (p *pagerModel) resize(w, h int) {
 	p.vp.SetWidth(w)
 	p.vp.SetHeight(max(3, h-1))
+	// A resize re-wraps the body, so both the offset and the selection the
+	// viewport derived from it are stale.
+	p.synced = false
 }
 
 // matchRanges returns the byte ranges of query in body, case-insensitively.
@@ -165,13 +173,18 @@ func (p *pagerModel) paste(s string) {
 // clear drops the applied query and its selection.
 func (p *pagerModel) clear() {
 	p.vp.ClearHighlights()
-	p.ranges, p.hits, p.cur = nil, 0, 0
+	p.ranges, p.hits, p.cur, p.synced = nil, 0, 0, false
 }
 
 // search applies the typed query from the top: YOffset(0) then SetHighlights
 // makes match 0 the viewport's selection, and showing it calls EnsureVisible,
 // so the first match scrolls into view however far the body was scrolled. cur
 // indexes the match list and is the only thing the header counts (V3-5).
+//
+// The offset SetHighlights leaves behind is not the one to keep: EnsureVisible
+// is handed the matched content line, and with SoftWrap on the viewport reads
+// that number as a visual row. The scroll is therefore restated through rowOf
+// in the viewport's own unit, which is the row the match is actually drawn on.
 func (p *pagerModel) search() {
 	p.clear()
 	p.ranges = matchRanges(p.body, p.query)
@@ -179,25 +192,77 @@ func (p *pagerModel) search() {
 	if p.hits == 0 {
 		return
 	}
-	p.vp.SetYOffset(0)
-	p.vp.SetHighlights(p.ranges)
+	p.selectMatch(0)
+	p.vp.SetYOffset(p.rowOf(p.lineOf(p.ranges[0][0])))
+}
+
+// selectMatch puts the viewport's own selection on match i, so the bold match
+// on screen and the header's counter always name the same hit.
+//
+// Its selection cannot be set directly: the viewport derives it from the
+// offset with findNearestMatch — which compares a match's content LINE to the
+// offset, a visual ROW once SoftWrap is on — and a forwarded scroll re-derives
+// it, to -1 past the last match. So the index is never assumed: it is
+// re-anchored at offset 0 whenever it is stale or stepping back is shorter
+// (there the rule is unambiguous, match 0), and the walk from the anchor is
+// deterministic. Stepping from a live selection costs one call; a re-anchor
+// costs at most the shorter half of the match list.
+func (p *pagerModel) selectMatch(i int) {
+	if p.hits == 0 || i < 0 || i >= p.hits {
+		return
+	}
+	forward := (i - p.cur + p.hits) % p.hits
+	backward := (p.cur - i + p.hits) % p.hits
+	if !p.synced || backward < forward {
+		p.vp.SetYOffset(0)
+		p.vp.SetHighlights(p.ranges) // at offset 0 the rule picks match 0
+		p.cur = 0
+		forward, backward = i, p.hits-i
+	}
+	if forward <= backward {
+		for k := 0; k < forward; k++ {
+			p.vp.HighlightNext()
+		}
+	} else {
+		for k := 0; k < backward; k++ {
+			p.vp.HighlightPrevious() // from 0 the first step wraps to the last
+		}
+	}
+	p.cur, p.synced = i, true
 }
 
 // lineOf is the content line a byte offset falls on.
 func (p *pagerModel) lineOf(off int) int { return strings.Count(p.body[:off], "\n") }
 
-// matchAt is the viewport's own selection rule (findNearestMatch): the first
-// match starting at or below the offset, or -1 when the offset is past every
-// match. g/G move the offset, so the counter is recomputed with this (V4-7);
-// n/N move the selection without scrolling, so they step cur in the same
-// statement instead (V3-5).
-func (p *pagerModel) matchAt(offset int) int {
-	for i, r := range p.ranges {
-		if p.lineOf(r[0]) >= offset {
-			return i
-		}
+// rowOf is the visual row a content line starts on: every preceding line's
+// wrapped height, the same max(1, ceil(cells/width)) the viewport's own
+// calculateLine sums. YOffset counts rows once SoftWrap is on, so a scroll
+// computed from a line number has to cross back through here.
+func (p *pagerModel) rowOf(line int) int {
+	w := p.vp.Width()
+	if line <= 0 || w <= 0 {
+		return 0
 	}
-	return -1
+	rows := 0
+	for i, l := range strings.Split(p.body, "\n") {
+		if i >= line {
+			break
+		}
+		rows += max(1, (lipgloss.Width(l)+w-1)/w)
+	}
+	return rows
+}
+
+// reveal keeps the selected match on screen in the viewport's own units: a
+// window that already showed it does not move, and one that did not scrolls
+// the match to the top (SetYOffset clamps it near the end of the body).
+func (p *pagerModel) reveal(before int) {
+	target := p.rowOf(p.lineOf(p.ranges[p.cur][0]))
+	if target < before || target >= before+p.vp.Height() {
+		p.vp.SetYOffset(target)
+		return
+	}
+	p.vp.SetYOffset(before)
 }
 
 // update returns false when the pager should close.
@@ -236,41 +301,57 @@ func (p *pagerModel) update(msg tea.Msg) (bool, tea.Cmd) {
 			return true, nil
 		case "n":
 			if p.hits > 0 {
-				// The viewport moves its selection without scrolling a match
-				// that is already on screen, so the counter steps beside it.
-				p.vp.HighlightNext()
-				p.cur = (p.cur + 1) % p.hits
+				// The step is computed from the counter, never from the
+				// viewport's own index: a scroll since the last step moved
+				// that index, so selectMatch re-establishes it first and the
+				// window is then put back in row units (reveal).
+				before := p.vp.YOffset()
+				p.selectMatch((p.cur + 1) % p.hits)
+				p.reveal(before)
 			}
 			return true, nil
 		case "N":
 			if p.hits > 0 {
-				p.vp.HighlightPrevious()
-				p.cur = (p.cur - 1 + p.hits) % p.hits
+				before := p.vp.YOffset()
+				p.selectMatch((p.cur - 1 + p.hits) % p.hits)
+				p.reveal(before)
 			}
 			return true, nil
 		case "g":
-			p.vp.GotoTop()
+			// g is the top of the body, and the top is where the viewport's
+			// own selection rule is unambiguous: at YOffset 0 the first match
+			// is the selection. selectMatch re-anchors there and the offset is
+			// restated last, because the walk's EnsureVisible scrolls by
+			// content line.
 			if p.hits > 0 {
-				// GotoTop early-returns when the viewport is already at the
-				// top, leaving its selection on the old match. Re-derive it
-				// at the new offset (SetHighlights runs the viewport's
-				// findNearestMatch); it may follow a match below the fold,
-				// so the offset goes back to the top — g still means the top
-				// of the body, and the counter and the bold selection agree
-				// with the next n/N (V4-7, V3-5).
-				p.vp.SetHighlights(p.ranges)
-				p.vp.SetYOffset(0)
+				p.selectMatch(0)
 			}
-			p.cur = p.matchAt(p.vp.YOffset())
+			p.vp.SetYOffset(0)
 			return true, nil
 		case "G":
+			// G is the end of the body and the end of the matches: the last
+			// match is selected, and the bottom offset is put back afterwards
+			// — GotoBottom re-derives the viewport's index (to none, since
+			// every match sits above it), so the selection is re-established
+			// from the anchor first. The counter therefore reads N/N, never
+			// 0/N with the last match in view, and the next n steps to the
+			// first.
 			p.vp.GotoBottom()
-			p.cur = p.matchAt(p.vp.YOffset())
+			if p.hits > 0 {
+				bottom := p.vp.YOffset()
+				p.synced = false
+				p.selectMatch(p.hits - 1)
+				p.vp.SetYOffset(bottom)
+			}
 			return true, nil
 		}
 	}
 	var cmd tea.Cmd
 	p.vp, cmd = p.vp.Update(msg)
+	// A forwarded scroll re-derives the viewport's selection from the offset
+	// (and drops it past the last match), so the pager's index is no longer
+	// known to name it.
+	p.synced = false
 	return true, cmd
 }
 
@@ -285,7 +366,8 @@ const pendingMark = "⚠ approval pending — q to answer"
 // searchState is the dim search segment: the query being typed, the applied
 // query's match counter, or the idle scroll position and the way in. cur is the
 // pager's own index into the match list and the only number rendered as n/N
-// (V3-5); -1 means the offset is past every match, so the count reads 0/N.
+// (V3-5); it always names a match once the query has hits, so the counter can
+// never read 0/N over a body that shows one.
 func (p *pagerModel) searchState() string {
 	switch {
 	case p.typing:
@@ -293,7 +375,7 @@ func (p *pagerModel) searchState() string {
 	case p.query != "" && p.hits == 0:
 		return "/" + Sanitize(p.query) + ": no match"
 	case p.query != "":
-		return fmt.Sprintf("/%s %d/%d · n/N", Sanitize(p.query), max(0, p.cur+1), p.hits)
+		return fmt.Sprintf("/%s %d/%d · n/N", Sanitize(p.query), p.cur+1, p.hits)
 	default:
 		return fmt.Sprintf("%d%% · / search", int(p.vp.ScrollPercent()*100))
 	}

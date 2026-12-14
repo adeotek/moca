@@ -310,7 +310,7 @@ func pickerRows() []keyRow {
 		{id: "page", keys: []string{"pgup", "pgdown"}, action: "move a page"},
 		{id: "firstLast", keys: []string{"home", "end"}, action: "first / last row"},
 		{id: "choose", keys: []string{"enter"}, action: "choose the highlighted row",
-			when: "the modal list only: the delete confirmation backs out on enter (delete is y only)"},
+			when: "the modal list only: the delete confirmation backs out on enter (delete is y/Y only)"},
 		{id: "cancel", keys: []string{"esc", "ctrl+c"}, action: "cancel the picker",
 			when: "the delete confirmation: back to the list, like enter, n and N"},
 		{id: "deleteAsk", keys: []string{"ctrl+d"}, action: "ask to delete the highlighted session",

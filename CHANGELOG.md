@@ -1,6 +1,6 @@
 # Changelog
 
-## v0.9.1 (2026-12-11)
+## v0.9.1 (2026-12-14)
 
 ### TUI train — codemode receipts, item navigation, key reference, defect fixes
 
@@ -28,7 +28,7 @@ behind it. The keyboard catalog is in: `Ctrl+/` (or `ctrl+_`) opens a
 searchable key-reference overlay anywhere, and `/help` ends with the same
 complete section — every key, per context, from one maintained list that
 states what the keys actually do. Twenty-one independent defects are fixed
-alongside: session deletion deletes on `y` only, `/copy` follows the
+alongside: session deletion deletes on `y`/`Y` only, `/copy` follows the
 session, `Ctrl+V` pastes through moca's own path, `/help` wraps to your
 terminal, a refused prompt keeps your draft, the frame stays inside the
 screen, and the `/show`, `@` and status-line nits are gone. The train closes
@@ -36,6 +36,22 @@ with a hermetic TUI gate (`test/tuigate`): the built TUI runs in tmux against
 a scripted provider through the receipt, navigation, help, restart and
 codemode-off legs — each with a negative control — with no key, no network
 and no model spend.
+
+The branch review's findings are closed. Pager search, `n`/`N` and `G` now
+scroll to the row a match is actually drawn on in a soft-wrapped body, and the
+counter always names a match instead of reading `0/N` over a body that shows
+one. A step taken after scrolling lands the bold selection on the match the
+counter names — the step starts from the counter, not from the viewport's own
+index, which a scroll re-derives. A resumed session keeps the receipt's own
+effect ledger, so an effect whose outcome is unknown still says `it may have
+run` instead of vanishing behind `details unavailable` — a crash-recovered call
+now pages the journal's receipt rather than dropping it. `/help` no longer runs
+past the terminal once skills are listed, secret redaction covers staged file
+paths, the working directory and argument keys as well as commands and replies,
+a large staged file's diff no longer stalls the UI, and argument values keep
+their exact digits. A diff the program's display budget cannot hold is replaced
+by its omission marker instead of a 64-byte fragment, and a plain tool error is
+no longer paged as a `recovered receipt`.
 
 ## v0.9.0 (2026-12-02)
 
