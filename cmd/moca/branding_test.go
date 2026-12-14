@@ -85,6 +85,28 @@ func TestBrandingFileIsTheOnlySource(t *testing.T) {
 	}
 }
 
+// TestWingetManifestPrivacyUrl: the winget package pane is a claim surface read
+// by people who never open the repo. Both first-submission review asks live in
+// the renderer — the PrivacyUrl and a description that says context leaves the
+// machine and sessions stay on it — and the URL must name a file that exists
+// on the default branch, or every manifest points at a 404.
+func TestWingetManifestPrivacyUrl(t *testing.T) {
+	src := repoFile(t, "scripts", "release", "render-winget-manifests.py")
+	if doc := repoFile(t, "docs", "PRIVACY.md"); strings.TrimSpace(doc) == "" {
+		t.Fatal("docs/PRIVACY.md is empty — the manifest's PrivacyUrl would point at nothing")
+	}
+	for _, want := range []string{
+		`PRIVACY_URL = f"{REPO}/blob/main/docs/PRIVACY.md"`,
+		`f"PrivacyUrl: {PRIVACY_URL}\n"`,
+		"transmitted to the AI provider you configure",
+		"sessions are persisted locally",
+	} {
+		if !strings.Contains(src, want) {
+			t.Errorf("render-winget-manifests.py no longer carries %q — the winget manifest lost its privacy disclosure", want)
+		}
+	}
+}
+
 // TestBrandingChannelLimits: the line has to satisfy the channels that show
 // only a line (Homebrew rejects feature lists and taglines; winget caps a
 // short description at 256, which a compliant brew `desc` never reaches), and

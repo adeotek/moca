@@ -37,6 +37,11 @@ import urllib.request
 
 IDENT = "adeotek.moca"
 REPO = "https://github.com/adeotek/moca"
+# The publisher-facing privacy statement. microsoft/winget-pkgs requires the
+# manifest to disclose what leaves the machine and to link a published statement;
+# the URL names the default branch, so it only resolves once docs/PRIVACY.md is
+# merged there.
+PRIVACY_URL = f"{REPO}/blob/main/docs/PRIVACY.md"
 MANIFEST_VERSION = "1.12.0"
 PUBLISHER = "adeotek"
 AUTHOR = "George Benjamin-Schonberger"
@@ -52,6 +57,10 @@ DESCRIPTION = (
     "native Agent Client Protocol support so editors such as Zed and VS Code can drive it.",
     "It runs against Claude, ChatGPT, Ollama, OpenCode Zen, or any OpenAI-compatible endpoint, and keeps "
     "every session in plain files you can read.",
+    # The package reviewer asks the description to say both halves out loud:
+    # context leaves the machine to the configured provider, sessions stay on it.
+    "Prompts, source-code context and tool results are transmitted to the AI provider you configure; "
+    "sessions are persisted locally as plain files in your data directory.",
     # Not "`moca update` replaces itself": a winget copy is exactly what that
     # command refuses (update.PackageManaged names `winget upgrade` instead).
     "This package installs the same prebuilt binary as the GitHub release; update it with `winget upgrade adeotek.moca`.",
@@ -150,6 +159,7 @@ def render(tag: str, sums: dict[str, str], date: str) -> tuple[dict[str, str], l
             f"Publisher: {PUBLISHER}\n"
             f"PublisherUrl: https://github.com/{PUBLISHER}\n"
             f"PublisherSupportUrl: {REPO}/issues\n"
+            f"PrivacyUrl: {PRIVACY_URL}\n"
             f"Author: {ystr(AUTHOR)}\n"
             f"PackageName: moca\n"
             f"PackageUrl: {REPO}\n"

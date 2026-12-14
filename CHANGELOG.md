@@ -1,6 +1,6 @@
 # Changelog
 
-## v0.9.1 (2026-12-14)
+## v0.9.1 (2026-12-15)
 
 ### TUI train — codemode receipts, item navigation, key reference, defect fixes
 
@@ -84,6 +84,17 @@ unserved-capability, edit and status-less branches are pinned, the receipt
 fixtures ride the envelope-version constant, the display caps are pinned as
 the documented literals, and the staged-hunks allocation bound is 1.5× its
 measured value, not 5×.
+
+### Privacy statement, and a winget manifest that discloses what leaves the machine
+
+`docs/PRIVACY.md` is published: what moca stores on your machine (paths, modes and contents),
+what it transmits and to which providers, credential handling, retention and deletion, and the
+choices a user has. `scripts/release/render-winget-manifests.py` emits `PrivacyUrl` pointing at
+it, and its `Description` states the two facts the `microsoft/winget-pkgs` review asked for —
+prompts and source-code context are transmitted to the AI provider you configure, and sessions
+are persisted locally. `TestWingetManifestPrivacyUrl` pins both in the renderer and the doc it
+names.
+
 
 ## v0.9.0 (2026-12-02)
 
