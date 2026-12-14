@@ -745,6 +745,29 @@ func TestPagerSearchPaste(t *testing.T) {
 	if m.pager.hits != 2 || m.pager.cur != 0 {
 		t.Fatalf("the pasted query searches: hits=%d", m.pager.hits)
 	}
+	// Outside the field — the query applied, nothing being typed — a paste
+	// is dropped entirely: the pager owns the keyboard and there is no
+	// field to type into, so it must land in neither the query nor the
+	// draft behind the alt screen.
+	m.Update(tea.PasteMsg{Content: "nowhere"})
+	if m.pager.query != "hello" || m.ta.Value() != "" {
+		t.Fatalf("a paste outside the query field must be dropped: query %q draft %q", m.pager.query, m.ta.Value())
+	}
+	// The key list over the pager is the same shape: a paste while its
+	// query is not being typed is dropped, not routed to the draft the
+	// overlay hides.
+	m.Update(key("ctrl+/"))
+	if m.help == nil {
+		t.Fatal("ctrl+/ must open the key list over the pager")
+	}
+	m.Update(tea.PasteMsg{Content: "nowhere"})
+	if m.help.query != "" || m.ta.Value() != "" {
+		t.Fatalf("a paste outside the overlay's query field must be dropped: query %q draft %q", m.help.query, m.ta.Value())
+	}
+	m.Update(key("ctrl+/"))
+	if m.help != nil {
+		t.Fatal("ctrl+/ must close the key list")
+	}
 	m.pager = nil
 	m.Update(tea.PasteMsg{Content: "to the draft"})
 	if m.ta.Value() != "to the draft" {
@@ -752,15 +775,28 @@ func TestPagerSearchPaste(t *testing.T) {
 	}
 }
 
-// A pasted query never breaks the header row it is rendered in.
+// A pasted query never breaks the header row it is rendered in — at every
+// width: the suffix gives way richest-first, so at a narrow width the state
+// segments (including the query itself) are dropped before the title's
+// minimum budget, and the header stays exactly one row that still names
+// the item.
 func TestPagerSearchPasteStaysOnOneRow(t *testing.T) {
-	m := newTestModel()
-	m.openPager(Item{N: 1, Kind: "tool", Line: "▸ #1 x", Body: "hello one\nhello two\n"})
-	m.Update(key("/"))
-	m.Update(tea.PasteMsg{Content: "hello\nworld"})
-	head := strings.Split(ansi.Strip(m.pager.view(false)), "\n")[0]
-	if !strings.Contains(head, "/hello world▏") {
-		t.Fatalf("the pasted query is on the header row: %q", head)
+	for _, w := range []int{120, 50, 30} {
+		m := newTestModel()
+		m.Update(tea.WindowSizeMsg{Width: w, Height: 24})
+		m.openPager(Item{N: 1, Kind: "tool", Line: "▸ #1 x", Body: "hello one\nhello two\n"})
+		m.Update(key("/"))
+		m.Update(tea.PasteMsg{Content: "hello\nworld"})
+		head := strings.Split(ansi.Strip(m.pager.view(false)), "\n")[0]
+		if got := lipgloss.Width(head); got > w {
+			t.Fatalf("width %d: the header row is %d cells: %q", w, got, head)
+		}
+		if !strings.HasPrefix(head, "#1") {
+			t.Fatalf("width %d: the header must keep naming the item: %q", w, head)
+		}
+		if w >= 120 && !strings.Contains(head, "/hello world▏") {
+			t.Fatalf("width %d: the typed query is on the header row: %q", w, head)
+		}
 	}
 }
 
@@ -847,7 +883,7 @@ func TestPagerShowsPendingApproval(t *testing.T) {
 // codemode receipt (#1), a thinking block (#2) and a direct edit diff (#3).
 func pagerNavModel() *model {
 	m := newTestModel()
-	m.items.AddTool(codemodeCall(), tools.Result{CodemodeDisplay: codemodePagerRecord(), Content: `{"version":1,"value":null,"text":["done"],"log":["l1"],"calls":2,"ms":28}`}, m.width)
+	m.items.AddTool(codemodeCall(), tools.Result{CodemodeDisplay: codemodePagerRecord(), Content: envelopeJSON(`"value":null,"text":["done"],"log":["l1"],"calls":2,"ms":28}`)}, m.width)
 	m.items.AddThinking("the reasoning", 0)
 	m.items.AddTool(llm.ToolCall{Name: "edit"}, tools.Result{Summary: "a.go [+2 −2]", Detail: "--- a/a.go\n+++ b/a.go\n@@ -1 +1 @@\n-old\n+new\n"}, m.width)
 	return m
@@ -1046,6 +1082,24 @@ func TestLateModelRefreshWaitsForThePager(t *testing.T) {
 	}
 	if m.pendingModels != nil {
 		t.Fatal("the superseded request is dropped, not replayed later")
+	}
+	// An approval the run asked while the pager was up supersedes it the
+	// same way: the question owns the keys from the moment it appears, and
+	// a picker over it would offer an enter that chooses an unseen model
+	// mid-question.
+	m.login = nil
+	openPager(m)
+	m.Update(modelsRefreshedMsg{})
+	m.approval = &approvalState{approvalMsg: approvalMsg{
+		q:     tools.Question{Kind: "shell", Subject: "true", Detail: "true"},
+		reply: make(chan tools.Answer, 1),
+	}}
+	m.Update(key("q"))
+	if m.pick != nil {
+		t.Fatal("a superseded refresh must not open its picker over a pending approval")
+	}
+	if m.pendingModels != nil {
+		t.Fatal("the superseded request is dropped, not replayed over the approval")
 	}
 }
 
@@ -1300,7 +1354,7 @@ func TestReplayRepairedCrashKeepsEachUseOnItsOwnResult(t *testing.T) {
 // A replayed codemode item shows the stored receipt's facts plus the not-saved
 // notice, and its row says the same thing (V3-12, V4-2).
 func TestReplayCodemodeReceipt(t *testing.T) {
-	const envelope = `{"version":1,"value":{"n":1},"text":["done"],"calls":2,"ms":28,` +
+	envelope := envelopeJSON(`"value":{"n":1},"text":["done"],"calls":2,"ms":28,`) +
 		`"applied":[{"path":"config.go","bytes":120,"sha256":"ab","created":false}]}`
 	calls := []llm.ToolCall{{ID: "cm1", Name: "codemode", Input: []byte(`{"program":"return 1","lane":"stage"}`)}}
 	msgs := replayMessages(calls, []llm.ToolResult{{CallID: "cm1", Content: envelope}})
@@ -1356,7 +1410,7 @@ func TestReplayCodemodeReceiptUnavailable(t *testing.T) {
 // names the op and the cause with the "may have run" sentence, and the
 // one-line tail carries it too (a collapsed item shows only that row).
 func TestReplayCodemodeReceiptUnknownEffect(t *testing.T) {
-	const envelope = `{"version":1,"value":null,"text":[],"calls":1,"ms":42,` +
+	envelope := envelopeJSON(`"value":null,"text":[],"calls":1,"ms":42,`) +
 		`"effects":[{"seq":1,"op":"shell","outcome":"outcome_unknown","cause":"timeout"}]}`
 	calls := []llm.ToolCall{{ID: "cm1", Name: "codemode", Input: []byte(`{"program":"x","lane":"live"}`)}}
 	m := newTestModel()

@@ -1462,7 +1462,11 @@ func (m *model) applyClipboard(msg clipboardPasteMsg) tea.Cmd {
 // provider that could not be listed) and the picker. Callers route it here
 // only when no modal owns the keys.
 func (m *model) applyModelsRefreshed(msg modelsRefreshedMsg) tea.Cmd {
-	if m.busy() || m.pick != nil || m.login != nil {
+	if m.busy() || m.pick != nil || m.login != nil || m.approval != nil {
+		// A pending approval owns the keyboard from the moment it
+		// appears: a picker over it would offer an enter that chooses
+		// an unseen model mid-question, and its panel would hide the
+		// command the user is being asked about.
 		return nil
 	}
 	var warn tea.Cmd

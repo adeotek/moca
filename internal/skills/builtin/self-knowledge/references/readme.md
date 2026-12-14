@@ -254,6 +254,7 @@ Sessions are append-only files under `~/.local/share/moca/sessions/`, keyed by w
 | `alt+t` | pager on the latest thinking block (the whole reasoning chain) |
 | `[` / `]` | step to the previous/next numbered item in the pager (codemode receipt, thinking block, diff…) |
 | `ctrl+/` (`ctrl+_`) | key-reference overlay — searchable; `/help` ends with the same complete list |
+| `ctrl+v` | paste the clipboard at the cursor (a long paste becomes a chip) |
 | `alt+p` | paste chips (large pastes collapsed, buffer intact) |
 | `ctrl+r` | search prompt history (type to filter · `enter` uses the match, doesn't send) |
 | `shift+tab` | cycle the permission mode (ask → auto → plan → yolo) |
@@ -305,8 +306,8 @@ write path, so snapshots, `/undo`, plan rules and the skill guard all still appl
 one target asks **one** question for the whole manifest, and every landed file is journaled before it is
 written, so a crash is a recorded fact rather than a guess.
 
-Each call lands in the transcript as one numbered receipt — a one-row summary, a preview, and a pager
-body with the full call detail you can open and search — and the receipt is rebuilt (without the live
+Each call lands in the transcript as one numbered receipt — a one-row summary and a pager body with
+the full call detail you can open and search — and the receipt is rebuilt (without the live
 detail) when you resume the session. The receipt is host-observed facts only: the program's tool result
 is what the guest returned, so the display trace never enters the model's prompt or the session file — it is
 memory-only, and the receipt is rebuilt from the persisted envelope.

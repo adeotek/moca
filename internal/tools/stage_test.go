@@ -898,14 +898,16 @@ func TestStageHunksInsertDeleteAndReplace(t *testing.T) {
 // pass. The worst realistic shape is every changed line separated by one
 // unchanged line — one hunk per pair — which used to rebuild the
 // line→positions map per hunk: 4,021,672 allocations for 2000 changed runs
-// (1.70 s at 15000 of them, 5.6× the work of 6000), against 8,031 now.
+// (1.70 s at 15000 of them, 5.6× the work of 6000), against ~8,030 now.
 // Allocations, not wall time, are the pin: the shape is deterministic and the
-// count does not depend on the host.
+// count does not depend on the host. The bound is 1.5× the measured value —
+// headroom for toolchain drift, but a per-hunk rebuild (500× this) cannot
+// pass as "bounded".
 func TestStageHunksCostIsBoundedByTheFile(t *testing.T) {
 	orig, upd := diffDenseShape(2000)
 	allocs := testing.AllocsPerRun(3, func() { stageHunks(orig, upd) })
 	t.Logf("allocs per stageHunks pass over 2000 changed runs: %.0f", allocs)
-	if allocs > 40000 {
+	if allocs > 12000 {
 		t.Fatalf("stageHunks allocated %.0f times for 2000 changed runs: the resync index is being rebuilt per hunk", allocs)
 	}
 }

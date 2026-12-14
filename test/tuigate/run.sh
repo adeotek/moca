@@ -7,7 +7,7 @@
 # loopback. Requires tmux (a clear prerequisite failure, never a skip).
 #
 #   make build && bash test/tuigate/run.sh              # every leg
-#   bash test/tuigate/run.sh capture                    # one leg, by name
+#   bash test/tuigate/run.sh capture                    # one leg, by name — its probes only
 #   bash test/tuigate/run.sh negative                   # the negative controls
 #
 # The test's own PASS line is required: `go test -run` alone exits 0 when it
@@ -20,7 +20,6 @@ GATE="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "$GATE/../.." && pwd)"
 MOCA="${MOCA:-$REPO/bin/moca}"
 GATE_DIR="${GATE_DIR:-${TMPDIR:-/tmp}/moca-tuigate-$$}"
-LOG="${GATE_LOG:-$GATE_DIR/run.log}"
 if ! command -v go >/dev/null 2>&1; then
   gobin="$(mise where go 2>/dev/null || true)"
   [ -n "${gobin:-}" ] && export PATH="$gobin/bin:$PATH"
@@ -32,6 +31,25 @@ fi
 case "$MOCA" in
   /*) ;;
   *) MOCA="$REPO/$MOCA" ;; # the TUI is launched from a fixture workdir, so a relative path must not survive
+esac
+case "$GATE_DIR" in
+  /*) ;;
+  *) # A relative GATE_DIR means relative to the invoking directory: it must
+     # be resolved before the cd below, or the test binary (running from
+     # test/tuigate) would read it relative to its own package dir and the
+     # log and failure captures would land elsewhere.
+     resolved="$(mkdir -p "$GATE_DIR" 2>/dev/null && cd "$GATE_DIR" && pwd)" || {
+       echo "cannot create GATE_DIR: $GATE_DIR" >&2
+       exit 2
+     }
+     GATE_DIR="$resolved" ;;
+esac
+# LOG is derived after the resolution: a relative GATE_DIR (or GATE_LOG) would
+# otherwise be read from $REPO after the cd below and the tee would fail.
+LOG="${GATE_LOG:-$GATE_DIR/run.log}"
+case "$LOG" in
+  /*) ;;
+  *) LOG="$PWD/$LOG" ;;
 esac
 [ -x "$MOCA" ] || { echo "build moca first: make build (looked for $MOCA)"; exit 2; }
 # A stale binary silently gates the wrong tree: compare bin/moca with the
@@ -82,7 +100,10 @@ fi
 
 echo "tuigate: artifacts under $GATE_DIR (log: $LOG)"
 cd "$REPO" || exit 2
-GATE_DIR="$GATE_DIR" go test -tags tuigate -race -count=1 -v -timeout 900s -run "^$PATTERN$" \
+# TUIGATE_LEG tells the parent body which leg's probes to drive: -run filters
+# subtests only, so without it a named leg would still run every other leg's
+# probe (and an unrelated failure would abort the selected one).
+GATE_DIR="$GATE_DIR" TUIGATE_LEG="$LEG" go test -tags tuigate -race -count=1 -v -timeout 900s -run "^$PATTERN$" \
   ./test/tuigate -args -moca "$MOCA" -gatedir "$GATE_DIR" 2>&1 | tee "$LOG"
 status=${PIPESTATUS[0]}
 

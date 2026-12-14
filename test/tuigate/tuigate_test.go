@@ -591,11 +591,24 @@ func checkCapture(o captureObs) []string {
 			add("capture/row", "row #3 does not name both confirmed paths: %q", o.row3)
 		}
 	}
-	if o.argSearch.hits < 1 || !strings.Contains(o.argSearch.screen, argTail) {
-		add("capture/pager-arg", "the last full argument is not discoverable in the pager (hits %d)", o.argSearch.hits)
+	// The header echoes the query, so the header's own occurrence proves
+	// nothing: the match's row must be on screen. Soft wrap can split a
+	// long token across body rows (at 120 cols the 160-rune argument
+	// straddles two), so the body region — everything below the header,
+	// which is one row by the suffix budget's own contract — is joined
+	// back before the check: a match scrolled into view reconstructs, one
+	// left off-screen does not.
+	bodyOf := func(screen string) string {
+		if i := strings.Index(screen, "\n"); i >= 0 {
+			return strings.ReplaceAll(screen[i+1:], "\n", "")
+		}
+		return ""
 	}
-	if o.markSearch.hits < 1 || !strings.Contains(o.markSearch.screen, marker) {
-		add("capture/pager-marker", "the shell-output marker past the guest cap is not discoverable in the pager (hits %d)", o.markSearch.hits)
+	if o.argSearch.hits < 1 || !strings.Contains(bodyOf(o.argSearch.screen), argTail) {
+		add("capture/pager-arg", "the last full argument is not visible in the pager's body (hits %d)", o.argSearch.hits)
+	}
+	if o.markSearch.hits < 1 || !strings.Contains(bodyOf(o.markSearch.screen), marker) {
+		add("capture/pager-marker", "the shell-output marker past the guest cap is not visible in the pager's body (hits %d)", o.markSearch.hits)
 	}
 	for path, want := range map[string]string{"gate-a.txt": "alpha\n", "gate-b.txt": "beta\n"} {
 		if got, ok := o.files[path]; !ok {
@@ -626,10 +639,13 @@ func checkCapture(o captureObs) []string {
 }
 
 type navObs struct {
-	titles        []string // #1, after ], after ], after ] (no-op), after [
-	body3         string
-	roundTripPre  string // the full pager header (title + q close + search state) before the overlay
-	roundTripPost string // the same header after the overlay closes
+	titles []string // #1, after ], after ], after ] (no-op), after [
+	body3  string
+	// body3After is the whole pane at the boundary `]`: a no-op must leave
+	// the screen byte-identical, not just the title.
+	body3After    string
+	roundTripPre  string // the whole pager screen (header + body) before the overlay
+	roundTripPost string // the same screen after the overlay closes
 	draftSeen     string // the key list opened over the draft
 	draftAfter    string // the composer after closing it: the draft must still be there
 }
@@ -652,6 +668,9 @@ func checkNav(o navObs) []string {
 	if o.titles[3] != o.titles[2] {
 		add("nav/boundary", "`]` on the last item moved: %q -> %q", o.titles[2], o.titles[3])
 	}
+	if o.body3After != o.body3 {
+		add("nav/boundary", "`]` on the last item changed the screen without changing the item: %q -> %q", o.body3, o.body3After)
+	}
 	if !strings.Contains(o.titles[4], "#2 · thinking") {
 		add("nav/prev", "`[` does not walk back to the thinking item: %q", o.titles[4])
 	}
@@ -663,9 +682,10 @@ func checkNav(o navObs) []string {
 		add("nav/roundtrip", "closing the key list did not return to the same pager state: %q -> %q",
 			o.roundTripPre, o.roundTripPost)
 	}
-	// The full header is compared, so the applied query and its match counter
-	// are part of the round-trip: a close that resets the search fails here,
-	// not just a changed item title.
+	// The full screen is compared, so the applied query, its match counter
+	// and the body's scroll position are all part of the round-trip: a
+	// close that resets the search or the offset fails here, not just a
+	// changed item title.
 	for _, h := range []string{o.roundTripPre, o.roundTripPost} {
 		if !strings.Contains(h, "#1 · codemode · live") {
 			add("nav/roundtrip", "the round-trip header lost the item title: %q", h)
@@ -805,7 +825,13 @@ func checkRestart(o restartObs) []string {
 	}
 	// The scan must be load-bearing: the transcript it walked carries the
 	// model-facing envelope (the facts the receipt is rebuilt from) and the
-	// log carries the run's own lines, or "no marker" proves nothing.
+	// log carries the run's own lines, or "no marker" proves nothing. The
+	// changeset journal is retired before this scan (the outer result
+	// landed and closed it), so its cleanliness is architectural rather
+	// than scanned: the journal API carries intents and digests only, and
+	// a display record cannot serialize at all — both pinned by
+	// TestCodemodeDisplayNeverReachesModelFacingOrPersistedSurfaces, which
+	// walks the very fake whose calls are asserted non-empty.
 	if !strings.Contains(o.session, "codemode") || !strings.Contains(o.session, "gate-a.txt") {
 		add("restart/files", "the session transcript was not scanned")
 	}
@@ -949,6 +975,11 @@ func captureWidths(t *testing.T, p *pane, dir, name string) {
 
 func requireClean(t *testing.T, leg string, violations []string, artifact string, p *pane) {
 	t.Helper()
+	// The leg's captured screens are part of the key-leak scan: a key
+	// printed to the pane rides none of the files scanFiles walks.
+	if strings.Contains(artifact, keyDummy) {
+		violations = append(violations, "screen: the provider key reached a captured screen")
+	}
 	if len(violations) > 0 {
 		dump(t, leg, artifact)
 		dir := *gateDir
@@ -1050,6 +1081,10 @@ func runNavProbe(t *testing.T, f *fixture) navObs {
 		time.Sleep(100 * time.Millisecond)
 	}
 	o.titles = append(o.titles, title)
+	// The boundary's no-op is proven on the whole screen, not just the
+	// title: a `]` that re-opened the pager (same item, reset scroll or
+	// search state) would keep the title byte-identical.
+	o.body3After = f.pane.capture()
 	f.pane.key("[")
 	o.titles = append(o.titles, titleLine(f.pane.mustWait("#2 · thinking", 10*time.Second)))
 
@@ -1064,7 +1099,7 @@ func runNavProbe(t *testing.T, f *fixture) navObs {
 	f.pane.mustWait("/"+argTail+" 1/2", 5*time.Second)
 	f.pane.key("n")
 	f.pane.mustWait("/"+argTail+" 2/2", 5*time.Second)
-	o.roundTripPre = headerLine(f.pane.capture())
+	o.roundTripPre = f.pane.capture()
 	f.pane.raw("\x1b[47;5u")
 	f.pane.mustWait("Key bindings  q close", 10*time.Second)
 	f.pane.typeText("/numbered pager")
@@ -1072,11 +1107,14 @@ func runNavProbe(t *testing.T, f *fixture) navObs {
 	f.pane.mustWait("1/", 5*time.Second)
 	f.pane.raw("\x1b[47;5u")
 	// The close lands back on the pager, not the composer: same item, same
-	// query, same match. The full header is captured so the comparison keeps
-	// the search state.
+	// query, same match. The full screen is captured so the comparison
+	// keeps the search state and the body's scroll position.
 	f.pane.mustWait("#1 · codemode · live", 10*time.Second)
 	f.pane.mustWait("/"+argTail+" 2/2", 5*time.Second)
-	o.roundTripPost = headerLine(f.pane.capture())
+	// The whole screen is compared, not just the header: closing must
+	// restore the origin exactly — the same query, the same selected
+	// match, and the same viewport offset over the same body rows.
+	o.roundTripPost = f.pane.capture()
 	f.closePager()
 
 	// From the composer: a draft survives the toggle.
@@ -1333,6 +1371,13 @@ func scanFiles(t *testing.T, dirs ...string) string {
 			if strings.Contains(path, string(filepath.Separator)+"overflow"+string(filepath.Separator)) {
 				return nil
 			}
+			// The auth store legitimately holds a credential the user
+			// typed: a key scan must not flag moca's own store. The leak
+			// is a key where no store belongs — the session, the logs,
+			// the config or the screen.
+			if strings.HasSuffix(path, filepath.Join("moca", "auth.json")) {
+				return nil
+			}
 			if data, err := os.ReadFile(path); err == nil {
 				b.Write(data)
 				b.WriteString("\n")
@@ -1368,8 +1413,11 @@ func saveArtifacts(t *testing.T, base string, p *pane, pane string) {
 const longArg = "LONGARG_" + "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" + "_" + argTail
 
 // liveProgram is the compound command: 6000 output lines, the runtime marker
-// between the halves (so the model-facing 12K truncation drops it), and the
-// long literal last argument the preview clips.
+// between the halves, and the long literal last argument the row clips. The
+// marker never reaches the model because the guest discards the reply and the
+// envelope carries no shell output — the 12K model-facing cap is not what
+// hides it. Sitting past that cap is what makes the pager's copy prove the
+// display keeps the runner's pre-truncation output.
 func liveProgram(withShell bool) string {
 	var b strings.Builder
 	if withShell {
@@ -1390,9 +1438,11 @@ return 'staged';`
 
 // fixtureSelfCheck pins the properties the legs' claims rest on that cannot
 // be seen from the run itself: the long argument is past the 128-cluster
-// preview, the marker sits past the 12,000-byte model-facing shell cap
-// (shellMaxOutput), and the launcher's PATH cannot resolve rtk on a host
-// where rtk is installed.
+// row, and the marker sits past the 12,000-byte model-facing shell cap
+// (shellMaxOutput) — not because that cap hides it (the guest discards the
+// reply; the envelope carries no shell output) but because a marker beyond
+// the cap is what proves the pager shows the runner's pre-truncation output.
+// The launcher's PATH cannot resolve rtk on a host where rtk is installed.
 func fixtureSelfCheck(t *testing.T) {
 	t.Helper()
 	if n := len([]rune(longArg)); n <= 128 {
@@ -1449,51 +1499,90 @@ func TestTuigate(t *testing.T) {
 	requireTmux(t)
 	fixtureSelfCheck(t)
 
-	f := newFixture(t, "on", mainTurns(true), true)
-	f.ready()
-	f.waitDone("▸ #3 codemode")
-	if out, ok := f.pane.waitFor("done", 30*time.Second); !ok {
-		saveArtifacts(t, f.base, f.pane, out)
-		t.Fatalf("the scripted run did not finish:\n%s", out)
+	// legWanted: run.sh exports TUIGATE_LEG when one leg is selected, so a
+	// named leg runs its own probes only — the parent body skips the others
+	// instead of driving every leg behind a filtered -run. Unset or empty
+	// selects every leg, and "negative" wants them all (its controls
+	// consume every leg's observation).
+	legWanted := func(name string) bool {
+		leg := os.Getenv("TUIGATE_LEG")
+		return leg == "" || leg == "negative" || leg == name
 	}
-	obsCapture := runCaptureProbe(t, f)
-	obsNav := runNavProbe(t, f)
-	obsHelp := runHelpProbe(t, f)
 
-	off := newFixture(t, "off", offTurns(), false)
-	off.ready()
-	off.waitDone("▸ #2 shell")
-	if out, ok := off.pane.waitFor("off done", 30*time.Second); !ok {
-		saveArtifacts(t, off.base, off.pane, out)
-		t.Fatalf("the codemode-off run did not finish:\n%s", out)
+	var f *fixture
+	if legWanted("capture") || legWanted("nav") || legWanted("help") || legWanted("restart") {
+		f = newFixture(t, "on", mainTurns(true), true)
+		f.ready()
+		f.waitDone("▸ #3 codemode")
+		if out, ok := f.pane.waitFor("done", 30*time.Second); !ok {
+			saveArtifacts(t, f.base, f.pane, out)
+			t.Fatalf("the scripted run did not finish:\n%s", out)
+		}
 	}
-	obsOff := runOffProbe(t, off)
+	var obsCapture captureObs
+	if legWanted("capture") {
+		obsCapture = runCaptureProbe(t, f)
+	}
+	var obsNav navObs
+	if legWanted("nav") {
+		obsNav = runNavProbe(t, f)
+	}
+	var obsHelp helpObs
+	if legWanted("help") {
+		obsHelp = runHelpProbe(t, f)
+	}
+
+	var off *fixture
+	var obsOff offObs
+	if legWanted("off") {
+		off = newFixture(t, "off", offTurns(), false)
+		off.ready()
+		off.waitDone("▸ #2 shell")
+		if out, ok := off.pane.waitFor("off done", 30*time.Second); !ok {
+			saveArtifacts(t, off.base, off.pane, out)
+			t.Fatalf("the codemode-off run did not finish:\n%s", out)
+		}
+		obsOff = runOffProbe(t, off)
+	}
 
 	// The at-rest legs run while their pane is still alive: a failure keeps
 	// the pane at the run width and at two narrow widths (the verification
 	// line asks for wide/narrow captures; 60 and 40 are the practical
 	// half-widths). Restart runs last because it quits the main TUI.
-	t.Run("capture", func(t *testing.T) {
-		requireClean(t, "capture", checkCapture(obsCapture), captureDump(obsCapture), f.pane)
-	})
-	t.Run("nav", func(t *testing.T) {
-		requireClean(t, "nav", checkNav(obsNav), navDump(obsNav), f.pane)
-	})
-	t.Run("help", func(t *testing.T) {
-		t.Logf("the two surfaces agree on %d non-space characters", len(squash(helpRegion(obsHelp.helpText))))
-		requireClean(t, "help", checkHelp(obsHelp), "== /help ==\n"+obsHelp.helpText+"\n== overlay ==\n"+obsHelp.overlay, f.pane)
-	})
-	t.Run("off", func(t *testing.T) {
-		requireClean(t, "off", checkOff(obsOff), "== scrollback ==\n"+obsOff.pane+"\n== pager ==\n"+obsOff.body+"\n== bare ==\n"+obsOff.bare, off.pane)
-	})
+	if legWanted("capture") {
+		t.Run("capture", func(t *testing.T) {
+			requireClean(t, "capture", checkCapture(obsCapture), captureDump(obsCapture), f.pane)
+		})
+	}
+	if legWanted("nav") {
+		t.Run("nav", func(t *testing.T) {
+			requireClean(t, "nav", checkNav(obsNav), navDump(obsNav), f.pane)
+		})
+	}
+	if legWanted("help") {
+		t.Run("help", func(t *testing.T) {
+			t.Logf("the two surfaces agree on %d non-space characters", len(squash(helpRegion(obsHelp.helpText))))
+			requireClean(t, "help", checkHelp(obsHelp), "== /help ==\n"+obsHelp.helpText+"\n== overlay ==\n"+obsHelp.overlay, f.pane)
+		})
+	}
+	if legWanted("off") {
+		t.Run("off", func(t *testing.T) {
+			requireClean(t, "off", checkOff(obsOff), "== scrollback ==\n"+obsOff.pane+"\n== pager ==\n"+obsOff.body+"\n== bare ==\n"+obsOff.bare, off.pane)
+		})
+	}
 
-	obsRestart := runRestartProbe(t, f)
-	t.Run("restart", func(t *testing.T) {
-		requireClean(t, "restart", checkRestart(obsRestart), "== rows ==\n"+obsRestart.rows+"\n== receipt ==\n"+obsRestart.receipt+"\n== files ==\n"+obsRestart.files, f.resume)
-	})
-	t.Run("negative", func(t *testing.T) {
-		negativeControls(t, f, obsCapture, obsNav, obsHelp, obsRestart, obsOff)
-	})
+	var obsRestart restartObs
+	if legWanted("restart") {
+		obsRestart = runRestartProbe(t, f)
+		t.Run("restart", func(t *testing.T) {
+			requireClean(t, "restart", checkRestart(obsRestart), "== rows ==\n"+obsRestart.rows+"\n== receipt ==\n"+obsRestart.receipt+"\n== files ==\n"+obsRestart.files, f.resume)
+		})
+	}
+	if legWanted("negative") {
+		t.Run("negative", func(t *testing.T) {
+			negativeControls(t, f, obsCapture, obsNav, obsHelp, obsRestart, obsOff)
+		})
+	}
 }
 
 // negativeControls mutates one recorded observation per named defect and
@@ -1518,11 +1607,12 @@ func negativeControls(t *testing.T, f *fixture, cap captureObs, nav navObs, help
 		t.Fatalf("the off observation is already dirty: %v", v)
 	}
 
-	// 1. The pager was clipped at the preview length: only the row is left.
+	// 1. The pager never showed its body (the row is all there is): the
+	// search screens carry only the row the header echoes.
 	clipped := cap
 	clipped.argSearch = searchProbe{hits: 0, screen: cap.row1}
 	clipped.markSearch = searchProbe{hits: 0, screen: cap.row1}
-	requireClause(t, "pager clipped at the preview", "capture/pager-arg", checkCapture(clipped))
+	requireClause(t, "pager clipped to the row", "capture/pager-arg", checkCapture(clipped))
 
 	// 2. The last command dropped from the fixture: a real run whose program
 	// has no shell call.

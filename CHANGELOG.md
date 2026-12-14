@@ -60,6 +60,31 @@ The running `codemode` call now names its lane and size in the activity row
 tool — a codemode row after a rejected program, `-p`'s tool line — prints the
 name once instead of twice.
 
+A second full-branch review pass closed the remaining findings. A model
+refresh that lands while an approval is pending no longer opens its picker
+over the question — the approval owns the keyboard, so the held request is
+dropped like one superseded by a login. The codemode receipt's docs match
+what ships: there is no inline preview between the row and the pager, the
+`failed` word belongs to the pager header (the row keeps its own facts),
+and the caps are named exactly — 8 KiB arguments, 64 KiB replies and
+outputs, 64 KiB per file diff, 256 KiB per program. The `/sessions` delete
+confirmation documents the shipped prompt and its y-only rule, the
+markdown-lite description names the level-aware headings, the theme note
+drops the stale `Default` badge name, and the README keys table gains
+`ctrl+v`. The `tuigate` harness is tightened with the same brush: a named
+leg drives only its own probes (2.9 s, not 8), the key-leak scan covers the
+captured screens and skips the auth store, the search clauses must show the
+match in the pager's body — soft-wrap joined, since a 160-rune argument
+straddles rows at 120 cols — rather than the header's echo, and the
+round-trip and boundary checks compare the whole pane, offset included.
+The suite's pins are strengthened to match their comments: the newest-rows,
+paste-outside-the-query-field, resume-guard and `Resumed`-event `/copy` pins
+assert what they promised, the codemode body's unknown-settle,
+unserved-capability, edit and status-less branches are pinned, the receipt
+fixtures ride the envelope-version constant, the display caps are pinned as
+the documented literals, and the staged-hunks allocation bound is 1.5× its
+measured value, not 5×.
+
 ## v0.9.0 (2026-12-02)
 
 ### codemode — experimental, opt-in

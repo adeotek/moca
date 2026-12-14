@@ -155,7 +155,14 @@ func TestLiveResponseFitsTheFrame(t *testing.T) {
 		m := newTestModel()
 		m.Update(tea.WindowSizeMsg{Width: size.w, Height: size.h})
 		m.running = true
-		m.Update(agentEventMsg{agent.TextDelta{Text: strings.Repeat("abcdef ", 1000)}}) // 6000+ chars
+		// The head and the tail are distinct tokens: a window that kept
+		// the OLDEST rows would show the head token, so "the newest rows
+		// win" is asserted, not assumed. Both guard regions are taller
+		// than the largest window the frame can show (a 34-row budget at
+		// 120×40), so a correct tail-clamp can never see the head and a
+		// broken one cannot miss the tail.
+		delta := strings.Repeat("HEADMARK-Q1 ", 900) + strings.Repeat("fill ", 1200) + "TAILMARK-ZQ7"
+		m.Update(agentEventMsg{agent.TextDelta{Text: delta}})
 		if m.live.Len() == 0 {
 			t.Fatal("setup: the delta must stay live")
 		}
@@ -163,8 +170,11 @@ func TestLiveResponseFitsTheFrame(t *testing.T) {
 		if got := strings.Count(v.Content, "\n") + 1; got > size.h {
 			t.Fatalf("%dx%d: a long live delta rendered %d rows", size.w, size.h, got)
 		}
-		if !strings.Contains(v.Content, "abcdef ") {
+		if !strings.Contains(v.Content, "TAILMARK-ZQ7") {
 			t.Fatal("the newest live text must stay visible")
+		}
+		if strings.Contains(v.Content, "HEADMARK-Q1") {
+			t.Fatal("the oldest live rows must give way to the newest")
 		}
 	}
 }
@@ -349,7 +359,7 @@ func TestItemNumbersSurviveReset(t *testing.T) {
 		simulate(m, cmd)
 	}
 	show("4") // above the list length: only the number finds it
-	if m.pager == nil || m.pager.n != 4 || !strings.Contains(m.pager.vp.GetContent(), "d") {
+	if m.pager == nil || m.pager.n != 4 || m.pager.vp.GetContent() != "d\n" {
 		t.Fatalf("/show 4 opens the fourth item: %q", pagerTitle(m))
 	}
 	show("3")

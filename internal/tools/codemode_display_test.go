@@ -581,6 +581,25 @@ func TestCodemodeDisplayRedactsCommandsOutputAndReplies(t *testing.T) {
 	}
 }
 
+// The cwd copy rides the same redaction choke point as every other display
+// string: a workdir path that happens to carry a credential shape is
+// redacted on the record, the direct refusal path included (§3.5.1 claims
+// it; before this pin nothing exercised it — the fixtures' roots are plain
+// temp paths).
+func TestCodemodeDisplayRedactsTheCwdCopy(t *testing.T) {
+	env := &Env{Root: "postgres://user:***@host/db"}
+	env.codemodeDisplay = &CodemodeDisplay{}
+	lane := &liveLane{env: env, lane: "stage"}
+	lane.refuseShell([]byte(`{"command":"ls"}`), "shell is available only in the live lane")
+	d := env.codemodeDisplay
+	if len(d.Ops) != 1 {
+		t.Fatalf("ops = %+v", d.Ops)
+	}
+	if strings.Contains(d.Ops[0].Cwd, "***") || !strings.Contains(d.Ops[0].Cwd, "[redacted:") {
+		t.Fatalf("cwd = %q, want the credential shape redacted", d.Ops[0].Cwd)
+	}
+}
+
 // Every field of the record is guest text, so every one of them is built
 // through the same choke point: a credential-shaped staged path, an object key
 // in a capability's arguments and an unserved capability's own name are redacted
@@ -685,25 +704,39 @@ func TestCodemodeDisplayArgsAreRedactedBeforeTheCap(t *testing.T) {
 	}
 }
 
-// The per-op reply cap (the runner's 64 KiB capture budget) and the per-op args
-// cap (8 KiB) are pinned numbers with a visible marker.
+// The display caps are a documented contract (SPECS §3.5.1, docs/specs/
+// codemode.md: 8 KiB per argument blob, 64 KiB per reply or captured output,
+// 64 KiB per file diff, 256 KiB for the whole program), so the cap tests pin
+// the shipped numbers as literals: a production constant that moves without
+// this file — and the docs — fails here instead of silently re-pinning
+// itself. The window tests bound from both sides because a cap that came in
+// meaningfully below its documented size is the same contract break.
+const (
+	pinnedArgsCap     = 8 << 10
+	pinnedReplyCap    = 64 << 10
+	pinnedFileDiffCap = 64 << 10
+	pinnedProgramCap  = 256 << 10
+)
+
+// The per-op reply cap (the runner's 64 KiB capture budget) and the per-op
+// args cap (8 KiB) are pinned numbers with a visible marker.
 func TestCodemodeDisplayCapsReplyAndArgs(t *testing.T) {
-	if got := capDisplay(strings.Repeat("x", maxDisplayReply+1234), maxDisplayReply); len(got) > maxDisplayReply ||
+	if got := capDisplay(strings.Repeat("x", pinnedReplyCap+1234), maxDisplayReply); len(got) > pinnedReplyCap ||
 		!strings.Contains(got, "bytes omitted") {
-		t.Fatalf("reply cap = %d bytes (%q tail), want ≤ %d with a marker", len(got), tail(got), maxDisplayReply)
+		t.Fatalf("reply cap = %d bytes (%q tail), want ≤ %d with a marker", len(got), tail(got), pinnedReplyCap)
 	}
-	if got := capDisplay(strings.Repeat("y", maxDisplayArgs+99), maxDisplayArgs); len(got) > maxDisplayArgs ||
+	if got := capDisplay(strings.Repeat("y", pinnedArgsCap+99), maxDisplayArgs); len(got) > pinnedArgsCap ||
 		!strings.Contains(got, "bytes omitted") {
-		t.Fatalf("args cap = %d bytes, want ≤ %d with a marker", len(got), maxDisplayArgs)
+		t.Fatalf("args cap = %d bytes, want ≤ %d with a marker", len(got), pinnedArgsCap)
 	}
 }
 
 // The reply cap is applied at its own call site, not only inside capDisplay: a
 // reply over the 64 KiB budget is bounded on the record, with a visible marker.
 func TestCodemodeDisplayReplyCapAtTheCallSite(t *testing.T) {
-	got := displayReplyText(strings.Repeat("x", maxDisplayReply+1))
-	if len(got) > maxDisplayReply {
-		t.Fatalf("reply = %d bytes, want at most %d", len(got), maxDisplayReply)
+	got := displayReplyText(strings.Repeat("x", pinnedReplyCap+1))
+	if len(got) < pinnedReplyCap-64 || len(got) > pinnedReplyCap {
+		t.Fatalf("reply = %d bytes, want the documented 64 KiB cap (± the marker's own length)", len(got))
 	}
 	if !strings.Contains(got, "bytes omitted") {
 		t.Fatalf("reply = %d bytes (%q tail), want the visible truncation marker", len(got), tail(got))
@@ -714,8 +747,8 @@ func TestCodemodeDisplayReplyCapAtTheCallSite(t *testing.T) {
 // for the redaction pass to remove is what actually reaches the 8 KiB bound.
 func TestCodemodeDisplayArgsCapAtTheCallSite(t *testing.T) {
 	got := displayArgs(json.RawMessage(`{"note":"` + strings.Repeat("y", 9000) + `"}`))
-	if len(got) > maxDisplayArgs {
-		t.Fatalf("args = %d bytes, want at most %d", len(got), maxDisplayArgs)
+	if len(got) < pinnedArgsCap-64 || len(got) > pinnedArgsCap {
+		t.Fatalf("args = %d bytes, want the documented 8 KiB cap (± the marker's own length)", len(got))
 	}
 	if !strings.Contains(string(got), "bytes omitted") {
 		t.Fatalf("args = %d bytes (%q tail), want the visible truncation marker", len(got), tail(string(got)))
@@ -749,8 +782,8 @@ func TestCodemodeDisplayCapsFileDiffs(t *testing.T) {
 		t.Fatalf("files = %+v", d.Files)
 	}
 	diff := d.Files[0].Diff
-	if len(diff) > maxDisplayDiff {
-		t.Fatalf("diff = %d bytes, want ≤ %d", len(diff), maxDisplayDiff)
+	if len(diff) < pinnedFileDiffCap-64 || len(diff) > pinnedFileDiffCap {
+		t.Fatalf("diff = %d bytes, want the documented 64 KiB cap (± the marker's own length)", len(diff))
 	}
 	if !strings.Contains(diff, "bytes omitted") || !strings.Contains(diff, "--- big.txt") {
 		t.Fatalf("diff = %.120s… (tail %q), want a truncated unified diff with the marker", diff, tail(diff))
@@ -788,8 +821,8 @@ func TestCodemodeDisplayCapsProgramDiffs(t *testing.T) {
 		if f.Diff == "" {
 			t.Fatalf("%s is applied and carries no diff: an applied row dropped its diff silently", f.Path)
 		}
-		if len(f.Diff) > maxDisplayDiff {
-			t.Fatalf("%s diff = %d bytes, want ≤ %d", f.Path, len(f.Diff), maxDisplayDiff)
+		if len(f.Diff) > pinnedFileDiffCap {
+			t.Fatalf("%s diff = %d bytes, want ≤ %d", f.Path, len(f.Diff), pinnedFileDiffCap)
 		}
 		switch {
 		case strings.Contains(f.Diff, "bytes omitted"):
@@ -801,8 +834,8 @@ func TestCodemodeDisplayCapsProgramDiffs(t *testing.T) {
 		}
 		total += len(f.Diff)
 	}
-	if total > maxDisplayDiffTotal {
-		t.Fatalf("diffs total %d bytes, want ≤ %d", total, maxDisplayDiffTotal)
+	if total < pinnedProgramCap-512 || total > pinnedProgramCap {
+		t.Fatalf("diffs total %d bytes, want the documented 256 KiB program cap (± the markers' own length)", total)
 	}
 	// This fixture's per-file diffs exceed the per-file cap, so the first ones
 	// are capped and the budget runs out — both markers have to appear.
@@ -863,14 +896,22 @@ func TestCodemodeDisplayNeverReachesModelFacingOrPersistedSurfaces(t *testing.T)
 	if strings.Contains(logs.String(), marker) {
 		t.Fatalf("slog carries the display marker:\n%s", logs.String())
 	}
-	// The journal's own fake recorded the phases; none of its payloads hold the
-	// staged content (the real journal stores digests, not images).
+	// The journal fake's own record proves the run actually drove it, and
+	// none of its recorded strings carry the marker: the journal API sees
+	// intents and resolved paths only — the staged image never crosses it.
+	// (The marshal pin above is the root: a display record cannot
+	// serialize, so no journal payload can grow one either.)
 	j, ok := env.Journal.(*absJournal)
 	if !ok {
 		t.Fatalf("journal = %T, want the absJournal probe this test installed", env.Journal)
 	}
-	if strings.Contains(fmt.Sprintf("%+v", j), marker) {
-		t.Fatalf("the journal payload carries the display marker: %+v", j)
+	if len(j.calls) == 0 {
+		t.Fatalf("the journal recorded nothing: its marker check would pass vacuously")
+	}
+	for _, c := range j.calls {
+		if strings.Contains(c, marker) {
+			t.Fatalf("the journal recorded the display marker: %q", c)
+		}
 	}
 }
 

@@ -337,7 +337,8 @@ func TestCodemodeRowSingleLinesAndSanitizesOperands(t *testing.T) {
 // codemodePagerRecord exercises every body section: a completed shell with its
 // captured output (and the runner's omission marker), a refused shell, a
 // non-shell answer, a refused stage call, one applied file with a diff and one
-// unapplied file.
+// unapplied file. Its derived row and pager title are pinned elsewhere
+// ("partial"), so tests that need further branches extend it locally.
 func codemodePagerRecord() *tools.CodemodeDisplay {
 	return &tools.CodemodeDisplay{Lane: "live", Elapsed: msRec(28), Ops: []tools.DisplayOp{
 		{Kind: "shell", Command: "go test ./... 2>&1 | tail -5", Cwd: "/home/u/proj", Timeout: 30 * time.Second,
@@ -357,9 +358,25 @@ func codemodePagerRecord() *tools.CodemodeDisplay {
 
 // The pager body holds one numbered block per host operation in dispatch
 // order, the file outcomes from the record's pre-rendered diffs, and nothing
-// built from the row.
+// built from the row. The record's own four ops and two files are extended
+// locally with the branches only the body renders: a shell whose settle is
+// unknown (it started, so it keeps its exit code), an unserved capability's
+// block (an empty kind renders as "operation", never a bare word), an
+// applied edit and a status-less row that must read "unknown", never "".
 func TestCodemodeBodyRendersBlocksInOrder(t *testing.T) {
-	body := codemodeBody(codemodePagerRecord())
+	rec := codemodePagerRecord()
+	rec.Ops = append(rec.Ops, []tools.DisplayOp{
+		{Kind: "shell", Command: "make test", Cwd: "/home/u/proj", Timeout: 30 * time.Second,
+			Outcome: "outcome_unknown", Exit: exitCode(0), Elapsed: msRec(9)},
+		{Kind: "", Target: "tools.batchRead", Outcome: "refused", Cause: "host",
+			Reply: "not served in this build", Elapsed: time.Millisecond},
+	}...)
+	rec.Files = append(rec.Files, []tools.DisplayFile{
+		{Op: "edit", Path: "x.go", Status: "applied", Bytes: 20,
+			Diff: "--- a/x.go\n+++ b/x.go\n@@ -1 +1 @@\n-a\n+b\n"},
+		{Op: "replace", Path: "y.go", Status: "", Bytes: 8},
+	}...)
+	body := codemodeBody(rec)
 	marks := []string{
 		"#1 · shell · completed · 1200ms",
 		"command: go test ./... 2>&1 | tail -5",
@@ -376,10 +393,17 @@ func TestCodemodeBodyRendersBlocksInOrder(t *testing.T) {
 		`{"content":"module x"}`,
 		"#4 · stage · not run — refused",
 		"reason: stage refused: no tracked read",
+		"#5 · shell · started · outcome unknown · 9ms",
+		"exit: 0",
+		"#6 · operation · not run — refused · 1ms",
+		"reason: not served in this build",
 		"files:",
 		"replaced config.go · applied · 1234 bytes",
 		"+new",
 		"created new.go · not_started · 10 bytes",
+		"edited x.go · applied · 20 bytes",
+		"+b",
+		"replaced y.go · unknown · 8 bytes",
 	}
 	last := -1
 	for _, want := range marks {
@@ -403,10 +427,21 @@ func TestCodemodeBodyRendersBlocksInOrder(t *testing.T) {
 	}
 }
 
+// envelopeJSON builds a receipt fixture the current envelope version
+// accepts: the version rides tools.CodemodeEnvelopeVersion, so a
+// producer-side bump fails these fixtures loudly instead of quietly reading
+// every receipt as "details unavailable". An empty rest is the bare envelope.
+func envelopeJSON(rest string) string {
+	if rest == "" {
+		return fmt.Sprintf(`{"version":%d}`, tools.CodemodeEnvelopeVersion)
+	}
+	return fmt.Sprintf(`{"version":%d,%s`, tools.CodemodeEnvelopeVersion, rest)
+}
+
 // The guest's return is data under distinct labels, not operation rows, and
 // the whole body is sanitized before it reaches the viewport (V4-10).
 func TestCodemodeBodyProgramReturn(t *testing.T) {
-	content := `{"version":1,"value":{"n":1},"text":["done"],"log":["l1"],"calls":2,"ms":28}`
+	content := envelopeJSON(`"value":{"n":1},"text":["done"],"log":["l1"],"calls":2,"ms":28}`)
 	sec := codemodeProgramReturn(content)
 	for _, want := range []string{"program return:", "text:", "done", "log:", "l1", `value: {"n":1}`} {
 		if !strings.Contains(sec, want) {
@@ -446,7 +481,7 @@ func TestCodemodeEnvelopeVersionPin(t *testing.T) {
 func TestCodemodePagerBodyFromShowAndCtrlO(t *testing.T) {
 	m := newTestModel()
 	m.width = 120
-	env := `{"version":1,"value":null,"text":["done"],"log":["l1"],"calls":2,"ms":28}`
+	env := envelopeJSON(`"value":null,"text":["done"],"log":["l1"],"calls":2,"ms":28}`)
 	m.items.AddTool(codemodeCall(), tools.Result{CodemodeDisplay: codemodePagerRecord(), Content: env}, m.width)
 	m.Update(key("ctrl+o"))
 	if m.pager == nil {
@@ -505,7 +540,7 @@ func TestCodemodeWithoutRecordKeepsTheOrdinaryRow(t *testing.T) {
 // and it must not be swallowed: the row says why (the class, from Summary) and
 // the pager must not read success over an empty receipt (v5:100).
 func TestCodemodeRejectedProgramSaysWhy(t *testing.T) {
-	env := `{"version":1,"status":"failed","class":"syntax","message":"expecting ';'","line":1,"calls":0,"ms":588,"discarded":0,"unknown":0}`
+	env := envelopeJSON(`"status":"failed","class":"syntax","message":"expecting ';'","line":1,"calls":0,"ms":588,"discarded":0,"unknown":0}`)
 	var s Items
 	it := s.AddTool(codemodeCall(), tools.Result{
 		IsError:         true,
@@ -546,7 +581,7 @@ func TestCodemodeRejectedProgramSaysWhy(t *testing.T) {
 // failed and the body carries the envelope's status/class/message ahead of the
 // op blocks, so the outer failure reaches the same pager as the record.
 func TestCodemodeFailedWithOpsPagesFailed(t *testing.T) {
-	const env = `{"version":1,"status":"failed","class":"host","message":"ls docs: the host call failed","calls":1,"ms":18,"discarded":0,"unknown":0}`
+	env := envelopeJSON(`"status":"failed","class":"host","message":"ls docs: the host call failed","calls":1,"ms":18,"discarded":0,"unknown":0}`)
 	rec := &tools.CodemodeDisplay{Lane: "live", Elapsed: msRec(18), Ops: []tools.DisplayOp{
 		{Kind: "shell", Command: "ls docs", Outcome: "completed", Exit: exitCode(0)},
 	}}
@@ -593,7 +628,7 @@ func TestCodemodeFailedWithOpsPagesFailed(t *testing.T) {
 // The outer call's other failure status — a return JSON cannot carry — pages
 // the same way and carries no class (it is a completion status, not a class).
 func TestCodemodeUnserializableWithOpsPagesFailed(t *testing.T) {
-	const env = `{"version":1,"status":"unserializable","message":"the program's return has no JSON representation","calls":1,"ms":7}`
+	env := envelopeJSON(`"status":"unserializable","message":"the program's return has no JSON representation","calls":1,"ms":7}`)
 	rec := &tools.CodemodeDisplay{Lane: "live", Elapsed: msRec(7), Ops: []tools.DisplayOp{
 		{Kind: "shell", Command: "ls docs", Outcome: "completed"},
 	}}
@@ -616,7 +651,7 @@ func TestCodemodeUnserializableWithOpsPagesFailed(t *testing.T) {
 // The neighbour: a successful call with ops still pages ok, and its success
 // envelope adds no failure section. Item.Failed is the outer status only.
 func TestCodemodeSuccessWithOpsStillPagesOK(t *testing.T) {
-	const env = `{"version":1,"value":null,"text":["done"],"calls":2,"ms":28}`
+	env := envelopeJSON(`"value":null,"text":["done"],"calls":2,"ms":28}`)
 	rec := &tools.CodemodeDisplay{Lane: "live", Elapsed: msRec(28), Ops: []tools.DisplayOp{
 		{Kind: "shell", Command: "ls docs", Outcome: "completed", Exit: exitCode(0)},
 	}}
@@ -637,7 +672,7 @@ func TestCodemodeSuccessWithOpsStillPagesOK(t *testing.T) {
 // A stop that observed nothing keeps its own honest word: the outer failure
 // never overwrites a record-derived status that is not ok.
 func TestCodemodeStoppedKeepsItsWord(t *testing.T) {
-	const env = `{"version":1,"status":"stopped","class":"cancelled","message":"the run was stopped","calls":0,"ms":12}`
+	env := envelopeJSON(`"status":"stopped","class":"cancelled","message":"the run was stopped","calls":0,"ms":12}`)
 	var s Items
 	it := s.AddTool(codemodeCall(), tools.Result{
 		IsError:         true,
@@ -660,7 +695,7 @@ func TestCodemodeFailedIsRecordOnly(t *testing.T) {
 	fallback := s.AddTool(codemodeCall(), tools.Result{
 		IsError:         true,
 		Summary:         "codemode: syntax",
-		Content:         `{"version":1,"status":"failed","class":"syntax","message":"x"}`,
+		Content:         envelopeJSON(`"status":"failed","class":"syntax","message":"x"}`),
 		CodemodeDisplay: &tools.CodemodeDisplay{Lane: "live"},
 	}, 120)
 	if fallback.Display != nil {
@@ -679,11 +714,19 @@ func TestCodemodeFailedIsRecordOnly(t *testing.T) {
 func TestCodemodeItemStoresTheRecord(t *testing.T) {
 	rec := codemodePagerRecord()
 	var s Items
-	it := s.AddTool(codemodeCall(), tools.Result{CodemodeDisplay: rec, Content: `{"version":1}`}, 0)
+	it := s.AddTool(codemodeCall(), tools.Result{CodemodeDisplay: rec, Content: envelopeJSON("")}, 0)
 	if it.Display != rec {
 		t.Fatal("the returned item carries the record")
 	}
-	if stored, ok := s.Get(1); !ok || stored.Display != rec || stored.Body != `{"version":1}` {
+	if stored, ok := s.Get(1); !ok || stored.Display != rec || stored.Body != envelopeJSON("") {
 		t.Fatalf("the stored item carries the record: %+v", stored)
+	}
+	// The aliasing is the pin, not just the identity: the returned item's
+	// record IS the stored one, so a mutation through either reaches both
+	// (V3-4's failure mode was the opposite — a returned copy that left the
+	// stored item empty).
+	it.Display.Stop = "steer"
+	if stored, ok := s.Get(1); !ok || stored.Display.Stop != "steer" {
+		t.Fatalf("mutating the returned record must reach the stored item: %+v", stored)
 	}
 }

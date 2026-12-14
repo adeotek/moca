@@ -379,15 +379,17 @@ func TestPanelChromeSnapshots(t *testing.T) {
 		m.pick = nil
 		m.input.SetBuffer("/mod")
 		m.syncTextarea()
-		if d := m.dropdown(); d != nil {
-			panel := m.dropdownPanel(d)
-			if strings.Contains(panel, faint) || !strings.Contains(panel, muted) {
-				t.Errorf("%d dropdown: chrome must use the muted role: %q", w, panel)
-			}
-			for _, line := range strings.Split(panel, "\n") {
-				if got := ansi.StringWidth(line); got > w {
-					t.Errorf("%d dropdown: row is %d cells: %q", w, got, line)
-				}
+		d := m.dropdown()
+		if d == nil {
+			t.Fatalf("%d: /mod did not open the dropdown — its chrome and width checks would pass vacuously", w)
+		}
+		panel := m.dropdownPanel(d)
+		if strings.Contains(panel, faint) || !strings.Contains(panel, muted) {
+			t.Errorf("%d dropdown: chrome must use the muted role: %q", w, panel)
+		}
+		for _, line := range strings.Split(panel, "\n") {
+			if got := ansi.StringWidth(line); got > w {
+				t.Errorf("%d dropdown: row is %d cells: %q", w, got, line)
 			}
 		}
 	}
@@ -403,15 +405,19 @@ func TestOneWordingTable(t *testing.T) {
 	m.pick = nil
 	m.input.SetBuffer("/mod")
 	m.syncTextarea()
-	if d := m.dropdown(); d != nil {
-		legends["dropdown"] = m.dropdownPanel(d)
+	d := m.dropdown()
+	if d == nil {
+		t.Fatal("/mod did not open the dropdown: its legend would pass vacuously")
 	}
+	legends["dropdown"] = m.dropdownPanel(d)
 	m.input.SetBuffer("")
 	m.syncTextarea()
 	m.histSearch, m.drop = true, nil
-	if d := m.dropdown(); d != nil {
-		legends["history"] = m.dropdownPanel(d)
+	d = m.dropdown()
+	if d == nil {
+		t.Fatal("the history search did not open its list: its legend would pass vacuously")
 	}
+	legends["history"] = m.dropdownPanel(d)
 	m.histSearch, m.drop = false, nil
 	m.login = &loginState{step: loginPickProvider, items: []loginChoice{{key: "a", label: "a"}}}
 	legends["login"] = m.loginPanel()
@@ -546,6 +552,34 @@ func TestCopyFollowsTheSession(t *testing.T) {
 	}
 	if out := copyCmd(); !strings.Contains(out, "copied 14 chars") {
 		t.Fatalf("copy after resume: %q", out)
+	}
+	// The Resumed event seeds the same value through the pipe: the startup
+	// --resume path runs no resumeSession of its own, only the event.
+	m.lastAssistant = ""
+	simulate(m, m.handleAgent(agent.Resumed{ID8: sessionIDOf(old), Messages: 6}))
+	if m.lastAssistant != "the old answer" {
+		t.Fatalf("the Resumed event must seed /copy from the history: %q", m.lastAssistant)
+	}
+	// The resume resets the session-scoped guards exactly like /clear does:
+	// a clipboard read still in flight from the replaced session, a held
+	// model refresh and the one-time empty-list notes all die with it.
+	oldClipboard := readClipboard
+	t.Cleanup(func() { readClipboard = oldClipboard })
+	readClipboard = func() (string, error) { return "stale", nil }
+	_, pasteCmd := m.Update(keyMsg("ctrl+v"))
+	m.pendingModels = &modelsRefreshedMsg{}
+	m.emptyHints = map[string]bool{"tools": true}
+	third := seedTurns(t, m.opts.Start.Workdir, []string{"third answer", "", ""})
+	simulate(m, m.runResume(sessionIDOf(third)))
+	m.Update(pasteCmd())
+	if got := m.input.Buffer(); got != "" {
+		t.Fatalf("a paste from the replaced session must be dropped: %q", got)
+	}
+	if m.pendingModels != nil {
+		t.Fatal("a held model refresh dies with the session it was asked in")
+	}
+	if m.emptyHints != nil {
+		t.Fatal("the empty-list notes do not carry into the resumed session")
 	}
 }
 
