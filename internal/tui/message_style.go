@@ -5,6 +5,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 )
 
 // The scrollback bands' colors live in theme.go (§3.5): userMsgStyle,
@@ -106,9 +107,12 @@ func (m *model) liveResponse(s string) string {
 // text stays in Item.Line for the pager title.
 func (m *model) printItem(line string, failed bool) tea.Cmd {
 	m.lastKind = kindItem
-	line = Sanitize(line)
-	if m.width > 0 && lipgloss.Width(line) > m.width {
-		line = truncCells(line, max(1, m.width-1)) + "…"
+	// Tabs are cells the terminal draws but a width function does not count:
+	// expand them first, or a tab-bearing row measures short and overflows
+	// once the terminal expands it (Task 5 row 12).
+	line = strings.ReplaceAll(Sanitize(line), "\t", strings.Repeat(" ", tabWidth))
+	if m.width > 0 && ansi.StringWidth(line) > m.width {
+		line = clampCells(line, m.width)
 	}
 	if mark, rest, ok := strings.Cut(line, " "); ok && failed {
 		return m.emit(m.th.errorStyle(m.darkBG).Render(mark) + " " + m.th.mutedStyle(m.darkBG).Render(rest))

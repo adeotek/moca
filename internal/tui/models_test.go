@@ -63,6 +63,33 @@ func TestClearModelsCacheRefusesMidRun(t *testing.T) {
 	}
 }
 
+// /undo writes the worktree, so it is refused mid-run like every other
+// mutating command: a run's edits must not be rolled back under it
+// (Task 5 row 8).
+func TestUndoRefusedMidRun(t *testing.T) {
+	for _, busy := range []struct {
+		name string
+		set  func(*model)
+	}{{"running", func(m *model) { m.running = true }},
+		{"compacting", func(m *model) { m.compacting = true }},
+		{"shellBusy", func(m *model) { m.shellBusy = true }}} {
+		m := newAgentModel(t)
+		busy.set(m)
+		out := drained(m, m.runCommand(Parsed{Kind: KindCommand, Name: "undo"}))
+		if !strings.Contains(out, "finish or interrupt") && !strings.Contains(out, "still running") {
+			t.Fatalf("%s: /undo must refuse: %q", busy.name, out)
+		}
+		if strings.Contains(out, "nothing to undo") {
+			t.Fatalf("%s: /undo reached the snapshot store mid-run: %q", busy.name, out)
+		}
+	}
+	// Idle, it still runs (and reports the empty stack).
+	m := newAgentModel(t)
+	if out := drained(m, m.runCommand(Parsed{Kind: KindCommand, Name: "undo"})); !strings.Contains(out, "nothing to undo") {
+		t.Fatalf("idle /undo: %q", out)
+	}
+}
+
 func TestClearModelsCacheIsDiscoverable(t *testing.T) {
 	// The command must be in the help table and the completion list, or it is
 	// a feature only its author can find.

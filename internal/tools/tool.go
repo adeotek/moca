@@ -21,6 +21,12 @@ type Result struct {
 	IsError bool
 	Summary string
 	Detail  string
+	// CodemodeDisplay is the display-only trace of what the host observed
+	// around one codemode call. It is for the interactive TUI's preview and
+	// pager, is never serialized (not into sessions, journals, sidecars or
+	// ACP), and is nil unless the front end asked for it (tui.Run) — the
+	// model-facing Content/Summary are unchanged by its presence.
+	CodemodeDisplay *CodemodeDisplay `json:"-"`
 }
 
 type Tool interface {
@@ -521,6 +527,16 @@ type Env struct {
 	skillRefused    bool
 	skillWrote      bool
 	internalRefusal bool
+	// CaptureCodemodeDisplay asks Registry.Run to build a display trace for
+	// a codemode call. It is off by default and set only by the interactive
+	// TUI: -p, ACP, `moca execute` and the trust prompt leave it off, so a
+	// trace can never widen disclosure beyond the local pager.
+	CaptureCodemodeDisplay bool
+	// codemodeDisplay is the collector bound for the call in flight (the same
+	// per-call lifecycle as effectCall): Registry.Run creates it, the
+	// dispatcher and the lanes append what they observe, and it is cleared
+	// when the call returns.
+	codemodeDisplay *CodemodeDisplay
 }
 
 // SkillLearning reports whether this session may learn: a VALIDATING guard is
@@ -655,8 +671,23 @@ func (r *Registry) Run(ctx context.Context, env *Env, call llm.ToolCall) Result 
 	// is the agent's, the inner sequence is the registry's.
 	env.bindEffectCall()
 	defer env.clearEffectCall()
+	// The display trace is one collector per outer codemode call, created here
+	// because this is the one layer that sees every return path — normal,
+	// error, stop, panic (runRecovered) and a session-repair result. A call
+	// rejected before dispatch (unknown tool, invalid JSON) returns above and
+	// gets no record, never an empty successful one.
+	var display *CodemodeDisplay
+	if call.Name == "codemode" && env.CaptureCodemodeDisplay {
+		display = &CodemodeDisplay{}
+		env.codemodeDisplay = display
+		defer func() { env.codemodeDisplay = nil }()
+	}
 	start := time.Now()
 	res := runRecovered(ctx, t, env, call)
+	if display != nil {
+		display.Elapsed = time.Since(start)
+		res.CodemodeDisplay = display
+	}
 	// A shell call that ran is evidence for the command-claim rule. A refusal
 	// (permission, guard, plan-mode) proves nothing about the command and must
 	// not count — the model may not cite what it was not allowed to run.

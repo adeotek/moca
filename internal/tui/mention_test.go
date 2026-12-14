@@ -10,22 +10,68 @@ import (
 func TestMentionQuery(t *testing.T) {
 	cases := []struct {
 		buf   string
+		caret int // -1 = end of buffer
 		q     string
 		start int
 		ok    bool
 	}{
-		{"@", "", 0, true},
-		{"look at @int", "int", 8, true},
-		{"line one\n@src/a", "src/a", 9, true},
-		{"mail me@example.com", "", 0, false}, // the @ must start the word
-		{"done @a.go ", "", 0, false},         // the word is finished
-		{"plain", "", 0, false},
-		{"", "", 0, false},
+		{"@", -1, "", 0, true},
+		{"look at @int", -1, "int", 8, true},
+		{"line one\n@src/a", -1, "src/a", 9, true},
+		{"mail me@example.com", -1, "", 0, false}, // the @ must start the word
+		{"done @a.go ", -1, "", 0, false},         // the word is finished
+		{"plain", -1, "", 0, false},
+		{"", -1, "", 0, false},
+		// The caret is the gate (Task 5 row 11): a trailing mention does not
+		// open a list while the caret is elsewhere, and a mention typed
+		// mid-sentence stays completable.
+		{"see @a done", 6, "a", 4, true},
+		{"see @a done", -1, "", 0, false},
+		{"see @a done", 2, "", 0, false},
+		{"see @a done", 4, "", 0, false}, // caret before the @
+		{"x @ab", 3, "", 2, true},        // caret just after the @
 	}
 	for _, c := range cases {
-		if q, start, ok := mentionQuery(c.buf); q != c.q || start != c.start || ok != c.ok {
-			t.Errorf("mentionQuery(%q) = %q,%d,%v want %q,%d,%v", c.buf, q, start, ok, c.q, c.start, c.ok)
+		caret := c.caret
+		if caret < 0 {
+			caret = len(c.buf)
 		}
+		if q, start, ok := mentionQuery(c.buf, caret); q != c.q || start != c.start || ok != c.ok {
+			t.Errorf("mentionQuery(%q,%d) = %q,%d,%v want %q,%d,%v", c.buf, caret, q, start, ok, c.q, c.start, c.ok)
+		}
+	}
+}
+
+// The `@` list follows the caret, not the draft's last word (Task 5 row 11):
+// a mention that merely ends the draft opens nothing while the caret edits
+// earlier text, and a mention typed mid-sentence opens while the caret is in
+// it — completing there leaves the rest of the sentence alone.
+func TestMentionGatesOnTheCaret(t *testing.T) {
+	m := newTestModel()
+	m.files = []string{"pkg/util.go"}
+	m.input.SetBuffer("see @pkg/util.go and more")
+	m.syncTextarea()
+	// The caret at the end of the draft: the last word is not a mention.
+	if d := m.dropdown(); d != nil {
+		t.Fatalf("a trailing mention must not open a list from another caret: %+v", d)
+	}
+	// The caret inside the mention: the list opens for that fragment.
+	m.ta.SetCursorColumn(len("see @pkg"))
+	if d := m.dropdown(); d == nil || !d.mention || d.word != "pkg" || d.start != 4 {
+		t.Fatalf("a mention under the caret must open: %+v", d)
+	}
+	m.Update(key("tab"))
+	if got := m.input.Buffer(); got != "see @pkg/util.go and more" {
+		t.Fatalf("completing mid-sentence must keep the rest: %q", got)
+	}
+	// An email address is still never a mention, wherever the caret is.
+	m2 := newTestModel()
+	m2.files = []string{"example.com"}
+	m2.input.SetBuffer("mail bob@example.com")
+	m2.syncTextarea()
+	m2.ta.SetCursorColumn(len("mail bob@exam"))
+	if d := m2.dropdown(); d != nil {
+		t.Fatalf("an email address must not open the list: %+v", d)
 	}
 }
 

@@ -837,6 +837,113 @@ type askRecorder struct {
 	onAsk  func()
 }
 
+// stageHunks builds one hunk per contiguous run of differing lines: adjacent
+// changes merge, hunk order follows the original and no two hunks overlap.
+func TestStageHunksMergesAdjacentChangesAndKeepsOrder(t *testing.T) {
+	orig := []string{"a", "b", "c", "d", "e", "f", "g", "h"}
+	upd := []string{"a", "B", "C", "d", "e", "f", "g", "H"}
+	got := stageHunks(orig, upd)
+	want := []hunk{
+		{Line: 2, Old: []string{"b", "c"}, New: []string{"B", "C"}},
+		{Line: 8, Old: []string{"h"}, New: []string{"H"}},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("hunks = %+v, want %+v", got, want)
+	}
+	// Ordered, non-overlapping ranges: the next hunk starts after every line the
+	// previous one consumed.
+	last := 0
+	for _, h := range got {
+		if h.Line <= last {
+			t.Fatalf("hunks are not ordered/non-overlapping: %+v", got)
+		}
+		last = h.Line + max(len(h.Old), 1) - 1
+	}
+}
+
+// Insertions, deletions, a whole-file replacement and a no-op are each one
+// hunk (or none), at the position the change occupies in the original.
+func TestStageHunksInsertDeleteAndReplace(t *testing.T) {
+	cases := []struct {
+		name     string
+		orig     []string
+		upd      []string
+		want     []hunk
+		wantNone bool
+	}{
+		{"insert", []string{"a", "c"}, []string{"a", "b", "c"}, []hunk{{Line: 2, New: []string{"b"}}}, false},
+		{"delete", []string{"a", "b", "c"}, []string{"a", "c"}, []hunk{{Line: 2, Old: []string{"b"}}}, false},
+		{"append", []string{"a"}, []string{"a", "b"}, []hunk{{Line: 2, New: []string{"b"}}}, false},
+		{"whole replace", []string{"a", "b"}, []string{"x", "y"}, []hunk{{Line: 1, Old: []string{"a", "b"}, New: []string{"x", "y"}}}, false},
+		{"create", nil, []string{"x"}, []hunk{{Line: 1, New: []string{"x"}}}, false},
+		{"unchanged", []string{"a", "b"}, []string{"a", "b"}, nil, true},
+	}
+	for _, c := range cases {
+		got := stageHunks(c.orig, c.upd)
+		if c.wantNone {
+			if len(got) != 0 {
+				t.Errorf("%s: hunks = %+v, want none", c.name, got)
+			}
+			continue
+		}
+		if !reflect.DeepEqual(got, c.want) {
+			t.Errorf("%s: hunks = %+v, want %+v", c.name, got, c.want)
+		}
+	}
+}
+
+// The display diff is built inside the tool call, on the path that appends the
+// item and before any display cap applies, so its cost must follow the file's
+// size and not the file times its hunks: the resync index is built once per
+// pass. The worst realistic shape is every changed line separated by one
+// unchanged line — one hunk per pair — which used to rebuild the
+// line→positions map per hunk: 4,021,672 allocations for 2000 changed runs
+// (1.70 s at 15000 of them, 5.6× the work of 6000), against ~8,030 now.
+// Allocations, not wall time, are the pin: the shape is deterministic and the
+// count does not depend on the host. The bound is 1.5× the measured value —
+// headroom for toolchain drift, but a per-hunk rebuild (500× this) cannot
+// pass as "bounded".
+func TestStageHunksCostIsBoundedByTheFile(t *testing.T) {
+	orig, upd := diffDenseShape(2000)
+	allocs := testing.AllocsPerRun(3, func() { stageHunks(orig, upd) })
+	t.Logf("allocs per stageHunks pass over 2000 changed runs: %.0f", allocs)
+	if allocs > 12000 {
+		t.Fatalf("stageHunks allocated %.0f times for 2000 changed runs: the resync index is being rebuilt per hunk", allocs)
+	}
+}
+
+// diffDenseShape is n changed lines each separated by one shared line: the
+// densest shape a real edit produces, and the one the display diff's resync
+// pays for the most.
+func diffDenseShape(n int) (orig, upd []string) {
+	orig = make([]string, 0, 2*n)
+	upd = make([]string, 0, 2*n)
+	for i := 0; i < n; i++ {
+		orig = append(orig, fmt.Sprintf("old line %d", i), fmt.Sprintf("shared line %d", i))
+		upd = append(upd, fmt.Sprintf("new line %d", i), fmt.Sprintf("shared line %d", i))
+	}
+	return orig, upd
+}
+
+// A restaging section is closed by a confirmed stage: the display rows are the
+// lane's own facts, never a second derivation.
+func TestStageDisplayFilesReflectTheLaneOutcomes(t *testing.T) {
+	env, _ := testEnv(t)
+	lane := stageLaneFor(env)
+	if _, cerr := lane.stageWrite(laneArgs(t, map[string]any{"path": "one.txt", "content": "one\n"})); cerr != nil {
+		t.Fatalf("stage: %s", cerr.Message)
+	}
+	lane.singleStatus = rowConfirmed
+	files := lane.displayFiles()
+	if len(files) != 1 || files[0].Status != "applied" || !files[0].Created || files[0].Bytes != 4 || !strings.Contains(files[0].Diff, "+one") {
+		t.Fatalf("displayFiles = %+v", files)
+	}
+	lane.singleStatus = rowUnknown
+	if files := lane.displayFiles(); len(files) != 1 || files[0].Status != "unknown" || files[0].Diff != "" {
+		t.Fatalf("unknown displayFiles = %+v", files)
+	}
+}
+
 // batchEnv is a trusted, interactive ask/auto session — the state in which a
 // multi-file batch is eligible — with a snapshotter and an asker a test owns.
 func batchEnv(t *testing.T) (*Env, string, *askRecorder, *fakeSnap) {

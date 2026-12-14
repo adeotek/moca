@@ -6,7 +6,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/charmbracelet/x/ansi"
+
 	"github.com/adeotek/moca/internal/skills"
+	"github.com/adeotek/moca/internal/tools"
 )
 
 func TestSlashQuery(t *testing.T) {
@@ -154,11 +157,34 @@ func TestDropdownHiddenWhenEnterWouldBeRefused(t *testing.T) {
 		"compacting": func() { m.compacting = true },
 		"shellBusy":  func() { m.shellBusy = true },
 		"login":      func() { m.login = &loginState{} },
+		"approval":   func() { m.approval = &approvalState{approvalMsg: approvalMsg{reply: make(chan tools.Answer, 1)}} },
 	} {
 		set()
 		if d := m.dropdown(); d != nil {
 			t.Fatalf("%s: dropdown must be hidden", name)
 		}
+	}
+}
+
+// A pending approval owns the composer's completion keys: tab must not rewrite
+// the draft behind the question, and a ctrl+r search from the composer is not
+// carried into it — esc there means deny, not "cancel an unseen search"
+// (Task 5 row 6).
+func TestApprovalOwnsTheDropdown(t *testing.T) {
+	m := newTestModel()
+	m.input.SetBuffer("/mo")
+	m.syncTextarea()
+	reply := make(chan tools.Answer, 1)
+	m.Update(approvalMsg{q: tools.Question{Kind: "shell", Subject: "python3"}, reply: reply})
+	m.Update(key("tab"))
+	if got := m.input.Buffer(); got != "/mo" {
+		t.Fatalf("tab under an approval must leave the draft alone: %q", got)
+	}
+	m.histSearch = true
+	m.drop = &dropState{q: "", hist: true}
+	m.Update(approvalMsg{q: tools.Question{Kind: "shell", Subject: "python3"}, reply: reply})
+	if m.histSearch || m.drop != nil {
+		t.Fatalf("the prompt clears the composer's search state: hist=%v drop=%v", m.histSearch, m.drop)
 	}
 }
 
@@ -169,7 +195,7 @@ func TestDropdownRendersCursorAndLegend(t *testing.T) {
 		m.Update(key(string(ch)))
 	}
 	v := m.View().Content
-	for _, want := range []string{"❯ login", "logout", "tab complete", "esc dismiss"} {
+	for _, want := range []string{"❯ login", "logout", "tab complete", "esc cancel"} {
 		if !strings.Contains(v, want) {
 			t.Fatalf("view missing %q:\n%s", want, v)
 		}
@@ -177,7 +203,7 @@ func TestDropdownRendersCursorAndLegend(t *testing.T) {
 	// Multi-line drafts never show it.
 	m.input.SetBuffer("/lo\nextra")
 	m.syncTextarea()
-	if strings.Contains(m.View().Content, "esc dismiss") {
+	if strings.Contains(m.View().Content, "esc cancel") {
 		t.Fatal("multi-line draft must hide the dropdown")
 	}
 }
@@ -227,12 +253,43 @@ func TestDropdownListsSkillsAndTags(t *testing.T) {
 	}
 }
 
-func TestClampRunes(t *testing.T) {
-	if got := clampRunes("héllo wörld", 5); got != "héll…" {
-		t.Fatalf("clampRunes: %q", got)
+func TestClampCells(t *testing.T) {
+	if got := clampCells("héllo wörld", 5); got != "héll…" {
+		t.Fatalf("clampCells: %q", got)
 	}
-	if got := clampRunes("ok", 5); got != "ok" {
-		t.Fatalf("clampRunes short: %q", got)
+	if got := clampCells("ok", 5); got != "ok" {
+		t.Fatalf("clampCells short: %q", got)
+	}
+	// Cells, not runes: a wide rune is two columns (Task 5 row 12).
+	if got := clampCells("日本語", 5); got != "日本…" {
+		t.Fatalf("clampCells wide: %q", got)
+	}
+	if got := clampCells("日本語", 1); got != "…" {
+		t.Fatalf("clampCells one: %q", got)
+	}
+	if got := clampCells("日本語", 0); got != "" {
+		t.Fatalf("clampCells zero: %q", got)
+	}
+}
+
+// A /show completion prints its number once: the row's name is the number and
+// the hint carries the item's text without repeating it (Task 5 row 14,
+// already landed with the item-text helper — pinned here).
+func TestShowCompletionHintHasOneNumber(t *testing.T) {
+	m := newTestModel()
+	m.items.AddThinking("a line", 0)
+	m.input.SetBuffer("/show ")
+	m.syncTextarea()
+	d := m.dropdown()
+	if d == nil || len(d.items) != 1 {
+		t.Fatalf("dropdown: %+v", d)
+	}
+	if d.items[0].name != "1" || strings.Contains(d.items[0].hint, "#1") {
+		t.Fatalf("row %q / hint %q: the number must appear once", d.items[0].name, d.items[0].hint)
+	}
+	panel := ansi.Strip(m.dropdownPanel(d))
+	if n := strings.Count(panel, "#1"); n > 0 {
+		t.Fatalf("the completed row prints the number %d extra times: %q", n, panel)
 	}
 }
 

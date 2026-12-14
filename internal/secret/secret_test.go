@@ -138,6 +138,67 @@ func TestMatchIgnoresEnvReferences(t *testing.T) {
 	}
 }
 
+// RedactSpans replaces every recognised credential span with the class marker
+// and reports how many spans it replaced. The count is the number the display
+// tests assert on, so it must count replacements, not bytes or matches per
+// class (an overlapping recognition is one replacement).
+func TestRedactSpansReplacesEveryRecognisedSpan(t *testing.T) {
+	cases := []struct {
+		name  string
+		in    string
+		want  string
+		count int
+	}{
+		{"token and password", "use ghp_abcdefgh then password=hunter2", "use [redacted:credential token] then [redacted:password]", 2},
+		{"twice in one string", "A=sk-aaaaaaaa B=sk-aaaaaaaa", "A=[redacted:credential token] B=[redacted:credential token]", 2},
+		{"url credentials", "dsn postgres://user:***@host/db", "dsn postgres[redacted:URL credentials]host/db", 1},
+		{"overlapping classes are one span", "postgres://user:***@host", "postgres[redacted:URL credentials]host", 1},
+		{"private key", "-----BEGIN RSA PRIVATE KEY-----", "[redacted:private key]", 1},
+		{"jwt", "eyJhbGciOi.eyJzdWIiOi.sflKxwRJ", "[redacted:JWT]", 1},
+		{"slack webhook", "https://hooks.slack.com/services/T0/B0/X0", "https://[redacted:Slack webhook]", 1},
+		{"none", "run the task-scheduler suite with make test", "run the task-scheduler suite with make test", 0},
+		{"empty", "", "", 0},
+	}
+	for _, c := range cases {
+		got, n := RedactSpans(c.in)
+		if got != c.want || n != c.count {
+			t.Errorf("%s: RedactSpans(%q) = %q, %d; want %q, %d", c.name, c.in, got, n, c.want, c.count)
+		}
+	}
+}
+
+// The redactor keeps what the recognizer deliberately leaves alone: variable
+// references, option names, paths and unrelated arguments stay visible — a
+// display copy must not hide the command it is describing.
+func TestRedactSpansKeepsReferencesAndHarmlessText(t *testing.T) {
+	keep := []string{
+		"password=$DB_PASSWORD",
+		"Bearer ${TOKEN}",
+		"env:API_KEY",
+		"curl --retry 3 -H 'X-Trace: abc' https://example.com/x",
+		"git grep -n TODO ./internal/tools",
+		"make desk-integration",
+	}
+	for _, s := range keep {
+		if got, n := RedactSpans(s); got != s || n != 0 {
+			t.Errorf("RedactSpans(%q) = %q, %d; want it untouched", s, got, n)
+		}
+	}
+}
+
+// Redaction is idempotent: a second pass over an already-redacted string
+// replaces nothing (the marker is not itself credential-shaped).
+func TestRedactSpansIsIdempotent(t *testing.T) {
+	once, n := RedactSpans("token: ghp_abcdefgh")
+	if n != 1 {
+		t.Fatalf("first pass replaced %d spans, want 1 (%q)", n, once)
+	}
+	twice, m := RedactSpans(once)
+	if twice != once || m != 0 {
+		t.Fatalf("second pass = %q, %d; want the same text and 0", twice, m)
+	}
+}
+
 // A Bearer/Basic scheme followed by an ordinary word is prose; a base64 or
 // random-looking value is still a credential.
 func TestMatchSchemeProse(t *testing.T) {

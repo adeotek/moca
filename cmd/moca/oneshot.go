@@ -39,6 +39,12 @@ func firstLine(s string) string {
 	return s
 }
 
+// trimToolName keeps a summary that already names its tool from printing the
+// name twice ("▸ codemode codemode: program ok"): the line owns the prefix.
+func trimToolName(name, summary string) string {
+	return strings.TrimPrefix(summary, name+": ")
+}
+
 // resolveResume maps --resume <id8|last> / --continue to a session file path;
 // "" means a fresh session.
 func resolveResume(o Options, wd string) (string, error) {
@@ -91,7 +97,7 @@ func runOneShot(ctx context.Context, o Options, cfg config.Config, stdout, stder
 			if e.Result.IsError {
 				fmt.Fprintf(stderr, "✗ %s %s\n", e.Call.Name, firstLine(e.Result.Content))
 			} else {
-				fmt.Fprintf(stderr, "▸ %s %s\n", e.Call.Name, e.Result.Summary)
+				fmt.Fprintf(stderr, "▸ %s %s\n", e.Call.Name, trimToolName(e.Call.Name, e.Result.Summary))
 			}
 		case agent.Retry:
 			fmt.Fprintf(stderr, "retry %d/%d · %s\n", e.Notice.Attempt, e.Notice.Max, e.Notice.Wait.Round(1e8))

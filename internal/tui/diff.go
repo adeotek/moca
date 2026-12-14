@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"charm.land/lipgloss/v2"
@@ -17,6 +18,10 @@ const diffPreviewRows = 8
 // with the rest counted. It returns "" for a diff with no changes. The text
 // is untrusted file content and goes through Sanitize before styling; the
 // colors come from the theme (§3.5).
+//
+// The two-sided reservation below needs two changed slots plus the count row,
+// i.e. rows ≥ 3: with one slot only one side can be shown, so callers keep
+// rows at 3 or more (diffPreviewRows is 8).
 func diffPreview(t Theme, dark bool, detail string, width, rows int) string {
 	var changed []string
 	inHunk := false
@@ -37,12 +42,43 @@ func diffPreview(t Theme, dark bool, detail string, width, rows int) string {
 	}
 	shown := changed
 	if len(changed) > rows {
-		shown = changed[:max(1, rows-1)]
+		n := max(1, rows-1)
+		idx := make([]int, n)
+		for i := range idx {
+			idx[i] = i
+		}
+		has := func(sign byte) bool {
+			for _, i := range idx {
+				if changed[i][0] == sign {
+					return true
+				}
+			}
+			return false
+		}
+		// Reserve the first addition and the first deletion: a preview of a
+		// big hunk that shows only one side misrepresents the change
+		// (Task 5 row 17).
+		for _, sign := range []byte{'+', '-'} {
+			if has(sign) {
+				continue
+			}
+			for j, l := range changed {
+				if l[0] == sign {
+					idx[len(idx)-1] = j
+					slices.Sort(idx)
+					break
+				}
+			}
+		}
+		shown = make([]string, len(idx))
+		for i, j := range idx {
+			shown[i] = changed[j]
+		}
 	}
 	var out []string
 	for _, l := range shown {
 		if width > 8 && lipgloss.Width(l) > width-4 {
-			l = truncCells(l, width-5) + "…"
+			l = clampCells(l, width-4)
 		}
 		if l[0] == '+' {
 			out = append(out, "    "+t.diffAddStyle(dark).Render(l))

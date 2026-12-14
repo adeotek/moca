@@ -1,6 +1,89 @@
 # Changelog
 
-## Unreleased
+## v0.9.1 (2026-12-15)
+
+### TUI train — codemode receipts, item navigation, key reference, defect fixes
+
+A `codemode` call now leaves a display-only trace of what the host actually
+observed — commands with their real output, exit codes and refusals, stage
+rows with final pre→post diffs — recorded in memory, redacted and size-capped,
+reachable only by the interactive TUI. `-p`, ACP and `moca execute` never
+enable it, and it never enters sessions, journals or logs.
+
+The TUI renders it: a one-line scrollback row per call (file applies or
+commands first, operands in dispatch order, durations, fitted to the terminal
+width and sanitized) and a full pager body behind `/show N` and `ctrl+o` —
+the complete commands with their pre-truncation output, per-op outcomes, stage
+file rows with their diffs, and the program's return. A rejected program says
+why; a steered stop reads `stopped (cause)`. A replayed call shows its stored
+receipt facts plus a not-saved notice, never a fabricated trace; a reused call
+ID pairs with its own use, and a repaired crash's stub is never borrowed. A
+failed call pages a `failed` header with the envelope's status, class and
+message leading the body — never a success word. Item navigation is in:
+`[`/`]` step through numbered items (numbers survive `/clear` and resume),
+the pager header fits itself to the width, search folds case properly and
+its match counter follows the selection, `ctrl+c` closes the pager without
+touching the draft, and the pager owns the keyboard even when a modal sits
+behind it. The keyboard catalog is in: `Ctrl+/` (or `ctrl+_`) opens a
+searchable key-reference overlay anywhere, and `/help` ends with the same
+complete section — every key, per context, from one maintained list that
+states what the keys actually do. Twenty-one independent defects are fixed
+alongside: session deletion deletes on `y`/`Y` only, `/copy` follows the
+session, `Ctrl+V` pastes through moca's own path, `/help` wraps to your
+terminal, a refused prompt keeps your draft, the frame stays inside the
+screen, and the `/show`, `@` and status-line nits are gone. The train closes
+with a hermetic TUI gate (`test/tuigate`): the built TUI runs in tmux against
+a scripted provider through the receipt, navigation, help, restart and
+codemode-off legs — each with a negative control — with no key, no network
+and no model spend.
+
+The branch review's findings are closed. Pager search, `n`/`N` and `G` now
+scroll to the row a match is actually drawn on in a soft-wrapped body, and the
+counter always names a match instead of reading `0/N` over a body that shows
+one. A step taken after scrolling lands the bold selection on the match the
+counter names — the step starts from the counter, not from the viewport's own
+index, which a scroll re-derives. A resumed session keeps the receipt's own
+effect ledger, so an effect whose outcome is unknown still says `it may have
+run` instead of vanishing behind `details unavailable` — a crash-recovered call
+now pages the journal's receipt rather than dropping it. `/help` no longer runs
+past the terminal once skills are listed, secret redaction covers staged file
+paths, the working directory and argument keys as well as commands and replies,
+a large staged file's diff no longer stalls the UI, and argument values keep
+their exact digits. A diff the program's display budget cannot hold is replaced
+by its omission marker instead of a 64-byte fragment, and a plain tool error is
+no longer paged as a `recovered receipt`; the codemode display suite carries the
+live lane's non-Windows build tag, so the Windows job builds the tools package
+again.
+
+The running `codemode` call now names its lane and size in the activity row
+(`program (live lane, 12 lines)`), and a tool summary that already names its
+tool — a codemode row after a rejected program, `-p`'s tool line — prints the
+name once instead of twice.
+
+A second full-branch review pass closed the remaining findings. A model
+refresh that lands while an approval is pending no longer opens its picker
+over the question — the approval owns the keyboard, so the held request is
+dropped like one superseded by a login. The codemode receipt's docs match
+what ships: there is no inline preview between the row and the pager, the
+`failed` word belongs to the pager header (the row keeps its own facts),
+and the caps are named exactly — 8 KiB arguments, 64 KiB replies and
+outputs, 64 KiB per file diff, 256 KiB per program. The `/sessions` delete
+confirmation documents the shipped prompt and its y-only rule, the
+markdown-lite description names the level-aware headings, the theme note
+drops the stale `Default` badge name, and the README keys table gains
+`ctrl+v`. The `tuigate` harness is tightened with the same brush: a named
+leg drives only its own probes (2.9 s, not 8), the key-leak scan covers the
+captured screens and skips the auth store, the search clauses must show the
+match in the pager's body — soft-wrap joined, since a 160-rune argument
+straddles rows at 120 cols — rather than the header's echo, and the
+round-trip and boundary checks compare the whole pane, offset included.
+The suite's pins are strengthened to match their comments: the newest-rows,
+paste-outside-the-query-field, resume-guard and `Resumed`-event `/copy` pins
+assert what they promised, the codemode body's unknown-settle,
+unserved-capability, edit and status-less branches are pinned, the receipt
+fixtures ride the envelope-version constant, the display caps are pinned as
+the documented literals, and the staged-hunks allocation bound is 1.5× its
+measured value, not 5×.
 
 ### Privacy statement, and a winget manifest that discloses what leaves the machine
 
@@ -11,6 +94,7 @@ it, and its `Description` states the two facts the `microsoft/winget-pkgs` revie
 prompts and source-code context are transmitted to the AI provider you configure, and sessions
 are persisted locally. `TestWingetManifestPrivacyUrl` pins both in the renderer and the doc it
 names.
+
 
 ## v0.9.0 (2026-12-02)
 

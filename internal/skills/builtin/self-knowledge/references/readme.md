@@ -252,6 +252,9 @@ Sessions are append-only files under `~/.local/share/moca/sessions/`, keyed by w
 | `esc` | interrupt the run (or a running `!cmd` / `/compact`) |
 | `ctrl+o` | pager on the latest item (full tool output / diff), or on the full command of a pending approval |
 | `alt+t` | pager on the latest thinking block (the whole reasoning chain) |
+| `[` / `]` | step to the previous/next numbered item in the pager (codemode receipt, thinking block, diff…) |
+| `ctrl+/` (`ctrl+_`) | key-reference overlay — searchable; `/help` ends with the same complete list |
+| `ctrl+v` | paste the clipboard at the cursor (a long paste becomes a chip) |
 | `alt+p` | paste chips (large pastes collapsed, buffer intact) |
 | `ctrl+r` | search prompt history (type to filter · `enter` uses the match, doesn't send) |
 | `shift+tab` | cycle the permission mode (ask → auto → plan → yolo) |
@@ -261,7 +264,7 @@ Sessions are append-only files under `~/.local/share/moca/sessions/`, keyed by w
 | `o` / `↑↓` `enter` / `s` / `a` / `d` | approval picker: allow once / move+confirm / allow for this session (memory only, never written) / allow always (saved into the project's `.moca/config.jsonc`) / deny (letters and arrows only after a 700 ms pause, arrows+enter only with an empty draft) |
 | `↑`/`↓` · `tab` · `esc` | in the `/` dropdown: pick · complete · dismiss |
 
-**Slash commands**: `/model` · `/clear-models-cache` · `/effort` · `/mode` · `/hard` · `/plan` · `/goal` · `/execute` · `/clear` · `/resume` · `/sessions` · `/compact` · `/cost` · `/undo` · `/copy` · `/show <n>` · `/remember <text>` · `/login` · `/logout` · `/help` · `/exit` (`/q`/`/quit`). Typing `/` opens a dropdown of every command, loaded template (`prompt:`) and skill (`skill:`) as you type — `↑`/`↓` pick, `tab` completes, `enter` on an exact name runs it, and the command echoes into the transcript like your messages before its output.
+**Slash commands**: `/model` · `/clear-models-cache` · `/effort` · `/mode` · `/hard` · `/plan` · `/goal` · `/execute` · `/clear` · `/resume` · `/sessions` · `/compact` · `/cost` · `/undo` · `/copy` · `/show <n>` · `/remember <text>` · `/login` · `/logout` · `/help` · `/exit` (`/q`/`/quit`). Typing `/` opens a dropdown of every command, loaded template (`prompt:`) and skill (`skill:`) as you type — `↑`/`↓` pick, `tab` completes, `enter` on an exact name runs it, and the command echoes into the transcript like your messages before its output. `/help` also ends with the complete key reference — the same list `ctrl+/` shows.
 
 Prompt templates (`~/.config/moca/prompts/<name>.md` becomes `/name`) and skills (every skill you add is invokable as `/name`; an agent-recorded `auto` note is listed but never a command) join the same dropdown. **`/create-command`** is a built-in skill (nothing is dropped into your config dir): run it and the agent writes or updates the command for you — personal commands in `~/.config/moca/prompts/` (moca asks you to approve a write outside the workdir — once or for the session, never persistently) or project ones in `.moca/prompts/`. New commands and skills are usable the moment the run that wrote them finishes — no restart.
 
@@ -302,6 +305,12 @@ ordinary tools, with the ordinary approvals. Staged bytes are only written by th
 write path, so snapshots, `/undo`, plan rules and the skill guard all still apply. A batch of more than
 one target asks **one** question for the whole manifest, and every landed file is journaled before it is
 written, so a crash is a recorded fact rather than a guess.
+
+Each call lands in the transcript as one numbered receipt — a one-row summary and a pager body with
+the full call detail you can open and search — and the receipt is rebuilt (without the live
+detail) when you resume the session. The receipt is host-observed facts only: the program's tool result
+is what the guest returned, so the display trace never enters the model's prompt or the session file — it is
+memory-only, and the receipt is rebuilt from the persisted envelope.
 
 **Measured** (2026-12, 336 sessions, $6.66, both arms identical except the switch, 70–98 runs per arm
 per scenario):
@@ -439,7 +448,7 @@ make vet            # go vet ./... + gofmt -l . (both must be clean — the CI g
 make release        # six cross-compiled binaries in dist/ (linux, darwin, windows × amd64/arm64)
 ```
 
-`make` falls back to `mise x go -- go` when `go` is not on the PATH; with mise, the same targets run as `mise run build|test|vet|fmt|release|clean`. Six scripted harnesses sit beside the unit suites. Four are hermetic (no key, no network) and drive the built binary, so `make build` first: **skillgate** (`bash test/skillgate/run.sh` — the self-managed project skills contract end to end, 17 legs, including the write guard and its refusals), **goalgate** (`bash test/goalgate/run.sh` — `/goal` in tmux: work → continue → complete, pause, resume, crash recovery), **acpgate** (`bash test/acpgate/run.sh` — `moca acp` over stdio: a text turn, an approval, cancel, replay, close), and **contextgate** (`bash test/contextgate/run.sh` — a growing read history against the 80% estimated-input ceiling: every work request measured independently, at least one compaction summary, the run complete, the provider key un-leaked). Two spend real model calls from the repo `.env` (also build first): the **eval corpus** (`bash test/evals/run.sh -n 3 -l <label>` — fifteen scenarios with per-run metrics recorded under `test/evals/results/`, baseline in `test/evals/BASELINE.md`; `bash test/evals/run.sh --selftest` checks every checker with no model at all) and the **ship gate** (`bash test/shipgate/run.sh` — §14, a real bug behind a failing test fixed end to end; the checker is `//go:build shipgate`, so plain `go test ./...` skips it).
+`make` falls back to `mise x go -- go` when `go` is not on the PATH; with mise, the same targets run as `mise run build|test|vet|fmt|release|clean`. Seven scripted harnesses sit beside the unit suites. Five are hermetic (no key, no network) and drive the built binary, so `make build` first: **skillgate** (`bash test/skillgate/run.sh` — the self-managed project skills contract end to end, 17 legs, including the write guard and its refusals), **goalgate** (`bash test/goalgate/run.sh` — `/goal` in tmux: work → continue → complete, pause, resume, crash recovery), **acpgate** (`bash test/acpgate/run.sh` — `moca acp` over stdio: a text turn, an approval, cancel, replay, close), **contextgate** (`bash test/contextgate/run.sh` — a growing read history against the 80% estimated-input ceiling: every work request measured independently, at least one compaction summary, the run complete, the provider key un-leaked), and **tuigate** (`bash test/tuigate/run.sh` — the TUI in tmux against a scripted provider: codemode receipts, `[`/`]` item navigation, the `Ctrl+/` and `/help` key reference, a resume, and the codemode-off rows). Two spend real model calls from the repo `.env` (also build first): the **eval corpus** (`bash test/evals/run.sh -n 3 -l <label>` — fifteen scenarios with per-run metrics recorded under `test/evals/results/`, baseline in `test/evals/BASELINE.md`; `bash test/evals/run.sh --selftest` checks every checker with no model at all) and the **ship gate** (`bash test/shipgate/run.sh` — §14, a real bug behind a failing test fixed end to end; the checker is `//go:build shipgate`, so plain `go test ./...` skips it).
 
 ## Docs
 

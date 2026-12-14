@@ -31,6 +31,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"unicode/utf8"
 
@@ -1360,4 +1361,181 @@ func (s *stageLane) apply(ctx context.Context) ([]stageOutcome, *stageBatch, *co
 		return []stageOutcome{*one}, nil, nil
 	}
 	return s.applyBatch(ctx)
+}
+
+// stageHunks builds one hunk per contiguous run of differing lines between the
+// retained preimage and postimage, for the display diff. A hunk is a 1-based
+// start line in the original plus the old/new line slices; adjacent changes
+// merge (a replaced line is one hunk, not a delete plus an insert), and the
+// hunks stay ordered and never overlap. A whole-file replacement has no shared
+// line to resync on, so it is one hunk — exactly the case formatDiff cannot
+// produce from an edit's hunks (V3-7).
+//
+// The alignment is a display heuristic, not an edit algorithm: at each
+// difference it resyncs on the nearest line both sides agree on, which yields a
+// readable diff at linear cost. It never decides what was written. That cost is
+// why the resync index is built once for the whole pass: rebuilding a
+// line→positions map per hunk is O(hunks × lines) and this runs inside the tool
+// call, on the path that appends the item, before any display cap applies.
+func stageHunks(orig, upd []string) []hunk {
+	idx := newStageIndex(upd)
+	var out []hunk
+	i, j := 0, 0
+	for i < len(orig) || j < len(upd) {
+		if i < len(orig) && j < len(upd) && orig[i] == upd[j] {
+			i++
+			j++
+			continue
+		}
+		oi, oj := i, j
+		di, dj := idx.resync(orig[i:], upd, j)
+		i, j = i+di, j+dj
+		out = append(out, hunk{
+			Line: oi + 1,
+			Old:  append([]string(nil), orig[oi:i]...),
+			New:  append([]string(nil), upd[oj:j]...),
+		})
+	}
+	return out
+}
+
+// stageIndex is each postimage line's ascending positions, built once per
+// stageHunks call (empty lines repeat, so the lists are slices, not one int).
+type stageIndex map[string][]int
+
+func newStageIndex(upd []string) stageIndex {
+	pos := make(stageIndex, len(upd))
+	for b, line := range upd {
+		pos[line] = append(pos[line], b)
+	}
+	return pos
+}
+
+// resync returns the smallest (di, dj) that lands on a line both slices share,
+// considering only postimage positions from the hunk's own offset on; when they
+// share none, the whole remaining slices are one changed run.
+func (ix stageIndex) resync(orig, upd []string, from int) (di, dj int) {
+	if len(orig) == 0 || from >= len(upd) {
+		return len(orig), len(upd) - from
+	}
+	bestA, bestB, best := len(orig), len(upd)-from, len(orig)+len(upd)+1
+	for a, line := range orig {
+		if a >= best {
+			break
+		}
+		bs := ix[line]
+		// Positions are ascending: the first one at or after the offset is the
+		// nearest shared line this preimage line can pair with.
+		if k := sort.SearchInts(bs, from); k < len(bs) && a+(bs[k]-from) < best {
+			bestA, bestB, best = a, bs[k]-from, a+(bs[k]-from)
+		}
+	}
+	return bestA, bestB
+}
+
+// stageDiff renders one applied target's final before→after diff from the
+// retained images. A byte change with no line-level difference (line endings, a
+// trailing newline) and a non-text change say so instead of faking a diff.
+func stageDiff(path string, pre, post []byte) string {
+	if bytes.Equal(pre, post) {
+		return ""
+	}
+	if !utf8.Valid(pre) || !utf8.Valid(post) {
+		return fmt.Sprintf("(binary change: %d → %d bytes; no text diff)", len(pre), len(post))
+	}
+	orig, upd := splitLines(string(pre)), splitLines(string(post))
+	hunks := stageHunks(orig, upd)
+	if len(hunks) == 0 {
+		return "(no line-level change: the bytes differ without a changed line — line endings or a trailing newline)"
+	}
+	return formatDiff(path, orig, upd, hunks)
+}
+
+// displayFiles is the finalize-time view of the staged batch: one row per
+// target in declaration (and therefore landing) order, the confirmed outcome
+// from the lane's own rows, and one final diff per applied path built from the
+// retained pre/post images. The diff is a display copy of file content, so it
+// goes through the same redaction choke point as every other string, and it is
+// capped at 64 KiB per file and 256 KiB for the program.
+func (s *stageLane) displayFiles() []DisplayFile {
+	if s == nil || len(s.targets) == 0 {
+		return nil
+	}
+	out := make([]DisplayFile, 0, len(s.targets))
+	for i, t := range s.targets {
+		status := rowNotStarted
+		switch {
+		case s.batch != nil:
+			row := s.batchRow(i, t.display)
+			if row != nil {
+				status = row.Status
+			}
+		case len(s.targets) == 1:
+			status = s.singleStatus // "" == not_started
+		}
+		// The path is guest-supplied text like every other field of the record
+		// (the diff below carries the same string through displayText), so it
+		// goes through the redactor too rather than sitting beside a redacted
+		// copy of itself in the diff header.
+		f := DisplayFile{Op: stageOp(t), Path: displayText(t.display), Status: displayFileStatus(status),
+			Created: t.absent, Bytes: len(t.post)}
+		if f.Status == "applied" {
+			f.Diff = stageDiff(t.display, t.pre, t.post)
+		}
+		out = append(out, f)
+	}
+	// The whole-program budget is spent in declaration order, and a diff it can
+	// no longer hold is replaced by the omission marker alone: a stub shorter
+	// than the marker is a fragment of a hunk that says nothing, and an empty
+	// row reads exactly like a file with no diff to show. Room for every later
+	// diff's marker is reserved up front, in the markers' own length (a byte
+	// count, not the per-file cap), so the markers can never starve a diff of
+	// its budget or let the total run past the cap.
+	markerLen := 0
+	for _, f := range out {
+		markerLen = max(markerLen, len(diffOmitted(len(f.Diff))))
+	}
+	remaining := maxDisplayDiffTotal
+	for i := range out {
+		if out[i].Diff == "" {
+			continue
+		}
+		later := 0
+		for j := i + 1; j < len(out); j++ {
+			if out[j].Diff != "" {
+				later++
+			}
+		}
+		budget := remaining - later*markerLen
+		if budget <= markerLen {
+			out[i].Diff = diffOmitted(len(out[i].Diff))
+			remaining -= len(out[i].Diff)
+			continue
+		}
+		out[i].Diff = capDisplay(displayText(out[i].Diff), min(maxDisplayDiff, budget))
+		remaining -= len(out[i].Diff)
+	}
+	return out
+}
+
+// diffOmitted is what a file's diff section reads when the program's display
+// budget cannot hold it: the row keeps both facts — a diff exists, and why it
+// is not shown — instead of sharing the shape of a file with no change.
+func diffOmitted(n int) string {
+	return fmt.Sprintf("(diff omitted: %d bytes; the %d KiB program budget is spent)", n, maxDisplayDiffTotal>>10)
+}
+
+// batchRow finds the apply-time row for a target: rows are built from the same
+// manifest order, but a lookup by path cannot silently pair two targets if that
+// ever changes.
+func (s *stageLane) batchRow(i int, path string) *stageTargetRow {
+	if i < len(s.batch.Targets) && s.batch.Targets[i].Path == path {
+		return &s.batch.Targets[i]
+	}
+	for k := range s.batch.Targets {
+		if s.batch.Targets[k].Path == path {
+			return &s.batch.Targets[k]
+		}
+	}
+	return nil
 }

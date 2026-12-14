@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 
 	"github.com/adeotek/moca/internal/config"
@@ -192,9 +193,12 @@ func TestApprovalSessionRowLabels(t *testing.T) {
 		"web":       {tools.Question{Kind: "web", Subject: "fetch localhost"}, "Allow for this session"},
 		"write":     {tools.Question{Kind: "write", Subject: "/home/u/.config/moca/prompts/x.md"}, "Allow for this session"},
 	}
+	// The key leads its row in one column (Task 5 row 18): `  s <pad>  <label>`,
+	// padded to the widest key the picker offers ("d · esc").
+	kw := lipgloss.Width("d · esc")
 	for name, c := range cases {
 		panel := ansi.Strip(approvalPanel(&approvalState{approvalMsg: approvalMsg{q: c.q}}, 100, 6, DefaultTheme(), true))
-		if !strings.Contains(panel, c.want+"    s") {
+		if !strings.Contains(panel, "  s"+strings.Repeat(" ", kw-1+2)+c.want) {
 			t.Errorf("%s: session row %q missing:\n%s", name, c.want, panel)
 		}
 	}

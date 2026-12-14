@@ -13,7 +13,12 @@ import (
 )
 
 const (
-	shellMaxOutput = 12_000 // model-facing; the full output spills (overflow.go)
+	// ShellMaxOutput is the model-facing shell output cap; the full output
+	// spills (overflow.go). Exported because the hermetic TUI gate's fixture
+	// asserts its runtime marker sits past this cap, so the pager's copy
+	// proves the display keeps the runner's pre-truncation capture.
+	ShellMaxOutput = 12_000
+	shellMaxOutput = ShellMaxOutput
 	shellDetailMax = 30_000 // the TUI's expandable detail
 )
 

@@ -122,6 +122,24 @@ func TestSessionsDeleteFlow(t *testing.T) {
 	if m.pick.confirm {
 		t.Fatal("n must back out of the confirmation")
 	}
+	// Enter is not a delete key: the panel says `[y] delete · [n] back`, so a
+	// bare enter (the muscle-memory "confirm") must cancel and leave the file
+	// alone. Esc and ctrl+c are the same way out.
+	for _, k := range []string{"enter", "esc", "ctrl+c"} {
+		if cmd := m.pickKey(keyMsg("ctrl+d")); cmd != nil || !m.pick.confirm {
+			t.Fatalf("ctrl+d must re-arm the confirmation before %s", k)
+		}
+		m.pickKey(keyMsg(k))
+		if m.pick.confirm {
+			t.Fatalf("%s must back out of the confirmation", k)
+		}
+		if _, err := os.Stat(other); err != nil {
+			t.Fatalf("%s must not delete the session: %v", k, err)
+		}
+		if m.pick == nil {
+			t.Fatalf("%s must leave the picker open", k)
+		}
+	}
 	if cmd := m.pickKey(keyMsg("ctrl+d")); cmd != nil || !m.pick.confirm {
 		t.Fatal("ctrl+d must re-arm the confirmation")
 	}
@@ -141,6 +159,24 @@ func TestSessionsDeleteFlow(t *testing.T) {
 		if it.key == other {
 			t.Fatal("the deleted row is still listed")
 		}
+	}
+
+	// Shift is not a safer key: `y` and `Y` are the same answer, and the panel
+	// says so. Both spellings are driven here so a change that keeps only the
+	// lowercase one — while the catalog and the release note say y/Y — fails.
+	upper := seedSession(t, m.opts.Start.Workdir, "delete me with shift")
+	openSessionPicker(t, m)
+	pickRow(t, m, upper)
+	if cmd := m.pickKey(keyMsg("ctrl+d")); cmd != nil || !m.pick.confirm {
+		t.Fatal("ctrl+d must re-arm the confirmation for the uppercase spelling")
+	}
+	out = printed(m.pickKey(keyMsg("Y")))
+	settle(m)
+	if !strings.Contains(out, "deleted session "+sessionIDOf(upper)) {
+		t.Fatalf("uppercase Y out: %q", out)
+	}
+	if _, err := os.Stat(upper); !os.IsNotExist(err) {
+		t.Fatal("Y must delete the session too")
 	}
 }
 

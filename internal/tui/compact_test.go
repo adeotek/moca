@@ -64,6 +64,78 @@ func TestCompactingBlocksRun(t *testing.T) {
 	}
 }
 
+// A refused submit keeps the draft — and its paste chips — editable, and adds
+// nothing to the history (Task 5 row 7).
+func TestRefusalKeepsTheDraft(t *testing.T) {
+	m := newAgentModel(t)
+	big := strings.Repeat("x\n", 60)
+	m.input.Paste(big) // a chip: the refusal must not lose the content behind it
+	if got := m.input.Buffer(); got != "[paste 60 lines #1]" {
+		t.Fatalf("setup: %q", got)
+	}
+	m.compacting = true
+	out := drained(m, m.submit())
+	if got := m.input.Buffer(); got != "[paste 60 lines #1]" || !strings.Contains(out, "/compact") {
+		t.Fatalf("a refusal during /compact keeps the draft: %q / %q", got, out)
+	}
+	if len(m.input.History()) != 0 {
+		t.Fatalf("a refused line must not enter the history: %v", m.input.History())
+	}
+	m.compacting = false
+	m.shellBusy = true
+	out = drained(m, m.submit())
+	if got := m.input.Buffer(); got != "[paste 60 lines #1]" || !strings.Contains(out, "! command is still running") {
+		t.Fatalf("a refusal during a ! command keeps the draft: %q / %q", got, out)
+	}
+	// An accepted submit still clears the composer and remembers the line.
+	m.shellBusy = false
+	if cmd := m.submit(); cmd == nil {
+		t.Fatal("an accepted submit starts the run")
+	}
+	if got := m.input.Buffer(); got != "" {
+		t.Fatalf("an accepted submit clears the draft: %q", got)
+	}
+	if h := m.input.History(); len(h) != 1 || !strings.HasPrefix(h[0], "x\n") {
+		t.Fatalf("an accepted submit is remembered, expanded: %v", h)
+	}
+}
+
+// The shell arm follows the same rule (Task 5 row 7): a `!` command refused
+// while a run, a /compact or another shell command is in flight keeps its
+// draft, adds no history entry and echoes no user band — the refusal is the
+// only output, and only an accepted submission consumes the line.
+func TestShellRefusalKeepsTheDraft(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		set  func(*model)
+		want string
+	}{
+		{"running", func(m *model) { m.running = true }, "finish or interrupt the run first"},
+		{"compacting", func(m *model) { m.compacting = true }, "/compact is still running"},
+		{"shellBusy", func(m *model) { m.shellBusy = true }, "! command is still running"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newAgentModel(t)
+			m.input.SetBuffer("!sleep 5")
+			m.syncTextarea()
+			tc.set(m)
+			out := drained(m, m.submit())
+			if got := m.input.Buffer(); got != "!sleep 5" {
+				t.Errorf("a refused ! command lost its draft: %q", got)
+			}
+			if h := m.input.History(); len(h) != 0 {
+				t.Errorf("a refused ! command entered the history: %v", h)
+			}
+			if strings.Contains(out, userMarker+"!sleep 5") {
+				t.Errorf("a refused ! command echoed a user band: %q", out)
+			}
+			if !strings.Contains(out, tc.want) {
+				t.Errorf("the refusal must say why: %q", out)
+			}
+		})
+	}
+}
+
 // esc cancels an in-flight /compact; a cancelled compaction reports itself
 // instead of looking like an error.
 func TestCompactEscapeCancels(t *testing.T) {
