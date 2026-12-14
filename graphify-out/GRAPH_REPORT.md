@@ -1,7 +1,7 @@
 # Graph Report - moca-dev  (2026-12-14)
 
 ## Corpus Check
-- 1068 files · ~1,001,041 words
+- 1068 files · ~1,001,266 words
 - Verdict: corpus is large enough that graph structure adds value.
 - Unclassified: 46 file(s) not represented in the graph (top: .jsonc 19, (none) 14, .jsonl 8)
 
@@ -11,7 +11,7 @@
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `deb55fee`
+- Built from commit: `5ef2b7b4`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
@@ -883,14 +883,14 @@
 ## Surprising Connections (you probably didn't know these)
 - `eight frozen tools list` --semantically_similar_to--> `Eight frozen tools`  [INFERRED] [semantically similar]
   README.md → internal/skills/builtin/self-knowledge/references/specs.md
-- `The surface` --references--> `Open()`  [INFERRED]
-  docs/specs/codemode.md → internal/session/writer.go
-- `Methods` --references--> `write()`  [INFERRED]
-  docs/specs/codemode.md → internal/tools/search_test.go
-- `Consent and safety` --references--> `Question`  [INFERRED]
-  docs/specs/codemode.md → internal/tools/tool.go
-- `The journal` --references--> `Delete()`  [INFERRED]
-  docs/specs/codemode.md → internal/session/delete.go
+- `The doc-count pin was pinning history` --references--> `TestSpecsPackageCount()`  [INFERRED]
+  internal/skills/builtin/self-knowledge/references/changelog.md → cmd/moca/counts_test.go
+- `Environment variables from `~/.config/moca/.env`` --references--> `TestConfigCheckReportsTheDotEnv()`  [INFERRED]
+  internal/skills/builtin/self-knowledge/references/changelog.md → cmd/moca/config_test.go
+- `Environment variables from `~/.config/moca/.env`` --references--> `TestDotEnvBadLineWarnsAndTheRunGoesOn()`  [INFERRED]
+  internal/skills/builtin/self-knowledge/references/changelog.md → cmd/moca/main_test.go
+- `Environment variables from `~/.config/moca/.env`` --references--> `TestDotEnvFeedsTheCredential()`  [INFERRED]
+  internal/skills/builtin/self-knowledge/references/changelog.md → cmd/moca/main_test.go
 
 ## Import Cycles
 - None detected.
@@ -3264,13 +3264,13 @@ Nodes (9): acpTrust(), TestACPTrust(), dirTrusted(), canonical(), LoadTrust(), T
 _Questions this graph is uniquely positioned to answer:_
 
 - **Why does `README.md - moca` connect `ToolSpec` to `net/http/httptest.Server`, `Catalog and tooling in v0.1.1: ten more opencode-go models all live-verified including deepseek and kimi-k2.7-code and mimo and qwen variants; the Go version pinned once in go.mod; make targets mirrored as mise run tasks; make vet now includes the gofmt check; documentation trimmed to the two living specs`, `release v0.4.1.beta`, `release v0.3.0.beta`, `Release - build packages, publish GitHub Release`, `Registry`, `evals/run.sh`, `Resume`?**
-  _High betweenness centrality (0.171) - this node is a cross-community bridge._
+  _High betweenness centrality (0.173) - this node is a cross-community bridge._
 - **What connects `conventional commits`, `one version bump per PR`, `login --api-key flag` to the rest of the system?**
   _880 weakly-connected nodes found - possible documentation gaps or missing edges._
 - **Should `time.Time` be split into smaller, more focused modules?**
   _Cohesion score 0.09747899159663866 - nodes in this community are weakly interconnected._
 - **Why does `graphify codebase knowledge graph CLI, in default allowlist, seeded into ~/.config/moca/skills/graphify/ (SKILL.md + references)` connect `net/http/httptest.Server` to `update/update.go`, `Serialize`, `Items`?**
-  _High betweenness centrality (0.167) - this node is a cross-community bridge._
+  _High betweenness centrality (0.170) - this node is a cross-community bridge._
 - **Should `auto_powershell_test.go` be split into smaller, more focused modules?**
   _Cohesion score 0.13174603174603175 - nodes in this community are weakly interconnected._
 
