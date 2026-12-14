@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Privacy statement, and a winget manifest that discloses what leaves the machine
+
+`docs/PRIVACY.md` is published: what moca stores on your machine (paths, modes and contents),
+what it transmits and to which providers, credential handling, retention and deletion, and the
+choices a user has. `scripts/release/render-winget-manifests.py` emits `PrivacyUrl` pointing at
+it, and its `Description` states the two facts the `microsoft/winget-pkgs` review asked for —
+prompts and source-code context are transmitted to the AI provider you configure, and sessions
+are persisted locally. `TestWingetManifestPrivacyUrl` pins both in the renderer and the doc it
+names.
+
 ## v0.9.0 (2026-12-02)
 
 ### codemode — experimental, opt-in
