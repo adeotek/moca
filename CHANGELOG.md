@@ -55,6 +55,11 @@ no longer paged as a `recovered receipt`; the codemode display suite carries the
 live lane's non-Windows build tag, so the Windows job builds the tools package
 again.
 
+The running `codemode` call now names its lane and size in the activity row
+(`program (live lane, 12 lines)`), and a tool summary that already names its
+tool — a codemode row after a rejected program, `-p`'s tool line — prints the
+name once instead of twice.
+
 ## v0.9.0 (2026-12-02)
 
 ### codemode — experimental, opt-in

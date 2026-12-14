@@ -48,6 +48,26 @@ func TestItems(t *testing.T) {
 	}
 }
 
+// A summary that already names its tool prints one name, not two: the
+// rejected-program fallback is the live shape ("codemode: syntax" over an
+// empty record), and the stopped fallback takes the same row.
+func TestToolItemDoesNotRepeatTheName(t *testing.T) {
+	var s Items
+	bad := s.AddTool(codemodeCall(), tools.Result{IsError: true, Summary: "codemode: syntax", Content: `{"status":"failed"}`}, 0)
+	if bad.Line != "✗ #1 codemode syntax" {
+		t.Fatalf("line = %q", bad.Line)
+	}
+	ok := s.AddTool(codemodeCall(), tools.Result{Summary: "codemode: stopped (steer)"}, 0)
+	if ok.Line != "▸ #2 codemode stopped (steer)" {
+		t.Fatalf("line = %q", ok.Line)
+	}
+	// A summary that does not lead with the tool's own name is untouched.
+	plain := s.AddTool(llm.ToolCall{Name: "read"}, tools.Result{Summary: "a/b.go 1-10/40"}, 0)
+	if plain.Line != "▸ #3 read a/b.go 1-10/40" {
+		t.Fatalf("line = %q", plain.Line)
+	}
+}
+
 func TestLastOfKind(t *testing.T) {
 	var s Items
 	if _, ok := s.LastOfKind("thinking"); ok {

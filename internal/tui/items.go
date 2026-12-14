@@ -110,9 +110,15 @@ func (s *Items) AddTool(call llm.ToolCall, r tools.Result, width int) Item {
 		if desc == "" {
 			desc, _, _ = strings.Cut(r.Content, "\n")
 		}
-		return s.add("tool", "✗", call.Name+" "+desc, body, nil, false, 0)
+		return s.add("tool", "✗", call.Name+" "+trimToolName(call.Name, desc), body, nil, false, 0)
 	}
-	return s.add("tool", "▸", call.Name+" "+r.Summary, body, nil, false, 0)
+	return s.add("tool", "▸", call.Name+" "+trimToolName(call.Name, r.Summary), body, nil, false, 0)
+}
+
+// trimToolName keeps a summary that already names its tool from printing the
+// name twice ("codemode codemode: syntax"): the item line owns the name.
+func trimToolName(name, desc string) string {
+	return strings.TrimPrefix(desc, name+": ")
 }
 
 // Get resolves an item by its number, not by its position: the counter Reset

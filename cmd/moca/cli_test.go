@@ -445,6 +445,21 @@ func TestOneShotToolLoopContract(t *testing.T) {
 	}
 }
 
+// The one-shot tool line owns the tool name; a summary that already carries it
+// ("codemode: program ok (…)") prints the name once.
+func TestToolLineDoesNotRepeatTheName(t *testing.T) {
+	cases := []struct{ name, summary, want string }{
+		{"codemode", "codemode: program ok (3 calls, 42ms)", "program ok (3 calls, 42ms)"},
+		{"codemode", "codemode: applied main.go (1 calls, 8ms)", "applied main.go (1 calls, 8ms)"},
+		{"ls", "internal (12)", "internal (12)"},
+	}
+	for _, c := range cases {
+		if got := trimToolName(c.name, c.summary); got != c.want {
+			t.Errorf("%s/%q: %q want %q", c.name, c.summary, got, c.want)
+		}
+	}
+}
+
 func TestOneShotMaxStepsExit3(t *testing.T) {
 	tool := "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c\",\"function\":{\"name\":\"ls\",\"arguments\":\"{}\"}}]}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
 	final := "data: {\"choices\":[{\"delta\":{\"content\":\"stopped\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"

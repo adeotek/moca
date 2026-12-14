@@ -150,6 +150,11 @@ func TestToolArgSummary(t *testing.T) {
 		{"search", `{"pattern":"TODO","path":"src"}`, "TODO in src"},
 		{"mcp", `{"action":"call","server":"gh","tool":"issues"}`, "gh/issues"},
 		{"edit", `not json`, ""},
+		// The codemode activity row names the program's lane and size; the
+		// default lane is stage, and a trailing newline is not a line.
+		{"codemode", `{"program":"a\nb\n","lane":"live"}`, "program (live lane, 2 lines)"},
+		{"codemode", `{"program":"return 1"}`, "program (stage lane, 1 line)"},
+		{"codemode", `{"lane":"live"}`, "program (live lane)"},
 	}
 	for _, c := range cases {
 		if got := toolArgSummary(llm.ToolCall{Name: c.name, Input: []byte(c.in)}); got != c.want {
