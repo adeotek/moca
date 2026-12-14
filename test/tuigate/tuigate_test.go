@@ -30,6 +30,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/adeotek/moca/internal/tools"
 )
 
 var (
@@ -59,6 +61,11 @@ const (
 	offFrag2 = "4X7Q"
 	offToken = offFrag1 + offFrag2
 	offShell = "printf '%s%s\\n' " + offFrag1 + " " + offFrag2
+
+	// mainAnswer is the main fixture's scripted final answer: a token unique
+	// to this run, so the waits for "the answer printed" cannot match another
+	// row or notice the way a bare " done" could.
+	mainAnswer = "GATEANSWER_7Q2"
 
 	rows, cols = 40, 120
 )
@@ -177,10 +184,35 @@ type pane struct {
 	captureErr error  // the last capture's exec error: a dead pane must not read as an empty screen
 }
 
+// tmuxSocket names the private tmux server every tmux call in the gate talks
+// to: never the developer's own server or ~/.tmux.conf (a user's
+// `destroy-unattached`, `window-size` or `default-terminal` would change what
+// a detached session does, and the gate's whole geometry depends on it).
+// run.sh exports the same name so its EXIT trap can kill the server; a direct
+// `go test` falls back to the run token.
+var tmuxSocket = func() string {
+	if s := os.Getenv("TUIGATE_TMUX_SOCKET"); s != "" {
+		return s
+	}
+	return "tuigate-" + sessionToken()
+}()
+
+// tmuxArgv pins the private socket and an empty config (-f /dev/null is the
+// config of the server this run starts; an already-running server ignores it).
+func tmuxArgv(args ...string) []string {
+	return append([]string{"-L", tmuxSocket, "-f", "/dev/null"}, args...)
+}
+
+// tmuxRun is the one tmux executor: every command in this file goes through
+// it, so no call can leak onto the developer's server.
+func tmuxRun(args ...string) (string, error) {
+	out, err := exec.Command("tmux", tmuxArgv(args...)...).CombinedOutput()
+	return string(out), err
+}
+
 func tmux(t *testing.T, args ...string) (string, error) {
 	t.Helper()
-	out, err := exec.Command("tmux", args...).CombinedOutput()
-	return string(out), err
+	return tmuxRun(args...)
 }
 
 func requireTmux(t *testing.T) {
@@ -203,23 +235,24 @@ func sessionToken() string {
 	return fmt.Sprintf("%d-%x", os.Getpid(), time.Now().UnixNano()&0xffffff)
 }
 
-// start launches a script in a detached tmux session and resolves the pane id
-// once: a session-name target can resolve through the window table and land on
-// another pane under a custom tmux configuration. The name is run-unique (see
-// sessionPrefix), so the pre-kill only reaps a crashed earlier process that
-// held the same token, never another run's or the user's session.
+// start launches a script in a detached tmux session on the gate's private
+// server and resolves the pane id once: a session-name target can resolve
+// through the window table and land on another pane under a custom tmux
+// configuration. The name is run-unique (see sessionPrefix), so the pre-kill
+// only reaps a crashed earlier process that held the same token, never another
+// run's or the user's session.
 func start(t *testing.T, name, work, script string) *pane {
 	t.Helper()
 	tmux(t, "kill-session", "-t", name)
-	out, err := exec.Command("tmux", "new-session", "-d", "-s", name,
+	out, err := tmuxRun("new-session", "-d", "-s", name,
 		"-x", strconv.Itoa(cols), "-y", strconv.Itoa(rows),
-		"-c", work, "bash", script).CombinedOutput()
+		"-c", work, "bash", script)
 	if err != nil {
 		t.Fatalf("tmux new-session: %v %s", err, out)
 	}
 	t.Cleanup(func() { tmux(t, "kill-session", "-t", name) })
-	panes, err := exec.Command("tmux", "list-panes", "-t", name, "-F", "#{pane_id}").Output()
-	id := strings.TrimSpace(strings.Split(string(panes), "\n")[0])
+	panes, err := tmuxRun("list-panes", "-t", name, "-F", "#{pane_id}")
+	id := strings.TrimSpace(strings.Split(panes, "\n")[0])
 	if err != nil || id == "" {
 		t.Fatalf("tmux list-panes %s: %v %s", name, err, panes)
 	}
@@ -227,16 +260,16 @@ func start(t *testing.T, name, work, script string) *pane {
 }
 
 func (p *pane) capture() string {
-	out, err := exec.Command("tmux", "capture-pane", "-p", "-t", p.id).Output()
+	out, err := tmuxRun("capture-pane", "-p", "-t", p.id)
 	p.captureErr = err
-	return ansiRe.ReplaceAllString(string(out), "")
+	return ansiRe.ReplaceAllString(out, "")
 }
 
 // history captures the scrollback too (the /help text is longer than a screen).
 func (p *pane) history(lines int) string {
-	out, err := exec.Command("tmux", "capture-pane", "-p", "-S", "-"+strconv.Itoa(lines), "-t", p.id).Output()
+	out, err := tmuxRun("capture-pane", "-p", "-S", "-"+strconv.Itoa(lines), "-t", p.id)
 	p.captureErr = err
-	return ansiRe.ReplaceAllString(string(out), "")
+	return ansiRe.ReplaceAllString(out, "")
 }
 
 // waitFor polls until want appears. The bool says whether it did: a timeout
@@ -328,7 +361,7 @@ func (p *pane) waitGone(want string, timeout time.Duration) (string, bool) {
 func (p *pane) sendKeys(args ...string) {
 	p.t.Helper()
 	argv := append([]string{"send-keys", "-t", p.id}, args...)
-	if out, err := exec.Command("tmux", argv...).CombinedOutput(); err != nil {
+	if out, err := tmuxRun(argv...); err != nil {
 		p.t.Fatalf("tmux %v: %v %s", argv, err, out)
 	}
 }
@@ -360,7 +393,9 @@ func (p *pane) raw(s string) {
 
 func (p *pane) resize(w, h int) {
 	p.t.Helper()
-	out, err := exec.Command("tmux", "resize-window", "-t", p.name, "-x", strconv.Itoa(w), "-y", strconv.Itoa(h)).CombinedOutput()
+	// Target the pane id: resize-window resolves a pane to its window, while a
+	// session-name target can land on another window under a custom config.
+	out, err := tmuxRun("resize-window", "-t", p.id, "-x", strconv.Itoa(w), "-y", strconv.Itoa(h))
 	if err != nil {
 		p.t.Fatalf("tmux resize-window: %v %s", err, out)
 	}
@@ -402,6 +437,12 @@ func newFixture(t *testing.T, name string, turns []turn, codemode bool) *fixture
 		work: filepath.Join(base, name, "work"), cfg: filepath.Join(base, name, "config"),
 		data: filepath.Join(base, name, "data"), state: filepath.Join(base, name, "state"),
 		cache: filepath.Join(base, name, "cache")}
+	// A reused GATE_DIR (an explicit dir from a failed run) must not leak
+	// an earlier run's files into this fixture: onlySession would find two
+	// transcripts, and a staged file would flip create to replace.
+	if err := os.RemoveAll(f.base); err != nil {
+		t.Fatal(err)
+	}
 	for _, d := range []string{f.work, f.data, f.state, f.cache, filepath.Join(f.cfg, "moca")} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			t.Fatal(err)
@@ -632,7 +673,7 @@ func checkCapture(o captureObs) []string {
 			break
 		}
 	}
-	if !strings.Contains(strings.Join(o.tool, "\n"), `"version":1`) {
+	if !strings.Contains(strings.Join(o.tool, "\n"), fmt.Sprintf(`"version":%d`, tools.CodemodeEnvelopeVersion)) {
 		add("capture/payload", "no codemode envelope reached the provider as a tool result")
 	}
 	return v
@@ -832,8 +873,13 @@ func checkRestart(o restartObs) []string {
 	// a display record cannot serialize at all — both pinned by
 	// TestCodemodeDisplayNeverReachesModelFacingOrPersistedSurfaces, which
 	// walks the very fake whose calls are asserted non-empty.
-	if !strings.Contains(o.session, "codemode") || !strings.Contains(o.session, "gate-a.txt") {
-		add("restart/files", "the session transcript was not scanned")
+	// The anchor is the model-facing envelope itself: the session entry
+	// encodes the tool result content as a JSON string, so the envelope's
+	// quotes are escaped in the file bytes (`\"version\":N`). "codemode" and
+	// "gate-a.txt" alone also appear in the tool call's name and input, where
+	// a transcript that lost its results would still satisfy them.
+	if !strings.Contains(o.session, fmt.Sprintf("\\\"version\\\":%d", tools.CodemodeEnvelopeVersion)) {
+		add("restart/files", "the session transcript carries no model-facing codemode envelope")
 	}
 	if !strings.Contains(o.files, "msg=start") {
 		add("restart/files", "the logs were not scanned")
@@ -938,9 +984,11 @@ func dump(t *testing.T, name, text string) {
 		dir = t.TempDir()
 	}
 	path := filepath.Join(dir, name+"-failure.txt")
-	if err := os.WriteFile(path, []byte(text), 0o600); err == nil {
-		t.Logf("failure capture: %s", path)
+	if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+		t.Logf("failure capture %s: %v", path, err)
+		return
 	}
+	t.Logf("failure capture: %s", path)
 }
 
 // captureWidths keeps the failing pane at the run width and at two narrower
@@ -955,8 +1003,8 @@ func captureWidths(t *testing.T, p *pane, dir, name string) {
 		return
 	}
 	for _, w := range []int{cols, 60, 40} {
-		if out, err := exec.Command("tmux", "resize-window", "-t", p.name,
-			"-x", strconv.Itoa(w), "-y", strconv.Itoa(rows)).CombinedOutput(); err != nil {
+		if out, err := tmuxRun("resize-window", "-t", p.id,
+			"-x", strconv.Itoa(w), "-y", strconv.Itoa(rows)); err != nil {
 			t.Logf("narrow capture %s: resize to %d columns failed: %v %s", name, w, err, out)
 			return
 		}
@@ -969,8 +1017,8 @@ func captureWidths(t *testing.T, p *pane, dir, name string) {
 		}
 		t.Logf("failure capture: %s", path)
 	}
-	exec.Command("tmux", "resize-window", "-t", p.name,
-		"-x", strconv.Itoa(cols), "-y", strconv.Itoa(rows)).Run()
+	_, _ = tmuxRun("resize-window", "-t", p.id,
+		"-x", strconv.Itoa(cols), "-y", strconv.Itoa(rows))
 }
 
 func requireClean(t *testing.T, leg string, violations []string, artifact string, p *pane) {
@@ -1104,7 +1152,7 @@ func runNavProbe(t *testing.T, f *fixture) navObs {
 	f.pane.mustWait("Key bindings  q close", 10*time.Second)
 	f.pane.typeText("/numbered pager")
 	f.pane.key("Enter")
-	f.pane.mustWait("1/", 5*time.Second)
+	f.pane.mustWait("/numbered pager 1/", 5*time.Second)
 	f.pane.raw("\x1b[47;5u")
 	// The close lands back on the pager, not the composer: same item, same
 	// query, same match. The full screen is captured so the comparison
@@ -1204,7 +1252,7 @@ func runRestartProbe(t *testing.T, f *fixture) restartObs {
 		saveArtifacts(t, f.base, p, out)
 		t.Fatalf("the replayed transcript never reached its last row (`#3 codemode · receipt only`):\n%s", tail(out, 12))
 	}
-	if out, ok := p.waitFor(" done", 30*time.Second); !ok {
+	if out, ok := p.waitFor(mainAnswer, 30*time.Second); !ok {
 		saveArtifacts(t, f.base, p, out)
 		t.Fatalf("the replayed transcript never printed its final answer:\n%s", tail(out, 12))
 	}
@@ -1401,7 +1449,9 @@ func tail(s string, n int) string {
 // pane is the artifact; the script's own stdout/stderr are the same screen.
 func saveArtifacts(t *testing.T, base string, p *pane, pane string) {
 	t.Helper()
-	os.WriteFile(filepath.Join(base, "pane.txt"), []byte(pane), 0o600)
+	if err := os.WriteFile(filepath.Join(base, "pane.txt"), []byte(pane), 0o600); err != nil {
+		t.Logf("failure capture pane.txt: %v", err)
+	}
 	captureWidths(t, p, base, "pane")
 	t.Logf("artifacts kept under %s", base)
 }
@@ -1439,7 +1489,7 @@ return 'staged';`
 // fixtureSelfCheck pins the properties the legs' claims rest on that cannot
 // be seen from the run itself: the long argument is past the 128-cluster
 // row, and the marker sits past the 12,000-byte model-facing shell cap
-// (shellMaxOutput) — not because that cap hides it (the guest discards the
+// (tools.ShellMaxOutput) — not because that cap hides it (the guest discards the
 // reply; the envelope carries no shell output) but because a marker beyond
 // the cap is what proves the pager shows the runner's pre-truncation output.
 // The launcher's PATH cannot resolve rtk on a host where rtk is installed.
@@ -1452,8 +1502,8 @@ func fixtureSelfCheck(t *testing.T) {
 	for i := 1; i <= 3000; i++ {
 		seq += len(strconv.Itoa(i)) + 1
 	}
-	if seq <= 12_000 {
-		t.Fatalf("the marker lands at byte %d, before the 12,000-byte model-facing cap", seq)
+	if seq <= tools.ShellMaxOutput {
+		t.Fatalf("the marker lands at byte %d, not past the model-facing cap %d", seq, tools.ShellMaxOutput)
 	}
 	// internal/agent sets the prompt's RTK flag from exec.LookPath("rtk").
 	// The gate must take the no-rtk path even on a host where rtk is
@@ -1476,7 +1526,7 @@ func mainTurns(liveShell bool) []turn {
 		{tool: "codemode", args: map[string]any{"program": liveProgram(liveShell), "lane": "live"}},
 		{reasoning: "the stage lane is next: one refused shell, two staged files",
 			tool: "codemode", args: map[string]any{"program": stageProgram, "lane": "stage"}},
-		{text: "done"},
+		{text: mainAnswer},
 	}
 }
 
@@ -1514,7 +1564,7 @@ func TestTuigate(t *testing.T) {
 		f = newFixture(t, "on", mainTurns(true), true)
 		f.ready()
 		f.waitDone("▸ #3 codemode")
-		if out, ok := f.pane.waitFor("done", 30*time.Second); !ok {
+		if out, ok := f.pane.waitFor(mainAnswer, 30*time.Second); !ok {
 			saveArtifacts(t, f.base, f.pane, out)
 			t.Fatalf("the scripted run did not finish:\n%s", out)
 		}
@@ -1619,7 +1669,7 @@ func negativeControls(t *testing.T, f *fixture, cap captureObs, nav navObs, help
 	dropped := newFixture(t, "nocmd", mainTurns(false), true)
 	dropped.ready()
 	dropped.waitDone("▸ #3 codemode")
-	dropped.pane.mustWait(" done", 30*time.Second)
+	dropped.pane.mustWait(mainAnswer, 30*time.Second)
 	obsDropped := runCaptureProbe(t, dropped)
 	requireClause(t, "last command dropped", "capture/row", checkCapture(obsDropped))
 	requireClause(t, "last command dropped", "capture/pager-marker", checkCapture(obsDropped))

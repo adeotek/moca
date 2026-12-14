@@ -17,24 +17,38 @@ func plainMD(s string, width int) string {
 
 // Heading levels render distinctly (Task 5 row 16): a document's structure is
 // visible instead of every heading collapsing into one bold style. Text is
-// unchanged (strip leaves the title), only the styling differs by level.
+// unchanged (strip leaves the title), only the styling differs by level — and
+// the full SGR pair per level is pinned (h1 bold+underlined, h2 bold, h3 dim
+// bold, h4-h6 dim only), so dropping either attribute fails here.
 func TestMarkdownHeadingLevelsDiffer(t *testing.T) {
 	var st mdState
 	h := func(s string) string { return renderMarkdown(DefaultTheme(), &st, s, 0, true) }
-	one, two, three := h("# One"), h("## Two"), h("### Three")
-	for _, c := range []struct{ name, out, sgr, text string }{
-		{"h1", one, "\x1b[4m", " One"},
-		{"h2", two, "\x1b[1m", " Two"},
-		{"h3", three, "\x1b[2m", " Three"},
-	} {
-		if !strings.Contains(c.out, c.sgr) {
-			t.Errorf("%s must carry %q: %q", c.name, c.sgr, c.out)
+	cases := []struct {
+		name, out, text string
+		sgr             []string // every attribute the level must carry
+		bold            bool     // whether sgrBoldOn belongs to the level
+	}{
+		{"h1", h("# One"), " One", []string{"\x1b[1m", "\x1b[4m"}, true},
+		{"h2", h("## Two"), " Two", []string{"\x1b[1m"}, true},
+		{"h3", h("### Three"), " Three", []string{"\x1b[2m", "\x1b[1m"}, true},
+		{"h4", h("#### Four"), " Four", []string{"\x1b[2m"}, false},
+		{"h6", h("###### Six"), " Six", []string{"\x1b[2m"}, false},
+	}
+	for _, c := range cases {
+		for _, sgr := range c.sgr {
+			if !strings.Contains(c.out, sgr) {
+				t.Errorf("%s must carry %q: %q", c.name, sgr, c.out)
+			}
+		}
+		if got := strings.Contains(c.out, "\x1b[1m"); got != c.bold {
+			t.Errorf("%s bold = %v, want %v: %q", c.name, got, c.bold, c.out)
 		}
 		if plain := ansi.Strip(c.out); !strings.Contains(plain, c.text) || strings.Contains(plain, "#") {
 			t.Errorf("%s text is %q, want %q without the hashes", c.name, plain, c.text)
 		}
 	}
-	if one == two || two == three {
+	one, two, three := cases[0].out, cases[1].out, cases[2].out
+	if one == two || two == three || h("#### Four") == h("## Two") {
 		t.Fatal("heading levels must not render identically")
 	}
 }

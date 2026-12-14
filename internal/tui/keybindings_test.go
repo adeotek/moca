@@ -192,16 +192,25 @@ func TestKeyCatalogComposerNewlineCarriesTheTextareaAlias(t *testing.T) {
 	}
 	// The exclusion carries the enter alias only, says so, and points at the
 	// row that documents the other alias; it may not call ctrl+m ineffective.
-	if reason := composerExcluded["InsertNewline"]; reason != "" {
-		if strings.Contains(reason, "same carriage return") {
-			t.Fatalf("the exclusion still calls ctrl+m the same carriage return: %q", reason)
-		}
-		if !strings.Contains(reason, "ctrl+m") || !strings.Contains(reason, "newline") {
-			t.Fatalf("the exclusion must name the enter alias and where ctrl+m is documented: %q", reason)
-		}
+	reason := composerExcluded["InsertNewline"]
+	if reason == "" {
+		t.Fatal("the textarea's InsertNewline binding is no longer excluded")
 	}
-	if reason := excludedWidgets["composer"]["InsertNewline"]; strings.Contains(reason, "same carriage return") {
-		t.Fatalf("the fixture repeats the false reason: %q", reason)
+	if strings.Contains(reason, "same carriage return") {
+		t.Fatalf("the exclusion still calls ctrl+m the same carriage return: %q", reason)
+	}
+	if !strings.Contains(reason, "ctrl+m") || !strings.Contains(reason, "newline") {
+		t.Fatalf("the exclusion must name the enter alias and where ctrl+m is documented: %q", reason)
+	}
+	fixtureReason := excludedWidgets["composer"]["InsertNewline"]
+	if fixtureReason == "" {
+		t.Fatal("the fixture no longer mirrors the InsertNewline exclusion")
+	}
+	if strings.Contains(fixtureReason, "same carriage return") {
+		t.Fatalf("the fixture repeats the false reason: %q", fixtureReason)
+	}
+	if !strings.Contains(fixtureReason, "ctrl+m") || !strings.Contains(fixtureReason, "newline") {
+		t.Fatalf("the fixture's reason must name the enter alias and where ctrl+m is documented: %q", fixtureReason)
 	}
 }
 

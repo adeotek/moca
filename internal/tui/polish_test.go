@@ -298,8 +298,13 @@ func TestFrameNeverExceedsTheScreen(t *testing.T) {
 				case "activity":
 					m.running = true
 				case "dropdown":
-					m.input.SetBuffer("/")
-					m.syncTextarea()
+					// A slash query refuses a multiline draft (parseSlash), so
+					// the tall draft + dropdown pairing is the mention list: the
+					// composer keeps its 30 lines and the `@f` fragment in the
+					// caret's word opens the file completion. (Replacing the
+					// draft with "/" tested a one-line composer instead.)
+					m.files = []string{"file.txt"}
+					typeText(m, "@f")
 				}
 				if live {
 					m.Update(agentEventMsg{agent.TextDelta{Text: "streaming partial line"}})

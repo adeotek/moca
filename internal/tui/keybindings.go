@@ -289,7 +289,7 @@ func runAppRows() []keyRow {
 func dropdownRows() []keyRow {
 	return []keyRow{
 		{id: "slash", typed: "/", action: "list the commands matching the word (built-ins, templates, skills)"},
-		{id: "mention", typed: "@", action: "complete a workdir file path as the draft's last word"},
+		{id: "mention", typed: "@", action: "complete a workdir file path for the word the caret is in"},
 		{id: "move", keys: []string{"up", "down"}, action: "move the selection"},
 		{id: "complete", keys: []string{"tab"}, action: "complete the selection into the draft",
 			when: "a history match: put it in the draft"},

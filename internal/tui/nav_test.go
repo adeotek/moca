@@ -1101,6 +1101,25 @@ func TestLateModelRefreshWaitsForThePager(t *testing.T) {
 	if m.pendingModels != nil {
 		t.Fatal("the superseded request is dropped, not replayed over the approval")
 	}
+	// A deferred refresh that failed still opens its picker on the close, but
+	// its warning is scrollback output: it must leave with the release tick,
+	// never into the alt buffer the renderer has not left yet.
+	m.approval = nil
+	openPager(m)
+	m.Update(modelsRefreshedMsg{err: fmt.Errorf("listing failed")})
+	_, closeCmd := m.Update(key("q"))
+	if m.pager != nil || m.pick == nil {
+		t.Fatalf("closing the pager releases the deferred refresh: pager=%v pick=%v", m.pager != nil, m.pick != nil)
+	}
+	if got := printed(closeCmd); strings.Contains(got, "listing failed") {
+		t.Fatalf("the deferred warning printed before the alt-screen release: %q", got)
+	}
+	if len(m.held) == 0 {
+		t.Fatal("the deferred warning must be held until the release tick")
+	}
+	if _, rel := m.Update(releaseMsg{}); !strings.Contains(printed(rel), "listing failed") {
+		t.Fatalf("the held warning did not leave on release: %q", printed(rel))
+	}
 }
 
 // A refresh deferred by the Ctrl+/ overlay is consumed by that view's close
@@ -1947,11 +1966,18 @@ func probeDropdownRow(t *testing.T, id, k string) {
 	}
 	switch id {
 	case "move":
-		m.Update(keyFrom(t, k))
-		d := m.dropdown()
-		if d == nil {
-			t.Fatal("the dropdown closed on a move")
+		// A query matching several commands, seeded opposite the expected
+		// value: a no-op or broken move key must fail here — seeding the
+		// boundary made up/down pass vacuously.
+		mm := drafter("/", true)
+		d := mm.dropdown()
+		if d == nil || len(d.items) < 2 {
+			t.Fatalf("fixture: the move probe needs a multi-row dropdown: %+v", d)
 		}
+		if k == "up" {
+			d.cursor = 1
+		}
+		mm.Update(keyFrom(t, k))
 		want := 1
 		if k == "up" {
 			want = 0
@@ -2000,16 +2026,21 @@ func probePickerRow(t *testing.T, id, k string) {
 	} // the picker is already up
 	switch id {
 	case "move":
-		m.Update(keyFrom(t, k))
-		want := 1
+		// Seeded opposite the expected value: from the boundary either key
+		// would be a no-op and the probe would pass with the handler removed.
 		if k == "up" {
-			want = 0
+			m.pick.cursor = 2
 		}
-		if m.pick.cursor != want {
-			t.Fatalf("%s: cursor %d, want %d", k, m.pick.cursor, want)
+		m.Update(keyFrom(t, k))
+		if m.pick.cursor != 1 {
+			t.Fatalf("%s: cursor %d, want 1", k, m.pick.cursor)
 		}
 	case "page":
-		m.pick.cursor = 2
+		if k == "pgdown" {
+			m.pick.cursor = 0
+		} else {
+			m.pick.cursor = 2
+		}
 		m.Update(keyFrom(t, k))
 		want := 2
 		if k == "pgup" {
@@ -2019,6 +2050,9 @@ func probePickerRow(t *testing.T, id, k string) {
 			t.Fatalf("%s: cursor %d, want %d", k, m.pick.cursor, want)
 		}
 	case "firstLast":
+		if k == "home" {
+			m.pick.cursor = 2
+		}
 		want := 0
 		if k == "end" {
 			want = 2
@@ -2131,6 +2165,10 @@ func probeLoginRow(t *testing.T, id, k string) {
 	switch id {
 	case "move":
 		m := loginProbe(t, loginPickMethod)
+		// Seed opposite the expected value: up from 0 is a no-op and would pass.
+		if k == "up" {
+			m.login.cursor = 1
+		}
 		m.Update(keyFrom(t, k))
 		want := 1
 		if k == "up" {
@@ -2218,6 +2256,12 @@ func probePagerRow(t *testing.T, id, k string) {
 	case "item":
 		want := 1
 		if k == keyItemNext {
+			// pagerProbe opens on the last item (#2): walk back first so `]`
+			// has somewhere to go — a no-op `]` at the boundary would pass.
+			m.Update(key(keyItemPrev))
+			if m.pager == nil || m.pager.n != 1 {
+				t.Fatalf("setup: `%s` did not walk back to item 1 (on %+v)", keyItemPrev, m.pager)
+			}
 			want = 2
 		}
 		m.Update(keyFrom(t, k))

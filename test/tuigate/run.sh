@@ -4,7 +4,9 @@
 # contracts end to end (the codemode activity/navigation/help plan, Task 6 —
 # its implementation plan is deleted per the repo rule; `git log -- docs/plans/`
 # keeps it). Hermetic: no key, no rtk on the child's PATH, no network beyond
-# loopback. Requires tmux (a clear prerequisite failure, never a skip).
+# loopback; its tmux calls use a private server (own socket, empty config), so
+# the developer's tmux configuration never applies. Requires tmux (a clear
+# prerequisite failure, never a skip).
 #
 #   make build && bash test/tuigate/run.sh              # every leg
 #   bash test/tuigate/run.sh capture                    # one leg, by name — its probes only
@@ -56,7 +58,14 @@ esac
 # sources, the embedded assets (system prompts, the sample config, the builtin
 # skills, the codemode runtime) and the module files. *_test.go and testdata
 # never enter the binary.
-newer="$(find "$REPO/cmd" "$REPO/internal" -type f ! -name '*_test.go' ! -path '*/testdata/*' -newer "$MOCA" -print 2>/dev/null | head -n 1)"
+for d in "$REPO/cmd" "$REPO/internal"; do
+  [ -d "$d" ] || { echo "stale-binary check failed: $d is missing" >&2; exit 2; }
+done
+if ! newer_files="$(find "$REPO/cmd" "$REPO/internal" -type f ! -name '*_test.go' ! -path '*/testdata/*' -newer "$MOCA" -print 2>&1)"; then
+  echo "stale-binary check failed: $newer_files" >&2
+  exit 2
+fi
+newer="$(printf '%s\n' "$newer_files" | head -n 1)"
 if [ -z "$newer" ]; then
   for f in "$REPO/go.mod" "$REPO/go.sum"; do
     if [ -f "$f" ] && [ "$f" -nt "$MOCA" ]; then newer="$f"; break; fi
@@ -68,24 +77,27 @@ if [ -n "$newer" ]; then
 fi
 command -v tmux >/dev/null 2>&1 || { echo "tuigate requires tmux (install it; the gate never skips silently)"; exit 2; }
 
-# Every tmux session this run owns starts with this token: the test threads it
-# through every session name, and the trap reaps exactly those sessions after
-# an abort or a killed test binary (SIGKILL on this script is the one case
-# nothing can clean). The token is pid + randomness + time, so concurrent runs
-# never share a name and the pre-kill in the harness only reaps a crashed
-# earlier process that held the same token.
+# Every tmux session this run owns starts with this token, and every tmux
+# call talks to a private server whose socket name carries it: the trap
+# kills that server after an abort or a killed test binary (SIGKILL on this
+# script is the one case nothing can clean). The token is pid + randomness
+# + time, so concurrent runs never share a socket and the pre-kill in the
+# harness only reaps a crashed earlier process that held the same token.
 TUIGATE_SESSION_TOKEN="$$-${RANDOM}${RANDOM}-$(date +%s)"
 export TUIGATE_SESSION_TOKEN
-SESSION_PREFIX="tuigate-$TUIGATE_SESSION_TOKEN-"
+# The test reads TUIGATE_TMUX_SOCKET and pins every tmux call to it with
+# -L <socket> -f /dev/null: a user's destroy-unattached, window-size or
+# default-terminal never applies, and the cleanup below reaps exactly this
+# run's own server.
+TUIGATE_TMUX_SOCKET="tuigate-$TUIGATE_SESSION_TOKEN"
+export TUIGATE_TMUX_SOCKET
 cleanup() {
-  tmux list-sessions -F '#{session_name}' 2>/dev/null |
-    grep -F -- "$SESSION_PREFIX" |
-    while IFS= read -r s; do tmux kill-session -t "$s" 2>/dev/null; done
+  tmux -L "$TUIGATE_TMUX_SOCKET" kill-server 2>/dev/null
 }
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-mkdir -p "$GATE_DIR"
+mkdir -p "$GATE_DIR" || { echo "cannot create GATE_DIR: $GATE_DIR" >&2; exit 2; }
 
 LEG="${1:-}"
 case "$LEG" in

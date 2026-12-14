@@ -1,7 +1,7 @@
 package tui
 
-// `@path` file mentions: typing `@` plus a path fragment as the last word of
-// the draft opens the dropdown with the workdir's files (gitignore-aware),
+// `@path` file mentions: typing `@` plus a path fragment in the word the caret
+// is in opens the dropdown with the workdir's files (gitignore-aware),
 // `tab`/`enter` insert the path. The text is sent as written — the model
 // reads the file itself with its windowed `read`, so a mention costs no
 // tokens until it matters.

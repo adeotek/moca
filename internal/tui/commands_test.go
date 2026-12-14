@@ -400,29 +400,29 @@ func TestHelpWrapsRowsAtTheWidth(t *testing.T) {
 	}
 	// `/mode`'s description is far longer than one row at this width: it
 	// wraps, and the continuation is indented to the description column.
+	// Asserted on the /mode row's own continuation line — several built-ins
+	// wrap at 60, so "some row wrapped under its column" passed even with
+	// /mode's description shortened to one row.
 	cmds, _, _ := strings.Cut(helpTextAt(nil, nil, m.keyMaps(), nil, 60), keyHeading)
 	lines := strings.Split(cmds, "\n")
-	col := -1
-	for _, l := range lines {
-		if strings.HasPrefix(l, "/mode") {
-			if i := strings.Index(l, "[ask|auto"); i >= 0 {
-				col = i
-			}
-		}
-	}
-	if col < 0 {
-		t.Fatal("no /mode row")
-	}
-	wrapped := false
-	for _, l := range lines {
-		if strings.HasPrefix(l, strings.Repeat(" ", col)) && strings.TrimSpace(l) != "" &&
-			!strings.HasPrefix(strings.TrimSpace(l), "/") {
-			wrapped = true
+	modeIdx, col := -1, -1
+	for i, l := range lines {
+		if strings.HasPrefix(l, "/mode ") {
+			modeIdx = i
+			col = strings.Index(l, "[ask|auto")
 			break
 		}
 	}
-	if !wrapped {
-		t.Fatalf("the /mode description must wrap under its column at 60:\n%s", cmds)
+	if modeIdx < 0 || col < 0 {
+		t.Fatal("no /mode row")
+	}
+	if modeIdx+1 >= len(lines) {
+		t.Fatalf("the /mode description did not wrap onto a continuation row at 60:\n%s", cmds)
+	}
+	cont := lines[modeIdx+1]
+	if !strings.HasPrefix(cont, strings.Repeat(" ", col)) || strings.TrimSpace(cont) == "" ||
+		strings.HasPrefix(strings.TrimSpace(cont), "/") {
+		t.Fatalf("the /mode continuation must sit under the description column (%d spaces): %q\n%s", col, cont, cmds)
 	}
 }
 

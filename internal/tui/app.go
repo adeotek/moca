@@ -923,8 +923,16 @@ func (m *model) pagerKey(k tea.KeyPressMsg) tea.Cmd {
 // view owned the screen, so its picker opens on the way back (Task 5 row 2).
 // Every close path shares it: the pager's keys, the key list's keys and the
 // ctrl+/ toggle, so no close can leak the request to an unrelated one.
+//
+// The deferred refresh's picker is model state and opens at once, but whatever
+// it prints (a failed listing's warning) is scrollback output like every other
+// held line: it joins m.held and leaves with the releaseMsg tick, never into
+// the alt buffer the renderer has not left yet.
 func (m *model) closeAltScreen(cmd tea.Cmd) tea.Cmd {
-	return tea.Batch(cmd, tea.Tick(pagerSettle, func(time.Time) tea.Msg { return releaseMsg{} }), m.releasePendingModels())
+	if pend := m.releasePendingModels(); pend != nil {
+		m.held = append(m.held, pend)
+	}
+	return tea.Batch(cmd, tea.Tick(pagerSettle, func(time.Time) tea.Msg { return releaseMsg{} }))
 }
 
 // helpChord reports the key-list toggle in both wire spellings the decoder
