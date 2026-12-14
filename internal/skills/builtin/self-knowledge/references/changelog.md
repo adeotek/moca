@@ -51,7 +51,9 @@ paths, the working directory and argument keys as well as commands and replies,
 a large staged file's diff no longer stalls the UI, and argument values keep
 their exact digits. A diff the program's display budget cannot hold is replaced
 by its omission marker instead of a 64-byte fragment, and a plain tool error is
-no longer paged as a `recovered receipt`.
+no longer paged as a `recovered receipt`; the codemode display suite carries the
+live lane's non-Windows build tag, so the Windows job builds the tools package
+again.
 
 ## v0.9.0 (2026-12-02)
 

@@ -1,3 +1,5 @@
+//go:build !windows
+
 package tools
 
 // The display trace's producer contract (Task 1): what the host observed,
@@ -5,6 +7,12 @@ package tools
 // test here drives the real codemode reactor through the real registry and a
 // real temp-dir filesystem; nothing is inferred from the guest source, and
 // nothing here may change the model-facing result.
+//
+// The tag is the live lane's, not this file's: the display record is portable,
+// but the fixtures that drive a real shell through the reactor (liveEnv, in
+// shell_test.go) only exist where the shell runner does, so an untagged file
+// broke the Windows job with `undefined: liveEnv` — the tests that need no
+// shell could be split out if Windows coverage of the record ever matters.
 
 import (
 	"context"
