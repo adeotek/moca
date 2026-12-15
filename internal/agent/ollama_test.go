@@ -82,6 +82,26 @@ func TestStartWithOllamaModel(t *testing.T) {
 	}
 }
 
+// A configured defaultContextWindow replaces the assumption: the configured
+// window is used and no "assuming" warning fires.
+func TestOllamaDefaultWindowIsQuiet(t *testing.T) {
+	srv := ollamaServer(t, "")
+	var evs []Event
+	a, err := ollamaStart(t, `{"providers":{"ollama":{"baseUrl":"`+srv.URL+`","defaultContextWindow":32768}}}`, "ollama/llama3.1:8b", &evs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	for _, e := range evs {
+		if w, ok := e.(Warning); ok {
+			t.Fatalf("no warning when defaultContextWindow sizes the model: %s", w.Text)
+		}
+	}
+	if a.Status().Window != 32768 {
+		t.Fatalf("window %d", a.Status().Window)
+	}
+}
+
 func TestOllamaReportedWindowIsQuiet(t *testing.T) {
 	srv := ollamaServer(t, "num_ctx 32768")
 	var evs []Event

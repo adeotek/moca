@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### Provider-level `defaultContextWindow` (Ollama and any window-less payload)
+
+`providers.<name>.defaultContextWindow` is the context window for that provider's models that
+neither declare `contextWindow` in the config nor are reported with one by the server — Ollama's
+num_ctx-less Modelfiles above all. It replaces the 16384 assumption (`config.MinContextWindow`)
+and its startup warning without declaring every model: Ollama discovery uses it when
+`/api/show` carries no `num_ctx`, a declared-only ollama model gets it, and a cloud payload that
+publishes no window gets it instead of the flagged 16384. A Modelfile `num_ctx` and an explicit
+per-model `contextWindow` still win; the value is validated at ≥ 16384. Pinned by
+`TestOllamaDefaultContextWindow`, `TestDefaultContextWindowFillsTheAssumption`,
+`TestProviderDefaultContextWindow` and `TestOllamaDefaultWindowIsQuiet`; SPECS §4/§5/§6/§15
+updated (2194 tests), `sample.jsonc` documents the key.
+
 ### Per-model temperature, and thinking levels read from the server (Ollama)
 
 A model row may set `temperature` (`providers.<name>.models.<id>.temperature`, 0..2 — 0..1 on

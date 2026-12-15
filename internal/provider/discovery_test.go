@@ -471,6 +471,34 @@ func TestVerifiedModelsStayResolvable(t *testing.T) {
 	}
 }
 
+// TestDefaultContextWindowFillsTheAssumption: a provider-level
+// defaultContextWindow sizes the discovered rows whose payload publishes no
+// window, so they are not flagged as assumed — a row that does publish one
+// keeps its own.
+func TestDefaultContextWindowFillsTheAssumption(t *testing.T) {
+	srv := jsonServer(t, nil, func(*http.Request) (int, string) {
+		return 200, `{"data":[{"id":"fresh-a"},{"id":"fresh-b","limit":{"context":1000000,"output":131072}}]}`
+	})
+	blankBuiltinKeys(t)
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	t.Setenv("MOCA_GO_KEY", "k")
+	cfg := mustCfg(t, `{"providers":{"opencode-go":{"baseUrl":"`+srv.URL+`","apiKey":"env:MOCA_GO_KEY","defaultContextWindow":65536}}}`)
+	reg, err := NewRegistry(cfg, srv.Client(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, _ := reg.DiscoverModels(context.Background()).Provider("opencode-go")
+	if len(d.Assumed) != 0 {
+		t.Fatalf("a configured defaultContextWindow leaves nothing assumed: %v", d.Assumed)
+	}
+	if m, _, err := reg.Resolve("opencode-go/fresh-a"); err != nil || m.ContextWindow != 65536 || m.WindowAssumed {
+		t.Fatalf("default-sized row: %+v %v", m, err)
+	}
+	if m, _, _ := reg.Resolve("opencode-go/fresh-b"); m.ContextWindow != 1000000 || m.WindowAssumed {
+		t.Fatalf("a published window keeps its own: %+v", m)
+	}
+}
+
 // TestAssumedWindowsFollowThePayload: a window the payload publishes is not a
 // guess — even when the id carries a quirk — and an id with no window at all
 // is flagged so the startup warning can name it.
@@ -964,7 +992,7 @@ func TestFetchOpenAICompatibleModelsReadsThePayload(t *testing.T) {
 // TestDiscoveredBudgetThinking: a budget-thinking Anthropic model publishes no
 // effort list, yet it can think at every level and not at all.
 func TestDiscoveredBudgetThinking(t *testing.T) {
-	m := modelFromCached("anthropic", CachedModel{ID: "claude-old", Protocol: "anthropic-messages", Mode: "budget", Ctx: 200000})
+	m := modelFromCached("anthropic", CachedModel{ID: "claude-old", Protocol: "anthropic-messages", Mode: "budget", Ctx: 200000}, 0)
 	if m.ThinkingMode != "budget" {
 		t.Fatalf("budget thinking survives an empty effort list: %+v", m)
 	}
@@ -1071,7 +1099,7 @@ func TestFetchOpenAIModelsSubscription(t *testing.T) {
 		t.Errorf("second row: %+v", models[1])
 	}
 	// The row must become a usable Model: thinking on, the levels it published.
-	m := modelFromCached("openai", sol)
+	m := modelFromCached("openai", sol, 0)
 	if m.ThinkingMode != "openai" || len(m.ThinkingLevelMap) == 0 || m.ContextWindow != 500000 {
 		t.Errorf("model: %+v", m)
 	}

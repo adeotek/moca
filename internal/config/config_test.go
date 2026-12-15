@@ -664,3 +664,18 @@ func TestModelOverrideValidation(t *testing.T) {
 		}
 	}
 }
+
+// TestProviderDefaultContextWindow: providers.<name>.defaultContextWindow is
+// the window for the provider's models that neither declare one nor are
+// reported with one — at least the 16384 minimum, absent leaves the
+// assumption (and its startup warning) in place.
+func TestProviderDefaultContextWindow(t *testing.T) {
+	c, err := Parse([]byte(`{"providers":{"ollama":{"defaultContextWindow":32768}}}`))
+	if err != nil || c.Providers["ollama"].DefaultContextWindow != 32768 {
+		t.Fatalf("valid defaultContextWindow: %+v %v", c.Providers["ollama"], err)
+	}
+	_, err = Parse([]byte(`{"providers":{"ollama":{"defaultContextWindow":4096}}}`))
+	if err == nil || !strings.Contains(err.Error(), "providers.ollama.defaultContextWindow 4096 below the 16384 minimum") {
+		t.Fatalf("below-minimum defaultContextWindow: %v", err)
+	}
+}

@@ -107,8 +107,13 @@ func (r *Registry) applyModelOverrides(pname string, p config.ProviderConfig) er
 			m = Model{Provider: pname, ID: mid, Protocol: p.Protocol, ThinkingMode: "none", MaxOutput: 8192, CostKnown: !builtin}
 			if local {
 				// A declared local model with nothing else said: the OpenAI-
-				// compatible protocol and the assumed window.
-				m.Protocol, m.ContextWindow = "openai-completions", ollamaAssumedWindow
+				// compatible protocol and the provider's defaultContextWindow
+				// when one is configured — the assumed window otherwise.
+				win := ollamaAssumedWindow
+				if p.DefaultContextWindow > 0 {
+					win = p.DefaultContextWindow
+				}
+				m.Protocol, m.ContextWindow = "openai-completions", win
 			}
 		}
 		if o.Protocol != "" {
@@ -164,6 +169,12 @@ func (r *Registry) applyModelOverrides(pname string, p config.ProviderConfig) er
 				}
 			}
 			m.Temperature = o.Temperature
+		}
+		// The provider's defaultContextWindow sizes any row nothing else did:
+		// a declared model on a provider whose list reports no window (and
+		// whose own row is not the local/discovized one above).
+		if m.ContextWindow == 0 && p.DefaultContextWindow > 0 {
+			m.ContextWindow = p.DefaultContextWindow
 		}
 		r.models[q] = m
 	}
