@@ -1,19 +1,6 @@
 # Changelog
 
-## Unreleased
-
-### Provider-level `defaultContextWindow` (Ollama and any window-less payload)
-
-`providers.<name>.defaultContextWindow` is the context window for that provider's models that
-neither declare `contextWindow` in the config nor are reported with one by the server — Ollama's
-num_ctx-less Modelfiles above all. It replaces the 16384 assumption (`config.MinContextWindow`)
-and its startup warning without declaring every model: Ollama discovery uses it when
-`/api/show` carries no `num_ctx`, a declared-only ollama model gets it, and a cloud payload that
-publishes no window gets it instead of the flagged 16384. A Modelfile `num_ctx` and an explicit
-per-model `contextWindow` still win; the value is validated at ≥ 16384. Pinned by
-`TestOllamaDefaultContextWindow`, `TestDefaultContextWindowFillsTheAssumption`,
-`TestProviderDefaultContextWindow` and `TestOllamaDefaultWindowIsQuiet`; SPECS §4/§5/§6/§15
-updated (2194 tests), `sample.jsonc` documents the key.
+## v0.9.2 (2026-12-15)
 
 ### Per-model temperature, and thinking levels read from the server (Ollama)
 
@@ -33,6 +20,19 @@ model's own wire names (`ultra` → max), a boolean control becomes `off` and on
 default effort for a fresh session (a server predating the object keeps the capability-only map).
 `moca config sample` documents the new keys; SPECS §4/§5/§7/§15 updated.
 
+### Provider-level `defaultContextWindow` (Ollama and any window-less payload)
+
+`providers.<name>.defaultContextWindow` is the context window for that provider's models that
+neither declare `contextWindow` in the config nor are reported with one by the server — Ollama's
+num_ctx-less Modelfiles above all. It replaces the 16384 assumption (`config.MinContextWindow`)
+and its startup warning without declaring every model: Ollama discovery uses it when
+`/api/show` carries no `num_ctx`, a declared-only ollama model gets it, and a cloud payload that
+publishes no window gets it instead of the flagged 16384. A Modelfile `num_ctx` and an explicit
+per-model `contextWindow` still win; the value is validated at ≥ 16384. Pinned by
+`TestOllamaDefaultContextWindow`, `TestDefaultContextWindowFillsTheAssumption`,
+`TestProviderDefaultContextWindow` and `TestOllamaDefaultWindowIsQuiet`; SPECS §4/§5/§6/§15
+updated (2194 tests), `sample.jsonc` documents the key.
+
 ### Two TUI fixes: the cursor comes back to the input after a print, and history walks through commands
 
 After a scrollback print (a command's output, a picker selection, `/effort`, ctrl+t, the startup
@@ -49,6 +49,28 @@ a recalled multi-line entry no longer walls off older entries (it is stepped awa
 first/last line; a multi-line draft being typed still keeps ↑/↓ for the textarea). Pinned by
 `TestViewReparksTheCursorAfterAPrint`, `TestHistoryWalksCommandsWithoutDropdown` and
 `TestHistoryRecallMarkAndMultilineStep`; SPECS §3.5/§15 updated (2190 tests).
+
+### Seeded skills re-checked: rtk 1.3.0 and graphify 0.9.130
+
+rtk's latest stable is still 1.3.0 (released 2026-11-30): its only new
+subcommand over the 1.2.1 capture is `nix` (nix search filtered, every other
+nix command passed through), a native-binary proxy that stays on the generic
+rule — `nix` itself must be allowlisted. The rtk seed skill now teaches
+`rtk nix search` and names `nix` among the wrappers; the analyser class capture
+is recorded as 1.3.0 (no class moved). Found and fixed alongside: `bypass` was
+missing from the run-class evidence strip (`tools.rtkRunVerbs`) since rtk 1.2.0
+renamed `proxy` to `bypass`, so `rtk bypass go test ./…` did not count as
+verification evidence; both tables now carry it, pinned by new
+`TestExecutedSegments` rows.
+
+The graphify seed is regenerated from 0.9.130 (PyPI `graphifyy`, released
+2026-12-13): one file moved from the 0.9.125 seed — `SKILL.md` (the terse
+structural commands `def`/`callers`/`callees`/`chain`/`importers`/`tests`/
+`outline` with `callers --depth`, the rg cross-check note and the fast-path
+wording); the eight `references/*.md` are byte-identical, and 0.9.125 had
+moved nothing from 0.9.114. `graphify install --help` on 0.9.130 still lists
+no `moca` platform, so the manual copy route stands. SPECS §11.2/§12/§15 and
+`docs/specs/external-tools.md` updated.
 
 ## v0.9.1 (2026-12-15)
 

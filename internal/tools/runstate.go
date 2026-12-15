@@ -123,11 +123,12 @@ var spillPathRe = regexp.MustCompile(`saved to \S+ — `)
 const executedCap = 256
 
 // rtkRunVerbs are rtk's command-running subcommands (permissions/rtk.go's
-// rtkRun table, unchanged through rtk 1.1.0 — re-probed 2026-10-27):
+// rtkRun table; re-checked on rtk 1.3.0, 2026-12-15 — 1.2.0 added `bypass`,
+// the rename of `proxy`, which had been missing here until this pass):
 // `rtk test -- make test` runs `make test`, so the
 // evidence must carry the wrapped command, not the wrapper's verb — otherwise
 // a true rule citing `make test` is refused for a command the session ran.
-var rtkRunVerbs = map[string]bool{"test": true, "err": true, "summary": true, "proxy": true, "run": true}
+var rtkRunVerbs = map[string]bool{"test": true, "err": true, "summary": true, "bypass": true, "proxy": true, "run": true}
 
 // ExecutedSegments splits a shell command line into normalized segments — the
 // evidence form for the command-claim rule: `cd x && make test CALC_STRICT=1`
