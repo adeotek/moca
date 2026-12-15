@@ -1,6 +1,54 @@
 # Changelog
 
-## Unreleased
+## v0.9.2 (2026-12-15)
+
+### Per-model temperature, and thinking levels read from the server (Ollama)
+
+A model row may set `temperature` (`providers.<name>.models.<id>.temperature`, 0..2 — 0..1 on
+`anthropic-messages`; absent sends nothing): the value rides every request the model makes — the
+main loop, compaction, the judge and the goal reviewer. On `anthropic-messages` a request that sends
+a thinking block omits it (thinking requires default sampling), and a temperature on an
+adaptive-thinking row is refused at construction rather than silently dropped.
+
+A model row may also declare its thinking knob — `thinkingMode`
+(`none|openai|effort-object|adaptive|budget`) and `thinkingLevelMap` (wire values keyed by effort
+level) — the escape hatch for a custom or local server (vLLM, LM Studio) that does not publish its
+reasoning levels; a mode other than `none` requires a map, and a map requires such a mode. Ollama
+discovery reads `/api/show`'s `thinking` object instead of guessing: named levels become the
+model's own wire names (`ultra` → max), a boolean control becomes `off` and one on-level,
+`values: [false]` leaves the model without thinking, and the server's `default` is the row's
+default effort for a fresh session (a server predating the object keeps the capability-only map).
+`moca config sample` documents the new keys; SPECS §4/§5/§7/§15 updated.
+
+### Provider-level `defaultContextWindow` (Ollama and any window-less payload)
+
+`providers.<name>.defaultContextWindow` is the context window for that provider's models that
+neither declare `contextWindow` in the config nor are reported with one by the server — Ollama's
+num_ctx-less Modelfiles above all. It replaces the 16384 assumption (`config.MinContextWindow`)
+and its startup warning without declaring every model: Ollama discovery uses it when
+`/api/show` carries no `num_ctx`, a declared-only ollama model gets it, and a cloud payload that
+publishes no window gets it instead of the flagged 16384. A Modelfile `num_ctx` and an explicit
+per-model `contextWindow` still win; the value is validated at ≥ 16384. Pinned by
+`TestOllamaDefaultContextWindow`, `TestDefaultContextWindowFillsTheAssumption`,
+`TestProviderDefaultContextWindow` and `TestOllamaDefaultWindowIsQuiet`; SPECS §4/§5/§6/§15
+updated (2194 tests), `sample.jsonc` documents the key.
+
+### Two TUI fixes: the cursor comes back to the input after a print, and history walks through commands
+
+After a scrollback print (a command's output, a picker selection, `/effort`, ctrl+t, the startup
+hint) the terminal cursor stayed on the frame's top row — the input's rule, or the panel separator —
+until the next keystroke changed the frame. Bubble Tea's inline renderer leaves the cursor there
+after `insertAbove` and only re-places it when the View differs from the last flushed one; a print
+ack now flips a zero-width SGR marker the View appends, so the next frame differs (the renderer
+flushes and moves the cursor back inside the input box) while no cell changes.
+
+Pressing ↑/↓ while browsing history got stuck at the first command entry (`/model`, `/effort
+high`): the recalled draft opened the autocomplete dropdown, which swallowed both arrows. A
+recalled history entry is now marked and the dropdown stays closed on it until the first edit, and
+a recalled multi-line entry no longer walls off older entries (it is stepped away from at its
+first/last line; a multi-line draft being typed still keeps ↑/↓ for the textarea). Pinned by
+`TestViewReparksTheCursorAfterAPrint`, `TestHistoryWalksCommandsWithoutDropdown` and
+`TestHistoryRecallMarkAndMultilineStep`; SPECS §3.5/§15 updated (2190 tests).
 
 ### Seeded skills re-checked: rtk 1.3.0 and graphify 0.9.130
 
@@ -23,54 +71,6 @@ wording); the eight `references/*.md` are byte-identical, and 0.9.125 had
 moved nothing from 0.9.114. `graphify install --help` on 0.9.130 still lists
 no `moca` platform, so the manual copy route stands. SPECS §11.2/§12/§15 and
 `docs/specs/external-tools.md` updated.
-
-### Provider-level `defaultContextWindow` (Ollama and any window-less payload)
-
-`providers.<name>.defaultContextWindow` is the context window for that provider's models that
-neither declare `contextWindow` in the config nor are reported with one by the server — Ollama's
-num_ctx-less Modelfiles above all. It replaces the 16384 assumption (`config.MinContextWindow`)
-and its startup warning without declaring every model: Ollama discovery uses it when
-`/api/show` carries no `num_ctx`, a declared-only ollama model gets it, and a cloud payload that
-publishes no window gets it instead of the flagged 16384. A Modelfile `num_ctx` and an explicit
-per-model `contextWindow` still win; the value is validated at ≥ 16384. Pinned by
-`TestOllamaDefaultContextWindow`, `TestDefaultContextWindowFillsTheAssumption`,
-`TestProviderDefaultContextWindow` and `TestOllamaDefaultWindowIsQuiet`; SPECS §4/§5/§6/§15
-updated (2194 tests), `sample.jsonc` documents the key.
-
-### Per-model temperature, and thinking levels read from the server (Ollama)
-
-A model row may set `temperature` (`providers.<name>.models.<id>.temperature`, 0..2 — 0..1 on
-`anthropic-messages`; absent sends nothing): the value rides every request the model makes — the
-main loop, compaction, the judge and the goal reviewer. On `anthropic-messages` a request that sends
-a thinking block omits it (thinking requires default sampling), and a temperature on an
-adaptive-thinking row is refused at construction rather than silently dropped.
-
-A model row may also declare its thinking knob — `thinkingMode`
-(`none|openai|effort-object|adaptive|budget`) and `thinkingLevelMap` (wire values keyed by effort
-level) — the escape hatch for a custom or local server (vLLM, LM Studio) that does not publish its
-reasoning levels; a mode other than `none` requires a map, and a map requires such a mode. Ollama
-discovery reads `/api/show`'s `thinking` object instead of guessing: named levels become the
-model's own wire names (`ultra` → max), a boolean control becomes `off` and one on-level,
-`values: [false]` leaves the model without thinking, and the server's `default` is the row's
-default effort for a fresh session (a server predating the object keeps the capability-only map).
-`moca config sample` documents the new keys; SPECS §4/§5/§7/§15 updated.
-
-### Two TUI fixes: the cursor comes back to the input after a print, and history walks through commands
-
-After a scrollback print (a command's output, a picker selection, `/effort`, ctrl+t, the startup
-hint) the terminal cursor stayed on the frame's top row — the input's rule, or the panel separator —
-until the next keystroke changed the frame. Bubble Tea's inline renderer leaves the cursor there
-after `insertAbove` and only re-places it when the View differs from the last flushed one; a print
-ack now flips a zero-width SGR marker the View appends, so the next frame differs (the renderer
-flushes and moves the cursor back inside the input box) while no cell changes.
-
-Pressing ↑/↓ while browsing history got stuck at the first command entry (`/model`, `/effort
-high`): the recalled draft opened the autocomplete dropdown, which swallowed both arrows. A
-recalled history entry is now marked and the dropdown stays closed on it until the first edit, and
-a recalled multi-line entry no longer walls off older entries (it is stepped away from at its
-first/last line; a multi-line draft being typed still keeps ↑/↓ for the textarea). Pinned by
-`TestViewReparksTheCursorAfterAPrint`, `TestHistoryWalksCommandsWithoutDropdown` and
-`TestHistoryRecallMarkAndMultilineStep`; SPECS §3.5/§15 updated (2190 tests).
 
 ## v0.9.1 (2026-12-15)
 
