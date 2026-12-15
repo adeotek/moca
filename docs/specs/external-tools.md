@@ -13,12 +13,14 @@ seeded standard skill (`internal/skills/seed/rtk/`, planted in
 `~/.config/moca/skills/rtk/` on start when missing — see below) teaching the
 model to prefer `rtk <cmd>` variants.
 
-The seeded skill is kept current with **rtk 1.3.0** (verified 2026-12-03 against
-the latest Homebrew/GitHub release and `rtk --help`): it documents the wrapper
-families, and the 1.3 read-side surface the earlier text missed — `rtk log`,
+The seeded skill is kept current with **rtk 1.3.0** (re-verified 2026-12-15
+against the latest Homebrew/GitHub release and `rtk --help`): it documents the
+wrapper families, and the 1.3 read-side surface the earlier text missed — `rtk log`,
 `rtk json --keys-only`, `rtk diff`, `rtk deps`, `rtk env`, `rtk smart`, `rtk gain`,
-`rtk bypass` (with `proxy` as the deprecated alias) — plus the standing rule that
-`rtk init` configures *other* agents and is not how moca is set up.
+`rtk bypass` (with `proxy` as the deprecated alias) — plus the 1.3.0 `nix` wrapper
+(`rtk nix search …` filtered, every other nix command passed through) and the
+standing rule that `rtk init` configures *other* agents and is not how moca is
+set up.
 
 The shell analyser unwraps rtk so it cannot launder a non-allowlisted
 command:
@@ -46,9 +48,12 @@ command:
   (`rtk init`, `config`, `trust`, `untrust`, `learn`, `telemetry`) ask once
   (as `init`, `config`, …) instead of running silently.
 
-The subcommand classes are captured from the real CLI (rtk **1.2.1**,
-re-checked 2026-11-21 — 1.2.1 is a bugfix release (cargo prefix routing,
-proxy/hook fixes) and moved no class from the 1.2.0 capture; the 0.51.0 and
+The subcommand classes are captured from the real CLI (rtk **1.3.0**,
+re-checked 2026-12-15 — 1.3.0 adds exactly one subcommand over the 1.2.1 list,
+`nix`, a native-binary proxy (nix search is filtered, the rest passes through)
+that stays on the generic rule so `nix` must be allowlisted, and moved no
+class; 1.2.1 is a bugfix release (cargo prefix routing, proxy/hook fixes) and
+moved no class from the 1.2.0 capture; the 0.51.0 and
 1.1.0 captures moved none either; 1.2.0 renames `proxy` to `bypass` — the old
 name is a deprecated alias that behaves identically — and adds `bypass` to the
 run class, so `rtk bypass <cmd>` is checked as `rtk` **and** `<cmd>` and an
@@ -65,23 +70,28 @@ quoting model or option tables; the Unix analyser stays the reference.
 
 ## graphify
 
-**Current: byte-identical to graphify 0.9.125** — `SKILL.md` plus the eight
+**Current: byte-identical to graphify 0.9.130** — `SKILL.md` plus the eight
 `references/*.md` match the wheel's `claude` bundle by sha256 (verified
-2026-12-03 against PyPI `graphifyy` 0.9.125). The history below records the last
+2026-12-15 against PyPI `graphifyy` 0.9.130). The history below records the last
 re-generation and is kept for the "what changed and why" trail.
 
 `graphify` (codebase knowledge graph) is in the default allowlist, and its
 skill is seeded like rtk's: on start moca plants the bundled copy (graphify
-**0.9.114**: `SKILL.md` + the eight `references/*.md`, the `claude` bundle the
-moca platform entry reuses — Apache-2.0 OR MIT; re-generated from 0.9.114 on
-2026-11-21 — three files moved from the 0.9.108 seed: `SKILL.md`,
-`extraction-spec` and `exports` — a dispatched file with no coverage entry, or
-0 lines, is now treated as unread: whatever was guessed from its name is
-dropped and the file is retried on the next `--update` (#2225), the extraction
-spec requires a coverage entry for every file and never lets a node come from a
-filename alone, and the MCP server gains the `get_section` tool; the other five
-references are byte-identical; the 0.9.108 seed itself moved five files from
-0.9.97: `SKILL.md` and `extraction-spec`, `hooks`, `query`, `update` — the
+**0.9.130**: `SKILL.md` + the eight `references/*.md`, the `claude` bundle the
+moca platform entry reuses — Apache-2.0 OR MIT; re-generated from 0.9.130 on
+2026-12-15 — one file moved from the 0.9.125 seed: `SKILL.md` adds the terse
+structural commands (`graphify def`, `callers`/`callees` with `--depth`,
+`chain`, `importers`, `tests`, `outline`), the `callers` rg cross-check note
+and the fast-path description wording; the eight references are byte-identical;
+0.9.125 moved nothing from 0.9.114 (the 2026-12-03 re-check was
+byte-identical); the 0.9.114 seed moved three files from the 0.9.108 seed:
+`SKILL.md`, `extraction-spec` and `exports` — a dispatched file with no
+coverage entry, or 0 lines, is now treated as unread: whatever was guessed
+from its name is dropped and the file is retried on the next `--update`
+(#2225), the extraction spec requires a coverage entry for every file and
+never lets a node come from a filename alone, and the MCP server gains the
+`get_section` tool; the other five references are byte-identical; the 0.9.108
+seed itself moved five files from 0.9.97: `SKILL.md` and `extraction-spec`, `hooks`, `query`, `update` — the
 trusted `graphify-out/.graphify_root` scan root in place of in-prompt path
 substitution, `--force`, Unicode-aware node IDs, the source-read freshness
 check, the hub bypass check and the partial-list cleanup) in
@@ -98,8 +108,8 @@ writes the skill to `~/.config/moca/skills/graphify/` (honoring
 Contributed upstream in
 [Graphify-Labs/graphify#4174](https://github.com/Graphify-Labs/graphify/pull/4174) —
 it works from a graphify build that includes that PR; until it lands in a
-graphify release, install the skill manually. The 0.9.114 release (2026-11-21)
-still lists no `moca` platform, so the manual route stands. Copy it — symlinked skill
+graphify release, install the skill manually. The 0.9.130 release (2026-12-13)
+still lists no `moca` platform (`graphify install --help`), so the manual route stands. Copy it — symlinked skill
 directories are skipped by design (skill bodies load through the read
 jail):
 

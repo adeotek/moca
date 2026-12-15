@@ -23,6 +23,12 @@ func TestExecutedSegments(t *testing.T) {
 		{"rtk test -- go test ./...", []string{"go test ./..."}},
 		{"rtk test -- make test", []string{"make test"}},
 		{"rtk test go test ./...", []string{"go test ./..."}},
+		// 1.2.0 renamed proxy to bypass (proxy stays as an alias): both run
+		// their first positional word, so both carry what actually ran —
+		// `bypass` was missing from rtkRunVerbs until the 1.3.0 re-check.
+		{"rtk bypass go test ./...", []string{"go test ./..."}},
+		{"rtk bypass -- make test", []string{"make test"}},
+		{"rtk proxy go test ./...", []string{"go test ./..."}},
 		{"rtk git status", []string{"git status"}},
 		{"CALC_STRICT=1 go test ./... | tee out.log", []string{"go test ./...", "tee out.log"}},
 		{"   ", nil},

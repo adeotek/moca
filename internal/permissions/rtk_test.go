@@ -69,20 +69,24 @@ func TestRtkUnwrap(t *testing.T) {
 		// and the authoring subcommands as themselves — none is rtkSelf, so
 		// `pipeline add`/`plugins build` ask instead of writing silently.
 		// (1.2.0 adds `bypass` to the run class above and leaves the rest.)
-		"rtk glab mr list":           {need: []string{"glab"}},
-		"rtk aws s3 ls":              {need: []string{"aws"}},
-		"rtk psql -l":                {need: []string{"psql"}},
-		"rtk pnpm install":           {need: []string{"pnpm"}},
-		"rtk dotnet test":            {need: []string{"dotnet"}},
-		"rtk oc get pods":            {need: []string{"oc"}},
-		"rtk wget https://x/y":       {need: []string{"wget"}},
-		"rtk mvn test":               {need: []string{"mvn"}},
-		"rtk gradlew build":          {need: []string{"gradlew"}},
-		"rtk pipeline add --x y":     {need: []string{"pipeline"}},
-		"rtk plugins build":          {need: []string{"plugins"}},
-		"rtk tasks list":             {need: []string{"tasks"}},
-		"rtk methods list":           {need: []string{"methods"}},
-		"rtk mvn test | rtk git log": {need: []string{"mvn"}},
+		"rtk glab mr list": {need: []string{"glab"}},
+		// 1.3.0's one new subcommand is a passthrough proxy: the wrapped
+		// `nix` must pass the allowlist like any other wrapped tool.
+		"rtk nix search nixpkgs ripgrep": {need: []string{"nix"}},
+		"rtk nix flake show":             {need: []string{"nix"}},
+		"rtk aws s3 ls":                  {need: []string{"aws"}},
+		"rtk psql -l":                    {need: []string{"psql"}},
+		"rtk pnpm install":               {need: []string{"pnpm"}},
+		"rtk dotnet test":                {need: []string{"dotnet"}},
+		"rtk oc get pods":                {need: []string{"oc"}},
+		"rtk wget https://x/y":           {need: []string{"wget"}},
+		"rtk mvn test":                   {need: []string{"mvn"}},
+		"rtk gradlew build":              {need: []string{"gradlew"}},
+		"rtk pipeline add --x y":         {need: []string{"pipeline"}},
+		"rtk plugins build":              {need: []string{"plugins"}},
+		"rtk tasks list":                 {need: []string{"tasks"}},
+		"rtk methods list":               {need: []string{"methods"}},
+		"rtk mvn test | rtk git log":     {need: []string{"mvn"}},
 
 		// Pinned probe result (rtk 0.51.0, 2026-10-06; re-probed on 1.1.0,
 		// 2026-10-27: `rtk test echo A --shell` prints `A --shell`): after the

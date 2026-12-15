@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+### Seeded skills re-checked: rtk 1.3.0 and graphify 0.9.130
+
+rtk's latest stable is still 1.3.0 (released 2026-11-30): its only new
+subcommand over the 1.2.1 capture is `nix` (nix search filtered, every other
+nix command passed through), a native-binary proxy that stays on the generic
+rule — `nix` itself must be allowlisted. The rtk seed skill now teaches
+`rtk nix search` and names `nix` among the wrappers; the analyser class capture
+is recorded as 1.3.0 (no class moved). Found and fixed alongside: `bypass` was
+missing from the run-class evidence strip (`tools.rtkRunVerbs`) since rtk 1.2.0
+renamed `proxy` to `bypass`, so `rtk bypass go test ./…` did not count as
+verification evidence; both tables now carry it, pinned by new
+`TestExecutedSegments` rows.
+
+The graphify seed is regenerated from 0.9.130 (PyPI `graphifyy`, released
+2026-12-13): one file moved from the 0.9.125 seed — `SKILL.md` (the terse
+structural commands `def`/`callers`/`callees`/`chain`/`importers`/`tests`/
+`outline` with `callers --depth`, the rg cross-check note and the fast-path
+wording); the eight `references/*.md` are byte-identical, and 0.9.125 had
+moved nothing from 0.9.114. `graphify install --help` on 0.9.130 still lists
+no `moca` platform, so the manual copy route stands. SPECS §11.2/§12/§15 and
+`docs/specs/external-tools.md` updated.
+
 ### Provider-level `defaultContextWindow` (Ollama and any window-less payload)
 
 `providers.<name>.defaultContextWindow` is the context window for that provider's models that

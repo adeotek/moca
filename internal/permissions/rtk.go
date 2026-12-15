@@ -8,8 +8,9 @@ import (
 )
 
 // rtk subcommand classes, captured from `rtk --help` and `rtk <sub> --help`
-// (rtk 1.2.1, 2026-11-21, linuxbrew install; 1.2.0 captured 2026-11-13;
-// first captured on 0.51.0, 2026-10-06), plus execution probes:
+// (rtk 1.3.0, 2026-12-15, linuxbrew install; 1.2.1 captured 2026-11-21;
+// 1.2.0 captured 2026-11-13; first captured on 0.51.0, 2026-10-06), plus
+// execution probes:
 // `rtk test echo x` and `rtk test -- echo x` both run the command directly;
 // `rtk err`, `rtk summary` and `rtk run` take the command as the first
 // positional word; `rtk run -c` and `--shell` take a shell command string;
@@ -50,6 +51,15 @@ import (
 // the same first word, `bypass`/`proxy` still execute their positional
 // command, and no new subcommand joined a self class — `llm-proxy` launches a
 // daemon and stays on the generic rule, so its word must be allowlisted.
+//
+// The 1.3.0 re-check (2026-12-15) changed no class: `rtk --help` against the
+// 1.2.1 binary's list adds exactly one subcommand, `nix` (nix search is
+// filtered, every other nix command passes through) — a native-binary proxy
+// like ls/grep/cargo, so it stays on the generic rule and `nix` itself must
+// be allowlisted. The 1.3.0 release (2026-11-30) otherwise adds pipeline
+// filters (terraform, nix, ansible, opentofu) and recall tracking, neither a
+// subcommand. Every name in the two maps still exists and still runs nothing
+// user-named or the same first word.
 //
 // The analyser's contract (§7/§10): `rtk <cmd>` is unwrapped like env/time —
 // the wrapped command passes the same analysis — and rtk itself must be
