@@ -162,11 +162,11 @@ func TestGLMEffortMapsMatchTheThinkingOnlyServingVariants(t *testing.T) {
 // bind the history to their thinking prefix; the payload's thinking mode is
 // what decides it, so no model needs an entry for this.
 func TestHistoryBoundIsAdaptiveOnly(t *testing.T) {
-	adaptive := modelFromCached("anthropic", CachedModel{ID: "claude-new", Protocol: "anthropic-messages", Mode: "adaptive", Ctx: 200000})
+	adaptive := modelFromCached("anthropic", CachedModel{ID: "claude-new", Protocol: "anthropic-messages", Mode: "adaptive", Ctx: 200000}, 0)
 	if !adaptive.HistoryBound() {
 		t.Fatal("an adaptive row must be history-bound")
 	}
-	budget := modelFromCached("anthropic", CachedModel{ID: "claude-old", Protocol: "anthropic-messages", Mode: "budget", Ctx: 200000})
+	budget := modelFromCached("anthropic", CachedModel{ID: "claude-old", Protocol: "anthropic-messages", Mode: "budget", Ctx: 200000}, 0)
 	if budget.HistoryBound() {
 		t.Fatal("a budget row must not be history-bound")
 	}
@@ -212,12 +212,12 @@ func TestAdaptiveMapIncludesXHigh(t *testing.T) {
 		t.Fatalf("anthropicAdaptive[xhigh] = %q, want \"xhigh\"", v)
 	}
 	m := modelFromCached("anthropic", CachedModel{ID: "claude-opus-new", Protocol: "anthropic-messages",
-		Mode: "adaptive", Ctx: 200000, Efforts: []string{"low", "medium", "high", "xhigh", "max"}})
+		Mode: "adaptive", Ctx: 200000, Efforts: []string{"low", "medium", "high", "xhigh", "max"}}, 0)
 	if got := m.ClampEffort(llm.EffortXHigh); got != llm.EffortXHigh {
 		t.Fatalf("xhigh clamps to %q on an adaptive model, want xhigh", got)
 	}
 	// A payload with no effort list falls back to the curated adaptive set.
-	quiet := modelFromCached("anthropic", CachedModel{ID: "claude-quiet", Protocol: "anthropic-messages", Mode: "adaptive", Ctx: 200000})
+	quiet := modelFromCached("anthropic", CachedModel{ID: "claude-quiet", Protocol: "anthropic-messages", Mode: "adaptive", Ctx: 200000}, 0)
 	if got := quiet.ClampEffort(llm.EffortXHigh); got != llm.EffortXHigh {
 		t.Fatalf("the fallback adaptive map must carry xhigh, got %q", got)
 	}

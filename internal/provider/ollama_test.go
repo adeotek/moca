@@ -196,6 +196,46 @@ func TestOllamaDiscovery(t *testing.T) {
 	}
 }
 
+// TestOllamaDefaultContextWindow: providers.ollama.defaultContextWindow sizes
+// every model whose Modelfile reports no num_ctx and that declares no
+// contextWindow of its own — replacing the 16384 assumption, so nothing is
+// flagged as assumed. A Modelfile's num_ctx and an explicit per-model
+// contextWindow both still win, and a declared-only model gets the default.
+func TestOllamaDefaultContextWindow(t *testing.T) {
+	f := newFakeOllama(t)
+	f.tags = []string{"plain:7b", "capped:7b", "pinned:7b"}
+	f.show["plain:7b"] = ollamaShow{Capabilities: []string{"completion", "tools"}}
+	f.show["capped:7b"] = ollamaShow{Capabilities: []string{"completion", "tools"}, Parameters: "num_ctx 4096"}
+	f.show["pinned:7b"] = ollamaShow{Capabilities: []string{"completion", "tools"}}
+	r := ollamaRegistry(t, f.URL, `,"defaultContextWindow":32768,"models":{"pinned:7b":{"contextWindow":65536},"declared:3b":{}}`)
+	d, err := r.DiscoverOllama(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m, _, err := r.Resolve("ollama/plain:7b"); err != nil || m.ContextWindow != 32768 || m.MaxOutput != 8192 || m.WindowAssumed {
+		t.Fatalf("default-sized: %+v %v", m, err)
+	}
+	// num_ctx is the server's own answer: the provider default never masks it.
+	if m, _, _ := r.Resolve("ollama/capped:7b"); m.ContextWindow != 4096 {
+		t.Fatalf("reported num_ctx wins over the default: %+v", m)
+	}
+	// A declared contextWindow wins over the default.
+	if m, _, _ := r.Resolve("ollama/pinned:7b"); m.ContextWindow != 65536 {
+		t.Fatalf("declared window wins over the default: %+v", m)
+	}
+	// A declared-only model nothing else sized gets the default too.
+	if m, _, err := r.Resolve("ollama/declared:3b"); err != nil || m.ContextWindow != 32768 {
+		t.Fatalf("declared-only: %+v %v", m, err)
+	}
+	// No model is a guess any more: the default is a decision.
+	if len(d.Assumed) != 0 {
+		t.Fatalf("a configured default leaves nothing assumed: %v", d.Assumed)
+	}
+	if d.Windows["plain:7b"] != 32768 || d.Windows["capped:7b"] != 4096 {
+		t.Fatalf("windows: %v", d.Windows)
+	}
+}
+
 func TestOllamaKeylessAndOptionalKey(t *testing.T) {
 	f := newFakeOllama(t)
 	f.tags = nil

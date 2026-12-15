@@ -37,10 +37,12 @@ const (
 	ollamaDefaultHost = "http://localhost:11434"
 
 	// ollamaAssumedWindow is the context window assumed when the server does
-	// not report one for a model (num_ctx absent from its Modelfile). The
-	// OpenAI-compatible endpoint cannot set num_ctx per request, so the real
-	// window is whatever the server was started with (OLLAMA_CONTEXT_LENGTH):
-	// declare providers.ollama.models.<id>.contextWindow to match it.
+	// not report one for a model (num_ctx absent from its Modelfile) and the
+	// provider configured no defaultContextWindow. The OpenAI-compatible
+	// endpoint cannot set num_ctx per request, so the real window is whatever
+	// the server was started with (OLLAMA_CONTEXT_LENGTH): set
+	// providers.ollama.defaultContextWindow for every model, or declare
+	// providers.ollama.models.<id>.contextWindow for one.
 	ollamaAssumedWindow = config.MinContextWindow
 
 	ollamaDiscoverTimeout = 4 * time.Second
@@ -158,24 +160,31 @@ var numCtxRe = regexp.MustCompile(`(?m)^\s*num_ctx\s+(\d+)`)
 type Discovery struct {
 	Base    string
 	Models  []string
-	Assumed []string       // model ids whose window is a guess (server reported none, none declared)
-	Windows map[string]int // model id → context window (the server's answer: reported or assumed)
+	Assumed []string       // model ids whose window is a guess (server reported none, none declared, no defaultContextWindow)
+	Windows map[string]int // model id → context window (the server's answer, the provider default, or the assumption)
 }
 
 // modelFromShow builds the catalog entry for a pulled model: the zero Model
 // (empty ID) for one that cannot drive an agent (an embedding model, or no
-// tool support), else the model, its window and whether the server reported
-// that window (false = assumed). known=false (the show call failed or the
-// server predates capabilities) keeps the model without judging it.
-func modelFromShow(id string, sh ollamaShow, known bool) (m Model, window int, reported bool) {
+// tool support), else the model, its window and whether that window is a
+// guess (assumed=true: the server reported none, none is declared, and the
+// provider configured no defaultContextWindow). known=false (the show call
+// failed or the server predates capabilities) keeps the model without judging
+// it. A window from the Modelfile's num_ctx is the server's own answer and
+// wins over the provider's default; a configured default replaces only the
+// 16384 assumption.
+func modelFromShow(id string, sh ollamaShow, known bool, defaultWindow int) (m Model, window int, assumed bool) {
 	caps := sh.Capabilities
 	if known && len(caps) > 0 && (!slices.Contains(caps, "completion") || !slices.Contains(caps, "tools")) {
 		return Model{}, 0, false
 	}
-	window = ollamaAssumedWindow
+	window, assumed = ollamaAssumedWindow, true
+	if defaultWindow > 0 {
+		window, assumed = defaultWindow, false
+	}
 	if mm := numCtxRe.FindStringSubmatch(sh.Parameters); mm != nil {
 		if n, err := strconv.Atoi(mm[1]); err == nil && n > 0 {
-			window, reported = n, true
+			window, assumed = n, false
 		}
 	}
 	m = Model{Provider: "ollama", ID: id, Protocol: "openai-completions", ContextWindow: window,
@@ -195,7 +204,7 @@ func modelFromShow(id string, sh ollamaShow, known bool) (m Model, window int, r
 		m.ThinkingMode = "openai"
 		m.ThinkingLevelMap = map[llm.Effort]string{llm.EffortOff: "none", llm.EffortLow: "low", llm.EffortMedium: "medium", llm.EffortHigh: "high"}
 	}
-	return m, window, reported
+	return m, window, assumed
 }
 
 // ollamaThinkingLevels turns /api/show's thinking.values into a level map.
@@ -317,8 +326,8 @@ func (r *Registry) DiscoverOllama(ctx context.Context) (Discovery, error) {
 			defer func() { <-sem }()
 			var sh ollamaShow
 			known := r.ollamaJSON(ctx, http.MethodPost, ollamaRoot(base)+"/api/show", hdr, map[string]string{"model": t.Name}, &sh) == nil
-			m, w, reported := modelFromShow(t.Name, sh, known)
-			res[i] = found{m: m, window: w, keep: m.ID != "", assumed: !reported}
+			m, w, assumed := modelFromShow(t.Name, sh, known, p.DefaultContextWindow)
+			res[i] = found{m: m, window: w, keep: m.ID != "", assumed: assumed}
 		}()
 	}
 	wg.Wait()

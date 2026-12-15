@@ -360,7 +360,7 @@ func discoverModels(reg *provider.Registry, cfg config.Config, emit func(Event))
 				case w < config.MinContextWindow:
 					emit(Warning{fmt.Sprintf("ollama/%s has a %d-token context window, too small for an agent (system prompt and tools alone need several thousand): raise num_ctx in its Modelfile or start the server with OLLAMA_CONTEXT_LENGTH=32768", id, w)})
 				case slices.Contains(d.Assumed, id):
-					emit(Warning{fmt.Sprintf("ollama/%s: the server reported no context window; assuming %d. If its num_ctx is smaller, long sessions are silently truncated — start the server with OLLAMA_CONTEXT_LENGTH or set providers.ollama.models.%s.contextWindow to match", id, w, id)})
+					emit(Warning{fmt.Sprintf("ollama/%s: the server reported no context window; assuming %d. If its num_ctx is smaller, long sessions are silently truncated — start the server with OLLAMA_CONTEXT_LENGTH, or set providers.ollama.defaultContextWindow (every model) or providers.ollama.models.%s.contextWindow (this one) to match", id, w, id)})
 				}
 			}
 		}

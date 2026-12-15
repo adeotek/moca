@@ -47,7 +47,12 @@
     //                                "thinkingLevelMap": { "low": "low", "medium": "medium", "high": "high" },
     //                                "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 } } }
     // },
-    // "ollama": { "baseUrl": "http://localhost:11434" }   // local provider; models and their thinking levels are discovered
+    // "ollama": { "baseUrl": "http://localhost:11434", "defaultContextWindow": 32768 }
+    //   local provider; models and their thinking levels are discovered. Match
+    //   the server's OLLAMA_CONTEXT_LENGTH once here: defaultContextWindow sizes
+    //   every model whose Modelfile reports no num_ctx and that declares no
+    //   contextWindow of its own (an explicit contextWindow or a reported
+    //   num_ctx still wins; without either, 16384 is assumed and warned).
   },
 
   // ---------------------------------------------------------------------------

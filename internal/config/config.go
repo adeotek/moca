@@ -321,12 +321,18 @@ func resolveMode(flag string, c Config, skipPlan bool) (string, bool) {
 func (a AutoConfig) ClassifierOn() bool { return a.Classifier == nil || *a.Classifier }
 
 type ProviderConfig struct {
-	Auth     string                   `json:"auth"`               // "api_key" | "oauth"
-	APIKey   string                   `json:"apiKey,omitempty"`   // must be "env:VAR"
-	BaseURL  string                   `json:"baseUrl,omitempty"`  // overrides every protocol's base URL
-	BaseURLs map[string]string        `json:"baseUrls,omitempty"` // per-protocol override (opencode-go's dual URLs)
-	Protocol string                   `json:"protocol,omitempty"` // custom providers: default protocol of its models
-	Models   map[string]ModelOverride `json:"models,omitempty"`
+	Auth     string            `json:"auth"`               // "api_key" | "oauth"
+	APIKey   string            `json:"apiKey,omitempty"`   // must be "env:VAR"
+	BaseURL  string            `json:"baseUrl,omitempty"`  // overrides every protocol's base URL
+	BaseURLs map[string]string `json:"baseUrls,omitempty"` // per-protocol override (opencode-go's dual URLs)
+	Protocol string            `json:"protocol,omitempty"` // custom providers: default protocol of its models
+	// DefaultContextWindow is the context window for this provider's models
+	// that neither declare contextWindow themselves nor are reported with one
+	// by the server — Ollama's num_ctx-less Modelfiles above all. A configured
+	// value replaces the 16384 assumption (and its startup warning); an
+	// explicit per-model contextWindow and a server-reported num_ctx both win.
+	DefaultContextWindow int                      `json:"defaultContextWindow,omitempty"`
+	Models               map[string]ModelOverride `json:"models,omitempty"`
 }
 
 type ModelOverride struct {
@@ -802,6 +808,9 @@ func (c Config) Validate() error {
 		}
 		if !builtin && p.Protocol == "" {
 			return fmt.Errorf("providers.%s: custom provider needs protocol", name)
+		}
+		if p.DefaultContextWindow != 0 && p.DefaultContextWindow < MinContextWindow {
+			return fmt.Errorf("providers.%s.defaultContextWindow %d below the %d minimum", name, p.DefaultContextWindow, MinContextWindow)
 		}
 		for mid, m := range p.Models {
 			if m.Protocol != "" && !slices.Contains(Protocols, m.Protocol) {

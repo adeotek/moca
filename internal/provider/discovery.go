@@ -102,17 +102,22 @@ const assumedWindow = config.MinContextWindow
 
 // modelFromCached builds a registry row from a discovered model's own facts,
 // filling the gaps: unknown protocol → the provider's default, unknown window
-// → the assumed one (flagged, so the UI can say so), unknown output cap →
-// 8192, unknown thinking → none. It never guesses a price: CostKnown stays
-// false unless the payload carried one.
-func modelFromCached(pname string, cm CachedModel) Model {
+// → the provider's defaultContextWindow (defaultWindow > 0) or the assumed
+// one (flagged, so the UI can say so), unknown output cap → 8192, unknown
+// thinking → none. It never guesses a price: CostKnown stays false unless the
+// payload carried one.
+func modelFromCached(pname string, cm CachedModel, defaultWindow int) Model {
 	m := Model{Provider: pname, ID: cm.ID, Protocol: cm.Protocol, ContextWindow: cm.Ctx,
 		MaxOutput: cm.MaxOut, Cost: cm.Cost, CostKnown: cm.CostKnown, ThinkingMode: cm.Mode}
 	if m.Protocol == "" {
 		m.Protocol = defaultProtocolFor(pname)
 	}
 	if m.ContextWindow <= 0 {
-		m.ContextWindow, m.WindowAssumed = assumedWindow, true
+		if defaultWindow > 0 {
+			m.ContextWindow = defaultWindow
+		} else {
+			m.ContextWindow, m.WindowAssumed = assumedWindow, true
+		}
 	}
 	if m.MaxOutput <= 0 {
 		m.MaxOutput = 8192
@@ -414,7 +419,7 @@ func (r *Registry) mergeDiscovered(name string, models []CachedModel) {
 // base URL for (a messages-only id on zen), and that falls back to the
 // provider's default rather than resolving to a dead route.
 func (r *Registry) rowFor(name string, cm CachedModel) Model {
-	m := modelFromCached(name, cm)
+	m := modelFromCached(name, cm, r.cfg.Providers[name].DefaultContextWindow)
 	if q, ok := quirkFor(name, cm.ID); ok {
 		m = applyQuirk(m, q)
 	}
