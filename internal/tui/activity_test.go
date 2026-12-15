@@ -449,3 +449,42 @@ func TestResumeContinuesTheItemNumbers(t *testing.T) {
 		t.Fatalf("the post-resume list continues the counter at #3: last=%+v", last)
 	}
 }
+
+// A scrollback print leaves Bubble Tea's inline renderer with the terminal
+// cursor on the frame's top row (the panel separator, or the input's rule)
+// and it only flushes a View that differs from the last one — an unchanged
+// View is skipped, so the caret sat on the rule until a keystroke changed the
+// frame. The printedMsg ack flips an invisible marker: the next View differs
+// (the renderer flushes and re-parks the cursor in the input box) while no
+// cell changes, so nothing is drawn.
+func TestViewReparksTheCursorAfterAPrint(t *testing.T) {
+	m := newTestModel()
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 40})
+	before := m.View().Content
+	m.Update(printedMsg{})
+	after := m.View().Content
+	if after == before {
+		t.Fatal("the View after a print ack must differ, or the renderer skips the flush and leaves the cursor on the frame's top row")
+	}
+	if ansi.Strip(after) != ansi.Strip(before) {
+		t.Fatal("the difference must be invisible: no cell may change")
+	}
+	if strings.Count(after, "\n") != strings.Count(before, "\n") {
+		t.Fatalf("rows changed: %d -> %d", strings.Count(before, "\n")+1, strings.Count(after, "\n")+1)
+	}
+	// A second print flips it back — still differing from the last flushed
+	// View, which is the only comparison the renderer makes.
+	m.Update(printedMsg{})
+	again := m.View().Content
+	if again == after {
+		t.Fatal("the second ack must flip the marker back, or consecutive prints leave the view equal to the last flushed one")
+	}
+	if ansi.Strip(again) != ansi.Strip(before) {
+		t.Fatal("the flipped marker must stay invisible")
+	}
+	// An ordinary edit after prints renders normally: text in, cursor inside.
+	m.Update(key("x"))
+	if v := m.View(); v.Cursor == nil || !strings.Contains(ansi.Strip(v.Content), "x") {
+		t.Fatalf("an edit after prints keeps the view normal: cursor=%v", v.Cursor)
+	}
+}

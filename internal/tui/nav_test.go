@@ -204,6 +204,52 @@ func TestHistoryRecallAcrossLaunches(t *testing.T) {
 	}
 }
 
+// ↑/↓ walk the whole history, commands included: a recalled command entry
+// (/model, /effort high) must not open the autocomplete dropdown, which would
+// swallow both arrows and freeze the browse; the dropdown returns on the
+// first edit.
+func TestHistoryWalksCommandsWithoutDropdown(t *testing.T) {
+	m := newAgentModel(t)
+	m.input.LoadHistory([]string{"first prompt", "/effort high", "/model", "last thing"})
+	m.syncTextarea()
+	step := func(k, want string) {
+		t.Helper()
+		m.Update(key(k))
+		if got := m.input.Buffer(); got != want {
+			t.Fatalf("%s: buffer %q, want %q", k, got, want)
+		}
+		if got := m.ta.Value(); got != want {
+			t.Fatalf("%s: textarea %q, want %q", k, got, want)
+		}
+		if d := m.dropdown(); d != nil {
+			t.Fatalf("%s: a recalled entry must not open the dropdown: %+v", k, d)
+		}
+	}
+	step("up", "last thing")
+	step("up", "/model")
+	step("up", "/effort high")
+	step("up", "first prompt")
+	step("up", "first prompt") // the oldest entry: nothing older to recall
+	step("down", "/effort high")
+	step("down", "/model")
+	step("down", "last thing")
+	step("down", "")
+	// The first edit clears the recall: the autocomplete is back on the
+	// command word (the argument list opens on the space).
+	m.Update(key("up"))
+	m.Update(key("up"))
+	if m.input.Buffer() != "/model" {
+		t.Fatalf("re-recall: %q", m.input.Buffer())
+	}
+	typeText(m, " ")
+	if m.input.FromHistory() {
+		t.Fatal("typing must clear the recall mark")
+	}
+	if d := m.dropdown(); d == nil || d.cmd != "model" {
+		t.Fatalf("the dropdown must return after an edit: %+v", d)
+	}
+}
+
 // ctrl+r with nothing remembered still answers: the panel says so and esc
 // cancels the search. (The plan's row 13 expected the empty row to be
 // unreachable; at this tree the history branch returns its state before the

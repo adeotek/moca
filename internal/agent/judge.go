@@ -107,6 +107,7 @@ func (a *Agent) judgeCmd(ctx context.Context, command string) (bool, string, err
 		MaxTokens:    judgeMaxTokens,
 		Effort:       m.ClampEffort(llm.EffortMinimal),
 		NoCacheWrite: true,
+		Temperature:  m.Temperature,
 		Messages:     []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{{Type: llm.BlockText, Text: a.judgePayload(command)}}}},
 	}, func(llm.Event) {})
 	// Tools run on the Run goroutine: no extra locking for the totals

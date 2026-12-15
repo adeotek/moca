@@ -400,6 +400,42 @@ func TestModelCanReadGlobalSkillSupportFiles(t *testing.T) {
 	}
 }
 
+// TestModelTemperatureReachesRequests: a model row's temperature is the
+// model's property — the main loop request and the auto-mode judge both
+// carry it, and the adapter puts it on the wire.
+func TestModelTemperatureReachesRequests(t *testing.T) {
+	s := newScript(t, textTurn("done"), textTurn(`{"decision":"ask"}`))
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	testenv.BlankKeys(t)
+	t.Setenv("MOCA_T_KEY", "k")
+	cfg, err := config.Parse([]byte(fmt.Sprintf(
+		`{"model":"fake/m","providers":{"fake":{"baseUrl":%q,"protocol":"openai-completions","auth":"api_key","apiKey":"env:MOCA_T_KEY","models":{"m":{"contextWindow":65536,"temperature":0.25}}}}}`,
+		s.srv.URL)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := Start(StartOptions{Config: cfg, Workdir: t.TempDir(), Mode: ModeYolo, HTTP: s.srv.Client(), Slug: "t"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v := a.request(llm.ToolChoiceAuto).Temperature; v == nil || *v != 0.25 {
+		t.Fatalf("request temperature = %v, want 0.25", v)
+	}
+	if _, err := a.Run(context.Background(), "hi"); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.bodies[0]["temperature"]; got != 0.25 {
+		t.Fatalf("main request body temperature = %v, want 0.25", got)
+	}
+	if _, _, err := a.judgeCmd(context.Background(), "ls"); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.bodies[len(s.bodies)-1]["temperature"]; got != 0.25 {
+		t.Fatalf("judge request body temperature = %v, want 0.25", got)
+	}
+}
+
 // TestMain isolates the package from this host's real environment: an ambient
 // provider key makes a built-in provider ready, and discovery then calls its
 // real endpoint from a unit test (slow, flaky, and it changes the model lists

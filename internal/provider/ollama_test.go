@@ -400,3 +400,93 @@ func TestNoOllamaNoProbe(t *testing.T) {
 		t.Fatalf("without a providers.ollama opt-in nothing is probed (hits=%d): %v", hits.Load(), err)
 	}
 }
+
+// TestOllamaThinkingMetadata: /api/show's thinking object drives the model's
+// level map and default — named levels are the model's own wire names, a
+// boolean control is an off/on pair (off → "none", low → "low"), a model that
+// cannot enable thinking gets no levels — while a server that predates the
+// object keeps the capability-only compatibility map.
+func TestOllamaThinkingMetadata(t *testing.T) {
+	f := newFakeOllama(t)
+	thinkCaps := []string{"completion", "tools", "thinking"}
+	f.tags = []string{"gpt-oss:20b", "gemma4:latest", "onlythink:1b", "nothink:1b", "maxy:1b", "legacy:1b"}
+	f.show["gpt-oss:20b"] = ollamaShow{Capabilities: thinkCaps, Parameters: "num_ctx 131072",
+		Thinking: &ollamaThink{
+			Values:  []thinkVal{{Str: "low"}, {Str: "medium"}, {Str: "high"}},
+			Default: thinkVal{Str: "medium"},
+		}}
+	f.show["gemma4:latest"] = ollamaShow{Capabilities: thinkCaps, Parameters: "num_ctx 131072",
+		Thinking: &ollamaThink{
+			Values:  []thinkVal{{Bool: false, IsBool: true}, {Bool: true, IsBool: true}},
+			Default: thinkVal{Bool: true, IsBool: true},
+		}}
+	f.show["onlythink:1b"] = ollamaShow{Capabilities: thinkCaps, Parameters: "num_ctx 32768",
+		Thinking: &ollamaThink{Values: []thinkVal{{Bool: true, IsBool: true}}}}
+	f.show["nothink:1b"] = ollamaShow{Capabilities: thinkCaps, Parameters: "num_ctx 32768",
+		Thinking: &ollamaThink{Values: []thinkVal{{Bool: false, IsBool: true}}}}
+	f.show["maxy:1b"] = ollamaShow{Capabilities: thinkCaps, Parameters: "num_ctx 32768",
+		Thinking: &ollamaThink{
+			Values:  []thinkVal{{Str: "xhigh"}, {Str: "ultra"}},
+			Default: thinkVal{Str: "ultra"},
+		}}
+	f.show["legacy:1b"] = ollamaShow{Capabilities: thinkCaps, Parameters: "num_ctx 32768"}
+	r := ollamaRegistry(t, f.URL, "")
+	if _, err := r.DiscoverOllama(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	resolve := func(q string) Model {
+		t.Helper()
+		m, _, err := r.Resolve(q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	// gpt-oss-style named levels: off is not offered, and the server's
+	// default is the row's default effort.
+	oss := resolve("ollama/gpt-oss:20b")
+	if oss.ThinkingMode != "openai" || len(oss.ThinkingLevelMap) != 3 {
+		t.Fatalf("gpt-oss: %+v", oss)
+	}
+	if _, has := oss.ThinkingLevelMap[llm.EffortOff]; has {
+		t.Fatal("a model that lists no disabling value must not offer off")
+	}
+	if got := oss.ClampEffort(llm.EffortOff); got != llm.EffortLow {
+		t.Fatalf("off on a thinking-only row clamps to the lowest level, got %q", got)
+	}
+	if got := oss.DefaultEffort(); got != llm.EffortMedium {
+		t.Fatalf("gpt-oss default effort = %q, want the server default medium", got)
+	}
+	// Boolean control: off and one on level, clamped from anything above.
+	gemma := resolve("ollama/gemma4:latest")
+	if gemma.ThinkingLevelMap[llm.EffortOff] != "none" || gemma.ThinkingLevelMap[llm.EffortLow] != "low" || len(gemma.ThinkingLevelMap) != 2 {
+		t.Fatalf("boolean thinking model must offer off and low only: %v", gemma.ThinkingLevelMap)
+	}
+	if got := gemma.ClampEffort(llm.EffortHigh); got != llm.EffortLow {
+		t.Fatalf("high on a boolean model = %q, want low", got)
+	}
+	if got := gemma.DefaultEffort(); got != llm.EffortLow {
+		t.Fatalf("boolean model default = %q, want low (default true)", got)
+	}
+	only := resolve("ollama/onlythink:1b")
+	if _, has := only.ThinkingLevelMap[llm.EffortOff]; has || only.ThinkingMode != "openai" || len(only.ThinkingLevelMap) != 1 {
+		t.Fatalf("always-thinking model must offer one on level and no off: %+v", only)
+	}
+	if got := only.ClampEffort(llm.EffortOff); got != llm.EffortLow {
+		t.Fatalf("onlythink off clamps = %q", got)
+	}
+	if none := resolve("ollama/nothink:1b"); none.ThinkingMode != "none" || len(none.ThinkingLevelMap) != 0 {
+		t.Fatalf("values: [false] means no thinking support: %+v", none)
+	}
+	max := resolve("ollama/maxy:1b")
+	if max.ThinkingLevelMap[llm.EffortMax] != "ultra" || max.ThinkingLevelMap[llm.EffortXHigh] != "xhigh" || max.DefaultEffort() != llm.EffortMax {
+		t.Fatalf("named levels and default: %v %q", max.ThinkingLevelMap, max.DefaultEffort())
+	}
+	leg := resolve("ollama/legacy:1b")
+	if leg.ThinkingMode != "openai" || leg.ThinkingLevelMap[llm.EffortOff] != "none" || leg.ThinkingLevelMap[llm.EffortHigh] != "high" || len(leg.ThinkingLevelMap) != 4 {
+		t.Fatalf("legacy capability-only map: %+v", leg)
+	}
+	if got := leg.DefaultEffort(); got != llm.EffortMedium {
+		t.Fatalf("legacy default = %q, want medium", got)
+	}
+}

@@ -179,3 +179,59 @@ func TestPasteNormalizesLineEndings(t *testing.T) {
 		t.Fatal("chip must expand, with normalized newlines")
 	}
 }
+
+// FromHistory marks a recalled entry (not a draft being typed): an unchanged
+// SetBuffer — a key the textarea swallowed, cursor movement — keeps the mark,
+// every real edit drops it, and a recalled multi-line entry can be stepped
+// away from at its first/last line while a multi-line draft still blocks ↑.
+func TestHistoryRecallMarkAndMultilineStep(t *testing.T) {
+	in := NewInput()
+	in.LoadHistory([]string{"older", "multi\nline", "newer"})
+	if !in.HistoryPrev() || in.Buffer() != "newer" || !in.FromHistory() {
+		t.Fatalf("recall marks the buffer: %q fromHistory=%v", in.Buffer(), in.FromHistory())
+	}
+	in.SetBuffer("newer")
+	if !in.FromHistory() {
+		t.Fatal("a same-value SetBuffer must keep the recall mark")
+	}
+	in.SetBuffer("newer!")
+	if in.FromHistory() {
+		t.Fatal("an edit clears the recall mark")
+	}
+	in2 := NewInput()
+	in2.LoadHistory([]string{"older", "multi\nline", "newer"})
+	if !in2.HistoryPrev() || !in2.HistoryPrev() || in2.Buffer() != "multi\nline" || !in2.FromHistory() {
+		t.Fatalf("recalled multi-line entry: %q", in2.Buffer())
+	}
+	if !in2.HistoryPrev() || in2.Buffer() != "older" {
+		t.Fatalf("a recalled multi-line entry must not wall off the older entries: %q", in2.Buffer())
+	}
+	for _, want := range []string{"multi\nline", "newer", ""} {
+		if !in2.HistoryNext() || in2.Buffer() != want {
+			t.Fatalf("down walks back through the multi-line entry to the draft: want %q, got %q", want, in2.Buffer())
+		}
+	}
+	in3 := NewInput()
+	in3.LoadHistory([]string{"x"})
+	in3.Insert("draft\ntyped")
+	if in3.HistoryPrev() {
+		t.Fatal("a typed multi-line draft must not be replaced by ↑")
+	}
+	for name, mutate := range map[string]func(*Input){
+		"Insert":      func(x *Input) { x.Insert("x") },
+		"Paste":       func(x *Input) { x.Paste("x") },
+		"Prepend":     func(x *Input) { x.Prepend([]string{"x"}) },
+		"ToggleChips": func(x *Input) { x.ToggleChips() },
+		"Submit":      func(x *Input) { x.Submit() },
+	} {
+		x := NewInput()
+		x.LoadHistory([]string{"/model"})
+		if !x.HistoryPrev() || !x.FromHistory() {
+			t.Fatalf("%s setup: recall", name)
+		}
+		mutate(x)
+		if x.FromHistory() {
+			t.Errorf("%s must clear the recall mark", name)
+		}
+	}
+}

@@ -110,8 +110,46 @@ type ollamaTags struct {
 }
 
 type ollamaShow struct {
-	Capabilities []string `json:"capabilities"`
-	Parameters   string   `json:"parameters"`
+	Capabilities []string     `json:"capabilities"`
+	Parameters   string       `json:"parameters"`
+	Thinking     *ollamaThink `json:"thinking"`
+}
+
+// ollamaThink is the per-model thinking metadata /api/show publishes: the
+// values the model's think control accepts (booleans for on/off, or
+// model-defined level names) and the value Ollama uses when none is set.
+type ollamaThink struct {
+	Values  []thinkVal `json:"values"`
+	Default thinkVal   `json:"default"`
+}
+
+// thinkVal is one boolean-or-string thinking control value.
+type thinkVal struct {
+	IsBool bool
+	Bool   bool
+	Str    string
+	Set    bool
+}
+
+func (v *thinkVal) UnmarshalJSON(b []byte) error {
+	var s string
+	if err := json.Unmarshal(b, &s); err == nil {
+		v.Str, v.Set = s, true
+		return nil
+	}
+	var bv bool
+	if err := json.Unmarshal(b, &bv); err == nil {
+		v.Bool, v.IsBool, v.Set = bv, true, true
+		return nil
+	}
+	return fmt.Errorf("thinking value: want a string or a boolean, got %s", b)
+}
+
+func (v thinkVal) MarshalJSON() ([]byte, error) {
+	if v.IsBool {
+		return json.Marshal(v.Bool)
+	}
+	return json.Marshal(v.Str)
 }
 
 var numCtxRe = regexp.MustCompile(`(?m)^\s*num_ctx\s+(\d+)`)
@@ -143,11 +181,95 @@ func modelFromShow(id string, sh ollamaShow, known bool) (m Model, window int, r
 	m = Model{Provider: "ollama", ID: id, Protocol: "openai-completions", ContextWindow: window,
 		MaxOutput: min(max(window/4, 2048), 16384), ThinkingMode: "none",
 		CostKnown: true} // a local server: free, and known to be
-	if slices.Contains(caps, "thinking") {
+	switch {
+	case sh.Thinking != nil && len(sh.Thinking.Values) > 0:
+		// Current servers publish the model's thinking controls: the level
+		// map and the default are the server's own answers, not a guess.
+		if levels := ollamaThinkingLevels(sh.Thinking); len(levels) > 0 {
+			m.ThinkingMode, m.ThinkingLevelMap = "openai", levels
+			m.PreferredEffort = ollamaDefaultEffort(sh.Thinking, levels)
+		}
+	case slices.Contains(caps, "thinking"):
+		// A server that predates the metadata reports only the capability;
+		// the compatibility aliases are the best map it can take.
 		m.ThinkingMode = "openai"
 		m.ThinkingLevelMap = map[llm.Effort]string{llm.EffortOff: "none", llm.EffortLow: "low", llm.EffortMedium: "medium", llm.EffortHigh: "high"}
 	}
 	return m, window, reported
+}
+
+// ollamaThinkingLevels turns /api/show's thinking.values into a level map.
+// Named levels are applied as the model's own wire names (Ollama resolves an
+// unsupported name to the model default, so only names it lists are mapped;
+// "ultra" is its max alias). Booleans are the on/off control: false disables
+// thinking (off → "none"), true enables it through the lowest compatibility
+// level (low → "low"), so a boolean-only model offers off and low. A model
+// that cannot enable thinking (values: [false]) returns nil.
+func ollamaThinkingLevels(t *ollamaThink) map[llm.Effort]string {
+	out := map[llm.Effort]string{}
+	canOn, named := false, false
+	for _, v := range t.Values {
+		if v.IsBool {
+			if v.Bool {
+				canOn = true
+			} else {
+				out[llm.EffortOff] = "none"
+			}
+			continue
+		}
+		switch name := strings.ToLower(strings.TrimSpace(v.Str)); name {
+		case "none", "off":
+			out[llm.EffortOff] = "none"
+		case "minimal", "low", "medium", "high", "xhigh", "max":
+			out[llm.Effort(name)] = name
+			canOn, named = true, true
+		case "ultra":
+			out[llm.EffortMax] = "ultra"
+			canOn, named = true, true
+		}
+	}
+	if !canOn {
+		return nil
+	}
+	if !named {
+		out[llm.EffortLow] = "low"
+	}
+	return out
+}
+
+// ollamaDefaultEffort maps /api/show's thinking.default onto a level of the
+// map — the model's own default for a fresh session ("" leaves moca's).
+func ollamaDefaultEffort(t *ollamaThink, levels map[llm.Effort]string) llm.Effort {
+	if !t.Default.Set {
+		return ""
+	}
+	if t.Default.IsBool {
+		if !t.Default.Bool {
+			if _, ok := levels[llm.EffortOff]; ok {
+				return llm.EffortOff
+			}
+			return ""
+		}
+		for _, lvl := range llm.Efforts { // true: the lowest on level
+			if _, ok := levels[lvl]; ok && lvl != llm.EffortOff {
+				return lvl
+			}
+		}
+		return ""
+	}
+	name := strings.ToLower(strings.TrimSpace(t.Default.Str))
+	if name == "none" || name == "off" {
+		if _, ok := levels[llm.EffortOff]; ok {
+			return llm.EffortOff
+		}
+		return ""
+	}
+	for lvl, wire := range levels {
+		if strings.ToLower(wire) == name {
+			return lvl
+		}
+	}
+	return ""
 }
 
 // DiscoverOllama (re)reads the server's models into the registry. Models

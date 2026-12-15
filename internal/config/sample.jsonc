@@ -32,6 +32,10 @@
     "opencode-go": { "auth": "api_key", "apiKey": "env:OPENCODE_API_KEY" },  // OpenCode Go tier (subscription)
     "opencode":    { "auth": "api_key", "apiKey": "env:OPENCODE_API_KEY" },  // OpenCode Zen, pay-as-you-go — same account key unless overridden
     "openrouter":  { "auth": "api_key", "apiKey": "env:OPENROUTER_API_KEY" } // one key, many models; ids keep their vendor prefix
+    // A model row may also set "temperature" (0..2; 0..1 on anthropic-messages)
+    // and, for a server that does not publish its reasoning levels, its thinking
+    // knob: "thinkingMode" ("none"|"openai"|"effort-object"|"adaptive"|"budget")
+    // plus "thinkingLevelMap": { "low": "low", "medium": "medium", "high": "high" }.
     // A custom or local provider (vLLM, LM Studio, Ollama, a gateway):
     // "vllm": {
     //   "baseUrl": "http://localhost:8000/v1",
@@ -39,9 +43,11 @@
     //   "protocol": "openai-completions",            // required for a custom provider
     //   "auth": "api_key", "apiKey": "env:VLLM_API_KEY",
     //   "models": { "qwen3-coder": { "contextWindow": 131072, "maxOutputTokens": 32768,
+    //                                "temperature": 0.2, "thinkingMode": "openai",
+    //                                "thinkingLevelMap": { "low": "low", "medium": "medium", "high": "high" },
     //                                "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 } } }
     // },
-    // "ollama": { "baseUrl": "http://localhost:11434" }   // local provider; models are discovered
+    // "ollama": { "baseUrl": "http://localhost:11434" }   // local provider; models and their thinking levels are discovered
   },
 
   // ---------------------------------------------------------------------------

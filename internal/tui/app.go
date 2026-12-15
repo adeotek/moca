@@ -188,6 +188,13 @@ type model struct {
 	// settling says a settleMsg is already scheduled (padForShrink).
 	guard    padGuard
 	settling bool
+	// repark flips when a scrollback print is acknowledged (printedMsg): View
+	// appends an invisible zero-width marker so the next frame differs from
+	// the last flushed one and the inline renderer re-parks the terminal
+	// cursor in the input box (after a print it leaves the cursor on the
+	// frame's top row — the panel separator or the input's rule — and skips
+	// flushing an unchanged view, so the caret sat there until a keystroke).
+	repark bool
 	// runStart, runGen and spin drive the activity line: when the run began,
 	// which run's ticks are live, and the spinner frame.
 	runStart time.Time
@@ -537,6 +544,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil // the re-render drops an expired hint
 	case printedMsg:
 		m.outBusy = false
+		m.repark = !m.repark
 		return m, m.hold(m.flush())
 	case spinMsg:
 		if !m.busy() || msg.gen != m.runGen {
@@ -843,13 +851,13 @@ func (m *model) handleKey(k tea.KeyPressMsg) tea.Cmd {
 		m.syncTextarea()
 		return nil
 	case "up":
-		if m.ta.Line() == 0 && !strings.Contains(m.input.Buffer(), "\n") && m.input.HistoryPrev() {
+		if m.ta.Line() == 0 && (!strings.Contains(m.input.Buffer(), "\n") || m.input.FromHistory()) && m.input.HistoryPrev() {
 			m.syncTextarea()
 			return nil
 		}
 		return m.forward(k)
 	case "down":
-		if m.ta.Line() >= m.ta.LineCount()-1 && !strings.Contains(m.input.Buffer(), "\n") && m.input.HistoryNext() {
+		if m.ta.Line() >= m.ta.LineCount()-1 && (!strings.Contains(m.input.Buffer(), "\n") || m.input.FromHistory()) && m.input.HistoryNext() {
 			m.syncTextarea()
 			return nil
 		}
@@ -1975,6 +1983,13 @@ func (m *model) View() tea.View {
 		cursorY = cur.Position.Y
 	}
 	sb.WriteString(m.padForShrink(rows, cursorY))
+	if m.repark {
+		// Zero-width (an SGR reset): the content differs from the last flushed
+		// View, so the renderer takes the flush and moves the cursor back to
+		// the input, but no cell changes — nothing is drawn. Toggled per
+		// scrollback print in printedMsg.
+		sb.WriteString("\x1b[0m")
+	}
 	v := tea.NewView(sb.String())
 	// The terminal's own cursor, parked in the input box: besides showing the
 	// caret it pins the renderer's remembered cursor row inside the frame

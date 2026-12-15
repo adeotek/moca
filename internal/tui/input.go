@@ -25,20 +25,42 @@ type Input struct {
 	history     []string
 	hpos        int
 	draft       string
+	recalled    bool // the buffer is a recalled history entry, not a draft being typed
 	lastEmptyCC time.Time
 }
 
 func NewInput() *Input { return &Input{} }
 
-func (in *Input) SetBuffer(s string) { in.buf = s }
-func (in *Input) Buffer() string     { return in.buf }
-func (in *Input) Insert(s string)    { in.buf += s }
+func (in *Input) SetBuffer(s string) {
+	if s != in.buf {
+		in.recalled = false
+	}
+	in.buf = s
+}
+func (in *Input) Buffer() string { return in.buf }
+func (in *Input) Insert(s string) {
+	if s != "" {
+		in.recalled = false
+	}
+	in.buf += s
+}
+
+// FromHistory reports whether the buffer is a recalled history entry rather
+// than a draft being typed. The autocomplete dropdown stays closed on one, so
+// ↑/↓ keep walking the history through commands: a recalled `/model` or
+// `/effort high` would otherwise open the list and swallow the arrows.
+func (in *Input) FromHistory() bool { return in.recalled }
 
 func lineCount(s string) int { return strings.Count(strings.TrimSuffix(s, "\n"), "\n") + 1 }
 
 // Paste appends the paste at the end of the buffer (see Prepare for the
 // cursor-relative form the glue uses).
-func (in *Input) Paste(s string) { in.buf += in.Prepare(s) }
+func (in *Input) Paste(s string) {
+	if s != "" {
+		in.recalled = false
+	}
+	in.buf += in.Prepare(s)
+}
 
 // Prepare registers a paste and returns the text to insert at the cursor:
 // the content verbatim, or a chip marker for a paste over the line threshold
@@ -99,6 +121,7 @@ func (in *Input) Display() string { return Sanitize(in.buf) }
 // identical typed text), falling back to string matching when the buffer was
 // edited under it.
 func (in *Input) ToggleChips() {
+	in.recalled = false
 	anyCollapsed := false
 	for _, p := range in.pastes {
 		if !p.expanded && !p.unsafe && strings.Contains(in.buf, p.marker) {
@@ -123,7 +146,7 @@ func (in *Input) ToggleChips() {
 	}
 }
 
-func (in *Input) clear() { in.buf, in.pastes = "", nil }
+func (in *Input) clear() { in.buf, in.pastes, in.recalled = "", nil, false }
 
 // Submit returns the message and clears the buffer; history keeps the
 // expanded text (recall is explicit).
@@ -144,15 +167,18 @@ func (in *Input) setFromHistory(s string) {
 	in.clear()
 	if hasControl(s) {
 		in.Paste(s)
-		return
+	} else {
+		in.buf = s
 	}
-	in.buf = s
+	in.recalled = true
 }
 
 // HistoryPrev recalls the previous entry; the glue calls it only when the
-// cursor is on the first line and the buffer is single-line.
+// cursor is on the first line. A multi-line draft being typed stays put
+// (textarea handles ↑), but a recalled entry — history, not a draft — can be
+// stepped away from, or one multi-line entry would wall off everything older.
 func (in *Input) HistoryPrev() bool {
-	if strings.Contains(in.buf, "\n") || in.hpos == 0 {
+	if (strings.Contains(in.buf, "\n") && !in.recalled) || in.hpos == 0 {
 		return false
 	}
 	if in.hpos == len(in.history) {
@@ -164,7 +190,7 @@ func (in *Input) HistoryPrev() bool {
 }
 
 func (in *Input) HistoryNext() bool {
-	if strings.Contains(in.buf, "\n") || in.hpos >= len(in.history) {
+	if (strings.Contains(in.buf, "\n") && !in.recalled) || in.hpos >= len(in.history) {
 		return false
 	}
 	in.hpos++
@@ -213,6 +239,7 @@ func (in *Input) Prepend(texts []string) {
 	if len(texts) == 0 {
 		return
 	}
+	in.recalled = false
 	pre := strings.Join(texts, "\n")
 	if in.buf != "" {
 		pre += "\n"

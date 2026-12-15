@@ -92,6 +92,14 @@ func (c *Config) UseProvider(name string) {
 
 var Protocols = []string{"anthropic-messages", "openai-completions", "openai-responses"}
 
+// ThinkingModes are the thinking knobs a model row may declare
+// (providers.<name>.models.<id>.thinkingMode): the vocabulary
+// provider.Model.ThinkingMode uses (§5). none = no thinking; openai =
+// reasoning_effort on completions / reasoning.effort on responses;
+// effort-object = OpenRouter's reasoning:{effort}; adaptive and budget are
+// the anthropic-messages modes.
+var ThinkingModes = []string{"none", "openai", "effort-object", "adaptive", "budget"}
+
 // OAuthUnsupported lists providers whose subscription OAuth was rejected by
 // the phase-7 policy gate (docs/specs/oauth-verification.md): config
 // `auth: "oauth"` for one of these is an error citing the reason. openai's
@@ -326,6 +334,17 @@ type ModelOverride struct {
 	ContextWindow   int         `json:"contextWindow,omitempty"`
 	MaxOutputTokens int         `json:"maxOutputTokens,omitempty"`
 	Cost            *CostConfig `json:"cost,omitempty"`
+	// Temperature, when set, is sent as the request's `temperature` on every
+	// protocol that accepts one (0..2; 0..1 on anthropic-messages). Absent
+	// sends nothing and leaves the provider's default alone.
+	Temperature *float64 `json:"temperature,omitempty"`
+	// ThinkingMode overrides the row's thinking knob (§5) and
+	// ThinkingLevelMap its level → wire-value map — the escape hatch for a
+	// model whose server does not publish its reasoning levels (a custom
+	// OpenAI-compatible server, or an Ollama model discovery mis-reads).
+	// A level map requires a thinking mode other than none.
+	ThinkingMode     string            `json:"thinkingMode,omitempty"`
+	ThinkingLevelMap map[string]string `json:"thinkingLevelMap,omitempty"`
 }
 
 type CostConfig struct {
@@ -793,6 +812,20 @@ func (c Config) Validate() error {
 			}
 			if m.ContextWindow != 0 && m.ContextWindow < MinContextWindow {
 				return fmt.Errorf("providers.%s.models.%s: contextWindow %d below the %d minimum", name, mid, m.ContextWindow, MinContextWindow)
+			}
+			if m.ThinkingMode != "" && !slices.Contains(ThinkingModes, m.ThinkingMode) {
+				return fmt.Errorf("providers.%s.models.%s.thinkingMode %q unknown (want %s)", name, mid, m.ThinkingMode, strings.Join(ThinkingModes, "|"))
+			}
+			for lvl, wire := range m.ThinkingLevelMap {
+				if !slices.Contains(Efforts, lvl) {
+					return fmt.Errorf("providers.%s.models.%s.thinkingLevelMap: unknown level %q (want %s)", name, mid, lvl, strings.Join(Efforts, ", "))
+				}
+				if strings.TrimSpace(wire) == "" {
+					return fmt.Errorf("providers.%s.models.%s.thinkingLevelMap.%s must not be empty", name, mid, lvl)
+				}
+			}
+			if t := m.Temperature; t != nil && (*t < 0 || *t > 2) {
+				return fmt.Errorf("providers.%s.models.%s.temperature %g out of range (0..2; 0..1 on anthropic-messages)", name, mid, *t)
 			}
 		}
 	}

@@ -440,15 +440,16 @@ func (a *Agent) request(choice llm.ToolChoice) llm.Request {
 	// per-project text without the per-session date/git lines (§7, §14).
 	system, tail := SplitSystemPrompt(a.opts.System)
 	return llm.Request{
-		Model:      a.model.ID,
-		System:     system,
-		SystemTail: tail,
-		Messages:   TransformHistory(msgs, a.model.Qualified()),
-		Tools:      a.opts.Tools.Specs(),
-		ToolChoice: choice,
-		CacheKey:   a.cacheKey(),
-		MaxTokens:  a.turnMaxTokens(),
-		Effort:     a.turnEffort(),
+		Model:       a.model.ID,
+		System:      system,
+		SystemTail:  tail,
+		Messages:    TransformHistory(msgs, a.model.Qualified()),
+		Tools:       a.opts.Tools.Specs(),
+		ToolChoice:  choice,
+		CacheKey:    a.cacheKey(),
+		MaxTokens:   a.turnMaxTokens(),
+		Effort:      a.turnEffort(),
+		Temperature: a.model.Temperature,
 	}
 }
 

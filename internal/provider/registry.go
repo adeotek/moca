@@ -127,6 +127,44 @@ func (r *Registry) applyModelOverrides(pname string, p config.ProviderConfig) er
 		if o.Cost != nil {
 			m.Cost, m.CostKnown = *o.Cost, true
 		}
+		if o.ThinkingMode != "" {
+			m.ThinkingMode = o.ThinkingMode
+			if m.ThinkingMode == "none" {
+				m.ThinkingLevelMap, m.PreferredEffort = nil, ""
+			}
+			if m.ThinkingMode == "budget" {
+				// budget_tokens comes from MaxTokens and the effort, never
+				// from map values: the level set is the curated budget one.
+				m.ThinkingLevelMap = anthropicBudget
+			}
+		}
+		if len(o.ThinkingLevelMap) > 0 {
+			if m.ThinkingMode == "" || m.ThinkingMode == "none" {
+				return fmt.Errorf("providers.%s.models.%s: thinkingLevelMap needs a thinkingMode other than none (want %s)", pname, mid, strings.Join(config.ThinkingModes, "|"))
+			}
+			levels := make(map[llm.Effort]string, len(o.ThinkingLevelMap))
+			for lvl, wire := range o.ThinkingLevelMap {
+				levels[llm.Effort(lvl)] = wire
+			}
+			m.ThinkingLevelMap = levels
+		}
+		if m.ThinkingMode != "" && m.ThinkingMode != "none" && len(m.ThinkingLevelMap) == 0 {
+			return fmt.Errorf("providers.%s.models.%s: thinkingMode %q needs a thinkingLevelMap (levels: %s)", pname, mid, m.ThinkingMode, strings.Join(config.Efforts, ", "))
+		}
+		if o.Temperature != nil {
+			if m.Protocol == "anthropic-messages" {
+				if *o.Temperature > 1 {
+					return fmt.Errorf("model %q: temperature %g is out of range for anthropic-messages (0..1)", q, *o.Temperature)
+				}
+				if m.ThinkingMode == "adaptive" {
+					// The adapter drops temperature on any request that sends
+					// a thinking block, and adaptive rows always send one:
+					// a configured value would never take effect.
+					return fmt.Errorf("model %q: temperature is not available on an adaptive-thinking anthropic row (thinking is always on; set thinkingMode \"none\" to use it)", q)
+				}
+			}
+			m.Temperature = o.Temperature
+		}
 		r.models[q] = m
 	}
 	return nil

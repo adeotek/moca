@@ -309,3 +309,16 @@ func TestResponsesCacheKey(t *testing.T) {
 		t.Fatalf("the subscription route keeps it: %v", v)
 	}
 }
+
+// TestResponsesTemperature: the responses body carries temperature only when
+// the model row sets one (0 is a value, not absent).
+func TestResponsesTemperature(t *testing.T) {
+	a := newOpenAIResponses(Model{ID: "gpt"}, "http://x/v1", keyCred("K"), http.DefaultClient).(*responsesAdapter)
+	if _, has := a.body(llm.Request{Model: "gpt"}, false)["temperature"]; has {
+		t.Fatal("no configured temperature must send no field")
+	}
+	temp := 0.0
+	if got, has := a.body(llm.Request{Model: "gpt", Temperature: &temp}, false)["temperature"]; !has || got != 0.0 {
+		t.Fatalf("temperature = %v (has=%v), want 0", got, has)
+	}
+}

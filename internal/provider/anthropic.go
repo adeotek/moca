@@ -112,14 +112,23 @@ func (a *anthropicAdapter) body(req llm.Request) map[string]any {
 		}
 	}
 	b["messages"] = msgs
+	thinkingSent := false
 	switch a.m.ThinkingMode {
 	case "adaptive":
 		b["thinking"] = map[string]any{"type": "adaptive", "display": "summarized"}
 		b["output_config"] = map[string]any{"effort": a.m.ThinkingLevelMap[req.Effort]}
+		thinkingSent = true
 	case "budget":
 		if n := a.m.BudgetTokens(req.MaxTokens, req.Effort); req.Effort != llm.EffortOff && n > 0 {
 			b["thinking"] = map[string]any{"type": "enabled", "budget_tokens": n}
+			thinkingSent = true
 		}
+	}
+	// Thinking requires default sampling: a temperature on a request that
+	// sends a thinking block is a 400, so it is dropped there (the
+	// configured value still applies whenever thinking is off).
+	if req.Temperature != nil && !thinkingSent {
+		b["temperature"] = *req.Temperature
 	}
 	return b
 }
