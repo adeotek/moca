@@ -124,12 +124,17 @@ type Request struct {
 	// (anthropic) sends it as a second system block so the breakpoint on the
 	// head covers the fixed and per-project text only (§7); every other
 	// protocol sends FullSystem().
-	SystemTail   string
-	Messages     []Message
-	Tools        []ToolSpec
-	ToolChoice   ToolChoice
-	MaxTokens    int
-	Effort       Effort
+	SystemTail string
+	Messages   []Message
+	Tools      []ToolSpec
+	ToolChoice ToolChoice
+	MaxTokens  int
+	Effort     Effort
+	// Temperature is the model's configured sampling temperature
+	// (providers.<name>.models.<id>.temperature); nil sends nothing.
+	// Anthropic thinking requires it unset — the adapter omits it whenever a
+	// request sends a thinking block.
+	Temperature  *float64
 	NoCacheWrite bool // compaction summaries: never write the prompt cache (§6)
 	// CacheKey routes a session's requests to the same prompt cache where
 	// the protocol supports it (openai prompt_cache_key); "" sends nothing.

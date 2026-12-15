@@ -545,3 +545,30 @@ func TestAnthropicCredentialHeaders(t *testing.T) {
 		t.Fatalf("credential headers must be applied: %v", hdr)
 	}
 }
+
+// TestAnthropicTemperature: temperature rides the body only when the request
+// sends no thinking block — Anthropic rejects a custom temperature alongside
+// thinking, and adaptive rows send thinking on every request.
+func TestAnthropicTemperature(t *testing.T) {
+	temp := 0.3
+	plain := newAnthropic(Model{ID: "m", ThinkingMode: "none"}, "http://x", keyCred("K"), http.DefaultClient).(*anthropicAdapter)
+	if got := plain.body(llm.Request{Model: "m", MaxTokens: 8192, Temperature: &temp})["temperature"]; got != 0.3 {
+		t.Fatalf("temperature on a no-thinking row = %v, want 0.3", got)
+	}
+	if _, has := plain.body(llm.Request{Model: "m", MaxTokens: 8192})["temperature"]; has {
+		t.Fatal("no configured temperature must send no field")
+	}
+	adaptive := newAnthropic(Model{ID: "m", MaxOutput: 128000, ThinkingMode: "adaptive", ThinkingLevelMap: anthropicAdaptive},
+		"http://x", keyCred("K"), http.DefaultClient).(*anthropicAdapter)
+	if _, has := adaptive.body(llm.Request{Model: "m", MaxTokens: 8192, Effort: llm.EffortMedium, Temperature: &temp})["temperature"]; has {
+		t.Fatal("adaptive thinking is always sent: temperature must be dropped")
+	}
+	budget := newAnthropic(Model{ID: "m", MaxOutput: 64000, ThinkingMode: "budget", ThinkingLevelMap: anthropicBudget},
+		"http://x", keyCred("K"), http.DefaultClient).(*anthropicAdapter)
+	if _, has := budget.body(llm.Request{Model: "m", MaxTokens: 8192, Effort: llm.EffortMedium, Temperature: &temp})["temperature"]; has {
+		t.Fatal("budget thinking with effort on: temperature must be dropped")
+	}
+	if got := budget.body(llm.Request{Model: "m", MaxTokens: 8192, Effort: llm.EffortOff, Temperature: &temp})["temperature"]; got != 0.3 {
+		t.Fatalf("budget with thinking off keeps temperature: %v", got)
+	}
+}

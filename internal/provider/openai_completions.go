@@ -87,6 +87,9 @@ func (a *completionsAdapter) body(req llm.Request) map[string]any {
 	if a.cacheKey && req.CacheKey != "" {
 		b["prompt_cache_key"] = req.CacheKey
 	}
+	if req.Temperature != nil {
+		b["temperature"] = *req.Temperature
+	}
 	if len(req.Tools) > 0 {
 		tools := make([]map[string]any, len(req.Tools))
 		for i, t := range req.Tools {

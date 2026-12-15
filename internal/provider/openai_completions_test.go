@@ -255,3 +255,16 @@ func TestCompletionsReasoningObjectMode(t *testing.T) {
 		t.Fatal("openai mode must not send the object")
 	}
 }
+
+// TestCompletionsTemperature: a model row's temperature rides the request
+// body; an absent one sends nothing and leaves the provider default alone.
+func TestCompletionsTemperature(t *testing.T) {
+	a := newOpenAICompletions(Model{ID: "qwen"}, "http://x/v1", keyCred("K"), http.DefaultClient).(*completionsAdapter)
+	if _, has := a.body(llm.Request{Model: "qwen"})["temperature"]; has {
+		t.Fatal("no configured temperature must send no field")
+	}
+	temp := 0.2
+	if got := a.body(llm.Request{Model: "qwen", Temperature: &temp})["temperature"]; got != 0.2 {
+		t.Fatalf("temperature = %v, want 0.2", got)
+	}
+}

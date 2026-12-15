@@ -158,6 +158,7 @@ func (a *Agent) reviewCall(ctx context.Context, m provider.Model, ad provider.Ad
 		MaxTokens:    maxTok,
 		Effort:       effort,
 		NoCacheWrite: true,
+		Temperature:  m.Temperature,
 	}, func(llm.Event) {})
 	u := resp.Usage
 	cost := m.CostOf(u)

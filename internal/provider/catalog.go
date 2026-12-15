@@ -37,6 +37,13 @@ type Model struct {
 	// UI renders `—` instead of claiming $0.00. Curated and declared rows are
 	// known by construction.
 	CostKnown bool
+	// Temperature is the model row's configured sampling temperature
+	// (providers.<name>.models.<id>.temperature); nil sends nothing.
+	Temperature *float64
+	// PreferredEffort is the level a fresh session starts at when neither
+	// --effort nor modelEffort names one: a model's own advertised default
+	// (Ollama /api/show thinking.default). Empty means medium, clamped.
+	PreferredEffort llm.Effort
 	// WindowAssumed marks a ContextWindow that was substituted because the
 	// provider published none (16384): the startup warning and the picker both
 	// say so, and declaring a window clears it.
@@ -91,7 +98,12 @@ func (m Model) ClampEffort(e llm.Effort) llm.Effort {
 	return best
 }
 
-func (m Model) DefaultEffort() llm.Effort { return m.ClampEffort(llm.EffortMedium) }
+func (m Model) DefaultEffort() llm.Effort {
+	if m.PreferredEffort != "" {
+		return m.ClampEffort(m.PreferredEffort)
+	}
+	return m.ClampEffort(llm.EffortMedium)
+}
 
 func (m Model) MaxTokens(reserve int) int { return min(m.MaxOutput, reserve) }
 

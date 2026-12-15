@@ -465,3 +465,48 @@ func TestStoreOnlyAPIKeyConfig(t *testing.T) {
 		t.Fatalf("bearer: %q", hdr.Get("Authorization"))
 	}
 }
+
+// TestDeclaredModelThinkingAndTemperature: the config row is the escape hatch
+// for a model whose server publishes no reasoning levels — thinkingMode and
+// thinkingLevelMap build the map, temperature rides the row — and an
+// inconsistent combination is refused at construction instead of silently
+// doing nothing.
+func TestDeclaredModelThinkingAndTemperature(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	r, err := NewRegistry(mustCfg(t, `{"providers":{
+		"vllm":{"baseUrl":"http://127.0.0.1:1/v1","protocol":"openai-completions","auth":"api_key","models":{
+			"qwen3":{"contextWindow":131072,"temperature":0.2,"thinkingMode":"openai","thinkingLevelMap":{"low":"low","medium":"medium","high":"high"}},
+			"plain":{"contextWindow":32768,"temperature":0}}},
+		"ollama":{"models":{"declared:3b":{"contextWindow":65536,"thinkingMode":"openai","thinkingLevelMap":{"low":"low","high":"high"}}}}}}`), http.DefaultClient, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, _, err := r.Resolve("vllm/qwen3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.ThinkingMode != "openai" || m.ClampEffort(llm.EffortMedium) != llm.EffortMedium || m.ClampEffort(llm.EffortOff) != llm.EffortLow {
+		t.Fatalf("declared thinking map: %+v", m)
+	}
+	if m.Temperature == nil || *m.Temperature != 0.2 {
+		t.Fatalf("declared temperature: %v", m.Temperature)
+	}
+	p, _, err := r.Resolve("vllm/plain")
+	if err != nil || p.Temperature == nil || *p.Temperature != 0 || p.ThinkingMode != "none" {
+		t.Fatalf("temperature 0 is a value, not absent: %+v %v", p, err)
+	}
+	if o, _, err := r.Resolve("ollama/declared:3b"); err != nil || o.ThinkingMode != "openai" ||
+		o.ClampEffort(llm.EffortHigh) != llm.EffortHigh || o.ClampEffort(llm.EffortOff) != llm.EffortLow {
+		t.Fatalf("declared ollama model: %+v %v", o, err)
+	}
+	for src, want := range map[string]string{
+		`{"providers":{"ollama":{"models":{"x:1b":{"contextWindow":32768,"thinkingMode":"openai"}}}}}`:                                                                      "needs a thinkingLevelMap",
+		`{"providers":{"ollama":{"models":{"x:1b":{"contextWindow":32768,"thinkingLevelMap":{"low":"low"}}}}}}`:                                                             "thinkingLevelMap needs a thinkingMode",
+		`{"model":"anthropic/claude-sonnet-5-5","providers":{"anthropic":{"auth":"api_key","apiKey":"env:MOCA_T_KEY","models":{"claude-sonnet-5-5":{"temperature":1.5}}}}}`: "out of range for anthropic-messages",
+		`{"model":"anthropic/claude-sonnet-5-5","providers":{"anthropic":{"auth":"api_key","apiKey":"env:MOCA_T_KEY","models":{"claude-sonnet-5-5":{"temperature":0.5}}}}}`: "adaptive-thinking",
+	} {
+		if _, err := NewRegistry(mustCfg(t, src), http.DefaultClient, nil); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: err = %v, want %q", src, err, want)
+		}
+	}
+}

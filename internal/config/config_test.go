@@ -633,3 +633,34 @@ func TestDefaultShellAllowWindows(t *testing.T) {
 		}
 	}
 }
+
+// TestModelOverrideValidation: the per-model override keys validate at load —
+// temperature range, the thinking-mode vocabulary, level-map keys and values —
+// so a bad override is a config error naming the key, not a request-time 400.
+func TestModelOverrideValidation(t *testing.T) {
+	mk := func(fields string) string {
+		return `{"providers":{"vllm":{"baseUrl":"http://x/v1","protocol":"openai-completions","auth":"api_key","models":{"q":{"contextWindow":65536` +
+			fields + `}}}}}`
+	}
+	c, err := Parse([]byte(mk(`,"temperature":0.7,"thinkingMode":"openai","thinkingLevelMap":{"low":"low","high":"high"}`)))
+	if err != nil {
+		t.Fatalf("valid override: %v", err)
+	}
+	m := c.Providers["vllm"].Models["q"]
+	if m.Temperature == nil || *m.Temperature != 0.7 || m.ThinkingMode != "openai" || m.ThinkingLevelMap["high"] != "high" {
+		t.Fatalf("decoded override: %+v", m)
+	}
+	bad := map[string]string{
+		`,"temperature":2.5`:      "temperature 2.5 out of range",
+		`,"temperature":-0.1`:     "out of range",
+		`,"thinkingMode":"turbo"`: `thinkingMode "turbo" unknown`,
+		`,"thinkingMode":"openai","thinkingLevelMap":{"turbo":"x"}`: `unknown level "turbo"`,
+		`,"thinkingMode":"openai","thinkingLevelMap":{"low":" "}`:   "must not be empty",
+	}
+	for fields, want := range bad {
+		src := mk(fields)
+		if _, err := Parse([]byte(src)); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: err = %v, want %q", src, err, want)
+		}
+	}
+}

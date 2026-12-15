@@ -156,7 +156,7 @@ func (a *Agent) summarizer() (compact.Summarizer, int, provider.Model, error) {
 	capChars := max(0, (m.ContextWindow-maxTok-len(compact.SummarySystem)/4-512)*3)
 	stream := func(ctx context.Context, system, user string) (llm.Response, error) {
 		return ad.Stream(ctx, llm.Request{Model: m.ID, System: system, MaxTokens: maxTok,
-			Effort: m.ClampEffort(llm.EffortMinimal), NoCacheWrite: true,
+			Effort: m.ClampEffort(llm.EffortMinimal), NoCacheWrite: true, Temperature: m.Temperature,
 			Messages: []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{{Type: llm.BlockText, Text: user}}}}},
 			func(llm.Event) {})
 	}
