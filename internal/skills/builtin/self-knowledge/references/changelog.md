@@ -20,6 +20,23 @@ model's own wire names (`ultra` → max), a boolean control becomes `off` and on
 default effort for a fresh session (a server predating the object keeps the capability-only map).
 `moca config sample` documents the new keys; SPECS §4/§5/§7/§15 updated.
 
+### Two TUI fixes: the cursor comes back to the input after a print, and history walks through commands
+
+After a scrollback print (a command's output, a picker selection, `/effort`, ctrl+t, the startup
+hint) the terminal cursor stayed on the frame's top row — the input's rule, or the panel separator —
+until the next keystroke changed the frame. Bubble Tea's inline renderer leaves the cursor there
+after `insertAbove` and only re-places it when the View differs from the last flushed one; a print
+ack now flips a zero-width SGR marker the View appends, so the next frame differs (the renderer
+flushes and moves the cursor back inside the input box) while no cell changes.
+
+Pressing ↑/↓ while browsing history got stuck at the first command entry (`/model`, `/effort
+high`): the recalled draft opened the autocomplete dropdown, which swallowed both arrows. A
+recalled history entry is now marked and the dropdown stays closed on it until the first edit, and
+a recalled multi-line entry no longer walls off older entries (it is stepped away from at its
+first/last line; a multi-line draft being typed still keeps ↑/↓ for the textarea). Pinned by
+`TestViewReparksTheCursorAfterAPrint`, `TestHistoryWalksCommandsWithoutDropdown` and
+`TestHistoryRecallMarkAndMultilineStep`; SPECS §3.5/§15 updated (2190 tests).
+
 ## v0.9.1 (2026-12-15)
 
 ### TUI train — codemode receipts, item navigation, key reference, defect fixes

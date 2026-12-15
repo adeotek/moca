@@ -154,6 +154,14 @@ func (m *model) dropdown() *dropState {
 		}
 		return m.drop
 	}
+	// A recalled history entry is not being typed: the autocomplete stays off
+	// it, so ↑/↓ keep navigating the history instead of opening a list — a
+	// recalled `/model` or `/effort high` would otherwise show its completions
+	// and swallow both arrows (the cursor in the list only moves, the history
+	// never does). The first edit clears the recall and the list returns.
+	if m.input.FromHistory() {
+		return nil
+	}
 	cmd, arg, inArg, ok := parseSlash(buf)
 	if !ok {
 		return m.mentionDropdown(buf)
