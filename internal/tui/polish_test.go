@@ -350,10 +350,11 @@ func TestPanelChromeSnapshots(t *testing.T) {
 		if strings.Contains(appr, faint) || !strings.Contains(appr, muted) {
 			t.Errorf("%d: approval chrome must use the muted role: %q", w, appr)
 		}
-		// The keys lead every row in one column: `  <key padded to "d · esc">  <label>`,
-		// so every label starts at the same cell (Task 5 row 18).
+		// The keys lead every row in one column inside the rounded card:
+		// `│   <key padded to "d · esc">  <label>`, so every label starts at
+		// the same cell (Task 5 row 18).
 		rows := map[string]string{"Allow once": "o", "Allow for this session": "s", "Allow always": "a", "Deny": "d · esc"}
-		const col = 2 + 7 + 2
+		const col = 2 + 2 + 7 + 2
 		for label, key := range rows {
 			for _, line := range strings.Split(ansi.Strip(appr), "\n") {
 				i := strings.Index(line, label)

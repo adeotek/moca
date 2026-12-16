@@ -60,6 +60,7 @@ var (
 	headingRe = regexp.MustCompile(`^\s{0,3}(#{1,6})\s+(.*)$`)
 	bulletRe  = regexp.MustCompile(`^(\s*)[-*+]\s+(.*)$`)
 	quoteRe   = regexp.MustCompile(`^\s{0,3}>\s?(.*)$`)
+	hrRe      = regexp.MustCompile(`^\s{0,3}(?:(?:-\s*){3,}|(?:\*\s*){3,}|(?:_\s*){3,})$`)
 )
 
 // fenceLang reports whether a line opens/closes a code fence (``` or ~~~)
@@ -140,6 +141,14 @@ func renderMarkdown(t Theme, st *mdState, s string, width int, dark bool) string
 				rows = strings.Split(ansi.Hardwrap(l, width-2, true), "\n")
 			}
 			band(code, rows)
+			continue
+		}
+		if hrRe.MatchString(l) {
+			n := 24
+			if width > 4 {
+				n = min(width-4, 48)
+			}
+			band(resp, []string{sgrDimOn + strings.Repeat("─", n) + sgrBoldOff})
 			continue
 		}
 		level := 0

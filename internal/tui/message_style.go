@@ -114,8 +114,13 @@ func (m *model) printItem(line string, failed bool) tea.Cmd {
 	if m.width > 0 && ansi.StringWidth(line) > m.width {
 		line = clampCells(line, m.width)
 	}
-	if mark, rest, ok := strings.Cut(line, " "); ok && failed {
-		return m.emit(m.th.errorStyle(m.darkBG).Render(mark) + " " + m.th.mutedStyle(m.darkBG).Render(rest))
+	if mark, rest, ok := strings.Cut(line, " "); ok {
+		if failed {
+			return m.emit(m.th.errorStyle(m.darkBG).Render(mark) + " " + m.th.mutedStyle(m.darkBG).Render(rest))
+		}
+		if mark == "▸" {
+			return m.emit(m.th.ruleStyle(m.darkBG).Render(mark) + " " + m.th.mutedStyle(m.darkBG).Render(rest))
+		}
 	}
 	return m.emit(m.th.mutedStyle(m.darkBG).Render(line))
 }

@@ -571,7 +571,7 @@ func (f *fixture) waitDone(want string) string {
 // fell through into the composer instead of closing the pager is caught here.
 func (f *fixture) composer() {
 	f.t.Helper()
-	out, ok := f.pane.waitFor("Message moca…", 15*time.Second)
+	out, ok := f.pane.waitFor("Ask moca anything…", 15*time.Second)
 	if !ok {
 		saveArtifacts(f.t, f.base, f.pane, out)
 		f.t.Fatalf("%s: the composer did not return empty (placeholder missing):\n%s", f.name, out)
@@ -1176,7 +1176,7 @@ func runNavProbe(t *testing.T, f *fixture) navObs {
 
 	// Clear the draft without arming the quit.
 	f.pane.key("C-c")
-	f.pane.mustWait("Message moca…", 5*time.Second)
+	f.pane.mustWait("Ask moca anything…", 5*time.Second)
 	return o
 }
 
@@ -1186,7 +1186,7 @@ func runNavProbe(t *testing.T, f *fixture) navObs {
 // when neither anchor appears.
 func composerWait(t *testing.T, p *pane) {
 	t.Helper()
-	if _, ok := p.waitFor("Message moca…", 10*time.Second); ok {
+	if _, ok := p.waitFor("Ask moca anything…", 10*time.Second); ok {
 		return
 	}
 	out, ok := p.waitFor("Yolo ·", 5*time.Second)
@@ -1199,7 +1199,7 @@ func composerWait(t *testing.T, p *pane) {
 func runHelpProbe(t *testing.T, f *fixture) helpObs {
 	t.Helper()
 	o := helpObs{}
-	f.pane.mustWait("Message moca…", 10*time.Second)
+	f.pane.mustWait("Ask moca anything…", 10*time.Second)
 	f.pane.send("/help")
 	o.helpText = f.pane.mustWaitHistory(keyHeading, 800, 20*time.Second)
 	// The overlay, at a tall window so the whole catalog is one screen: the
@@ -1256,7 +1256,7 @@ func runRestartProbe(t *testing.T, f *fixture) restartObs {
 		saveArtifacts(t, f.base, p, out)
 		t.Fatalf("the replayed transcript never printed its final answer:\n%s", tail(out, 12))
 	}
-	if out, ok := p.waitFor("Message moca…", 10*time.Second); !ok {
+	if out, ok := p.waitFor("Ask moca anything…", 10*time.Second); !ok {
 		saveArtifacts(t, f.base, p, out)
 		t.Fatalf("the resumed composer never appeared:\n%s", tail(out, 12))
 	}
@@ -1707,7 +1707,7 @@ func negativeControls(t *testing.T, f *fixture, cap captureObs, nav navObs, help
 	codemodeOff.pane = strings.Replace(off.pane, "▸ #2 shell", "▸ #2 codemode shell", 1)
 	requireClause(t, "codemode left on", "off/rows", checkOff(codemodeOff))
 	noChord := off
-	noChord.chordLegacy = "Message moca…"
+	noChord.chordLegacy = "Ask moca anything…"
 	requireClause(t, "chord spelling dropped", "off/chord", checkOff(noChord))
 
 	// C1: a harness whose Ctrl+O never opened the pager records the composer

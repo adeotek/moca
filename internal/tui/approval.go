@@ -75,9 +75,11 @@ func approvalPrompt(q tools.Question) string {
 // 1 keeps only the count-and-pager line when there is more to show.
 func approvalPanel(s *approvalState, width, rows int, th Theme, dark bool) string {
 	q := s.q
+	inner := cardInnerWidth(width)
 	muted := th.mutedStyle(dark)
+	warn := th.warningStyle(dark)
 	var b strings.Builder
-	b.WriteString(th.promptMark(dark) + clampCells(approvalPrompt(q), max(1, width-2)))
+	b.WriteString(th.promptMark(dark) + bold.Render(clampCells(approvalPrompt(q), max(1, inner-2))))
 	// The keys sit in one column (Task 5 row 18): every label starts at the
 	// same cell, so the shortcuts read as a table instead of trailing text.
 	opts := s.options()
@@ -88,34 +90,34 @@ func approvalPanel(s *approvalState, width, rows int, th Theme, dark bool) strin
 	for i, o := range opts {
 		key := o.key + strings.Repeat(" ", kw-lipgloss.Width(o.key))
 		if i == s.sel {
-			b.WriteString("\n" + th.warningStyle(dark).Render("❯ ") + bold.Render(clampCells(key+"  "+o.label, max(1, width-2))))
+			b.WriteString("\n" + warn.Render("❯ ") + bold.Render(clampCells(key+"  "+o.label, max(1, inner-2))))
 			continue
 		}
-		b.WriteString("\n" + muted.Render(clampCells("  "+key+"  "+o.label, max(1, width))))
+		b.WriteString("\n" + muted.Render(clampCells("  "+key+"  "+o.label, max(1, inner))))
 	}
 	lines := strings.Split(strings.TrimRight(strings.ReplaceAll(Sanitize(q.Detail), "	", "    "), "\n"), "\n")
 	if len(lines) == 1 && lines[0] == "" {
-		return b.String()
+		return renderCard("Approval", b.String(), width, warn, warn)
 	}
 	if rows <= 0 {
 		// The frame has no row left for the command: the question and its
 		// options are the panel (the pager still has the whole command).
-		return b.String()
+		return renderCard("Approval", b.String(), width, warn, warn)
 	}
 	shown := lines
 	if len(lines) > rows {
 		shown = lines[:rows-1] // the last row is the count-and-pager line
 	}
 	for _, l := range shown {
-		if lipgloss.Width(l) > width-4 {
-			l = clampCells(l, max(1, width-4))
+		if lipgloss.Width(l) > inner-4 {
+			l = clampCells(l, max(1, inner-4))
 		}
 		b.WriteString("\n" + muted.Render("  │ ") + l)
 	}
 	if rest := len(lines) - len(shown); rest > 0 {
-		b.WriteString("\n" + muted.Render(fmt.Sprintf("  │ … +%d %s · ctrl+o shows the whole command", rest, plural(rest, "line"))))
+		b.WriteString("\n" + muted.Render(clampCells(fmt.Sprintf("  │ … +%d %s · ctrl+o shows the whole command", rest, plural(rest, "line")), max(1, inner))))
 	}
-	return b.String()
+	return renderCard("Approval", b.String(), width, warn, warn)
 }
 
 // approvalKey answers the shown prompt. `o`/`s`/`a`/`d` count only after a

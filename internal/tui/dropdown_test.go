@@ -194,7 +194,7 @@ func TestDropdownRendersCursorAndLegend(t *testing.T) {
 	for _, ch := range "/lo" {
 		m.Update(key(string(ch)))
 	}
-	v := m.View().Content
+	v := ansi.Strip(m.View().Content)
 	for _, want := range []string{"❯ login", "logout", "tab complete", "esc cancel"} {
 		if !strings.Contains(v, want) {
 			t.Fatalf("view missing %q:\n%s", want, v)

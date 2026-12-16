@@ -11,6 +11,7 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/adeotek/moca/internal/agent"
 	"github.com/adeotek/moca/internal/config"
@@ -54,30 +55,30 @@ func TestLoginWizardSeparatorRule(t *testing.T) {
 		t.Fatal("no login state")
 	}
 	v := m.View().Content
-	rules := fullWidthRules(v)
-	if len(rules) != 3 {
-		t.Fatalf("want the wizard's rule + two input rules, got %d:\n%s", len(rules), v)
+	borders := cardBorders(v)
+	if len(borders) != 4 {
+		t.Fatalf("want the wizard card + composer card (4 borders), got %d:\n%s", len(borders), v)
 	}
-	if !strings.Contains(rules[0], "38;2;91;99;107") {
-		t.Fatalf("the wizard's rule must be the separator grey: %q", rules[0])
+	if !strings.Contains(borders[0], "38;2;91;99;107") {
+		t.Fatalf("the wizard card border must be the separator grey: %q", borders[0])
 	}
 	lines := strings.Split(v, "\n")
 	idx := -1
 	for i, l := range lines {
-		if l == rules[0] {
+		if l == borders[0] {
 			idx = i
 			break
 		}
 	}
-	if idx < 0 || !strings.Contains(lines[idx+1], "store a credential for which provider?") {
-		t.Fatalf("the grey rule must sit directly above the wizard question:\n%s", v)
+	if idx < 0 || !strings.Contains(ansi.Strip(lines[idx+1]), "store a credential for which provider?") {
+		t.Fatalf("the wizard top border must sit directly above the question:\n%s", v)
 	}
 	m.Update(key("esc"))
 	if m.login != nil {
 		t.Fatal("esc must close the wizard")
 	}
-	if got := fullWidthRules(m.View().Content); len(got) != 2 {
-		t.Fatalf("%d rules after the wizard closed, want 2", len(got))
+	if got := cardBorders(m.View().Content); len(got) != 2 {
+		t.Fatalf("%d borders after the wizard closed, want 2", len(got))
 	}
 }
 
@@ -98,7 +99,7 @@ func TestLoginStoresAPIKey(t *testing.T) {
 	if m.login == nil || m.login.step != loginPickProvider {
 		t.Fatalf("provider picker not open: %+v", m.login)
 	}
-	view := m.View().Content
+	view := ansi.Strip(m.View().Content)
 	for _, want := range []string{"store a credential for which provider?", "anthropic", "openai", "opencode-go", "❯ anthropic"} {
 		if !strings.Contains(view, want) {
 			t.Fatalf("picker missing %q:\n%s", want, view)

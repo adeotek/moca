@@ -89,7 +89,7 @@ func TestMutedLinesNoBackground(t *testing.T) {
 	m := newTestModel()
 	_, cmd := m.Update(agentEventMsg{agent.ToolEnd{Call: llm.ToolCall{Name: "ls"}, Result: tools.Result{Summary: "2 entries"}}})
 	got := printed(cmd)
-	if !strings.Contains(got, "▸ #1 ls 2 entries") || !strings.Contains(got, "38;2;150;160;164") || strings.Contains(got, "48;") {
+	if !strings.Contains(ansi.Strip(got), "▸ #1 ls 2 entries") || !strings.Contains(got, "38;2;150;160;164") || strings.Contains(got, "48;") {
 		t.Fatalf("tool line styling: %q", got)
 	}
 	ack(m)

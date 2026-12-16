@@ -175,37 +175,44 @@ func TestExitCommandQuits(t *testing.T) {
 	}
 }
 
-// The input area renders without a prompt and is separated from the output
-// and the status bar by two full-width rules.
+// The input area renders inside a full-width rounded card with an accent ❯
+// prompt on the first line (the textarea itself keeps Prompt empty so
+// continuation lines get a clean 2-cell hanging indent).
 func TestInputRulesAndNoPrefix(t *testing.T) {
 	m := newTestModel()
 	v := m.View().Content
+	plain := ansi.Strip(v)
 	if m.ta.Prompt != "" {
 		t.Fatalf("input prompt %q", m.ta.Prompt)
 	}
-	if strings.Contains(v, "›") {
-		t.Fatalf("input prefix leaked into the view:\n%s", v)
+	if strings.Contains(plain, "›") {
+		t.Fatalf("scrollback user marker leaked into the view:\n%s", plain)
 	}
-	if rule := strings.Repeat("─", 120); strings.Count(v, rule) != 2 {
-		t.Fatalf("want two full-width rules:\n%s", v)
+	if !strings.Contains(plain, "╭"+strings.Repeat("─", 118)+"╮") || !strings.Contains(plain, "╰"+strings.Repeat("─", 118)+"╯") {
+		t.Fatalf("want full-width rounded composer box:\n%s", plain)
+	}
+	if !strings.Contains(plain, "│ ❯ ") {
+		t.Fatalf("want composer prompt glyph inside card:\n%s", plain)
 	}
 }
 
-// fullWidthRules returns the view's full-width rule lines (the test width is
-// 120). Comparison drops the SGR so a styled rule still matches.
-func fullWidthRules(v string) []string {
-	rule := strings.Repeat("─", 120)
+// cardBorders returns the view's full-width rounded top/bottom border lines
+// (the test width is 120). Comparison drops the SGR so styled borders match.
+func cardBorders(v string) []string {
 	var out []string
 	for _, l := range strings.Split(v, "\n") {
-		if strings.HasPrefix(ansi.Strip(l), rule) {
+		p := ansi.Strip(l)
+		if ansi.StringWidth(p) == 120 &&
+			((strings.HasPrefix(p, "╭") && strings.HasSuffix(p, "╮")) ||
+				(strings.HasPrefix(p, "╰") && strings.HasSuffix(p, "╯"))) {
 			out = append(out, l)
 		}
 	}
 	return out
 }
 
-// The two rules framing the input area take the welcome badge's accent orange
-// (§3.5) — #d97706, one SGR on the `moca` word and on both rules.
+// The rounded composer card takes the welcome badge's accent orange (§3.5) —
+// #d97706, one SGR on the `moca` word and on the composer frame.
 func TestInputRulesUseAccentOrange(t *testing.T) {
 	m := newTestModel()
 	const orange = "38;2;217;119;6" // #d97706
@@ -213,20 +220,20 @@ func TestInputRulesUseAccentOrange(t *testing.T) {
 		t.Fatalf("the welcome badge must carry the accent orange: %q", m.welcomeText())
 	}
 	v := m.View().Content
-	rules := fullWidthRules(v)
-	if len(rules) != 2 {
-		t.Fatalf("want the two input rules, got %d:\n%s", len(rules), v)
+	borders := cardBorders(v)
+	if len(borders) != 2 {
+		t.Fatalf("want the composer's top and bottom borders, got %d:\n%s", len(borders), v)
 	}
-	for _, l := range rules {
+	for _, l := range borders {
 		if !strings.Contains(l, orange) {
-			t.Fatalf("input rule not in the accent orange: %q", l)
+			t.Fatalf("composer border not in the accent orange: %q", l)
 		}
 	}
 }
 
-// The picker carries its own grey rule at the top of its panel (§3.5): the
-// separator grey of the theme, visible exactly while the picker is (the input
-// rules below it stay accent orange).
+// The picker renders inside a rounded card in the theme's separator grey
+// (§3.5), visible exactly while the picker is (the composer card below stays
+// accent orange).
 func TestPickerSeparatorRule(t *testing.T) {
 	for _, tc := range []struct {
 		dark bool
@@ -235,104 +242,97 @@ func TestPickerSeparatorRule(t *testing.T) {
 		{false, "38;2;158;167;176"}} { // #9ea7b0
 		m := newTestModel()
 		m.darkBG = tc.dark
-		if got := fullWidthRules(m.View().Content); len(got) != 2 {
-			t.Fatalf("dark=%v: %d rules without a picker, want 2", tc.dark, len(got))
+		if got := cardBorders(m.View().Content); len(got) != 2 {
+			t.Fatalf("dark=%v: %d borders without a picker, want 2", tc.dark, len(got))
 		}
 		m.openPicker(&pickState{title: "pick one", items: []pickItem{{key: "a", label: "first"}}})
 		v := m.View().Content
-		rules := fullWidthRules(v)
-		if len(rules) != 3 {
-			t.Fatalf("dark=%v: want picker rule + two input rules, got %d:\n%s", tc.dark, len(rules), v)
+		borders := cardBorders(v)
+		if len(borders) != 4 {
+			t.Fatalf("dark=%v: want picker card + composer card (4 borders), got %d:\n%s", tc.dark, len(borders), v)
 		}
-		if !strings.Contains(rules[0], tc.grey) {
-			t.Fatalf("dark=%v: the picker's rule must be the separator grey: %q", tc.dark, rules[0])
+		if !strings.Contains(borders[0], tc.grey) || !strings.Contains(ansi.Strip(borders[0]), "pick one") {
+			t.Fatalf("dark=%v: picker top border must be separator grey with title: %q", tc.dark, borders[0])
 		}
-		// It opens the panel — question line right below — and the accent
-		// rules stay where they were.
-		lines := strings.Split(v, "\n")
-		idx := -1
-		for i, l := range lines {
-			if l == rules[0] {
-				idx = i
-				break
-			}
+		if !strings.Contains(borders[1], tc.grey) {
+			t.Fatalf("dark=%v: picker bottom border must be separator grey: %q", tc.dark, borders[1])
 		}
-		if idx < 0 || !strings.Contains(ansi.Strip(lines[idx+1]), "? pick one") {
-			t.Fatalf("dark=%v: the grey rule must sit directly above the question:\n%s", tc.dark, v)
-		}
-		for _, l := range rules[1:] {
+		for _, l := range borders[2:] {
 			if !strings.Contains(l, "38;2;217;119;6") {
-				t.Fatalf("dark=%v: input rule lost the accent: %q", tc.dark, l)
+				t.Fatalf("dark=%v: composer border lost the accent: %q", tc.dark, l)
 			}
 		}
 		m.pick = nil
-		if got := fullWidthRules(m.View().Content); len(got) != 2 {
-			t.Fatalf("dark=%v: %d rules after the picker closed, want 2", tc.dark, len(got))
+		if got := cardBorders(m.View().Content); len(got) != 2 {
+			t.Fatalf("dark=%v: %d borders after the picker closed, want 2", tc.dark, len(got))
 		}
 	}
 }
 
-// Every panel above the input opens with the same grey rule (§3.5) — the
-// `/`-dropdown, the approval prompt and the picker alike (the login wizard has
-// its own pin): the line separates the scrollback from the panel, and the two
-// accent input rules stay below it. The activity row is not a panel.
+// Every panel above the composer renders inside a rounded card (§3.5) — the
+// `/`-dropdown, the approval prompt (warning border) and the picker alike (the
+// login wizard has its own pin) — with the accent composer card below it.
+// The activity row is not a panel.
 func TestEveryPanelOpensWithTheSeparatorRule(t *testing.T) {
 	const grey = "38;2;91;99;107"   // #5b636b separator
-	const accent = "38;2;217;119;6" // #d97706 input rules
+	const warn = "\x1b[33m"         // ANSI 3 warning
+	const accent = "38;2;217;119;6" // #d97706 composer card
 	cases := []struct {
-		name  string
-		open  func(m *model)
-		first string // the panel's first content line, right under the rule
+		name   string
+		open   func(m *model)
+		border string
+		title  string
+		first  string // inside the card, right under the top border
 	}{
 		{"dropdown", func(m *model) {
 			m.input.Insert("/")
 			m.syncTextarea()
-		}, "❯"},
+		}, grey, "Commands", "❯"},
 		{"approval", func(m *model) {
 			m.approval = &approvalState{approvalMsg: approvalMsg{
 				q:     tools.Question{Kind: "shell", Subject: "python3", CanAlways: true},
 				reply: make(chan tools.Answer, 1),
 			}}
-		}, "? allow `python3`?"},
+		}, warn, "Approval", "? allow `python3`?"},
 		{"picker", func(m *model) {
 			m.openPicker(&pickState{title: "pick one", items: []pickItem{{key: "a", label: "first"}}})
-		}, "? pick one"},
+		}, grey, "pick one", "/ type to filter"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			m := newTestModel()
 			tc.open(m)
 			v := m.View().Content
-			rules := fullWidthRules(v)
-			if len(rules) != 3 {
-				t.Fatalf("want the panel's rule + two input rules, got %d:\n%s", len(rules), v)
+			borders := cardBorders(v)
+			if len(borders) != 4 {
+				t.Fatalf("want panel card + composer card (4 borders), got %d:\n%s", len(borders), v)
 			}
-			if !strings.Contains(rules[0], grey) {
-				t.Fatalf("the panel's rule must be the separator grey: %q", rules[0])
+			if !strings.Contains(borders[0], tc.border) || !strings.Contains(ansi.Strip(borders[0]), tc.title) {
+				t.Fatalf("panel top border mismatch: %q", borders[0])
 			}
-			for _, l := range rules[1:] {
+			for _, l := range borders[2:] {
 				if !strings.Contains(l, accent) {
-					t.Fatalf("input rule lost the accent: %q", l)
+					t.Fatalf("composer border lost the accent: %q", l)
 				}
 			}
 			lines := strings.Split(v, "\n")
 			idx := -1
 			for i, l := range lines {
-				if l == rules[0] {
+				if l == borders[0] {
 					idx = i
 					break
 				}
 			}
 			if idx < 0 || !strings.Contains(ansi.Strip(lines[idx+1]), tc.first) {
-				t.Fatalf("the grey rule must sit directly above the panel's first line %q:\n%s", tc.first, v)
+				t.Fatalf("card top border must sit directly above %q:\n%s", tc.first, v)
 			}
 		})
 	}
-	// The activity row is a status line, not a panel: it opens no rule.
+	// The activity row is a status line, not a panel: it opens no card.
 	m := newTestModel()
 	m.running = true
-	if got := fullWidthRules(m.View().Content); len(got) != 2 {
-		t.Fatalf("%d rules with the activity row up, want 2", len(got))
+	if got := cardBorders(m.View().Content); len(got) != 2 {
+		t.Fatalf("%d borders with the activity row up, want 2", len(got))
 	}
 }
 

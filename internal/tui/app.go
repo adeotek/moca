@@ -295,7 +295,7 @@ func newModel(o AppOptions, a *agent.Agent) *model {
 	ta.ShowLineNumbers = false
 	// No prompt prefix: the input area renders the text alone (§11).
 	ta.Prompt = ""
-	ta.Placeholder = "Message moca…  (/help for commands)"
+	ta.Placeholder = "Ask moca anything…  (/ commands · @ files · ctrl+/ keys)"
 	// The box grows and shrinks with the draft, from one row up to what fits
 	// on screen (MaxHeight follows the window size), then scrolls.
 	// MaxContentHeight lifts the legacy rule that also blocks newlines once
@@ -438,7 +438,11 @@ func (m *model) Init() tea.Cmd {
 // product name always takes the dark variant's accent — a `both.accent`
 // override reaches it, a `light.accent` one cannot (scrollback is immutable).
 func (m *model) welcomeText() string {
-	return m.th.accentStyle(m.darkBG).Render("moca") + " " + dim.Render(config.Version) + "\n" + "How can I help you today?"
+	bar := m.th.ruleStyle(m.darkBG).Render("┃")
+	muted := m.th.mutedStyle(m.darkBG)
+	return bar + " " + m.th.accentStyle(m.darkBG).Render("moca") + " " + muted.Render(config.Version) + "\n" +
+		bar + " " + "How can I help you today?" + "\n" +
+		bar + " " + muted.Render("/help commands · /model switch · shift+tab mode · ctrl+/ keys")
 }
 
 // commitLive moves every completed line out of the live buffer and returns
@@ -524,7 +528,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		m.width, m.height = msg.Width, msg.Height
 		m.ta.MaxHeight = max(1, msg.Height-inputChrome)
-		m.ta.SetWidth(max(10, msg.Width)) // also re-fits the box height
+		m.ta.SetWidth(composerInnerWidth(msg.Width)) // also re-fits the box height
 		if m.help != nil {
 			m.help.resize(msg.Width, msg.Height)
 		}
@@ -578,7 +582,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		// The placeholder always names the fallback; the scrollback hint is
 		// shown once per machine, not on every launch.
-		m.ta.Placeholder = "Message moca…  (ctrl+j newline · /help)"
+		m.ta.Placeholder = "Ask moca anything…  (ctrl+j newline · / commands)"
 		if m.hintShown || hintSeen(m.opts.HintsPath, "shiftEnter") {
 			return m, nil
 		}
@@ -610,12 +614,14 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 		}
-		if m.pick == nil {
-			// Insert at the cursor like typed text; a chip's marker goes there too.
-			m.ta.InsertString(m.input.Prepare(msg.Content))
-			m.pullTextarea()
-			m.lastTyped = m.now()
+		if m.pick != nil {
+			m.pick.paste(msg.Content)
+			return m, nil
 		}
+		// Insert at the cursor like typed text; a chip's marker goes there too.
+		m.ta.InsertString(m.input.Prepare(msg.Content))
+		m.pullTextarea()
+		m.lastTyped = m.now()
 		return m, nil
 	case tea.KeyPressMsg:
 		if helpChord(msg) {
@@ -1962,24 +1968,22 @@ func (m *model) View() tea.View {
 			// The box height is recomputed from MaxHeight on a width or
 			// value change: re-fit it now, or this frame still draws the
 			// old height.
-			m.ta.SetWidth(max(10, m.width))
+			m.ta.SetWidth(composerInnerWidth(m.width))
 		}
 	}
 	sb.WriteString(panel)
 	if quitHint {
-		sb.WriteString(dim.Render("press ctrl+c again to quit") + "\n")
+		sb.WriteString(" " + m.th.mutedStyle(m.darkBG).Render("press ctrl+c again to quit") + "\n")
 	}
-	sb.WriteString(m.rule())
-	inputTop := strings.Count(sb.String(), "\n")
-	sb.WriteString(m.ta.View())
-	sb.WriteString("\n")
-	sb.WriteString(m.rule())
+	inputTop := strings.Count(sb.String(), "\n") + 1 // +1 for the composer's top border row
+	sb.WriteString(renderComposer(m.ta.View(), m.width, m.th.ruleStyle(m.darkBG), m.th.accentStyle(m.darkBG)))
 	sb.WriteString(m.statusLine())
 	rows := strings.Count(sb.String(), "\n") + 1
 	cursorY := rows - 1
 	cur := m.ta.Cursor()
 	if cur != nil {
 		cur.Position.Y += inputTop
+		cur.Position.X += 4 // "│ ❯ "
 		cursorY = cur.Position.Y
 	}
 	sb.WriteString(m.padForShrink(rows, cursorY))
@@ -2017,22 +2021,22 @@ func (m *model) View() tea.View {
 func (m *model) panelBlock(budget int) string {
 	switch {
 	case m.login != nil:
-		return m.panelSeparator() + m.loginPanel() + "\n"
+		return m.loginPanel() + "\n"
 	case m.pick != nil:
-		return m.panelSeparator() + m.pickerPanel() + "\n"
+		return m.pickerPanel() + "\n"
 	case m.approval != nil:
 		rows := approvalDetailRows
 		if budget >= 0 {
-			// The separator and the question take two rows, each option one;
-			// the command detail gets the exact remainder.
-			rows = min(rows, max(0, budget-2-len(m.approval.options())))
+			// The card's top/bottom borders and the question take three rows,
+			// each option one; the command detail gets the exact remainder.
+			rows = min(rows, max(0, budget-3-len(m.approval.options())))
 		}
-		return m.panelSeparator() + approvalPanel(m.approval, max(20, m.width), rows, m.th, m.darkBG) + "\n"
+		return approvalPanel(m.approval, max(20, m.width), rows, m.th, m.darkBG) + "\n"
 	case m.busy():
 		return m.activityLine() + "\n"
 	}
 	if d := m.dropdown(); d != nil {
-		return m.panelSeparator() + m.dropdownPanel(d) + "\n"
+		return m.dropdownPanel(d) + "\n"
 	}
 	return ""
 }
@@ -2128,7 +2132,8 @@ func (m *model) activityLine() string {
 		}
 	}
 	parts = append(parts, hint)
-	return spinFrames[m.spin%len(spinFrames)] + " " + dim.Render(what+"… "+strings.Join(parts, " · "))
+	spinner := m.th.accentStyle(m.darkBG).Render(spinFrames[m.spin%len(spinFrames)])
+	return spinner + " " + bold.Render(what+"…") + " " + m.th.mutedStyle(m.darkBG).Render(strings.Join(parts, " · "))
 }
 
 // fmtElapsed renders a run duration: 7s · 1m 05s · 1h 02m.
