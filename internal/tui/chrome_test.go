@@ -104,9 +104,16 @@ func TestComposerAndCardWidthDiscipline(t *testing.T) {
 	th := DefaultTheme()
 	for _, w := range []int{20, 40, 80, 120} {
 		comp := renderComposer("hello world\nsecond line", w, th.ruleStyle(true), th.accentStyle(true))
-		for _, l := range strings.Split(strings.TrimRight(comp, "\n"), "\n") {
-			if got := ansi.StringWidth(l); got != w {
-				t.Errorf("width %d composer row is %d cells: %q", w, got, ansi.Strip(l))
+		compLines := strings.Split(strings.TrimRight(comp, "\n"), "\n")
+		if got := ansi.StringWidth(compLines[0]); got != w {
+			t.Errorf("width %d composer top rule is %d cells", w, got)
+		}
+		if got := ansi.StringWidth(compLines[len(compLines)-1]); got != w {
+			t.Errorf("width %d composer bottom rule is %d cells", w, got)
+		}
+		for _, l := range compLines[1 : len(compLines)-1] {
+			if got := ansi.StringWidth(l); got > w {
+				t.Errorf("width %d composer row exceeds width (%d cells): %q", w, got, ansi.Strip(l))
 			}
 		}
 		card := renderCard("Title \x1b[2J with long text that must clamp cleanly", "line one\n"+strings.Repeat("x", w+20), w, th.separatorStyle(true), th.mutedStyle(true))
@@ -132,5 +139,31 @@ func TestMarkdownHorizontalRule(t *testing.T) {
 	}
 	if !strings.Contains(lines[1], "────────") {
 		t.Fatalf("horizontal rule not rendered: %q", lines[1])
+	}
+}
+
+func TestExitLabelAndQuitAliasesInDropdownAndHelp(t *testing.T) {
+	// /help displays `/exit (quit)`.
+	if h := HelpText(nil, nil); !strings.Contains(h, "/exit (quit)") {
+		t.Fatalf("HelpText missing /exit (quit):\n%s", h)
+	}
+	// Typing /q, /qu, or /quit shows `exit (quit)` in the command picker.
+	for _, typed := range []string{"/q", "/qu", "/quit"} {
+		m := newTestModel()
+		for _, r := range typed {
+			m.Update(key(string(r)))
+		}
+		d := m.dropdown()
+		if d == nil || len(d.items) == 0 || d.items[0].name != "exit" {
+			t.Fatalf("%s: expected exit item in dropdown, got %+v", typed, d)
+		}
+		if plain := ansi.Strip(m.dropdownPanel(d)); !strings.Contains(plain, "exit (quit)") {
+			t.Fatalf("%s: dropdown missing 'exit (quit)':\n%s", typed, plain)
+		}
+		// Exact aliases (/q, /quit) submit directly on enter; partial (/qu) completes.
+		wantExact := typed == "/q" || typed == "/quit"
+		if got := m.dropExact(d); got != wantExact {
+			t.Fatalf("%s: dropExact=%v, want %v", typed, got, wantExact)
+		}
 	}
 }

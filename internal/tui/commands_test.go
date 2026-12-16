@@ -197,9 +197,13 @@ func TestHelpTextAlignsDescriptions(t *testing.T) {
 		{Name: "self-knowledge", Description: "about moca"},
 		{Name: "rtk", Description: "compressed CLI"},
 	}
-	// descCol is the column the description starts in: past the name and the
-	// padding after it.
+	// descCol is the column the description starts in: past the label (which
+	// may contain a single space, e.g. "/exit (quit)") and the padding after it.
 	descCol := func(line string) int {
+		if i := strings.Index(line, "  "); i >= 0 {
+			rest := line[i:]
+			return i + len(rest) - len(strings.TrimLeft(rest, " "))
+		}
 		name, rest, _ := strings.Cut(line, " ")
 		return len(name) + 1 + len(rest) - len(strings.TrimLeft(rest, " "))
 	}
@@ -300,7 +304,7 @@ func TestStyledHelpTextPaintsCommandsOnly(t *testing.T) {
 		// Every block's rows paint the command and nothing else: the /exit row
 		// (commands) and /self-knowledge (skills) open with the blue SGR, and
 		// what follows the colored token carries no escape at all.
-		for _, name := range []string{"/exit", "/self-knowledge", "/review"} {
+		for _, name := range []string{"/exit (quit)", "/self-knowledge", "/review"} {
 			token := theme.helpCmdStyle(dark).Render(name)
 			var row string
 			for _, ln := range strings.Split(styled, "\n") {
@@ -426,18 +430,29 @@ func TestHelpWrapsRowsAtTheWidth(t *testing.T) {
 	}
 }
 
-// The /help command prints through the trusted path (println), so the color
-// reaches the scrollback; the content path would Sanitize it into literal text.
-func TestHelpCommandPrintsStyled(t *testing.T) {
+// The /help command opens on the alt screen like Ctrl+/ and leaves nothing in
+// the scrollback once closed.
+func TestHelpCommandOpensOverlay(t *testing.T) {
 	m := newAgentModel(t)
-	out := drained(m, m.runCommand(Parsed{Kind: KindCommand, Name: "help"}))
-	if !strings.Contains(out, m.th.helpCmdStyle(true).Render("/exit")) {
-		t.Fatalf("/help must color its command column: %q", out)
+	cmd := tuiCmd(t, m, "/help")
+	if out := drained(m, cmd); out != "" {
+		t.Fatalf("/help must not print into scrollback: %q", out)
 	}
-	// printed() renders tea.Println's message, whose body sits inside braces.
-	got := strings.TrimSuffix(strings.TrimPrefix(ansi.Strip(out), "{"), "}")
-	if want := helpTextAt(m.opts.Prompts, m.allSkills(), m.keyMaps(), nil, m.width); got != want {
-		t.Fatalf("/help text lost a row or an escape leaked:\n%q\n---\n%q", got, want)
+	if m.help == nil {
+		t.Fatal("/help must open the alt-screen overlay")
+	}
+	if m.help.title != "Help" {
+		t.Fatalf("overlay title = %q, want %q", m.help.title, "Help")
+	}
+	if want := helpText(m.opts.Prompts, m.allSkills(), m.keyMaps()); m.help.body != want {
+		t.Fatalf("/help overlay body mismatch:\n%q\n---\n%q", m.help.body, want)
+	}
+	if !m.View().AltScreen {
+		t.Fatal("/help overlay must render on the alt screen")
+	}
+	m.Update(key("q"))
+	if m.help != nil {
+		t.Fatal("q must close the /help overlay")
 	}
 }
 

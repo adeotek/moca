@@ -95,10 +95,11 @@ func TestSetupGuardsAgentCommandsButNotHelpExit(t *testing.T) {
 			t.Fatalf("/%s started a session", name)
 		}
 	}
-	out, _ := simulate(m, m.runCommand(Parsed{Kind: KindCommand, Name: "help"}))
-	if !strings.Contains(out, "/login") {
-		t.Fatalf("/help printed %q", out)
+	m.runCommand(Parsed{Kind: KindCommand, Name: "help"})
+	if m.help == nil || !strings.Contains(m.help.body, "/login") {
+		t.Fatalf("/help must open the overlay with /login: %v", m.help)
 	}
+	m.Update(key("q"))
 	if _, quit := simulate(m, m.runCommand(Parsed{Kind: KindCommand, Name: "exit"})); !quit {
 		t.Fatal("/exit must quit")
 	}

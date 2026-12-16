@@ -658,7 +658,7 @@ func TestQuittingFrame(t *testing.T) {
 // partial line carries the same gap so committing it does not shift it.
 func TestResponseGapAfterItems(t *testing.T) {
 	m := newTestModel()
-	m.printlnUser("› hi")
+	m.printlnUser("❯ hi")
 	if got := printed(m.printlnResponse("first")); strings.HasPrefix(got, "{\n") {
 		t.Fatalf("no gap after a user message: %q", got)
 	}
@@ -676,13 +676,13 @@ func TestResponseGapAfterItems(t *testing.T) {
 	}
 }
 
-// Wrapped and multi-line user text hangs under the text, not the `›`.
+// Wrapped and multi-line user text hangs under the text, not the `❯`.
 func TestUserHangingIndent(t *testing.T) {
 	m := newTestModel()
 	m.width = 24
-	got := ansi.Strip(printed(m.printlnUser("› aaaa bbbb cccc dddd eeee ffff\nsecond")))
+	got := ansi.Strip(printed(m.printlnUser("❯ aaaa bbbb cccc dddd eeee ffff\nsecond")))
 	rows := strings.Split(strings.Trim(got, "{}\n"), "\n")
-	if len(rows) < 3 || !strings.HasPrefix(rows[0], " › aaaa") || !strings.HasPrefix(rows[1], "   ") || !strings.HasPrefix(rows[len(rows)-1], "   second") {
+	if len(rows) < 4 || rows[0] != strings.Repeat("─", 24) || !strings.HasPrefix(rows[1], " ❯ aaaa") || !strings.HasPrefix(rows[2], "   ") || !strings.HasPrefix(rows[len(rows)-1], "   second") {
 		t.Fatalf("rows: %q", rows)
 	}
 	for _, r := range rows {
@@ -891,19 +891,19 @@ func TestShiftTabCyclesEffort(t *testing.T) {
 // truecolor sequences.
 func TestScrollbackHonorsColorProfile(t *testing.T) {
 	m := newTestModel()
-	full := printed(m.printlnUser("› hi"))
+	full := printed(m.printlnUser("❯ hi"))
 	if !strings.Contains(full, "48;2;") {
 		t.Fatalf("truecolor is passed through: %q", full)
 	}
 	settle(m)
 	m.Update(tea.ColorProfileMsg{Profile: colorprofile.ASCII})
-	got := printed(m.printlnUser("› hi"))
-	if strings.Contains(got, "38;2;") || strings.Contains(got, "48;2;") || !strings.Contains(got, "› hi") {
+	got := printed(m.printlnUser("❯ hi"))
+	if strings.Contains(got, "38;2;") || strings.Contains(got, "48;2;") || !strings.Contains(got, "❯ hi") {
 		t.Fatalf("NO_COLOR keeps no colors: %q", got)
 	}
 	settle(m)
 	m.Update(tea.ColorProfileMsg{Profile: colorprofile.ANSI256})
-	got = printed(m.printlnUser("› hi"))
+	got = printed(m.printlnUser("❯ hi"))
 	if strings.Contains(got, "38;2;") || strings.Contains(got, "48;2;") || !strings.Contains(got, "48;5;") {
 		t.Fatalf("256-color terminals get 256-color codes: %q", got)
 	}

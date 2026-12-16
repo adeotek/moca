@@ -59,7 +59,7 @@ func TestPlanCommandWithRequestSubmitsPlanRun(t *testing.T) {
 	if !m.agent.Plan() {
 		t.Fatal("a request must turn plan mode on")
 	}
-	if !strings.Contains(out, "› add a --json flag") {
+	if !strings.Contains(out, "❯ add a --json flag") {
 		t.Fatalf("the request must be submitted as a run: %q", out)
 	}
 }
@@ -84,7 +84,7 @@ func TestExecuteCommand(t *testing.T) {
 	}
 	m.agent.SetPlan(false)
 	out := simulateAll(m, tuiCmd(t, m, "/execute docs/plans/x.md keep it small"))
-	if !strings.Contains(out, "› /execute docs/plans/x.md keep it small") {
+	if !strings.Contains(out, "❯ /execute docs/plans/x.md keep it small") {
 		t.Fatalf("/execute must start a run: %q", out)
 	}
 	// The old names are gone: /implement and /do are no longer built-ins.

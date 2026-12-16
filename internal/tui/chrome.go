@@ -12,11 +12,10 @@ import (
 	"github.com/charmbracelet/x/ansi"
 )
 
-// composerInnerWidth is the usable text width inside the rounded composer card:
-// 2 cells for "│ ", 2 cells for the "❯ " prompt (or continuation indent), and
-// 2 cells for " │".
+// composerInnerWidth is the usable text width inside the composer:
+// 2 cells for the flush-left "❯ " prompt (or continuation indent).
 func composerInnerWidth(width int) int {
-	return max(10, max(20, width)-6)
+	return max(10, max(20, width)-2)
 }
 
 // cardInnerWidth is the usable text width inside a rounded panel card:
@@ -25,15 +24,13 @@ func cardInnerWidth(width int) int {
 	return max(10, max(20, width)-4)
 }
 
-// renderComposer wraps the textarea's rendered lines in a full-width rounded
-// box with an accent "❯ " prompt on the first row and a matching 2-cell
-// hanging indent on continuation rows.
+// renderComposer frames the textarea's rendered lines between two full-width
+// horizontal rules (no vertical side borders), with an accent "❯ " prompt on
+// the first row and a matching hanging indent on continuation rows.
 func renderComposer(taView string, width int, border, prompt lipgloss.Style) string {
 	w := max(20, width)
-	inner := w - 6
-	top := border.Render("╭" + strings.Repeat("─", w-2) + "╮")
-	bot := border.Render("╰" + strings.Repeat("─", w-2) + "╯")
-	side := border.Render("│")
+	inner := w - 2
+	rule := border.Render(strings.Repeat("─", w))
 	lead := prompt.Render("❯ ")
 
 	lines := strings.Split(taView, "\n")
@@ -41,29 +38,21 @@ func renderComposer(taView string, width int, border, prompt lipgloss.Style) str
 		lines = []string{""}
 	}
 	var b strings.Builder
-	b.WriteString(top)
+	b.WriteString(rule)
 	b.WriteByte('\n')
 	for i, l := range lines {
 		if ansi.StringWidth(l) > inner {
 			l = ansi.Truncate(l, inner, "")
 		}
-		pad := max(0, inner-ansi.StringWidth(l))
 		prefix := "  "
 		if i == 0 {
 			prefix = lead
 		}
-		b.WriteString(side)
-		b.WriteByte(' ')
 		b.WriteString(prefix)
 		b.WriteString(l)
-		if pad > 0 {
-			b.WriteString(strings.Repeat(" ", pad))
-		}
-		b.WriteByte(' ')
-		b.WriteString(side)
 		b.WriteByte('\n')
 	}
-	b.WriteString(bot)
+	b.WriteString(rule)
 	b.WriteByte('\n')
 	return b.String()
 }

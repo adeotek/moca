@@ -31,9 +31,19 @@ import (
 const dropVisibleRows = 8
 
 type dropItem struct {
-	name string // the word to complete to ("model", "review")
-	hint string // one-line description
-	full string // history search: the whole message the row stands for
+	name    string   // the word to complete to ("model", "review")
+	label   string   // optional display label (defaults to name when empty)
+	hint    string   // one-line description
+	full    string   // history search: the whole message the row stands for
+	aliases []string // optional aliases that also match and exact-submit (e.g. "q", "quit")
+}
+
+// display returns the item's visible label (label if set, otherwise name).
+func (it dropItem) display() string {
+	if it.label != "" {
+		return it.label
+	}
+	return it.name
 }
 
 type dropState struct {
@@ -86,7 +96,14 @@ func (m *model) commandHints() []dropItem {
 	sk := m.agentSkills()
 	items := make([]dropItem, 0, len(BuiltinCommands)+len(m.opts.Prompts)+len(sk))
 	for _, c := range BuiltinCommands {
-		items = append(items, dropItem{name: c, hint: builtinHelp[c]})
+		var aliases []string
+		for alias, target := range builtinAliases {
+			if target == c && !promptNamed(m.opts.Prompts, alias) {
+				aliases = append(aliases, alias)
+			}
+		}
+		slices.Sort(aliases)
+		items = append(items, dropItem{name: c, label: builtinLabel(c), hint: builtinHelp[c], aliases: aliases})
 	}
 	for _, p := range m.opts.Prompts {
 		if slices.Contains(BuiltinCommands, p.Name) {
@@ -115,22 +132,34 @@ func matchCommands(items []dropItem, q string) []dropItem {
 	for _, it := range items {
 		if strings.HasPrefix(strings.ToLower(it.name), ql) {
 			out = append(out, it)
+			continue
+		}
+		for _, a := range it.aliases {
+			if strings.HasPrefix(strings.ToLower(a), ql) {
+				out = append(out, it)
+				break
+			}
 		}
 	}
 	return out
 }
 
-// exactCursor is the row enter acts on: the item whose name equals the typed
-// word, else the first prefix match. Landing on the exact row is what makes
-// "enter on an exact name sends" hold when a longer sibling shares the prefix
-// — `/mode` used to leave the cursor on `/model`, so enter completed the draft
-// and ran the model picker instead (v0.7.11). The comparison is
+// exactCursor is the row enter acts on: the item whose name (or alias) equals
+// the typed word, else the first prefix match. Landing on the exact row is what
+// makes "enter on an exact name sends" hold when a longer sibling shares the
+// prefix — `/mode` used to leave the cursor on `/model`, so enter completed the
+// draft and ran the model picker instead (v0.7.11). The comparison is
 // case-insensitive, matching matchCommands' filter.
 func exactCursor(items []dropItem, word string) int {
 	lw := strings.ToLower(word)
 	for i, it := range items {
 		if strings.ToLower(it.name) == lw {
 			return i
+		}
+		for _, a := range it.aliases {
+			if strings.ToLower(a) == lw {
+				return i
+			}
 		}
 	}
 	return 0
@@ -346,7 +375,8 @@ func (m *model) dropExact(d *dropState) bool {
 	if d.hist || d.mention || d.cursor < 0 || d.cursor >= len(d.items) {
 		return false // a mention is part of a sentence: enter inserts the path, it never sends
 	}
-	return d.word == d.items[d.cursor].name
+	it := d.items[d.cursor]
+	return d.word == it.name || slices.Contains(it.aliases, d.word)
 }
 
 // dropdownKey intercepts the keys the dropdown owns. handled=false lets the
@@ -410,7 +440,7 @@ func (m *model) dropdownPanel(d *dropState) string {
 	nameCol := 0
 	for i := start; i < end; i++ {
 		if d.items[i].hint != "" {
-			w := ansi.StringWidth(Sanitize(d.items[i].name))
+			w := ansi.StringWidth(Sanitize(d.items[i].display()))
 			nameCol = max(nameCol, min(w, maxName))
 		}
 	}
@@ -429,7 +459,7 @@ func (m *model) dropdownPanel(d *dropState) string {
 		if it.hint != "" && nameCol > 0 {
 			nameLimit = maxName
 		}
-		name := clampCells(Sanitize(it.name), nameLimit)
+		name := clampCells(Sanitize(it.display()), nameLimit)
 		nameVis := ansi.StringWidth(name)
 		renderedName := name
 		if i == d.cursor {

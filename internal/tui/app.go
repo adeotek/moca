@@ -16,6 +16,7 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/atotto/clipboard"
 	"github.com/charmbracelet/colorprofile"
+	"github.com/charmbracelet/x/term"
 
 	"github.com/adeotek/moca/internal/agent"
 	"github.com/adeotek/moca/internal/config"
@@ -493,7 +494,7 @@ func (m *model) startRunWith(label string, run func(context.Context) (agent.Outc
 	m.sessionUsed = true
 	spin := m.beginActivity()
 	pipe := m.pipe
-	return tea.Batch(tea.Sequence(m.printlnUser("› "+label), func() tea.Msg {
+	return tea.Batch(tea.Sequence(m.printlnUser(userMarker+label), func() tea.Msg {
 		defer close(done)
 		out, err := run(ctx)
 		msg := runDoneMsg{out: out, err: err}
@@ -975,9 +976,8 @@ type helpModel struct{ pagerModel }
 const helpPendingHint = "⚠ approval pending — ctrl+/ or q returns"
 
 // newHelpOverlay builds the key list for the current size. Its body is the
-// catalog /help ends with (keyBindingsText) — the same content, /help wrapped
-// at the terminal width and this one left for the viewport's soft wrap — so
-// the two surfaces cannot disagree.
+// catalog /help ends with (keyBindingsText) — the same content, both left for
+// the viewport's soft wrap — so the two surfaces cannot disagree.
 func newHelpOverlay(km keyMaps, w, h int, accent string) *helpModel {
 	body := keyBindingsText(keyCatalog(km))
 	// The same body view the pager builds: one constructor, so the two
@@ -985,6 +985,16 @@ func newHelpOverlay(km keyMaps, w, h int, accent string) *helpModel {
 	vp := newBodyView(w, h, accent)
 	vp.SetContent(body)
 	return &helpModel{pagerModel{vp: vp, title: "Key bindings", body: body, pendingHint: helpPendingHint}}
+}
+
+// newCommandHelpOverlay builds the /help overlay: commands, prompts, skills
+// and the same key bindings catalog on the alt screen, so closing it leaves
+// nothing in the scrollback.
+func newCommandHelpOverlay(prompts []skills.Prompt, sk []skills.Skill, km keyMaps, w, h int, accent string) *helpModel {
+	body := helpText(prompts, sk, km)
+	vp := newBodyView(w, h, accent)
+	vp.SetContent(body)
+	return &helpModel{pagerModel{vp: vp, title: "Help", body: body, pendingHint: helpPendingHint}}
 }
 
 // toggleHelp opens or closes the key list. Opening costs nothing behind it:
@@ -1097,10 +1107,15 @@ func (m *model) submit() tea.Cmd {
 		}
 		return m.startRunTyped(parsed.Text, typed)
 	case KindCommand:
+		if parsed.Name == "help" {
+			// /help opens on the alt screen like Ctrl+/ so closing it leaves
+			// nothing in the scrollback.
+			return m.runCommand(parsed)
+		}
 		// A submitted command echoes into the scrollback as a user message
-		// (same `›` band) before it runs, so the transcript reads as
+		// (same `❯` band) before it runs, so the transcript reads as
 		// everything the user sent — refusals and output follow it.
-		return tea.Sequence(m.printlnUser("› "+text), m.runCommand(parsed))
+		return tea.Sequence(m.printlnUser(userMarker+text), m.runCommand(parsed))
 	case KindShell, KindShellLocal:
 		// Shell input echoes like any other input; the command itself is
 		// not repeated above its output.
@@ -1164,10 +1179,8 @@ func (m *model) runCommand(c Parsed) tea.Cmd {
 	case "logout":
 		return m.runLogout(c.Args)
 	case "help":
-		// The command column reads in the theme's help blue; the descriptions
-		// stay at the terminal's default foreground (§3.5).
-		st := m.th.helpCmdStyle(m.darkBG)
-		return m.println(helpTextAt(m.opts.Prompts, m.allSkills(), m.keyMaps(), func(s string) string { return st.Render(s) }, m.width))
+		m.help = newCommandHelpOverlay(m.opts.Prompts, m.allSkills(), m.keyMaps(), max(20, m.width), max(6, m.height), m.th.colors(m.darkBG).Accent)
+		return nil
 	case "exit":
 		return m.quit()
 	case "copy":
@@ -1983,7 +1996,7 @@ func (m *model) View() tea.View {
 	cur := m.ta.Cursor()
 	if cur != nil {
 		cur.Position.Y += inputTop
-		cur.Position.X += 4 // "│ ❯ "
+		cur.Position.X += 2 // "❯ "
 		cursorY = cur.Position.Y
 	}
 	sb.WriteString(m.padForShrink(rows, cursorY))
@@ -2274,6 +2287,11 @@ func Run(ctx context.Context, o AppOptions) error {
 	// of the program's own ColorProfileMsg): the same detection Bubble Tea
 	// makes, so NO_COLOR and 256-color terminals hold from the first line.
 	m.profile = colorprofile.Detect(os.Stdout, os.Environ())
+	if w, h, err := term.GetSize(os.Stdout.Fd()); err == nil && w > 0 {
+		m.width, m.height = w, h
+		m.ta.MaxHeight = max(1, h-inputChrome)
+		m.ta.SetWidth(composerInnerWidth(w))
+	}
 	m.refreshStatus()
 	// main's signal context already delivers SIGINT/SIGTERM; Bubble Tea's own
 	// handler would race it at shutdown (and can deadlock Program.Run).

@@ -757,41 +757,14 @@ var keyGroups = []string{"composer", "run & quit", "command & file completion", 
 
 const keyHeading = "Key bindings · ctrl+/ opens this list on its own"
 
-// helpRegion cuts the catalog out of the /help scrollback: from its heading
-// until the first line that is not catalog grammar. A catalog line is blank,
-// starts with two spaces (a key row or a wrapped continuation), or is one of
-// the group headings; the status bar and the input rules below the printed
-// text are neither, so a status-bar label or version change cannot make the
-// region swallow them.
+// helpRegion returns the key-bindings catalog slice of /help's overlay
+// capture (from keyHeading to the end of the alt-screen view).
 func helpRegion(help string) string {
-	lines := strings.Split(help, "\n")
-	start := -1
-	for i, l := range lines {
-		if strings.HasPrefix(l, keyHeading) {
-			start = i
-			break
-		}
-	}
-	if start < 0 {
+	idx := strings.Index(help, keyHeading)
+	if idx < 0 {
 		return ""
 	}
-	group := func(l string) bool {
-		for _, g := range keyGroups {
-			if l == g {
-				return true
-			}
-		}
-		return false
-	}
-	var out []string
-	out = append(out, lines[start]) // the heading itself opens the region
-	for _, l := range lines[start+1:] {
-		if l != "" && !strings.HasPrefix(l, "  ") && !group(l) {
-			break
-		}
-		out = append(out, l)
-	}
-	return strings.Join(out, "\n")
+	return help[idx:]
 }
 
 // squash removes every space: /help pre-wraps at the terminal width and the
@@ -1201,9 +1174,24 @@ func runHelpProbe(t *testing.T, f *fixture) helpObs {
 	o := helpObs{}
 	f.pane.mustWait("Ask moca anything…", 10*time.Second)
 	f.pane.send("/help")
-	o.helpText = f.pane.mustWaitHistory(keyHeading, 800, 20*time.Second)
-	// The overlay, at a tall window so the whole catalog is one screen: the
-	// comparison is content equality, and scrolling a viewport would leave
+	f.pane.mustWait("Help  q close", 10*time.Second)
+	f.pane.resize(cols, 300)
+	f.pane.mustWait("help overlay", 10*time.Second)
+	o.helpText = f.pane.capture()
+	f.pane.resize(cols, rows)
+	if out, ok := f.pane.waitGone("help overlay", 5*time.Second); !ok {
+		saveArtifacts(t, f.base, f.pane, out)
+		t.Fatalf("the /help overlay did not repaint after the resize back to %dx%d:\n%s",
+			cols, rows, tail(out, 10))
+	}
+	f.pane.raw("q")
+	composerWait(t, f.pane)
+	if hist := f.pane.history(200); strings.Contains(hist, "❯ /help") || strings.Contains(hist, "commands:") {
+		saveArtifacts(t, f.base, f.pane, hist)
+		t.Fatalf("/help must leave nothing in scrollback once closed:\n%s", tail(hist, 20))
+	}
+	// The Ctrl+/ overlay, at a tall window so the whole catalog is one screen:
+	// the comparison is content equality, and scrolling a viewport would leave
 	// duplicate and partial rows behind.
 	f.pane.raw("\x1b[47;5u")
 	f.pane.mustWait("Key bindings  q close", 10*time.Second)

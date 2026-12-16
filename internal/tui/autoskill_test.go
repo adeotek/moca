@@ -121,10 +121,12 @@ func TestAutoSkillsNotSlashCommands(t *testing.T) {
 	if slices.ContainsFunc(m.commandHints(), func(d dropItem) bool { return d.name == "moca-testing" }) {
 		t.Fatalf("the dropdown must not offer it: %+v", m.commandHints())
 	}
-	// /help still lists it, on the auto line.
-	if out := simulateAll(m, tuiCmd(t, m, "/help")); !strings.Contains(out, "auto skills: moca-testing") {
-		t.Fatalf("/help lists auto skills on their own line:\n%s", out)
+	// /help still lists it, on the auto line inside the overlay.
+	tuiCmd(t, m, "/help")
+	if m.help == nil || !strings.Contains(m.help.body, "auto skills: moca-testing") {
+		t.Fatalf("/help lists auto skills on their own line:\n%v", m.help)
 	}
+	m.Update(key("q"))
 	// It stays in the agent's list (the system prompt's listing is how the
 	// model finds it).
 	if !slices.ContainsFunc(m.allSkills(), func(s skills.Skill) bool { return s.Name == "moca-testing" && s.Auto }) {

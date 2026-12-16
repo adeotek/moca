@@ -56,8 +56,8 @@ func TestLoginWizardSeparatorRule(t *testing.T) {
 	}
 	v := m.View().Content
 	borders := cardBorders(v)
-	if len(borders) != 4 {
-		t.Fatalf("want the wizard card + composer card (4 borders), got %d:\n%s", len(borders), v)
+	if len(borders) != 2 {
+		t.Fatalf("want the wizard card (2 borders), got %d:\n%s", len(borders), v)
 	}
 	if !strings.Contains(borders[0], "38;2;91;99;107") {
 		t.Fatalf("the wizard card border must be the separator grey: %q", borders[0])
@@ -77,8 +77,8 @@ func TestLoginWizardSeparatorRule(t *testing.T) {
 	if m.login != nil {
 		t.Fatal("esc must close the wizard")
 	}
-	if got := cardBorders(m.View().Content); len(got) != 2 {
-		t.Fatalf("%d borders after the wizard closed, want 2", len(got))
+	if got := cardBorders(m.View().Content); len(got) != 0 {
+		t.Fatalf("%d borders after the wizard closed, want 0", len(got))
 	}
 }
 

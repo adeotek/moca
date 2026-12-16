@@ -137,13 +137,13 @@ func TestViewCursorInsideInputBox(t *testing.T) {
 	}
 	top := -1
 	for i, l := range strings.Split(v.Content, "\n") {
-		if strings.HasPrefix(ansi.Strip(l), "╭") {
+		if strings.HasPrefix(ansi.Strip(l), "─") {
 			top = i
 			break
 		}
 	}
-	if top < 0 || v.Cursor.Position.Y != top+1+2 || v.Cursor.Position.X < 4 {
-		t.Fatalf("cursor at %d:%d, want row %d col >=4 (box starts below top border at %d)", v.Cursor.Position.X, v.Cursor.Position.Y, top+3, top)
+	if top < 0 || v.Cursor.Position.Y != top+1+2 || v.Cursor.Position.X < 2 {
+		t.Fatalf("cursor at %d:%d, want row %d col >=2 (box starts below top rule at %d)", v.Cursor.Position.X, v.Cursor.Position.Y, top+3, top)
 	}
 }
 

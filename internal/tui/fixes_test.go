@@ -199,7 +199,7 @@ func TestShellRefusedWhileRunning(t *testing.T) {
 	if m.shellBusy || !strings.Contains(out, "!!") {
 		t.Fatalf("`!` is refused mid-run: %q", out)
 	}
-	if strings.Contains(out, "› !ls") || m.input.Buffer() != "!ls" || len(m.input.History()) != 0 {
+	if strings.Contains(out, "❯ !ls") || m.input.Buffer() != "!ls" || len(m.input.History()) != 0 {
 		t.Fatalf("a refused `!` must keep its draft and stay un-echoed: buffer=%q history=%v out=%q",
 			m.input.Buffer(), m.input.History(), out)
 	}

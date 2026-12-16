@@ -344,7 +344,7 @@ func TestResumeFlowAndReplay(t *testing.T) {
 	}
 	out, _ := simulate(m, m.handleAgent(agent.Resumed{ID8: old, Messages: 2}))
 	out = ansi.Strip(out)
-	if !strings.Contains(out, "resumed "+old) || !strings.Contains(out, "› first question") || !strings.Contains(out, "ok") {
+	if !strings.Contains(out, "resumed "+old) || !strings.Contains(out, "❯ first question") || !strings.Contains(out, "ok") {
 		t.Fatalf("replay: %q", out)
 	}
 	// The open session is not offered (the abandoned one has no messages);
@@ -378,7 +378,7 @@ func TestReplayLimitsTurnsAndShowsItems(t *testing.T) {
 	}
 	out, _ := simulate(m, m.replay(msgs, 2, nil))
 	out = ansi.Strip(out)
-	for _, want := range []string{"2 earlier turns not shown", "› turn three", "⋯ #1 thinking 1 line", "▸ #2 read x.go", " a3", "› turn four"} {
+	for _, want := range []string{"2 earlier turns not shown", "❯ turn three", "⋯ #1 thinking 1 line", "▸ #2 read x.go", " a3", "❯ turn four"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("replay lacks %q:\n%s", want, out)
 		}
@@ -1320,13 +1320,13 @@ func TestReplayMarksANudge(t *testing.T) {
 	}
 	out, _ := simulate(m, m.replay(msgs, 3, map[string]string{nudge: "record"}))
 	out = ansi.Strip(out)
-	if strings.Contains(out, "› "+nudge) {
+	if strings.Contains(out, "❯ "+nudge) {
 		t.Fatalf("the nudge was replayed as a user turn:\n%s", out)
 	}
 	if !strings.Contains(out, "moca's record nudge") {
 		t.Fatalf("the nudge must be shown as moca's own:\n%s", out)
 	}
-	if !strings.Contains(out, "› fix the failing test") {
+	if !strings.Contains(out, "❯ fix the failing test") {
 		t.Fatalf("the real user turn must stay a user turn:\n%s", out)
 	}
 }
