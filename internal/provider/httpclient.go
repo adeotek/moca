@@ -21,6 +21,11 @@ const headerTimeout = 120 * time.Second
 // authenticate, and one shared transport keeps one connection pool.
 var defaultHTTPClient = sync.OnceValue(func() *http.Client { return newHTTPClient(headerTimeout) })
 
+// DefaultHTTPClient returns the shared provider HTTP client (the same one a
+// nil client selects), so a caller that must wrap its transport (ACP's
+// request-bound cancellation) binds the real production client.
+func DefaultHTTPClient() *http.Client { return defaultHTTPClient() }
+
 // newHTTPClient clones http.DefaultTransport (proxy env, dial and TLS
 // timeouts), bounds the wait for response headers, and refuses cross-origin
 // or scheme-downgrade redirects so provider API keys and POST prompt bodies

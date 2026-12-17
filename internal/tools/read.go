@@ -26,6 +26,26 @@ const (
 
 type readTool struct{}
 
+// readRegularPrefix opens and reads up to limit bytes of a regular file
+// without blocking on a FIFO or device (H-16 class): side reads that are not
+// the guarded write path (ignore files, a database WAL header, a postimage
+// check) use it so a planted FIFO cannot wedge the tool call.
+func readRegularPrefix(path string, limit int64) ([]byte, error) {
+	f, err := codemode.OpenRegularFile(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", path)
+	}
+	return io.ReadAll(io.LimitReader(f, limit+1))
+}
+
 func (readTool) Spec() llm.ToolSpec {
 	return llm.ToolSpec{Name: "read", Description: "Read a text file. Returns lines as `N|content` plus a " +
 		"`[lines A-B of TOTAL]` footer. Without limit it returns at most 400 lines; limit allows up to 2000 lines " +

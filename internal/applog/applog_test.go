@@ -259,3 +259,32 @@ func TestPrune(t *testing.T) {
 		}
 	}
 }
+
+// A URL the parser refuses (IPv6 literal before the query was excluded from the
+// token; invalid percent escape rejects url.Parse) must still have credentials,
+// query and fragment scrubbed from a logged string.
+func TestScrubTextUnparseableURLsLeakNothing(t *testing.T) {
+	cases := []struct {
+		in, keep string
+		leaks    []string
+	}{
+		{`GET http://[::1]:8080/v1?token=querysecret`, `http://[::1]:8080/v1`, []string{"querysecret"}},
+		{`see (https://host/path(a)?token=querysecret)`, `https://host/`, []string{"querysecret"}},
+		{`bad https://user:pass123@host/a%zz?token=querysecret#fragsecret`, `https://host/a%zz`, []string{"user", "pass123", "querysecret", "fragsecret"}},
+		{`bad https://literaluserinfo@host/x%zz`, `https://host/x%zz`, []string{"literaluserinfo"}},
+	}
+	for _, c := range cases {
+		got := scrubText(c.in)
+		for _, leak := range c.leaks {
+			if strings.Contains(got, leak) {
+				t.Errorf("scrubText(%q) = %q, leaked %q", c.in, got, leak)
+			}
+		}
+		if !strings.Contains(got, c.keep) {
+			t.Errorf("scrubText(%q) = %q, want to keep %q", c.in, got, c.keep)
+		}
+	}
+	if got := scrubText(`see (https://host/path(a)?token=querysecret)`); !strings.HasSuffix(got, ")") {
+		t.Errorf("parenthesised URL must keep its closing paren: %q", got)
+	}
+}

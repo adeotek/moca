@@ -135,14 +135,14 @@ func (m *Manager) get(name string) (*state, error) {
 // tools/list (every page), index refresh — all bounded by the handshake
 // timeout. Caller holds st.mu.
 func (m *Manager) ensure(ctx context.Context, name string, st *state) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if st.cl != nil {
 		return nil
 	}
 	if m.closed.Load() {
 		return errors.New("mcp manager is closed")
-	}
-	if err := ctx.Err(); err != nil {
-		return err
 	}
 	hctx, cancel := context.WithTimeout(ctx, m.o.HandshakeTimeout)
 	defer cancel()
@@ -368,6 +368,13 @@ func (m *Manager) Call(ctx context.Context, server, tool string, args json.RawMe
 			st.mu.Unlock()
 			// Tag the failure so the proxy can report a not_started host fact
 			// without parsing text: tools/call was never sent.
+			return CallResult{}, Tool{}, &notStartedError{err: err}
+		}
+		if err := ctx.Err(); err != nil {
+			// A cancellation that landed after ensure's check (or while
+			// waiting on st.mu) must not dispatch tools/call: a warm server
+			// would otherwise receive it and execute an already-cancelled call.
+			st.mu.Unlock()
 			return CallResult{}, Tool{}, &notStartedError{err: err}
 		}
 		var t Tool

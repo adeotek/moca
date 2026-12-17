@@ -3,6 +3,7 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -487,5 +488,30 @@ func TestPreCancelledContextDoesNotSpawn(t *testing.T) {
 	}
 	if got := starts(); got != 0 {
 		t.Fatalf("pre-cancelled context spawned %d subprocess(es), want 0", got)
+	}
+}
+
+// A pre-cancelled Call against an already-warm server must fail as not started
+// and must not dispatch tools/call (the ensure warm fast path skipped ctx.Err).
+func TestWarmPreCancelledCallDoesNotDispatch(t *testing.T) {
+	skipWindows(t)
+	calls := filepath.Join(t.TempDir(), "calls")
+	s := fakeServer("")
+	s.Env["MOCA_FAKE_CALLS"] = calls
+	ix, _ := LoadIndex(filepath.Join(t.TempDir(), "ix.json"))
+	m := NewManager(map[string]config.MCPServer{"docs": s}, time.Minute, ix, Options{BaseEnv: os.Environ()})
+	defer m.Close()
+	if _, err := m.Describe(context.Background(), "docs", "read_doc"); err != nil {
+		t.Fatalf("warm server: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, _, err := m.Call(ctx, "docs", "read_doc", nil)
+	if err == nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("warm cancelled Call: err=%v, want context.Canceled", err)
+	}
+	time.Sleep(80 * time.Millisecond)
+	if b, _ := os.ReadFile(calls); len(b) != 0 {
+		t.Fatalf("warm cancelled Call dispatched %d tools/call(s), want 0", len(b))
 	}
 }

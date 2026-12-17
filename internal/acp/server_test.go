@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/adeotek/moca/internal/agent"
 	"github.com/adeotek/moca/internal/config"
 )
 
@@ -316,5 +317,75 @@ func TestCancelRequestOnSessionNewAndAuthenticate(t *testing.T) {
 		if rerr != context.Canceled {
 			t.Fatalf("%s with cancelled ctx: got %v, want context.Canceled", m, rerr)
 		}
+	}
+}
+
+// Production passes Options.HTTP == nil (cmd/moca/acp.go): $/cancel_request
+// must still abort a blocked provider discovery. The nil path used to bind
+// nothing, leaving the registry on the unbound default client.
+func TestCancelRequestWithNilHTTP(t *testing.T) {
+	started := make(chan struct{}, 1)
+	block := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		<-r.Context().Done()
+	}))
+	t.Cleanup(block.Close)
+	o := testOptions(t, newScript(t))
+	o.HTTP = nil // the production wiring
+	gw, err := config.Parse([]byte(`{"providers":{"gw":{"baseUrl":"` + block.URL + `",
+		"protocol":"openai-completions","auth":"api_key","apiKey":"env:MOCA_T_KEY"}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	o.Config.Providers["gw"] = gw.Providers["gw"]
+	c := startClient(t, o)
+	id, done := c.callAsync("session/new", NewSessionRequest{Cwd: t.TempDir()})
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("session/new never reached discovery")
+	}
+	c.notify("$/cancel_request", map[string]int64{"requestId": id})
+	select {
+	case res := <-done:
+		if res.err == nil || res.err.Code != codeRequestCancelled {
+			t.Fatalf("session/new after $/cancel_request with nil HTTP: got %+v, want code %d", res.err, codeRequestCancelled)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("session/new hung after $/cancel_request with production nil HTTP")
+	}
+}
+
+// F3: a cancelled session/new after agent.Start must not leave the header-only
+// session transcript behind (close the writer, then unlink the file).
+func TestDiscardStartedRemovesHeaderOnlySession(t *testing.T) {
+	o := testOptions(t, newScript(t))
+	work := t.TempDir()
+	srv := &Server{opts: o, sessions: map[string]*session{}}
+	cfg, trusted, err := srv.sessionConfig(work, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := newSession(srv, work, trusted)
+	so := srv.startOptions(cfg, s)
+	reg, err := srv.checkModel(context.Background(), so)
+	if err != nil {
+		t.Fatal(err)
+	}
+	so.Registry = reg
+	a, err := agent.Start(so)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := a.Session().Path()
+	if fi, err := os.Stat(path); err != nil || !fi.Mode().IsRegular() {
+		t.Fatalf("session file not created at %q: %v", path, err)
+	}
+	discardStarted(a)
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("discardStarted left the header-only session file at %q (err=%v)", path, err)
 	}
 }

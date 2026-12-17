@@ -78,9 +78,15 @@ func (srv *Server) reopen(ctx context.Context, id, cwd string, replay bool) (Loa
 				return nil, err
 			}
 			if replay {
-				s.replay()
+				s.replay(ctx)
+			}
+			if err := ctx.Err(); err != nil {
+				return nil, err
 			}
 			s.sendCommands()
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			return LoadSessionResponse{Modes: s.modeState(), ConfigOptions: s.configOptions()}, nil
 		})
 		if err != nil {
@@ -125,10 +131,26 @@ func (srv *Server) reopen(ctx context.Context, id, cwd string, replay bool) (Loa
 	// pipelined session/prompt or session/close requests cannot race with
 	// history replay or close s.agent mid-replay.
 	s.markReady() // the client named this id: updates may flow now
+	// A $/cancel_request that lands while replay or the command list is being
+	// written must fail the load (-32800), not finish and answer success. The
+	// session was not published yet, so close its agent and leave it out.
+	discard := func(err error) (LoadSessionResponse, error) {
+		s.shutdown()
+		return LoadSessionResponse{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return discard(err)
+	}
 	if replay {
-		s.replay()
+		s.replay(ctx)
+	}
+	if err := ctx.Err(); err != nil {
+		return discard(err)
 	}
 	s.sendCommands()
+	if err := ctx.Err(); err != nil {
+		return discard(err)
+	}
 	resp := LoadSessionResponse{Modes: s.modeState(), ConfigOptions: s.configOptions()}
 	srv.add(s)
 	return resp, nil
@@ -190,13 +212,17 @@ func (srv *Server) deleteSession(params json.RawMessage) (any, error) {
 
 // replay streams the whole conversation as the model sees it (after any
 // compaction summary): user and agent text, thinking, and each tool call
-// with its recorded result. ACP clients rebuild their view from it.
-func (s *session) replay() { s.replayMessages(s.agent.History(), s.agent.NudgeTexts()) }
+// with its recorded result. ACP clients rebuild their view from it. It stops
+// between messages once ctx is cancelled: a cancelled load must not keep
+// writing replay notifications.
+func (s *session) replay(ctx context.Context) {
+	s.replayMessages(ctx, s.agent.History(), s.agent.NudgeTexts())
+}
 
 // replayMessages streams msgs (see replay): user and agent text, thinking,
 // tool calls with their results; the compaction summary as a compaction
 // (client extension) or as one summarized-note chunk.
-func (s *session) replayMessages(msgs []llm.Message, nudges map[string]string) {
+func (s *session) replayMessages(ctx context.Context, msgs []llm.Message, nudges map[string]string) {
 	results := map[string]llm.ToolResult{}
 	for _, m := range msgs {
 		for _, b := range m.Content {
@@ -206,7 +232,13 @@ func (s *session) replayMessages(msgs []llm.Message, nudges map[string]string) {
 		}
 	}
 	for _, m := range msgs {
+		if ctx.Err() != nil {
+			return
+		}
 		for _, b := range m.Content {
+			if ctx.Err() != nil {
+				return
+			}
 			switch {
 			case b.Type == llm.BlockText && m.Role == llm.RoleUser:
 				if strings.HasPrefix(strings.TrimSpace(b.Text), msession.SummaryPrefix) {

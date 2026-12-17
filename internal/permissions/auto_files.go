@@ -151,12 +151,29 @@ func sedAllWriteTargets(args []Word) []string {
 				i++
 				cand = args[i].Text
 			}
-		case !afterDash && strings.HasPrefix(t, "-e") && len(t) > 2:
-			cand = t[2:]
 		case !afterDash && t == "-e":
 			if i+1 < len(args) && args[i+1].Literal {
 				i++
 				cand = args[i].Text
+			}
+		case !afterDash && strings.HasPrefix(t, "-") && !strings.HasPrefix(t, "--") && len(t) > 1:
+			// Short-option cluster: scan letter by letter for an `e` script
+			// (`-Ee'w …'`, `-ne'w …'`); `f`, `i` and `l` take a value that
+			// ends the cluster (`-i.bak`, `-f script`, `-l 10`).
+			cluster := t[1:]
+			for k := 0; k < len(cluster); k++ {
+				switch cluster[k] {
+				case 'e':
+					if k+1 < len(cluster) {
+						cand = cluster[k+1:]
+					} else if i+1 < len(args) && args[i+1].Literal {
+						i++
+						cand = args[i].Text
+					}
+					k = len(cluster)
+				case 'f', 'i', 'l':
+					k = len(cluster)
+				}
 			}
 		case !afterDash && strings.HasPrefix(t, "-") && len(t) > 1:
 			continue

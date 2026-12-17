@@ -206,11 +206,15 @@ func TestSnapshotStackSynchronizedWithWriterAppend(t *testing.T) {
 	if len(s.stack) != 1 {
 		t.Fatalf("stack mutated despite failed Guard append: len=%d", len(s.stack))
 	}
-	// Undo with a failing writer must propagate the append error and keep stack intact.
+	// Undo with a failing writer must propagate the append error, keep stack intact,
+	// and leave the file at its post-moca image so a retry is possible.
 	if _, err := s.Undo(); err == nil {
 		t.Fatal("Undo must propagate writer append error")
 	}
 	if len(s.stack) != 1 {
 		t.Fatalf("stack popped despite failed Undo append: len=%d", len(s.stack))
+	}
+	if got, _ := os.ReadFile(f); string(got) != "v2" {
+		t.Fatalf("failed Undo append modified the file: %q, want post-moca image v2", got)
 	}
 }

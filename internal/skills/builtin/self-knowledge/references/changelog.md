@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased
+
+### Core functionality review fix pass, and the follow-up review
+
+The full-repository review in `docs/reviews/2026-12-17-core-review.md` (all 95 findings across
+the 17 non-TUI core packages) is closed with regression tests: permission and shell hardening on
+Unix and Windows, the changeset journal and stage lane, elision and compaction, provider
+discovery and error classification, secret and log redaction, config/session/skills/update
+fixes, and the ACP, MCP and CLI edges. A follow-up review of the same branch closed the defects
+it still had: the embedded QuickJS reactor was rebuilt with its C OOM/null-pointer guards
+(990,808 bytes; new pin and digest), ACP `$/cancel_request` binds the production HTTP client and
+a cancelled `session/load` fails with `-32800` instead of succeeding, MCP refuses to dispatch a
+cancelled `tools/call`, the OpenAI quirk window for `gpt-6-luna` is the measured 272k (not the
+4× overstated 1.05M), JSON-null error codes no longer become code `0`, config edits follow a
+dangling symlink instead of replacing it, the log scrubs unparseable URLs, seed updates refuse
+a file-vs-directory conflict before writing anything, `/undo` rolls back a failed writer append,
+skill command provenance treats redirections as boundaries and keeps quoted operators, and the
+Windows PowerShell glob, flattened-array, plan-zone, non-literal redirect, `$null` and sed
+short-option-cluster guard gaps are closed. SPECS §4/§7/§15 (`2368 tests`) and README updated;
+the self-knowledge mirrors are byte-identical.
+
 ## v0.9.2 (2026-12-15)
 
 ### Per-model temperature, and thinking levels read from the server (Ollama)

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"embed"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -168,6 +169,12 @@ func updateSeedOne(fsys fs.FS, name, dir string, dryRun bool) (SeedUpdate, error
 		if d.IsDir() && !lfi.IsDir() {
 			up.Skipped = "not a directory"
 			return fs.SkipAll
+		}
+		if !d.IsDir() && lfi.IsDir() {
+			return fmt.Errorf("%s: target is a directory, not a file", target)
+		}
+		if !d.IsDir() && !lfi.Mode().IsRegular() {
+			return fmt.Errorf("%s: target is not a regular file", target)
 		}
 		return nil
 	}); err != nil {

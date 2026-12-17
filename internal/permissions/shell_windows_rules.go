@@ -349,6 +349,88 @@ func psPlainRedirectTarget(t string) bool {
 	return t != "" && !strings.ContainsAny(t, "$`(){}@%")
 }
 
+// psNullTarget reports PowerShell's null sink: `> $null` discards output and
+// writes no file (the /dev/null of PowerShell).
+func psNullTarget(t string) bool {
+	t = strings.TrimSpace(strings.Trim(t, `"'`))
+	return strings.EqualFold(t, "$null")
+}
+
+// winFields splits a PowerShell segment on unquoted whitespace, preserving a
+// quoted substring (quotes included) as one field, so a `>` inside a quoted
+// argument is never read as a redirection and a quoted target with spaces
+// stays whole.
+func winFields(seg string) []string {
+	var out []string
+	var cur strings.Builder
+	var quote rune
+	inTok := false
+	rs := []rune(seg)
+	for i := 0; i < len(rs); i++ {
+		r := rs[i]
+		if quote != 0 {
+			cur.WriteRune(r)
+			switch {
+			case r == quote && quote == '\'' && i+1 < len(rs) && rs[i+1] == '\'':
+				i++
+				cur.WriteRune(rs[i])
+			case r == quote:
+				quote = 0
+			case r == '`' && quote == '"' && i+1 < len(rs):
+				i++
+				cur.WriteRune(rs[i])
+			}
+			continue
+		}
+		switch {
+		case r == '\'' || r == '"':
+			quote = r
+			cur.WriteRune(r)
+			inTok = true
+		case r == ' ' || r == '	' || r == '\n' || r == '\r':
+			if inTok {
+				out = append(out, cur.String())
+				cur.Reset()
+				inTok = false
+			}
+		case r == '`' && i+1 < len(rs):
+			cur.WriteRune(r)
+			i++
+			cur.WriteRune(rs[i])
+			inTok = true
+		default:
+			cur.WriteRune(r)
+			inTok = true
+		}
+	}
+	if inTok {
+		out = append(out, cur.String())
+	}
+	return out
+}
+
+// checkTeePlan enforces plan mode's write zone on Tee-Object: the same guard
+// the word model applies, shared with the parsed path so an auto-mode parse
+// cannot skip it.
+func (s *Shell) checkTeePlan(ws []Word, cwdUnknown bool) error {
+	if s.planDir == "" || len(ws) == 0 || winCanon(strings.Trim(ws[0].Text, `"'`)) != "tee-object" {
+		return nil
+	}
+	for _, w := range ws[1:] {
+		if w.Literal && strings.HasPrefix(strings.Trim(w.Text, `"'`), "-") {
+			continue
+		}
+		if !w.Literal {
+			return fmt.Errorf("non-literal tee target refused")
+		}
+		norm := strings.ReplaceAll(strings.Trim(w.Text, `"'`), `\`, "/")
+		if err := s.checkTargetText(norm, cwdUnknown); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // winSkillPath reports whether a normalised Windows path names the project's
 // skills dir. Backslashes fold to slashes and case is ignored, as the
 // filesystem does; a bare SKILL.md under a skills/ component counts too.
@@ -384,19 +466,8 @@ func (s *Shell) checkWindows(command string) ([]string, []string, []string, erro
 		if err := s.checkWinSkillArgs(ws); err != nil {
 			return err
 		}
-		if s.planDir != "" && winCanon(ws[0].Text) == "tee-object" {
-			for _, w := range ws[1:] {
-				if w.Literal && strings.HasPrefix(strings.Trim(w.Text, `"'`), "-") {
-					continue
-				}
-				if !w.Literal {
-					return fmt.Errorf("non-literal tee target refused")
-				}
-				norm := strings.ReplaceAll(strings.Trim(w.Text, `"'`), `\`, "/")
-				if err := s.checkTargetText(norm, st.cwdUnknown); err != nil {
-					return err
-				}
-			}
+		if err := s.checkTeePlan(ws, st.cwdUnknown); err != nil {
+			return err
 		}
 		asked := len(v.need) + len(v.every) + len(v.unsure)
 		if err := s.classify(ws, &v, st); err != nil {
@@ -438,12 +509,15 @@ func (s *Shell) checkWindows(command string) ([]string, []string, []string, erro
 			st.tainted = true
 		}
 		if s.planDir != "" || s.skillDir != "" {
-			for _, rt := range winExtractRedirectTargets(fields, nonLit) {
+			for _, rt := range winExtractRedirectTargets(winFields(seg), nonLit) {
+				if psNullTarget(rt.Text) {
+					continue // `> $null` discards output, like /dev/null
+				}
 				if !rt.Literal {
 					if s.planDir != "" {
 						return nil, nil, nil, fmt.Errorf("non-literal redirect target %q refused", rt.Text)
 					}
-					continue
+					return nil, nil, nil, fmt.Errorf("non-literal redirect target %q refused: cannot tell whether it writes a skill file", rt.Text)
 				}
 				target := strings.TrimSpace(strings.Trim(rt.Text, `"'`))
 				if s.skillDir != "" && winSkillPath(target) {
@@ -497,6 +571,9 @@ func (s *Shell) checkParsed(ps parsedScript) ([]string, []string, []string, erro
 		if err := s.checkWinSkillArgs(ws); err != nil {
 			return err
 		}
+		if err := s.checkTeePlan(ws, st.cwdUnknown); err != nil {
+			return err
+		}
 		asked := len(v.need) + len(v.every) + len(v.unsure)
 		if err := s.classify(ws, &v, st); err != nil {
 			return err
@@ -542,6 +619,9 @@ func (s *Shell) checkParsed(ps parsedScript) ([]string, []string, []string, erro
 	// (checkTargetText: the jail, `..`, a cd, and the plan zone) because the
 	// analyser can see them at all only since the parse.
 	for _, w := range ps.Writes {
+		if psNullTarget(w.Target) {
+			continue // `> $null` discards output, like /dev/null
+		}
 		if (w.Literal != nil && !*w.Literal) || (w.Literal == nil && !psPlainRedirectTarget(w.Target)) {
 			return nil, nil, nil, fmt.Errorf("non-literal redirect target %q refused", w.Target)
 		}

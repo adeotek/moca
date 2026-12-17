@@ -1934,7 +1934,34 @@ func (c allowedOutsideChecker) Resolve(p string, _ bool) (string, error) {
 
 func (c allowedOutsideChecker) ReadRoots() []string { return []string{c.root, c.extra} }
 
-// Regression tests for M-9: allowed outside-root singletons (auto temp dir,
+// Allowed outside-root edits keep the investigation guard: the singleton path
+// promises the same failing-test rule as the direct edit tool regardless of
+// which writable root the target lives under.
+func TestStageOutsideEditHonoursTheInvestigationGuard(t *testing.T) {
+	root := t.TempDir()
+	extra := t.TempDir()
+	env := &Env{Root: root, Paths: allowedOutsideChecker{root: root, extra: extra}, Reads: NewReadTracker(), Trusted: true, Mode: "auto"}
+	p := filepath.Join(extra, "note.txt")
+	if err := os.WriteFile(p, []byte("old\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if rr := (readTool{}).Run(context.Background(), env, json.RawMessage(fmt.Sprintf(`{"path":%q}`, p))); rr.IsError {
+		t.Fatalf("read: %s", rr.Content)
+	}
+	env.TestFailed, env.TestSeen, env.Searched = true, true, false
+	lane := stageLaneFor(env)
+	if _, cerr := lane.stageEdit(laneArgs(t, map[string]any{"path": p, "old_string": "old", "new_string": "new"})); cerr != nil {
+		t.Fatalf("stage: %+v", cerr)
+	}
+	if _, _, cerr := lane.apply(context.Background()); cerr == nil || cerr.Class != "refused" || !strings.Contains(cerr.Message, "tests are failing") {
+		t.Fatalf("apply = %+v, want the investigation refusal", cerr)
+	}
+	if b, _ := os.ReadFile(p); string(b) != "old\n" {
+		t.Fatalf("the refused outside edit landed: %q", b)
+	}
+}
+
+// Regression test for M-9: allowed outside-root singletons (auto temp dir,
 // yolo) succeed without asking while multi-file batches still refuse them, and
 // ask-write singletons are revalidated after askOutsideWrite.
 func TestStageSingleOutsideAllowedRootSucceeds(t *testing.T) {

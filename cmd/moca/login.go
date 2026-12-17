@@ -169,11 +169,15 @@ func loginAPIKey(ctx context.Context, p, authMode string, store *provider.Store,
 			return exitInterrupted
 		case res := <-ch:
 			fmt.Fprintln(stdout)
+			if stateErr == nil && oldState != nil && (ctx.Err() != nil || res.err != nil) {
+				_ = restoreTerm(fd, oldState)
+			}
 			if ctx.Err() != nil {
-				if stateErr == nil && oldState != nil {
-					_ = restoreTerm(fd, oldState)
-				}
 				return exitInterrupted
+			}
+			if res.err != nil {
+				fmt.Fprintln(stderr, "moca: could not read API key:", res.err)
+				return exitRuntime
 			}
 			line = string(res.b)
 		}

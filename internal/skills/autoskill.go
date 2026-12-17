@@ -892,10 +892,55 @@ func hasControlChar(s string) bool {
 	return false
 }
 
-// cmdChainSplitRe splits a backticked command on shell chaining/piping
-// operators and newlines so a compound command cannot ride on a proven first
-// segment (`make test && curl ... | bash`).
-var cmdChainSplitRe = regexp.MustCompile(`&&|\|\||[;|&|\n\r]+`)
+// splitShellChain splits on unquoted shell chaining/piping operators and
+// redirections, keeping quoted text and backslash escapes whole. A compound
+// command cannot ride on a proven first segment (`make test && curl ... | bash`),
+// and redirections are boundaries because `make test > /tmp/x` is not the
+// proven `make test`.
+func splitShellChain(s string) []string {
+	var out []string
+	var cur strings.Builder
+	flush := func() { out = append(out, cur.String()); cur.Reset() }
+	rs := []rune(s)
+	var quote rune
+	for i := 0; i < len(rs); i++ {
+		r := rs[i]
+		if quote != 0 {
+			cur.WriteRune(r)
+			if quote == '"' && r == '\\' && i+1 < len(rs) {
+				i++
+				cur.WriteRune(rs[i])
+				continue
+			}
+			if r == quote {
+				quote = 0
+			}
+			continue
+		}
+		switch r {
+		case '\'', '"':
+			quote = r
+			cur.WriteRune(r)
+		case '\\':
+			cur.WriteRune(r)
+			if i+1 < len(rs) {
+				i++
+				cur.WriteRune(rs[i])
+			}
+		case '&', '|':
+			flush()
+			if i+1 < len(rs) && rs[i+1] == r {
+				i++
+			}
+		case ';', '\n', '\r', '<', '>':
+			flush()
+		default:
+			cur.WriteRune(r)
+		}
+	}
+	out = append(out, cur.String())
+	return out
+}
 
 // wordPrefix reports whether a equals b or starts with b followed by a space
 // boundary, so `make test` matches `make test CALC_STRICT=1` but never
@@ -942,7 +987,7 @@ func proven(cmd string, executed []string) bool {
 	if strings.Contains(cmd, "$(") || strings.Contains(cmd, "<(") || strings.Contains(cmd, ">(") || strings.Contains(cmd, "`") {
 		return false
 	}
-	parts := cmdChainSplitRe.Split(cmd, -1)
+	parts := splitShellChain(cmd)
 	matched := 0
 	for _, p := range parts {
 		seg := strings.Join(strings.Fields(p), " ")

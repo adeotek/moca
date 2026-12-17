@@ -841,3 +841,28 @@ func TestAutoReviewRegressions(t *testing.T) {
 		assertVerdict(t, cmd, want, need, every, unsure, err)
 	}
 }
+
+// Regression for the glob-symlink gap: a relative glob whose match is (or
+// passes through) a symlink pointing outside the workdir must not clear the
+// auto table — the static-prefix check alone misses a globbed component.
+func TestAutoGlobSymlinkMatchesStayUnsafe(t *testing.T) {
+	root, _, _ := setup(t) // root/escape -> outside, outside/secret exists
+	for _, n := range []string{"a.go", "b.go"} {
+		if err := os.WriteFile(filepath.Join(root, n), []byte("package p\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	j, err := NewJail(root, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := NewShell(nil, j, "linux").AutoView(j)
+	for _, cmd := range []string{`cat esc?pe/secret`, `cat */secret`, `cat escape/secre?`, `cat escap?`} {
+		if _, _, unsure, err := s.Check(cmd); err != nil || len(unsure) == 0 {
+			t.Errorf("%q: unsure=%v err=%v, want unsure (glob matches an outside symlink)", cmd, unsure, err)
+		}
+	}
+	if need, every, unsure, err := s.Check(`cat *.go`); err != nil || len(need)+len(every)+len(unsure) != 0 {
+		t.Errorf("cat *.go: need=%v every=%v unsure=%v err=%v, want cleared", need, every, unsure, err)
+	}
+}

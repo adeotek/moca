@@ -296,7 +296,23 @@ const (
 	opWrite
 	opSrcWrite
 	opNewName
+	opMaybeWrite
 )
+
+// winPathLike reports a literal extra positional word that could be a path
+// (an array destination element flattened by the parser): it carries a
+// separator, a drive letter, or a path-relative spelling. Plain content strings
+// (a positional -Value) are not path-like.
+func winPathLike(text string) bool {
+	t := strings.TrimSpace(strings.Trim(text, `"'`))
+	if t == "" {
+		return false
+	}
+	if strings.ContainsAny(t, `/\`) || (len(t) >= 2 && t[1] == ':') {
+		return true
+	}
+	return strings.HasPrefix(t, ".") || strings.HasPrefix(t, "~") || strings.HasPrefix(t, "$")
+}
 
 // winCanon resolves an alias to its cmdlet.
 func winCanon(name string) string {
@@ -488,7 +504,11 @@ func winRoles(ops []winOp, pos winPos, srcWrite, hasPattern, hasDst bool) {
 			if !hasDst && unsetIdx == 0 {
 				ops[i].role = opWrite
 			} else {
-				ops[i].role = opData
+				// A PowerShell array argument is flattened by the parser into
+				// separate plain values (`-Path a,b` → `-Path a b`), so an
+				// extra positional may be another destination element or a
+				// positional -Value; judge the path-like ones as writes.
+				ops[i].role = opMaybeWrite
 			}
 		default: // posNone
 			ops[i].role = opData
@@ -530,7 +550,7 @@ func winOperand(w Word, conf pathFunc, write, guarded bool) autoVerdict {
 		return autoUnsure
 	}
 	if write {
-		switch conf(w.Text, true) {
+		switch conf(strings.Trim(w.Text, `"'`), true) {
 		case pathOK:
 			return autoAllow
 		case pathRoot:
@@ -585,10 +605,22 @@ func winConfinedVerdict(name string, args []Word, spec winSpec, conf pathFunc) a
 		case opWrite:
 			guarded := spec.guard == guardAll
 			ov := winOperand(op.w, conf, true, guarded)
-			if mergeRoot && op.w.Literal && conf(op.w.Text, true) == pathRoot {
+			if mergeRoot && op.w.Literal && conf(strings.Trim(op.w.Text, `"'`), true) == pathRoot {
 				ov = autoUnsure // the classifier judges it, as on Unix
 			}
 			v = v.and(ov)
+		case opMaybeWrite:
+			// Extra positional operand: an array destination element (literal
+			// values from a flattened all-constant array) or ordinary data
+			// (a positional -Value). A path-like one is write-checked; after a
+			// cd every relative spelling is path-like too (conf("") is pathOut).
+			if !op.w.Literal {
+				continue // a dynamic array is the parameter's own value; a dynamic value is data
+			}
+			if !winPathLike(op.w.Text) && conf(".", true) != pathOut {
+				continue // plain content value
+			}
+			v = v.and(winOperand(op.w, conf, true, spec.guard == guardAll))
 		default: // opRead
 			v = v.and(winOperand(op.w, conf, false, false))
 		}

@@ -67,7 +67,7 @@ func (searchTool) Run(ctx context.Context, env *Env, input json.RawMessage) Resu
 	var rules []ignoreRule
 	loadIgnores := func(dirAbs, rel string) {
 		for _, n := range []string{".gitignore", ".ignore"} {
-			if b, err := os.ReadFile(filepath.Join(dirAbs, n)); err == nil {
+			if b, err := readRegularPrefix(filepath.Join(dirAbs, n), 1<<20); err == nil && len(b) <= 1<<20 {
 				rules = append(rules, parseIgnore(rel, b)...)
 			}
 		}

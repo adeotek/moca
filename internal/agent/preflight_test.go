@@ -195,3 +195,35 @@ func TestTrimOversizedPromptTrimsEarlierNote(t *testing.T) {
 		t.Fatal("audit view must keep the original earlier note")
 	}
 }
+
+// The oversized-prompt check and its retained window use the session-calibrated
+// chars-per-token ratio, not a hardcoded chars/4: dense text must still be
+// trimmed and the window must stay within budgetTokens.
+func TestTrimOversizedPromptUsesCalibratedRatio(t *testing.T) {
+	s := newScript(t, textTurn("ok"))
+	a, _, _ := startTestWith(t, s, "", minWindowModel)
+	a.mu.Lock()
+	a.charsPerToken = 1.0
+	a.mu.Unlock()
+	const n = 60_000 // 60K tokens at 1 char/token, over the 16K budget; 15K at chars/4
+	if _, err := a.append(session.Entry{Type: session.TypeMessage, Message: &llm.Message{
+		Role: llm.RoleUser, Content: []llm.ContentBlock{{Type: llm.BlockText, Text: strings.Repeat("x", n)}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.trimOversizedPrompt(a.Budget()); err != nil {
+		t.Fatal(err)
+	}
+	var trims []*session.Trim
+	for _, e := range a.entries {
+		if e.Type == session.TypeTrim && e.Trim != nil {
+			trims = append(trims, e.Trim)
+		}
+	}
+	if len(trims) != 1 {
+		t.Fatalf("trim entries = %d, want 1 for a dense 60K-token prompt", len(trims))
+	}
+	if got, maxBytes := trims[0].HeadBytes+trims[0].TailBytes, min(a.Budget().Effective/4, 32_000); got > maxBytes || got == 0 {
+		t.Fatalf("retained window = %d bytes, want in (0, %d] at 1 char/token", got, maxBytes)
+	}
+}

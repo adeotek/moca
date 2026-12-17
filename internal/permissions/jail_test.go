@@ -251,8 +251,8 @@ func TestWithinOSRootsAndCaseFolding(t *testing.T) {
 		{"linux", "/", "/", true},
 		{"linux", "/work", "/work2", false},
 		{"linux", "/Users/alice", "/USERS/alice", false},
-		{"darwin", "/Users/alice", "/USERS/alice", true},
-		{"darwin", "/Users/alice", "/USERS/alice/sub", true},
+		{"darwin", "/Users/alice", "/USERS/alice", false},
+		{"darwin", "/Users/alice", "/Users/alice/sub", true},
 		{"darwin", "/", "/foo", true},
 		{"windows", `C:\`, `C:\foo`, true},
 		{"windows", `C:\`, `c:\foo\bar`, true},
@@ -264,5 +264,9 @@ func TestWithinOSRootsAndCaseFolding(t *testing.T) {
 		if got := withinOS(c.base, c.p, c.goos); got != c.want {
 			t.Errorf("withinOS(%q, %q, %q) = %v, want %v", c.base, c.p, c.goos, got, c.want)
 		}
+	}
+	// macOS folds case only for the $HOME exclusion, never for confinement.
+	if !withinFoldCase("/Users/alice", "/USERS/alice") || !withinFoldCase("/Users/alice", "/Users/alice/tmp") || withinFoldCase("/Users/alice", "/Users/alice2") {
+		t.Error("withinFoldCase must fold path separators/case like the $HOME exclusion")
 	}
 }

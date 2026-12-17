@@ -211,7 +211,7 @@ func ResolveRecordNudge(cfg Config) bool {
 // PermissionsConfig is the permissions block of the user config and, with
 // fewer allowed keys, of a project .moca/config.jsonc.
 type PermissionsConfig struct {
-	DefaultMode string     `json:"defaultMode,omitempty"` // "default" | "auto" | "plan" | "yolo"
+	DefaultMode string     `json:"defaultMode,omitempty"` // "ask" | "auto" | "yolo" | "plan" (the legacy "default" normalizes to ask)
 	Allow       []string   `json:"allow,omitempty"`
 	Ask         []string   `json:"ask,omitempty"`
 	Deny        []string   `json:"deny,omitempty"`

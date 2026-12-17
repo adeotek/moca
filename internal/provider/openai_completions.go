@@ -284,7 +284,7 @@ func openaiOverflow(err error) error {
 // emits as a string ("context_length_exceeded", "rate_limit_exceeded") and
 // OpenRouter/gateways emit as an HTTP status integer (429, 500, 502).
 func parseErrorCode(raw json.RawMessage) (str string, status int) {
-	if len(raw) == 0 {
+	if isJSONNull(raw) {
 		return "", 0
 	}
 	var n int

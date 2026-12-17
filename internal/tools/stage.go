@@ -108,6 +108,11 @@ type stageLane struct {
 	// its prose and counts from it, exactly as a batch derives them from its
 	// rows — "not applied" must never describe an unknown or a landed write.
 	singleStatus string
+	// journalIntent records that a target intent reached the crash journal:
+	// Abort is only for a batch that never wrote an intent (its rows are all
+	// not-started in the journal), so a discarded batch whose intent was
+	// written keeps the evidence instead of retiring it.
+	journalIntent bool
 }
 
 func newStageLane(env *Env, lane string) *stageLane {
@@ -1114,6 +1119,7 @@ func (s *stageLane) intentJournal(t *stagedTarget) *codemode.CallError {
 		return &codemode.CallError{Class: "host",
 			Message: fmt.Sprintf("%s was not started (its journal intent could not be recorded: %v)", t.display, err)}
 	}
+	s.journalIntent = true
 	return nil
 }
 
@@ -1177,10 +1183,12 @@ func (s *stageLane) classifyAfterError(t *stagedTarget, commitErr error) string 
 // there is no rollback and no retry.
 func (s *stageLane) stop(class, why string) *codemode.CallError {
 	s.batch.sync()
-	if s.env.Journal != nil && s.batch.Outcome == batchDiscarded {
-		// Nothing landed and no target has an unknown outcome: the journal's
-		// terminal record says so, so a crash before the result is appended
-		// leaves no ambiguous evidence.
+	if s.env.Journal != nil && s.batch.Outcome == batchDiscarded && !s.journalIntent {
+		// Nothing landed, no target's outcome is unknown, and no target intent
+		// was ever recorded: the journal's terminal record says so, so a crash
+		// before the result is appended leaves no ambiguous evidence. A batch
+		// that did record an intent keeps its evidence (the derived row is
+		// unknown, never silently untouched).
 		_ = s.env.Journal.Abort(why)
 	}
 	var msg string
@@ -1334,7 +1342,7 @@ func (s *stageLane) applySingle(ctx context.Context) (*stageOutcome, *codemode.C
 	// A staged edit is still an edit: the direct edit tool refuses while a
 	// failing test was never investigated, and "stage one file per program"
 	// must not be the way around it.
-	if t.op == "edit" && !t.outside {
+	if t.op == "edit" {
 		if msg := investigationRefusal(s.env); msg != "" {
 			s.env.internalRefusal = true
 			return nil, &codemode.CallError{Class: "refused", Message: msg}

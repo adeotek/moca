@@ -142,10 +142,35 @@ func concat(parts ...[]byte) []byte { return slices.Concat(parts...) }
 
 // prepEdit resolves the edit target: a config managed by a dotfile tool is a
 // symlink, so the target is edited (the link survives and the managed copy is
-// the one that changes); an existing file's mode is kept.
+// the one that changes); an existing file's mode is kept. A dangling symlink
+// still resolves to its (not yet created) target, so creating a managed config
+// writes through the link instead of replacing it with a regular file.
 func prepEdit(path string) (string, os.FileMode) {
 	if real, err := filepath.EvalSymlinks(path); err == nil {
 		path = real
+	} else if errors.Is(err, fs.ErrNotExist) {
+		cur := path
+		for hops := 0; hops < 40; hops++ {
+			fi, lerr := os.Lstat(cur)
+			if lerr != nil || fi.Mode()&os.ModeSymlink == 0 {
+				break
+			}
+			target, rerr := os.Readlink(cur)
+			if rerr != nil {
+				break
+			}
+			if !filepath.IsAbs(target) {
+				target = filepath.Join(filepath.Dir(cur), target)
+			}
+			cur = filepath.Clean(target)
+			if resolved, rerr := filepath.EvalSymlinks(cur); rerr == nil {
+				cur = resolved
+				break
+			} else if !errors.Is(rerr, fs.ErrNotExist) {
+				break
+			}
+		}
+		path = cur
 	}
 	mode := os.FileMode(0o600)
 	if fi, err := os.Stat(path); err == nil {

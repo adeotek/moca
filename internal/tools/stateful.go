@@ -3,7 +3,6 @@ package tools
 import (
 	"encoding/binary"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -182,15 +181,10 @@ func unparseableSidecar(db string) string {
 // walHeaderOK reports SQLite's WAL magic (0x377f0682/0x377f0683, either
 // byte order). Short or unreadable files are not a valid WAL.
 func walHeaderOK(path string) bool {
-	f, err := os.Open(path)
-	if err != nil {
+	h, err := readRegularPrefix(path, 4)
+	if err != nil || len(h) < 4 {
 		return false
 	}
-	defer f.Close()
-	var h [4]byte
-	if _, err := io.ReadFull(f, h[:]); err != nil {
-		return false
-	}
-	m := binary.BigEndian.Uint32(h[:])
+	m := binary.BigEndian.Uint32(h)
 	return m == 0x377f0682 || m == 0x377f0683
 }

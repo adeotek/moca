@@ -329,6 +329,10 @@ func (a *Agent) trimOversizedPrompt(b compact.Budget) error {
 		id, text string
 	}
 	a.mu.Lock()
+	cpt := a.charsPerToken
+	if cpt <= 0 {
+		cpt = 4
+	}
 	start := 0
 	if c, idx := session.LatestCompaction(a.entries); c != nil {
 		start = idx
@@ -355,7 +359,7 @@ func (a *Agent) trimOversizedPrompt(b compact.Budget) error {
 				text.WriteString(c.Text)
 			}
 		}
-		if s := text.String(); s != "" && compact.Tokens(len(s)) > budgetTokens {
+		if s := text.String(); s != "" && compact.TokensAt(len(s), cpt) > budgetTokens {
 			cands = append(cands, candidate{id: e.ID, text: s})
 		}
 	}
@@ -363,8 +367,10 @@ func (a *Agent) trimOversizedPrompt(b compact.Budget) error {
 	if len(cands) == 0 {
 		return nil
 	}
-	// 3 chars per token is the conservative direction for the trim window.
-	budgetBytes := budgetTokens * 3
+	// Conservative window: never assume more characters per token than the
+	// session-calibrated ratio (and never more than the 3 used before
+	// calibration existed), so the retained head/tail stays within budgetTokens.
+	budgetBytes := int(float64(budgetTokens) * min(cpt, 3.0))
 	head := budgetBytes * 6 / 10
 	tail := budgetBytes - head
 	trimmed := false

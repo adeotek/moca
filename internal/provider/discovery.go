@@ -438,7 +438,7 @@ func (r *Registry) mergeDiscovered(name string, models []CachedModel) {
 func (r *Registry) rowFor(name string, cm CachedModel) Model {
 	m := modelFromCached(name, cm, r.cfg.Providers[name].DefaultContextWindow)
 	if q, ok := quirkFor(name, cm.ID); ok {
-		m = applyQuirk(m, q)
+		m = applyQuirk(m, q, cm.Ctx > 0)
 	}
 	// A provider-level protocol is the user's decision for every model the
 	// provider serves (a custom gateway on openai-responses or

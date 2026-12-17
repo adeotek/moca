@@ -230,9 +230,12 @@ var catalogQuirks = map[string]quirk{
 	// openai: /models with an API key publishes an id and a shutdown date,
 	// nothing else; a Sign-in-with-ChatGPT subscription publishes its own
 	// context_window and supported_reasoning_levels, which FillGaps preserves.
+	// luna's curated window is the subscription-measured 272k (the 1.05M it
+	// used to carry was 4x the real one and overflowed routes instead of
+	// compacting); its id-only API-key list publishes no window to fill.
 	"gpt-6-astra": {Provider: "openai", Window: 1_050_000, MaxOutput: 128_000,
 		Cost: costQ(10, 50, 1, 12.5), Mode: "openai", Levels: openaiReasoning, FillGaps: true},
-	"gpt-6-luna": {Provider: "openai", Window: 1_050_000, MaxOutput: 128_000,
+	"gpt-6-luna": {Provider: "openai", Window: 272_000, MaxOutput: 128_000,
 		Cost: costQ(0.1, 0.5, 0.01, 0.125), Mode: "openai", Levels: openaiReasoning, FillGaps: true},
 }
 
@@ -279,13 +282,16 @@ func quirkFor(providerName, id string) (quirk, bool) {
 // applyQuirk overlays a quirk on a discovered row. It never invents a row: a
 // quirk for an id the provider does not list is dead weight, not a model.
 // When q.FillGaps is set, window, price, protocol, and effort defaults apply
-// only where the discovered row had a gap (WindowAssumed, !CostKnown, empty
-// ThinkingLevelMap), preserving facts the provider itself published.
-func applyQuirk(m Model, q quirk) Model {
+// only where the discovered row had a gap (windowKnown, !CostKnown, empty
+// ThinkingLevelMap), preserving facts the provider itself published. windowKnown
+// is the payload's own fact (the cached row's ContextWindow > 0), not the merged
+// row's: a provider's configured defaultContextWindow fills a missing window
+// without making it a published one.
+func applyQuirk(m Model, q quirk, windowKnown bool) Model {
 	if q.Protocol != "" && (!q.FillGaps || m.Protocol == "") {
 		m.Protocol = q.Protocol
 	}
-	if q.Window != 0 && (!q.FillGaps || m.WindowAssumed) {
+	if q.Window != 0 && (!q.FillGaps || !windowKnown) {
 		m.ContextWindow, m.WindowAssumed = q.Window, false
 	}
 	if q.MaxOutput != 0 {

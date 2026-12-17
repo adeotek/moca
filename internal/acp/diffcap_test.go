@@ -88,3 +88,41 @@ func TestStartUpdateCapsOversizedRawInput(t *testing.T) {
 		t.Fatalf("small RawInput altered: %s", su.RawInput)
 	}
 }
+
+// A huge meta string (path/pattern/url) must not reach Title, Locations or a
+// diff Path uncapped: RawInput alone being bounded leaves those derived fields
+// carrying the megabyte value into the frame.
+func TestUpdateMetaFieldsAreCapped(t *testing.T) {
+	huge := strings.Repeat("p", 200<<10)
+	call := llm.ToolCall{ID: "1", Name: "write", Input: []byte(`{"path":"` + huge + `","content":"x"}`)}
+	su := startUpdate("1", "/w", call)
+	if len(su.Title) > outputCap+256 {
+		t.Fatalf("Title is %d bytes, want capped", len(su.Title))
+	}
+	for _, l := range su.Locations {
+		if len(l.Path) > outputCap+512 {
+			t.Fatalf("Locations.Path is %d bytes, want capped", len(l.Path))
+		}
+	}
+	b, err := json.Marshal(su)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(b) > 64<<10 {
+		t.Fatalf("marshalled startUpdate is %d bytes; meta fields must be bounded", len(b))
+	}
+	conform(t, "SessionNotification", SessionNotification{SessionID: "abcd1234", Update: su})
+
+	eu := endUpdate("1", "/w", call, tools.Result{})
+	be, err := json.Marshal(eu)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(be) > 64<<10 {
+		t.Fatalf("marshalled endUpdate is %d bytes; diff Path must be bounded", len(be))
+	}
+	if len(eu.Content) != 1 || len(eu.Content[0].Path) > outputCap+512 {
+		t.Fatalf("diff Path is %d bytes, want capped", len(eu.Content[0].Path))
+	}
+	conform(t, "SessionNotification", SessionNotification{SessionID: "abcd1234", Update: eu})
+}

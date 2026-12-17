@@ -334,13 +334,18 @@ func TestWindowsDefaultAllowlistIsAllLearnable(t *testing.T) {
 func TestAutoWindowsRelativeGlobReads(t *testing.T) {
 	s := winAuto(t)
 	for _, cmd := range []string{
-		`dir *.go`, `Get-ChildItem *.go`, `Get-ChildItem *`,
+		`dir *.go`, `Get-ChildItem *.go`,
 		`Select-String -Path *.go -Pattern x`, `Get-Content [a-z]*.md`,
 		`sls -Path */*.go -Pattern x`, `Test-Path *.go`,
 	} {
 		if need, every, unsure, err := s.Check(cmd); err != nil || len(need)+len(every)+len(unsure) != 0 {
 			t.Errorf("%q: need=%v every=%v unsure=%v err=%v, want cleared", cmd, need, every, unsure, err)
 		}
+	}
+	// The test root carries `escape -> outside`: `*` expands to that symlink,
+	// so the glob must not clear (reading through it would leave the jail).
+	if _, _, unsure, err := s.Check(`Get-ChildItem *`); err != nil || len(unsure) == 0 {
+		t.Errorf("Get-ChildItem * with an outside symlink in the workdir: unsure=%v err=%v, want unsure", unsure, err)
 	}
 	for _, cmd := range []string{
 		`Get-ChildItem ..\*.go`, `Get-ChildItem C:\*.go`, `Get-Content $env:TEMP\*.txt`,
@@ -742,9 +747,79 @@ func TestWindowsWordModelGaps(t *testing.T) {
 		`echo ok > docs\plans\p.md`,
 		`echo ok >> docs/plans/sub/p.md`,
 		`echo ok 2>&1`,
+		`echo ok > $null`,
+		`echo "a > b"`, // a quoted '>' is text, not a redirection
 	} {
 		if _, _, _, err := plan.Check(okCmd); err != nil {
 			t.Errorf("plan mode %q: unexpected refusal %v", okCmd, err)
 		}
+	}
+}
+
+// Regressions for the Windows review gaps: flattened PowerShell array
+// operands on posFirstWrite cmdlets, Tee-Object's plan zone on the parsed path,
+// the skill guard on non-literal redirects, and `> $null` as a null sink.
+func TestWindowsArrayFlatteningAndRedirectRegressions(t *testing.T) {
+	root, _, _ := setup(t)
+	j, _ := NewJail(root, nil, nil)
+
+	// Flattened array operands (`-Path a,b` arrives as -Path a b): an extra
+	// path-like positional must be write-checked, not treated as data.
+	auto := winAuto(t)
+	conf := winPathCheck(auto.pathCheck(false))
+	args := []Word{
+		{Text: "-Path", Literal: true}, {Text: "safe.txt", Literal: true},
+		{Text: `C:\outside\pwned.txt`, Literal: true},
+		{Text: "-Value", Literal: true}, {Text: "evil", Literal: true},
+	}
+	if v := winConfinedVerdict("set-content", args, winCmdlets["set-content"], conf); v != autoAsk {
+		t.Fatalf("flattened -Path array verdict = %v, want autoAsk", v)
+	}
+	// The harness's word model cannot express a comma array; the parsed path
+	// can: feed the wrapper's flattened payload.
+	ps := parsedScript{Cmds: []psCmd{psC("Set-Content", psP("Path"), psVal("safe.txt"), psVal(`C:\outside\pwned.txt`), psP("Value"), psVal("evil"))}}
+	_, fake := fakeParse(ps)
+	auto.winParse = fake
+	if _, every, _, err := auto.Check("Set-Content -Path safe.txt,C:\\outside\\pwned.txt -Value evil"); err != nil || len(every) == 0 {
+		t.Fatalf("flattened array must ask: every=%v err=%v", every, err)
+	}
+	// A positional content value is still data.
+	psContent := parsedScript{Cmds: []psCmd{psC("Set-Content", psVal("out.json"), psVal(`{"a":1}`))}}
+	_, fakeContent := fakeParse(psContent)
+	auto.winParse = fakeContent
+	if need, every, unsure, err := auto.Check(`Set-Content out.json '{"a":1}'`); err != nil || len(need)+len(every)+len(unsure) != 0 {
+		t.Fatalf("positional content value: need=%v every=%v unsure=%v err=%v, want cleared", need, every, unsure, err)
+	}
+
+	// Tee-Object's plan zone applies on the parsed path in auto+plan mode.
+	plan := NewShell(RulesFromAllow([]string{"echo", "tee"}), j, "windows")
+	plan.SetPlanDir(filepath.Join(root, "docs", "plans"))
+	psTee := parsedScript{Cmds: []psCmd{psC("Tee-Object", psP("FilePath"), psVal("out.txt"))}}
+	_, fakeTee := fakeParse(psTee)
+	plan.winParse = fakeTee
+	if _, _, _, err := plan.AutoView(j).Check("echo hi | Tee-Object -FilePath out.txt"); err == nil {
+		t.Fatal("parsed Tee-Object to out.txt must be refused in plan mode")
+	}
+	psTeeOK := parsedScript{Cmds: []psCmd{psC("Tee-Object", psP("FilePath"), psVal(`docs\plans\p.md`))}}
+	_, fakeTeeOK := fakeParse(psTeeOK)
+	plan.winParse = fakeTeeOK
+	if _, _, _, err := plan.AutoView(j).Check("echo hi | Tee-Object -FilePath docs\\plans\\p.md"); err != nil {
+		t.Fatalf("parsed Tee-Object to docs/plans must pass: %v", err)
+	}
+
+	// Ask mode with only the skill guard armed still refuses a non-literal
+	// redirect target (it could write a skill file).
+	ask := NewShell(NewRules(), j, "windows")
+	ask.SetSkillDir(filepath.Join(root, ".moca", "skills"))
+	if _, _, _, err := ask.Check(`echo evil > "$env:TEMP\evil.md"`); err == nil || !strings.Contains(err.Error(), "non-literal redirect target") {
+		t.Fatalf("non-literal redirect with the skill guard on: err=%v, want refusal", err)
+	}
+
+	// `> $null` is a null sink on the parsed path too (no write is checked).
+	psNull := parsedScript{Cmds: []psCmd{psC("Get-ChildItem")}, Writes: []psWrite{{Target: "$null"}}}
+	_, fakeNull := fakeParse(psNull)
+	auto.winParse = fakeNull
+	if need, every, unsure, err := auto.Check("Get-ChildItem > $null"); err != nil || len(need)+len(every)+len(unsure) != 0 {
+		t.Fatalf("> $null: need=%v every=%v unsure=%v err=%v, want cleared", need, every, unsure, err)
 	}
 }

@@ -84,6 +84,11 @@ func TestHelperProcess(t *testing.T) {
 				result = map[string]any{"tools": page1}
 			}
 		case "tools/call":
+			if f := os.Getenv("MOCA_FAKE_CALLS"); f != "" {
+				fh, _ := os.OpenFile(f, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+				fh.WriteString("c")
+				fh.Close()
+			}
 			if mode == "crashcall" {
 				os.Exit(5)
 			}

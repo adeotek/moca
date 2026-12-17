@@ -20,8 +20,10 @@ var secretWords = map[string]bool{"key": true, "apikey": true, "token": true, "s
 
 // urlTokenRe finds scheme://... URLs embedded in log strings or error messages
 // (including *url.Error) so userinfo, query parameters and fragments can be
-// stripped even when the caller logged a plain string or an error.
-var urlTokenRe = regexp.MustCompile(`[A-Za-z][A-Za-z0-9+.-]*://[^\s"'<>)\]]+`)
+// stripped even when the caller logged a plain string or an error. Closing
+// brackets/parentheses are part of the match: an IPv6 literal (`[::1]`) and a
+// parenthesised path must not cut the match before a query string.
+var urlTokenRe = regexp.MustCompile(`[A-Za-z][A-Za-z0-9+.-]*://[^\s"'<>]+`)
 
 // replaceAttr is the handler's safety net. The policy is metadata-only call
 // sites; this catches mistakes: secret-named attributes, URLs carrying
@@ -103,16 +105,54 @@ func segments(s string) []string {
 func scrubText(s string) string {
 	if strings.Contains(s, "://") {
 		s = urlTokenRe.ReplaceAllStringFunc(s, func(raw string) string {
-			trimmed := strings.TrimRight(raw, ".,;:")
+			trimmed := raw
+			for {
+				next := strings.TrimRight(trimmed, ".,;:")
+				for strings.HasSuffix(next, ")") && strings.Count(next, ")") > strings.Count(next, "(") {
+					next = next[:len(next)-1]
+				}
+				if next == trimmed {
+					break
+				}
+				trimmed = next
+			}
 			suffix := raw[len(trimmed):]
 			if u, err := url.Parse(trimmed); err == nil && u.Scheme != "" && u.Host != "" {
 				return safeURL(u) + suffix
 			}
-			return raw
+			// A URL url.Parse refuses (invalid percent escape, odd IPv6 form)
+			// still must not log its credentials or query: scrub it textually.
+			return scrubRawURL(trimmed) + suffix
 		})
 	}
 	s, _ = secret.RedactSpans(s)
 	return s
+}
+
+// scrubRawURL is the fail-closed scrub for a URL the parser refused: keep
+// scheme://host and a queryless/fragmentless path, but drop any userinfo and
+// everything from the first '?' or '#'.
+func scrubRawURL(raw string) string {
+	if i := strings.IndexAny(raw, "?#"); i >= 0 {
+		raw = raw[:i]
+	}
+	i := strings.Index(raw, "://")
+	if i < 0 {
+		return "[redacted:url]"
+	}
+	scheme, rest := raw[:i], raw[i+3:]
+	end := strings.IndexByte(rest, '/')
+	if end < 0 {
+		end = len(rest)
+	}
+	authority, path := rest[:end], rest[end:]
+	if at := strings.LastIndexByte(authority, '@'); at >= 0 {
+		authority = authority[at+1:]
+	}
+	if authority == "" {
+		authority = "[redacted]"
+	}
+	return scheme + "://" + authority + path
 }
 
 // safeURL keeps scheme, host and path: no userinfo, query or fragment.

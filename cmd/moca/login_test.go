@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
@@ -347,6 +348,47 @@ func TestLoginAPIKeyTTYSuppressesEchoAndRestoresOnCancel(t *testing.T) {
 	<-doneRead
 	if !restored {
 		t.Fatal("terminal state was not restored on cancellation")
+	}
+}
+
+// F-7: a read error from the TTY secret prompt is a runtime error, not an
+// empty key (or partial bytes stored as the key).
+func TestLoginAPIKeyTTYReadErrorIsRuntime(t *testing.T) {
+	isolate(t)
+	cfg := writeCfg(t, `{}`)
+	tmp, err := os.Create(filepath.Join(t.TempDir(), "tty"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tmp.Close()
+	oldIsTerm, oldRead, oldGet, oldRestore := isTerminalFD, readSecretLine, getTermState, restoreTerm
+	defer func() {
+		isTerminalFD, readSecretLine, getTermState, restoreTerm = oldIsTerm, oldRead, oldGet, oldRestore
+	}()
+	isTerminalFD = func(uintptr) bool { return true }
+	fakeState := &term.State{}
+	getTermState = func(uintptr) (*term.State, error) { return fakeState, nil }
+	restored := false
+	restoreTerm = func(_ uintptr, st *term.State) error {
+		if st == fakeState {
+			restored = true
+		}
+		return nil
+	}
+	readSecretLine = func(uintptr) ([]byte, error) { return []byte("partial-key"), errors.New("terminal read failed") }
+	var out, errb lockedBuf
+	code := run(context.Background(), []string{"--config", cfg, "login", "opencode-go"}, tmp, &out, &errb)
+	if code != exitRuntime {
+		t.Fatalf("TTY read error: exit %d, want %d (stderr %q)", code, exitRuntime, errb.String())
+	}
+	if !strings.Contains(errb.String(), "could not read API key") || !strings.Contains(errb.String(), "terminal read failed") {
+		t.Fatalf("stderr %q, want the read error surfaced", errb.String())
+	}
+	if !restored {
+		t.Fatal("terminal state was not restored on read error")
+	}
+	if _, ok, _ := provider.NewDefaultStore().GetAPIKey("opencode-go"); ok {
+		t.Fatal("a failed TTY read must not store a key")
 	}
 }
 

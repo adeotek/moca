@@ -303,6 +303,31 @@ func TestStageBatchUnknownDoesNotAbortJournal(t *testing.T) {
 	}
 }
 
+// Regression test for H-19's remaining case: a discarded batch that already
+// recorded an intent must not call Journal.Abort (the intent stays unresolved
+// evidence in the journal; abort would retire it).
+func TestStageDiscardedAfterIntentDoesNotAbortJournal(t *testing.T) {
+	env, root, _, _ := batchEnv(t)
+	p := journalProbe(t, root)
+	env.Journal = p
+	lane := newStageLane(env, "stage")
+	t0 := &stagedTarget{path: filepath.Join(root, "a.txt"), display: "a.txt", absent: true, post: []byte("alpha\n")}
+	lane.targets = []*stagedTarget{t0}
+	lane.batch = lane.newBatch()
+	if cerr := lane.intentJournal(t0); cerr != nil {
+		t.Fatalf("intent: %+v", cerr)
+	}
+	cerr := lane.stop("host", "a.txt failed to commit")
+	if cerr == nil {
+		t.Fatal("stop = nil, want a refusal")
+	}
+	for _, c := range p.calls {
+		if c == "abort" {
+			t.Fatalf("Journal.Abort must not be called after a recorded intent: calls=%v", p.calls)
+		}
+	}
+}
+
 // Regression test for M-12: if commitCreate leaves a 0-byte file on disk (e.g.
 // O_CREATE|O_EXCL succeeded and f.Write failed), classifyAfterError must report
 // rowUnknown rather than rowNotStarted. Only fs.ErrNotExist or O_EXCL ErrExist

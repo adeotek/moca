@@ -93,7 +93,7 @@ func (j *Jail) WithWritable(roots ...string) *Jail {
 			continue
 		}
 		res, err := resolveDeep(abs)
-		if err != nil || filepath.Dir(res) == res || (home != "" && within(res, home)) {
+		if err != nil || filepath.Dir(res) == res || (home != "" && homeWithin(res, home)) {
 			continue
 		}
 		if !slices.Contains(c.writable, res) {
@@ -131,6 +131,15 @@ func withinAny(bases []string, p string) bool {
 		}
 	}
 	return false
+}
+
+// homeWithin is the $HOME exclusion for WithWritable: macOS volumes fold case
+// even when the confinement predicate must not.
+func homeWithin(p, home string) bool {
+	if runtime.GOOS == "darwin" {
+		return withinFoldCase(p, home)
+	}
+	return within(p, home)
 }
 
 func canonical(p string) (string, error) {
@@ -196,6 +205,14 @@ func within(base, p string) bool {
 	return withinOS(base, p, runtime.GOOS)
 }
 
+// withinFoldCase is the case-folded containment test used only where the
+// platform's own filesystem layouts fold case for a fixed root ($HOME and a
+// stray TMPDIR on macOS). Confinement checks stay byte-exact: on a
+// case-sensitive volume /work and /WORK are different directories.
+func withinFoldCase(base, p string) bool {
+	return withinOS(strings.ToLower(base), strings.ToLower(p), "linux")
+}
+
 func withinOS(base, p, goos string) bool {
 	if base == "" {
 		return false
@@ -210,9 +227,6 @@ func withinOS(base, p, goos string) bool {
 			return strings.HasPrefix(p, base)
 		}
 		return strings.HasPrefix(p, base+"/")
-	}
-	if goos == "darwin" {
-		base, p = strings.ToLower(base), strings.ToLower(p)
 	}
 	if p == base {
 		return true

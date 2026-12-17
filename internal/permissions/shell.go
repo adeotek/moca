@@ -261,6 +261,9 @@ func (s *Shell) classify(ws []Word, v *verdictAcc, st cmdState) error {
 			if verdict == autoAllow && st.tainted {
 				verdict = autoUnsure
 			}
+			if verdict == autoAllow && !s.globsWithinRoot(ws) {
+				verdict = autoUnsure
+			}
 			// rm runs without a prompt only on literal paths the table
 			// placed inside the workdir or a temp root; anything it cannot
 			// place (a glob, a variable, a cd before it) asks every time

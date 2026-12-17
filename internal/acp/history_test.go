@@ -1,12 +1,15 @@
 package acp
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestListAndLoad(t *testing.T) {
@@ -197,5 +200,66 @@ func TestLoadPublishesSessionAfterReplay(t *testing.T) {
 	}
 	if c2.agentText() != "first answer" {
 		t.Fatalf("replay incomplete: %q", c2.agentText())
+	}
+}
+
+// blockingWriter blocks the first write until release is closed, letting a test
+// cancel a load's context mid-replay.
+type blockingWriter struct {
+	once    sync.Once
+	started chan struct{}
+	release chan struct{}
+}
+
+func (w *blockingWriter) Write(p []byte) (int, error) {
+	w.once.Do(func() {
+		close(w.started)
+		<-w.release
+	})
+	return len(p), nil
+}
+
+// F2: a $/cancel_request that lands while session/load is writing replay
+// notifications must fail the request (context.Canceled → -32800), not finish
+// replay and answer success with the session registered.
+func TestLoadCancelDuringReplayAnswersCancelled(t *testing.T) {
+	work := t.TempDir()
+	os.WriteFile(filepath.Join(work, "a.txt"), []byte("x\n"), 0o644)
+	s := newScript(t, toolTurn([2]string{"read", `{"path":"a.txt"}`}), textTurn("All good."))
+	o := testOptions(t, s)
+	c := startClient(t, o)
+	sid := c.newSession(work)
+	c.prompt(sid, "check a.txt please")
+	c.stop()
+
+	o2 := o
+	srv := &Server{opts: o2, sessions: map[string]*session{}}
+	gw := &blockingWriter{started: make(chan struct{}), release: make(chan struct{})}
+	srv.conn = NewConn(gw, srv)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	params, _ := json.Marshal(LoadSessionRequest{SessionID: sid, Cwd: work, MCPServers: []json.RawMessage{}})
+	done := make(chan error, 1)
+	go func() {
+		_, err := srv.Request(ctx, "session/load", params)
+		done <- err
+	}()
+	select {
+	case <-gw.started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("session/load never started replay writes")
+	}
+	cancel()
+	close(gw.release)
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancelled session/load: err=%v, want context.Canceled", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("session/load did not return after cancellation")
+	}
+	if _, ok := srv.get(sid); ok {
+		t.Fatal("cancelled session/load registered the session anyway")
 	}
 }

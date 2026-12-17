@@ -339,6 +339,8 @@ func TestResponsesInStreamErrorsAndContentFilter(t *testing.T) {
 		{"error-rate-limit", "event: error\ndata: {\"type\":\"error\",\"code\":\"rate_limit_exceeded\",\"message\":\"slow down\"}\n\n", false, true, 429},
 		{"error-nested-server", "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"server_error\",\"message\":\"boom\"}}\n\n", false, true, 500},
 		{"error-non-retryable", "event: error\ndata: {\"type\":\"error\",\"code\":\"invalid_request_error\",\"message\":\"bad\"}\n\n", false, false, 0},
+		{"error-null-code", "event: error\ndata: {\"type\":\"error\",\"code\":null,\"message\":\"bad\"}\n\n", false, false, 0},
+		{"error-nested-null-outer-code", "event: error\ndata: {\"type\":\"error\",\"code\":\"rate_limit_exceeded\",\"error\":{\"code\":null,\"message\":\"slow down\"}}\n\n", false, true, 429},
 	}
 	for _, tc := range errCases {
 		t.Run(tc.name, func(t *testing.T) {

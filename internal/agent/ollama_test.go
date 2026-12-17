@@ -145,6 +145,29 @@ func TestOllamaDeclaredWindowIsQuiet(t *testing.T) {
 	}
 }
 
+func TestOllamaDeclaredOnlyAssumedWindowWarns(t *testing.T) {
+	srv := ollamaServer(t, "") // /api/tags advertises llama3.1:8b only
+	var evs []Event
+	cfg := `{"providers":{"ollama":{"baseUrl":"` + srv.URL + `","models":{"ghost:7b":{}}}}}`
+	a, err := ollamaStart(t, cfg, "ollama/ghost:7b", &evs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	var warned bool
+	for _, e := range evs {
+		if w, ok := e.(Warning); ok && strings.Contains(w.Text, "assuming 16384") {
+			warned = true
+		}
+	}
+	if !warned {
+		t.Fatalf("a declared-only ollama model with no discovered window must warn: %v", evs)
+	}
+	if a.Status().Window != 16384 {
+		t.Fatalf("window %d, want assumed 16384", a.Status().Window)
+	}
+}
+
 func TestOllamaTinyWindowWarns(t *testing.T) {
 	srv := ollamaServer(t, "num_ctx 4096")
 	var evs []Event

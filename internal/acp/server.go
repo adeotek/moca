@@ -346,7 +346,10 @@ func (t *initTransport) detach() {
 
 func bindInitHTTP(ctx context.Context, hc *http.Client) (*http.Client, func()) {
 	if hc == nil {
-		return nil, func() {}
+		// Production (cmd/moca) passes nil and the registry substitutes
+		// provider.DefaultHTTPClient; binding a copy of that client is what
+		// makes $/cancel_request reach an in-flight discovery call.
+		hc = provider.DefaultHTTPClient()
 	}
 	tr := &initTransport{base: hc.Transport, ctx: ctx}
 	c := *hc
@@ -382,6 +385,20 @@ func (srv *Server) checkModel(ctx context.Context, o agent.StartOptions) (*provi
 		return nil, &RPCError{Code: codeInternal, Message: err.Error()}
 	}
 	return reg, nil
+}
+
+// discardStarted closes a just-started agent and removes the header-only
+// session transcript agent.Start created, so a cancelled session/new leaves
+// no empty, resumable session behind (same close-then-remove order as
+// agent.Start's own build-failure cleanup).
+func discardStarted(a *agent.Agent) {
+	sw := a.Session()
+	_ = a.Close()
+	if sw != nil && sw.Created() {
+		if rmErr := os.Remove(sw.Path()); rmErr != nil {
+			slog.Debug("acp cancelled start: session file remains", "path", sw.Path(), "err", rmErr)
+		}
+	}
 }
 
 func (srv *Server) startOptions(cfg config.Config, s *session) agent.StartOptions {
@@ -427,7 +444,10 @@ func (srv *Server) newSession(ctx context.Context, params json.RawMessage) (any,
 		return nil, &RPCError{Code: codeInternal, Message: err.Error()}
 	}
 	if err := ctx.Err(); err != nil {
-		a.Close()
+		// The session file was already created and its header written; a
+		// cancelled session/new must not leave that header-only transcript
+		// behind (it would list as an empty session and be resumable).
+		discardStarted(a)
 		return nil, err
 	}
 	s.attach(a)

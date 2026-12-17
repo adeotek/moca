@@ -250,8 +250,14 @@ func (a *responsesAdapter) Stream(ctx context.Context, req llm.Request, emit fun
 		case "error":
 			if e := ev.Error; e != nil {
 				code := e.Code
+				if isJSONNull(code) { // a nested null must not hide the outer code
+					code = nil
+				}
 				if len(code) == 0 {
 					code = ev.Code
+					if isJSONNull(code) {
+						code = nil
+					}
 				}
 				msg := e.Message
 				if msg == "" {

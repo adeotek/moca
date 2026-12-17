@@ -1179,11 +1179,31 @@ func TestOpenAISubscriptionQuirkPreservesWindowAndEfforts(t *testing.T) {
 	if !ok {
 		t.Fatal("openai/gpt-6-luna missing after api_key discovery")
 	}
-	if apiLuna.ContextWindow != 1_050_000 || apiLuna.WindowAssumed {
-		t.Fatalf("api_key gap-fill window = %d (assumed=%v), want 1050000", apiLuna.ContextWindow, apiLuna.WindowAssumed)
+	if apiLuna.ContextWindow != 272_000 || apiLuna.WindowAssumed {
+		t.Fatalf("api_key gap-fill window = %d (assumed=%v), want 272000 (the measured subscription window)", apiLuna.ContextWindow, apiLuna.WindowAssumed)
 	}
 	if _, hasMin := apiLuna.ThinkingLevelMap[llm.EffortMinimal]; !hasMin {
 		t.Fatalf("api_key gap-fill levels = %v, want openaiReasoning", apiLuna.ThinkingLevelMap)
+	}
+
+	// A provider-level defaultContextWindow is a fallback for the missing
+	// window, not a published fact: the quirk's curated window still fills the
+	// gap instead of the configured default replacing it.
+	blankBuiltinKeys(t)
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	t.Setenv("MOCA_OAI_KEY", "k")
+	defCfg := mustCfg(t, `{"providers":{"openai":{"auth":"api_key","apiKey":"env:MOCA_OAI_KEY","baseUrl":"`+apiSrv.URL+`","defaultContextWindow":200000}}}`)
+	defReg, err := NewRegistry(defCfg, apiSrv.Client(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defReg.DiscoverModels(context.Background())
+	defLuna, ok := defReg.Lookup("openai/gpt-6-luna")
+	if !ok {
+		t.Fatal("openai/gpt-6-luna missing after api_key discovery with defaultContextWindow")
+	}
+	if defLuna.ContextWindow != 272_000 || defLuna.WindowAssumed {
+		t.Fatalf("quirk window with configured fallback = %d (assumed=%v), want 272000", defLuna.ContextWindow, defLuna.WindowAssumed)
 	}
 }
 

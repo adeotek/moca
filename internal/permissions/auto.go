@@ -171,6 +171,34 @@ func relGlobOK(s string, conf pathFunc) bool {
 	return readOK(conf(prefix, false))
 }
 
+// globsWithinRoot reports whether every relative wildcard word in ws expands
+// only to paths that still resolve inside the jail. relGlobOK checks the static
+// prefix, but a glob component can match a symlink that points outside the
+// workdir: expansion here is against the workdir root (a relative glob after a
+// cd is never placed by pathCheck), and every match resolves through the jail.
+func (s *Shell) globsWithinRoot(ws []Word) bool {
+	root := s.jail.Root()
+	for _, w := range ws {
+		if w.Literal || !relGlob(w.Text) {
+			continue
+		}
+		p := strings.Trim(w.Text, `"'`)
+		if s.goos == "windows" {
+			p = strings.ReplaceAll(p, `\`, "/")
+		}
+		matches, err := filepath.Glob(filepath.Join(root, filepath.FromSlash(p)))
+		if err != nil {
+			return false
+		}
+		for _, m := range matches {
+			if _, err := s.jail.Resolve(m, false); err != nil {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func makeVerdict(ws []Word, conf pathFunc) autoVerdict {
 	v := autoAllow
 	afterDash := false

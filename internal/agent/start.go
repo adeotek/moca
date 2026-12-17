@@ -158,6 +158,16 @@ func prepare(o StartOptions, jailRoot string, applyHygiene bool, spillDir, resum
 		}
 	} else if o.Model == "" && resumeModel != "" {
 		reg.RevalidateMissing(context.Background(), resumeModel)
+		if _, ok := reg.Lookup(resumeModel); !ok {
+			// A caller-supplied registry built without the resumed model's
+			// provider (an ad-hoc local-model session: naming the model is
+			// the opt-in) cannot grow a provider in place: rebuild it with
+			// the resume opt-in, as a nil Registry would.
+			var err error
+			if reg, err = openRegistry(o, resumeModel); err != nil {
+				return nil, err
+			}
+		}
 	}
 	builtinDir, err := skills.ExtractBuiltins(config.DataDir())
 	if err != nil {
@@ -371,31 +381,40 @@ func discoverModels(reg *provider.Registry, cfg config.Config, emit func(Event),
 	// rows, and startup should wait for the slower one, not the sum.
 	cloud := make(chan struct{})
 	go func() { reg.DiscoverModels(context.Background()); close(cloud) }()
-	if _, ok := cfg.Providers["ollama"]; ok {
-		d, _ := reg.DiscoverOllama(context.Background())
-		if pn, id, err := config.SplitModel(activeModel); err == nil && pn == "ollama" && emit != nil {
-			if w, found := d.Windows[id]; found {
-				switch {
-				case w < config.MinContextWindow:
-					emit(Warning{fmt.Sprintf("ollama/%s has a %d-token context window, too small for an agent (system prompt and tools alone need several thousand): raise num_ctx in its Modelfile or start the server with OLLAMA_CONTEXT_LENGTH=32768", id, w)})
-				case slices.Contains(d.Assumed, id):
-					emit(Warning{fmt.Sprintf("ollama/%s: the server reported no context window; assuming %d. If its num_ctx is smaller, long sessions are silently truncated — start the server with OLLAMA_CONTEXT_LENGTH, or set providers.ollama.defaultContextWindow (every model) or providers.ollama.models.%s.contextWindow (this one) to match", id, w, id)})
-				}
-			}
-		}
+	_, ollamaConfigured := cfg.Providers["ollama"]
+	var d provider.Discovery
+	if ollamaConfigured {
+		d, _ = reg.DiscoverOllama(context.Background())
 	}
 	<-cloud
 	// A configured or resumed model the fresh cache does not list may be newer
 	// than the cache: re-read that provider before Verify/Resolve refuses it.
 	reg.RevalidateMissing(context.Background(), cfg.Model, cfg.ModelHard, activeModel)
-	if pn, id, err := config.SplitModel(activeModel); err == nil && pn != "ollama" && emit != nil {
-		// The merged row, not the payload: a curated or declared window is a
-		// decision, so only a discovered row without one is flagged.
-		if mo, ok := reg.Lookup(activeModel); ok && mo.WindowAssumed {
-			// The declaration must carry the protocol: it is applied when the
-			// registry is built, before discovery merges the row, and a new
-			// model on a built-in provider is refused without one.
-			emit(Warning{fmt.Sprintf("%s/%s: the provider publishes no context window; assuming %d. If the real window is smaller, long sessions are silently truncated — set providers.%s.models.%s to {\"protocol\": %q, \"contextWindow\": <the real window>}", pn, id, mo.ContextWindow, pn, id, mo.Protocol)})
+	pn, id, splitErr := config.SplitModel(activeModel)
+	if splitErr == nil && emit != nil {
+		mo, found := reg.Lookup(activeModel)
+		switch {
+		case pn == "ollama" && ollamaConfigured:
+			w, inPayload := d.Windows[id]
+			switch {
+			case inPayload && w < config.MinContextWindow:
+				emit(Warning{fmt.Sprintf("ollama/%s has a %d-token context window, too small for an agent (system prompt and tools alone need several thousand): raise num_ctx in its Modelfile or start the server with OLLAMA_CONTEXT_LENGTH=32768", id, w)})
+			case inPayload && slices.Contains(d.Assumed, id):
+				emit(Warning{fmt.Sprintf("ollama/%s: the server reported no context window; assuming %d. If its num_ctx is smaller, long sessions are silently truncated — start the server with OLLAMA_CONTEXT_LENGTH, or set providers.ollama.defaultContextWindow (every model) or providers.ollama.models.%s.contextWindow (this one) to match", id, w, id)})
+			case !inPayload && found && mo.WindowAssumed:
+				// A declared-only model (absent from /api/tags) gets no payload
+				// window either: the assumed window must still be flagged.
+				emit(Warning{fmt.Sprintf("ollama/%s is not in the server's model list, and its context window is unknown; assuming %d. If its num_ctx is smaller, long sessions are silently truncated — set providers.ollama.defaultContextWindow (every model) or providers.ollama.models.%s.contextWindow (this one) to match", id, mo.ContextWindow, id)})
+			}
+		case pn != "ollama":
+			// The merged row, not the payload: a curated or declared window is a
+			// decision, so only a discovered row without one is flagged.
+			if found && mo.WindowAssumed {
+				// The declaration must carry the protocol: it is applied when the
+				// registry is built, before discovery merges the row, and a new
+				// model on a built-in provider is refused without one.
+				emit(Warning{fmt.Sprintf("%s/%s: the provider publishes no context window; assuming %d. If the real window is smaller, long sessions are silently truncated — set providers.%s.models.%s to {\"protocol\": %q, \"contextWindow\": <the real window>}", pn, id, mo.ContextWindow, pn, id, mo.Protocol)})
+			}
 		}
 	}
 	return reg.Verify()

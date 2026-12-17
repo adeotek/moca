@@ -17,13 +17,13 @@ import (
 	"github.com/tetratelabs/wazero/api"
 )
 
-// TestReactorPin is the artifact pin the plan names: 990,613 bytes, the
+// TestReactorPin is the artifact pin the plan names: 990,808 bytes, the
 // recorded digest, a linear memory declared min=max 512 pages and the qjs_run
 // export. The file on disk and the embedded bytes must be the same artifact.
 func TestReactorPin(t *testing.T) {
 	const (
-		wantBytes = 990613
-		wantSHA   = "ca1cc9cbb0efae25cd4a01e09bd17553227cfbf4b2356db40f0ca08a19ac8d72"
+		wantBytes = 990808
+		wantSHA   = "4e010d826bb174b03a4f6e39660ef403e6e3e13b09aa4517d493bcfceeed05d4"
 	)
 	onDisk, err := os.ReadFile("reactor/qjs-moca-reactor.wasm")
 	if err != nil {

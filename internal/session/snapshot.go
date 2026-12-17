@@ -201,6 +201,9 @@ func (s *Snapshots) Undo() (string, error) {
 			return "", err
 		}
 		if err := pop(); err != nil {
+			// The writer refused the undo record: put the file back so the
+			// error is truthful and a retry still sees the post-moca image.
+			_ = writeAtomicFile(rec.Path, cur, fi.Mode().Perm())
 			return "", err
 		}
 		return fmt.Sprintf("removed %s (moca created it)", rec.Path), nil
@@ -217,6 +220,9 @@ func (s *Snapshots) Undo() (string, error) {
 		return "", err
 	}
 	if err := pop(); err != nil {
+		// Record the failure truthfully: restore the post-moca image so a
+		// retry sees the same After hash instead of refusing forever.
+		_ = writeAtomicFile(rec.Path, cur, fi.Mode().Perm())
 		return "", err
 	}
 	return fmt.Sprintf("restored %s", rec.Path), nil
