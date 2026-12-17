@@ -1,5 +1,48 @@
 # Changelog
 
+## v0.9.3 (2026-12-17)
+
+### TUI visual & UX redesign
+
+The inline TUI is refreshed for readability and day-to-day ergonomics while keeping native
+terminal scrollback, full-width message bands, and `moca`'s warm amber/orange (`#d97706`) and
+semantic badge color identity:
+
+- **Rounded modal cards** (`internal/tui/chrome.go`): every panel above the composer — the `/`
+  command dropdown, `@` file completion, `ctrl+r` history search, `/model`/`/resume`/`/sessions`/`/mode`
+  pickers, the `/login`/`/logout` wizard, and approval prompts — now renders inside a full-width
+  rounded card (`╭─ Title ───╮` … `╰───╯`) in `statusSep` grey (`warning` yellow for approvals and
+  delete confirmations), with an accent `❯ ` cursor indicator, bold active rows, and two-column
+  aligned descriptions in the dropdown.
+- **Live type-to-filter pickers** (`internal/tui/picker.go`): typing or pasting inside `/model`,
+  `/resume`, `/sessions`, or `/mode` filters rows live with case-insensitive multi-token matching
+  (e.g. `anth opus` → `anthropic/claude-opus-5`), showing a live `/ <query>▏ (N/M)` filter bar;
+  `backspace` and `ctrl+u` edit the query, and `esc` clears an active filter first before cancelling
+  the picker.
+- **`/help` as an alt-screen overlay** (`internal/tui/app.go`): `/help` now opens in the same
+  searchable, scrollable alt-screen overlay as `ctrl+/` (showing commands, prompts, skills, and the
+  key bindings catalog — the command column keeps the theme's `helpCmd` blue, and an applied
+  search switches the viewport to the plain listing so match highlights stay aligned) and leaves
+  nothing in the scrollback once closed.
+- **`/exit (quit)` label & alias matching** (`internal/tui/commands.go`, `internal/tui/dropdown.go`):
+  `/exit` is labelled `/exit (quit)` in `/help` and `exit (quit)` in the `/` command picker; typing
+  `/q`, `/qu`, or `/quit` surfaces it in the picker, `enter` submits exact aliases directly, and
+  `tab` completes to `/exit `.
+- **Composer, welcome & scrollback polish** (`internal/tui/app.go`, `internal/tui/message_style.go`,
+  `internal/tui/markdown.go`): the input area is framed by full-width accent-orange horizontal rules
+  with a flush-left accent `❯ ` prompt (no side borders); sessions open with a compact left-accent-bar
+  welcome block (`┃ moca <version>` + greeting + shortcut hints); submitted prompts in the scrollback
+  use the same `❯ ` chevron in the prompt's foreground color and are separated from previous output
+  by a full-width muted grey horizontal rule (with terminal dimensions seeded via `term.GetSize` at
+  startup so `--resume`/`--continue` replay is full width from frame 0); tool rows accent their `▸`
+  mark, the activity row uses an accent spinner and bold action verb, and assistant markdown renders
+  `---`/`***`/`___` horizontal rules.
+
+Pinned by `TestPickerTypeToFilter`, `TestPickerEscClearsFilterBeforeCancel`,
+`TestPickerBackspaceCtrlUAndPaste`, `TestComposerAndCardWidthDiscipline`,
+`TestMarkdownHorizontalRule`, `TestExitLabelAndQuitAliasesInDropdownAndHelp`, and `test/tuigate`;
+SPECS §3.5/§3.5.1/§15, README and the self-knowledge mirrors updated (2200 tests across 24 packages).
+
 ## v0.9.2 (2026-12-15)
 
 ### Per-model temperature, and thinking levels read from the server (Ollama)

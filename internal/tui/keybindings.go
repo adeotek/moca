@@ -312,7 +312,7 @@ func pickerRows() []keyRow {
 		{id: "choose", keys: []string{"enter"}, action: "choose the highlighted row",
 			when: "the modal list only: the delete confirmation backs out on enter (delete is y/Y only)"},
 		{id: "cancel", keys: []string{"esc", "ctrl+c"}, action: "cancel the picker",
-			when: "the delete confirmation: back to the list, like enter, n and N"},
+			when: "esc first clears a filter query; the delete confirmation: back to the list, like enter, n and N"},
 		{id: "deleteAsk", keys: []string{"ctrl+d"}, action: "ask to delete the highlighted session",
 			when: "a list that can delete (/sessions)"},
 		{id: "delete", keys: []string{"y", "Y"}, action: "delete the session",

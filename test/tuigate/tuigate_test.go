@@ -571,7 +571,7 @@ func (f *fixture) waitDone(want string) string {
 // fell through into the composer instead of closing the pager is caught here.
 func (f *fixture) composer() {
 	f.t.Helper()
-	out, ok := f.pane.waitFor("Message moca…", 15*time.Second)
+	out, ok := f.pane.waitFor("Ask moca anything…", 15*time.Second)
 	if !ok {
 		saveArtifacts(f.t, f.base, f.pane, out)
 		f.t.Fatalf("%s: the composer did not return empty (placeholder missing):\n%s", f.name, out)
@@ -757,41 +757,14 @@ var keyGroups = []string{"composer", "run & quit", "command & file completion", 
 
 const keyHeading = "Key bindings · ctrl+/ opens this list on its own"
 
-// helpRegion cuts the catalog out of the /help scrollback: from its heading
-// until the first line that is not catalog grammar. A catalog line is blank,
-// starts with two spaces (a key row or a wrapped continuation), or is one of
-// the group headings; the status bar and the input rules below the printed
-// text are neither, so a status-bar label or version change cannot make the
-// region swallow them.
+// helpRegion returns the key-bindings catalog slice of /help's overlay
+// capture (from keyHeading to the end of the alt-screen view).
 func helpRegion(help string) string {
-	lines := strings.Split(help, "\n")
-	start := -1
-	for i, l := range lines {
-		if strings.HasPrefix(l, keyHeading) {
-			start = i
-			break
-		}
-	}
-	if start < 0 {
+	idx := strings.Index(help, keyHeading)
+	if idx < 0 {
 		return ""
 	}
-	group := func(l string) bool {
-		for _, g := range keyGroups {
-			if l == g {
-				return true
-			}
-		}
-		return false
-	}
-	var out []string
-	out = append(out, lines[start]) // the heading itself opens the region
-	for _, l := range lines[start+1:] {
-		if l != "" && !strings.HasPrefix(l, "  ") && !group(l) {
-			break
-		}
-		out = append(out, l)
-	}
-	return strings.Join(out, "\n")
+	return help[idx:]
 }
 
 // squash removes every space: /help pre-wraps at the terminal width and the
@@ -1176,7 +1149,7 @@ func runNavProbe(t *testing.T, f *fixture) navObs {
 
 	// Clear the draft without arming the quit.
 	f.pane.key("C-c")
-	f.pane.mustWait("Message moca…", 5*time.Second)
+	f.pane.mustWait("Ask moca anything…", 5*time.Second)
 	return o
 }
 
@@ -1186,7 +1159,7 @@ func runNavProbe(t *testing.T, f *fixture) navObs {
 // when neither anchor appears.
 func composerWait(t *testing.T, p *pane) {
 	t.Helper()
-	if _, ok := p.waitFor("Message moca…", 10*time.Second); ok {
+	if _, ok := p.waitFor("Ask moca anything…", 10*time.Second); ok {
 		return
 	}
 	out, ok := p.waitFor("Yolo ·", 5*time.Second)
@@ -1199,11 +1172,26 @@ func composerWait(t *testing.T, p *pane) {
 func runHelpProbe(t *testing.T, f *fixture) helpObs {
 	t.Helper()
 	o := helpObs{}
-	f.pane.mustWait("Message moca…", 10*time.Second)
+	f.pane.mustWait("Ask moca anything…", 10*time.Second)
 	f.pane.send("/help")
-	o.helpText = f.pane.mustWaitHistory(keyHeading, 800, 20*time.Second)
-	// The overlay, at a tall window so the whole catalog is one screen: the
-	// comparison is content equality, and scrolling a viewport would leave
+	f.pane.mustWait("Help  q close", 10*time.Second)
+	f.pane.resize(cols, 300)
+	f.pane.mustWait("help overlay", 10*time.Second)
+	o.helpText = f.pane.capture()
+	f.pane.resize(cols, rows)
+	if out, ok := f.pane.waitGone("help overlay", 5*time.Second); !ok {
+		saveArtifacts(t, f.base, f.pane, out)
+		t.Fatalf("the /help overlay did not repaint after the resize back to %dx%d:\n%s",
+			cols, rows, tail(out, 10))
+	}
+	f.pane.raw("q")
+	composerWait(t, f.pane)
+	if hist := f.pane.history(200); strings.Contains(hist, "❯ /help") || strings.Contains(hist, "commands:") {
+		saveArtifacts(t, f.base, f.pane, hist)
+		t.Fatalf("/help must leave nothing in scrollback once closed:\n%s", tail(hist, 20))
+	}
+	// The Ctrl+/ overlay, at a tall window so the whole catalog is one screen:
+	// the comparison is content equality, and scrolling a viewport would leave
 	// duplicate and partial rows behind.
 	f.pane.raw("\x1b[47;5u")
 	f.pane.mustWait("Key bindings  q close", 10*time.Second)
@@ -1256,7 +1244,7 @@ func runRestartProbe(t *testing.T, f *fixture) restartObs {
 		saveArtifacts(t, f.base, p, out)
 		t.Fatalf("the replayed transcript never printed its final answer:\n%s", tail(out, 12))
 	}
-	if out, ok := p.waitFor("Message moca…", 10*time.Second); !ok {
+	if out, ok := p.waitFor("Ask moca anything…", 10*time.Second); !ok {
 		saveArtifacts(t, f.base, p, out)
 		t.Fatalf("the resumed composer never appeared:\n%s", tail(out, 12))
 	}
@@ -1707,7 +1695,7 @@ func negativeControls(t *testing.T, f *fixture, cap captureObs, nav navObs, help
 	codemodeOff.pane = strings.Replace(off.pane, "▸ #2 shell", "▸ #2 codemode shell", 1)
 	requireClause(t, "codemode left on", "off/rows", checkOff(codemodeOff))
 	noChord := off
-	noChord.chordLegacy = "Message moca…"
+	noChord.chordLegacy = "Ask moca anything…"
 	requireClause(t, "chord spelling dropped", "off/chord", checkOff(noChord))
 
 	// C1: a harness whose Ctrl+O never opened the pager records the composer

@@ -131,7 +131,7 @@ func TestGoalCommandLifecycle(t *testing.T) {
 		t.Fatalf("bare /goal: %q", out)
 	}
 	out := simulateAll(m, tuiCmd(t, m, "/goal make the fixture green")) + drainEvents(m, evs)
-	if !strings.Contains(out, "› /goal make the fixture green") {
+	if !strings.Contains(out, "❯ /goal make the fixture green") {
 		t.Fatalf("the run must echo the command: %q", out)
 	}
 	if !strings.Contains(out, "goal started") || !strings.Contains(out, "goal complete") {

@@ -16,6 +16,7 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/atotto/clipboard"
 	"github.com/charmbracelet/colorprofile"
+	"github.com/charmbracelet/x/term"
 
 	"github.com/adeotek/moca/internal/agent"
 	"github.com/adeotek/moca/internal/config"
@@ -295,7 +296,7 @@ func newModel(o AppOptions, a *agent.Agent) *model {
 	ta.ShowLineNumbers = false
 	// No prompt prefix: the input area renders the text alone (§11).
 	ta.Prompt = ""
-	ta.Placeholder = "Message moca…  (/help for commands)"
+	ta.Placeholder = "Ask moca anything…  (/ commands · @ files · ctrl+/ keys)"
 	// The box grows and shrinks with the draft, from one row up to what fits
 	// on screen (MaxHeight follows the window size), then scrolls.
 	// MaxContentHeight lifts the legacy rule that also blocks newlines once
@@ -438,7 +439,11 @@ func (m *model) Init() tea.Cmd {
 // product name always takes the dark variant's accent — a `both.accent`
 // override reaches it, a `light.accent` one cannot (scrollback is immutable).
 func (m *model) welcomeText() string {
-	return m.th.accentStyle(m.darkBG).Render("moca") + " " + dim.Render(config.Version) + "\n" + "How can I help you today?"
+	bar := m.th.ruleStyle(m.darkBG).Render("┃")
+	muted := m.th.mutedStyle(m.darkBG)
+	return bar + " " + m.th.accentStyle(m.darkBG).Render("moca") + " " + muted.Render(config.Version) + "\n" +
+		bar + " " + "How can I help you today?" + "\n" +
+		bar + " " + muted.Render("/help commands · /model switch · shift+tab mode · ctrl+/ keys")
 }
 
 // commitLive moves every completed line out of the live buffer and returns
@@ -489,7 +494,7 @@ func (m *model) startRunWith(label string, run func(context.Context) (agent.Outc
 	m.sessionUsed = true
 	spin := m.beginActivity()
 	pipe := m.pipe
-	return tea.Batch(tea.Sequence(m.printlnUser("› "+label), func() tea.Msg {
+	return tea.Batch(tea.Sequence(m.printlnUser(userMarker+label), func() tea.Msg {
 		defer close(done)
 		out, err := run(ctx)
 		msg := runDoneMsg{out: out, err: err}
@@ -524,7 +529,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		m.width, m.height = msg.Width, msg.Height
 		m.ta.MaxHeight = max(1, msg.Height-inputChrome)
-		m.ta.SetWidth(max(10, msg.Width)) // also re-fits the box height
+		m.ta.SetWidth(composerInnerWidth(msg.Width)) // also re-fits the box height
 		if m.help != nil {
 			m.help.resize(msg.Width, msg.Height)
 		}
@@ -578,7 +583,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		// The placeholder always names the fallback; the scrollback hint is
 		// shown once per machine, not on every launch.
-		m.ta.Placeholder = "Message moca…  (ctrl+j newline · /help)"
+		m.ta.Placeholder = "Ask moca anything…  (ctrl+j newline · / commands)"
 		if m.hintShown || hintSeen(m.opts.HintsPath, "shiftEnter") {
 			return m, nil
 		}
@@ -610,12 +615,14 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 		}
-		if m.pick == nil {
-			// Insert at the cursor like typed text; a chip's marker goes there too.
-			m.ta.InsertString(m.input.Prepare(msg.Content))
-			m.pullTextarea()
-			m.lastTyped = m.now()
+		if m.pick != nil {
+			m.pick.paste(msg.Content)
+			return m, nil
 		}
+		// Insert at the cursor like typed text; a chip's marker goes there too.
+		m.ta.InsertString(m.input.Prepare(msg.Content))
+		m.pullTextarea()
+		m.lastTyped = m.now()
 		return m, nil
 	case tea.KeyPressMsg:
 		if helpChord(msg) {
@@ -969,9 +976,8 @@ type helpModel struct{ pagerModel }
 const helpPendingHint = "⚠ approval pending — ctrl+/ or q returns"
 
 // newHelpOverlay builds the key list for the current size. Its body is the
-// catalog /help ends with (keyBindingsText) — the same content, /help wrapped
-// at the terminal width and this one left for the viewport's soft wrap — so
-// the two surfaces cannot disagree.
+// catalog /help ends with (keyBindingsText) — the same content, both left for
+// the viewport's soft wrap — so the two surfaces cannot disagree.
 func newHelpOverlay(km keyMaps, w, h int, accent string) *helpModel {
 	body := keyBindingsText(keyCatalog(km))
 	// The same body view the pager builds: one constructor, so the two
@@ -979,6 +985,19 @@ func newHelpOverlay(km keyMaps, w, h int, accent string) *helpModel {
 	vp := newBodyView(w, h, accent)
 	vp.SetContent(body)
 	return &helpModel{pagerModel{vp: vp, title: "Key bindings", body: body, pendingHint: helpPendingHint}}
+}
+
+// newCommandHelpOverlay builds the /help overlay: commands, prompts, skills
+// and the same key bindings catalog on the alt screen, so closing it leaves
+// nothing in the scrollback. cmdStyle paints the command column (the theme's
+// helpCmd blue, v0.7.11); the pager keeps the style off while a search
+// highlight is drawn (see pagerModel.styledContent).
+func newCommandHelpOverlay(prompts []skills.Prompt, sk []skills.Skill, km keyMaps, w, h int, accent string, cmdStyle func(string) string) *helpModel {
+	body := helpText(prompts, sk, km)
+	styled := helpTextAt(prompts, sk, km, cmdStyle, 0)
+	vp := newBodyView(w, h, accent)
+	vp.SetContent(styled)
+	return &helpModel{pagerModel{vp: vp, title: "Help", body: body, styledContent: styled, pendingHint: helpPendingHint}}
 }
 
 // toggleHelp opens or closes the key list. Opening costs nothing behind it:
@@ -1091,10 +1110,15 @@ func (m *model) submit() tea.Cmd {
 		}
 		return m.startRunTyped(parsed.Text, typed)
 	case KindCommand:
+		if parsed.Name == "help" {
+			// /help opens on the alt screen like Ctrl+/ so closing it leaves
+			// nothing in the scrollback.
+			return m.runCommand(parsed)
+		}
 		// A submitted command echoes into the scrollback as a user message
-		// (same `›` band) before it runs, so the transcript reads as
+		// (same `❯` band) before it runs, so the transcript reads as
 		// everything the user sent — refusals and output follow it.
-		return tea.Sequence(m.printlnUser("› "+text), m.runCommand(parsed))
+		return tea.Sequence(m.printlnUser(userMarker+text), m.runCommand(parsed))
 	case KindShell, KindShellLocal:
 		// Shell input echoes like any other input; the command itself is
 		// not repeated above its output.
@@ -1158,10 +1182,9 @@ func (m *model) runCommand(c Parsed) tea.Cmd {
 	case "logout":
 		return m.runLogout(c.Args)
 	case "help":
-		// The command column reads in the theme's help blue; the descriptions
-		// stay at the terminal's default foreground (§3.5).
-		st := m.th.helpCmdStyle(m.darkBG)
-		return m.println(helpTextAt(m.opts.Prompts, m.allSkills(), m.keyMaps(), func(s string) string { return st.Render(s) }, m.width))
+		cmdStyle := func(s string) string { return m.th.helpCmdStyle(m.darkBG).Render(s) }
+		m.help = newCommandHelpOverlay(m.opts.Prompts, m.allSkills(), m.keyMaps(), max(20, m.width), max(6, m.height), m.th.colors(m.darkBG).Accent, cmdStyle)
+		return nil
 	case "exit":
 		return m.quit()
 	case "copy":
@@ -1962,24 +1985,22 @@ func (m *model) View() tea.View {
 			// The box height is recomputed from MaxHeight on a width or
 			// value change: re-fit it now, or this frame still draws the
 			// old height.
-			m.ta.SetWidth(max(10, m.width))
+			m.ta.SetWidth(composerInnerWidth(m.width))
 		}
 	}
 	sb.WriteString(panel)
 	if quitHint {
-		sb.WriteString(dim.Render("press ctrl+c again to quit") + "\n")
+		sb.WriteString(" " + m.th.mutedStyle(m.darkBG).Render("press ctrl+c again to quit") + "\n")
 	}
-	sb.WriteString(m.rule())
-	inputTop := strings.Count(sb.String(), "\n")
-	sb.WriteString(m.ta.View())
-	sb.WriteString("\n")
-	sb.WriteString(m.rule())
+	inputTop := strings.Count(sb.String(), "\n") + 1 // +1 for the composer's top border row
+	sb.WriteString(renderComposer(m.ta.View(), m.width, m.th.ruleStyle(m.darkBG), m.th.accentStyle(m.darkBG)))
 	sb.WriteString(m.statusLine())
 	rows := strings.Count(sb.String(), "\n") + 1
 	cursorY := rows - 1
 	cur := m.ta.Cursor()
 	if cur != nil {
 		cur.Position.Y += inputTop
+		cur.Position.X += 2 // "❯ "
 		cursorY = cur.Position.Y
 	}
 	sb.WriteString(m.padForShrink(rows, cursorY))
@@ -2008,31 +2029,31 @@ func (m *model) View() tea.View {
 }
 
 // panelBlock is the panel above the input — the login wizard, the picker, the
-// approval prompt, the activity row or the dropdown — separator included, or
-// "" when none is up. View renders it after the live region and passes the
-// rows it may draw in all, so an approval's command detail (the only flexible
-// part of a panel) gives way before the rows the frame has already promised
-// the live region and the draft. budget < 0 means the height is not known yet
-// (before the first WindowSizeMsg): the panel keeps its natural rows.
+// approval prompt, the activity row or the dropdown — or "" when none is up.
+// View renders it after the live region and passes the rows it may draw in
+// all, so an approval's command detail (the only flexible part of a panel)
+// gives way before the rows the frame has already promised the live region
+// and the draft. budget < 0 means the height is not known yet (before the
+// first WindowSizeMsg): the panel keeps its natural rows.
 func (m *model) panelBlock(budget int) string {
 	switch {
 	case m.login != nil:
-		return m.panelSeparator() + m.loginPanel() + "\n"
+		return m.loginPanel() + "\n"
 	case m.pick != nil:
-		return m.panelSeparator() + m.pickerPanel() + "\n"
+		return m.pickerPanel() + "\n"
 	case m.approval != nil:
 		rows := approvalDetailRows
 		if budget >= 0 {
-			// The separator and the question take two rows, each option one;
-			// the command detail gets the exact remainder.
-			rows = min(rows, max(0, budget-2-len(m.approval.options())))
+			// The card's top/bottom borders and the question take three rows,
+			// each option one; the command detail gets the exact remainder.
+			rows = min(rows, max(0, budget-3-len(m.approval.options())))
 		}
-		return m.panelSeparator() + approvalPanel(m.approval, max(20, m.width), rows, m.th, m.darkBG) + "\n"
+		return approvalPanel(m.approval, max(20, m.width), rows, m.th, m.darkBG) + "\n"
 	case m.busy():
 		return m.activityLine() + "\n"
 	}
 	if d := m.dropdown(); d != nil {
-		return m.panelSeparator() + m.dropdownPanel(d) + "\n"
+		return m.dropdownPanel(d) + "\n"
 	}
 	return ""
 }
@@ -2128,7 +2149,8 @@ func (m *model) activityLine() string {
 		}
 	}
 	parts = append(parts, hint)
-	return spinFrames[m.spin%len(spinFrames)] + " " + dim.Render(what+"… "+strings.Join(parts, " · "))
+	spinner := m.th.accentStyle(m.darkBG).Render(spinFrames[m.spin%len(spinFrames)])
+	return spinner + " " + bold.Render(what+"…") + " " + m.th.mutedStyle(m.darkBG).Render(strings.Join(parts, " · "))
 }
 
 // fmtElapsed renders a run duration: 7s · 1m 05s · 1h 02m.
@@ -2200,15 +2222,6 @@ func (m *model) rule() string {
 	return m.th.ruleStyle(m.darkBG).Render(strings.Repeat("─", max(20, m.width))) + "\n"
 }
 
-// panelSeparator is the grey full-width line that opens every panel above the
-// input — the `/`-dropdown, the approval prompt, the picker and the login
-// wizard: the View draws it for whichever panel is up, so it separates the
-// scrollback from the panel and is on screen exactly while the panel is (the
-// accent input rules sit below it).
-func (m *model) panelSeparator() string {
-	return m.th.separatorStyle(m.darkBG).Render(strings.Repeat("─", max(20, m.width))) + "\n"
-}
-
 func firstLineOf(s string) string { l, _, _ := strings.Cut(s, "\n"); return l }
 
 // supportedEfforts lists a model's supported effort levels for /effort.
@@ -2269,6 +2282,11 @@ func Run(ctx context.Context, o AppOptions) error {
 	// of the program's own ColorProfileMsg): the same detection Bubble Tea
 	// makes, so NO_COLOR and 256-color terminals hold from the first line.
 	m.profile = colorprofile.Detect(os.Stdout, os.Environ())
+	if w, h, err := term.GetSize(os.Stdout.Fd()); err == nil && w > 0 {
+		m.width, m.height = w, h
+		m.ta.MaxHeight = max(1, h-inputChrome)
+		m.ta.SetWidth(composerInnerWidth(w))
+	}
 	m.refreshStatus()
 	// main's signal context already delivers SIGINT/SIGTERM; Bubble Tea's own
 	// handler would race it at shutdown (and can deadlock Program.Run).

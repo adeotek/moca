@@ -31,9 +31,19 @@ import (
 const dropVisibleRows = 8
 
 type dropItem struct {
-	name string // the word to complete to ("model", "review")
-	hint string // one-line description
-	full string // history search: the whole message the row stands for
+	name    string   // the word to complete to ("model", "review")
+	label   string   // optional display label (defaults to name when empty)
+	hint    string   // one-line description
+	full    string   // history search: the whole message the row stands for
+	aliases []string // optional aliases that also match and exact-submit (e.g. "q", "quit")
+}
+
+// display returns the item's visible label (label if set, otherwise name).
+func (it dropItem) display() string {
+	if it.label != "" {
+		return it.label
+	}
+	return it.name
 }
 
 type dropState struct {
@@ -86,7 +96,14 @@ func (m *model) commandHints() []dropItem {
 	sk := m.agentSkills()
 	items := make([]dropItem, 0, len(BuiltinCommands)+len(m.opts.Prompts)+len(sk))
 	for _, c := range BuiltinCommands {
-		items = append(items, dropItem{name: c, hint: builtinHelp[c]})
+		var aliases []string
+		for alias, target := range builtinAliases {
+			if target == c && !promptNamed(m.opts.Prompts, alias) {
+				aliases = append(aliases, alias)
+			}
+		}
+		slices.Sort(aliases)
+		items = append(items, dropItem{name: c, label: builtinLabel(c), hint: builtinHelp[c], aliases: aliases})
 	}
 	for _, p := range m.opts.Prompts {
 		if slices.Contains(BuiltinCommands, p.Name) {
@@ -115,22 +132,34 @@ func matchCommands(items []dropItem, q string) []dropItem {
 	for _, it := range items {
 		if strings.HasPrefix(strings.ToLower(it.name), ql) {
 			out = append(out, it)
+			continue
+		}
+		for _, a := range it.aliases {
+			if strings.HasPrefix(strings.ToLower(a), ql) {
+				out = append(out, it)
+				break
+			}
 		}
 	}
 	return out
 }
 
-// exactCursor is the row enter acts on: the item whose name equals the typed
-// word, else the first prefix match. Landing on the exact row is what makes
-// "enter on an exact name sends" hold when a longer sibling shares the prefix
-// — `/mode` used to leave the cursor on `/model`, so enter completed the draft
-// and ran the model picker instead (v0.7.11). The comparison is
+// exactCursor is the row enter acts on: the item whose name (or alias) equals
+// the typed word, else the first prefix match. Landing on the exact row is what
+// makes "enter on an exact name sends" hold when a longer sibling shares the
+// prefix — `/mode` used to leave the cursor on `/model`, so enter completed the
+// draft and ran the model picker instead (v0.7.11). The comparison is
 // case-insensitive, matching matchCommands' filter.
 func exactCursor(items []dropItem, word string) int {
 	lw := strings.ToLower(word)
 	for i, it := range items {
 		if strings.ToLower(it.name) == lw {
 			return i
+		}
+		for _, a := range it.aliases {
+			if strings.ToLower(a) == lw {
+				return i
+			}
 		}
 	}
 	return 0
@@ -346,7 +375,8 @@ func (m *model) dropExact(d *dropState) bool {
 	if d.hist || d.mention || d.cursor < 0 || d.cursor >= len(d.items) {
 		return false // a mention is part of a sentence: enter inserts the path, it never sends
 	}
-	return d.word == d.items[d.cursor].name
+	it := d.items[d.cursor]
+	return d.word == it.name || slices.Contains(it.aliases, d.word)
 }
 
 // dropdownKey intercepts the keys the dropdown owns. handled=false lets the
@@ -384,28 +414,63 @@ func (m *model) dropdownKey(d *dropState, k tea.KeyPressMsg) (tea.Cmd, bool) {
 	return nil, false
 }
 
-// dropdownPanel renders the list above the input rule: a cursor window of at
-// most dropVisibleRows rows plus a dim key legend.
+// dropdownPanel renders the list above the composer inside a rounded card:
+// a cursor window of at most dropVisibleRows rows with aligned descriptions
+// plus a muted key legend.
 func (m *model) dropdownPanel(d *dropState) string {
 	width := max(20, m.width)
+	inner := cardInnerWidth(width)
 	limit := m.listLimit(dropVisibleRows)
 	start, end := windowRange(d.cursor, len(d.items), limit)
+	muted := m.th.mutedStyle(m.darkBG)
+	accent := m.th.accentStyle(m.darkBG)
+
+	title := "Commands"
+	switch {
+	case d.hist:
+		title = "History"
+	case d.mention:
+		title = "Files"
+	case d.cmd != "":
+		title = "/" + d.cmd
+	}
+
+	// Align descriptions in one column when hints are present.
+	maxName := min(26, max(8, inner/2))
+	nameCol := 0
+	for i := start; i < end; i++ {
+		if d.items[i].hint != "" {
+			w := ansi.StringWidth(Sanitize(d.items[i].display()))
+			nameCol = max(nameCol, min(w, maxName))
+		}
+	}
+
 	var b strings.Builder
 	if d.hist && len(d.items) == 0 {
-		b.WriteString("  " + m.th.mutedStyle(m.darkBG).Render("no history matches") + "\n")
+		b.WriteString("  " + muted.Render("no history matches") + "\n")
 	}
 	for i := start; i < end; i++ {
 		it := d.items[i]
 		mark := "  "
 		if i == d.cursor {
-			mark = "❯ "
+			mark = accent.Render("❯ ")
 		}
-		name := clampCells(Sanitize(it.name), max(4, width-4))
-		line := mark + name
+		nameLimit := max(4, inner-2)
+		if it.hint != "" && nameCol > 0 {
+			nameLimit = maxName
+		}
+		name := clampCells(Sanitize(it.display()), nameLimit)
+		nameVis := ansi.StringWidth(name)
+		renderedName := name
+		if i == d.cursor {
+			renderedName = bold.Render(name)
+		}
+		line := mark + renderedName
 		if hint := Sanitize(it.hint); hint != "" {
-			room := width - 5 - ansi.StringWidth(name)
-			if room > 8 {
-				line += "  " + m.th.mutedStyle(m.darkBG).Render(clampCells(hint, room))
+			pad := max(0, nameCol-nameVis)
+			room := inner - 2 - nameVis - pad - 2
+			if room > 6 {
+				line += strings.Repeat(" ", pad) + "  " + muted.Render(clampCells(hint, room))
 			}
 		}
 		b.WriteString(line + "\n")
@@ -420,6 +485,6 @@ func (m *model) dropdownPanel(d *dropState) string {
 	if len(d.items) > limit {
 		legend = fmt.Sprintf("%d/%d · ", d.cursor+1, len(d.items)) + legend
 	}
-	b.WriteString(m.th.mutedStyle(m.darkBG).Render(clampCells("  "+legend, max(1, width))))
-	return b.String()
+	b.WriteString(muted.Render(clampCells("  "+legend, max(1, inner))))
+	return renderCard(title, b.String(), width, m.th.separatorStyle(m.darkBG), muted)
 }

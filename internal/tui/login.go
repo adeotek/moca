@@ -570,57 +570,69 @@ func (m *model) loginKey(k tea.KeyPressMsg) tea.Cmd {
 	return nil
 }
 
-// loginPanel renders the active login state above the input rule; the View
-// opens it with the same grey separator as every other panel.
+// loginPanel renders the active login state inside a rounded card above the
+// composer.
 func (m *model) loginPanel() string {
 	s := m.login
+	width := max(20, m.width)
+	inner := cardInnerWidth(width)
+	muted := m.th.mutedStyle(m.darkBG)
+	title := "Login"
+	if s.step == loginPickLogout {
+		title = "Logout"
+	}
 	var b strings.Builder
-	q := func(text string) { b.WriteString(m.th.promptMark(m.darkBG) + Sanitize(text) + "\n") }
+	q := func(text string) {
+		b.WriteString(m.th.promptMark(m.darkBG) + bold.Render(clampCells(Sanitize(text), max(1, inner-2))) + "\n")
+	}
 	switch s.step {
 	case loginPickProvider:
-		q("store a credential for which provider?  (↑/↓ select · enter · esc cancel)")
-		m.writeChoiceRows(&b, s)
+		q("store a credential for which provider?")
+		m.writeChoiceRows(&b, s, inner, "↑/↓ select · enter choose · esc cancel")
 	case loginPickMethod:
 		q(fmt.Sprintf("how should moca authenticate to %s?", s.provider))
-		m.writeChoiceRows(&b, s)
+		m.writeChoiceRows(&b, s, inner, "↑/↓ select · enter choose · esc back")
 	case loginPickLogout:
-		q("remove the stored credential of which provider?  (↑/↓ select · enter · esc cancel)")
-		m.writeChoiceRows(&b, s)
+		q("remove the stored credential of which provider?")
+		m.writeChoiceRows(&b, s, inner, "↑/↓ select · enter choose · esc cancel")
 	case loginEnterKey:
-		q(fmt.Sprintf("API key for %s — enter stores it, esc goes back (it is never echoed or shown again)", s.provider))
+		q(fmt.Sprintf("API key for %s (never echoed or shown again)", s.provider))
 		if len(s.key) == 0 {
-			b.WriteString("  " + m.th.mutedStyle(m.darkBG).Render("type or paste the key") + "\n")
+			b.WriteString("  " + muted.Render("type or paste the key") + "\n")
 		} else {
 			b.WriteString("  " + masked(s.key) + "\n")
 		}
+		b.WriteString(muted.Render(clampCells("  enter store · esc back", max(1, inner))) + "\n")
 	case loginBusy:
 		q(fmt.Sprintf("waiting for the %s sign-in to complete…", s.provider))
-		b.WriteString(m.th.mutedStyle(m.darkBG).Render("  esc cancels · if the browser cannot reach this machine, paste the redirect URL or code in the input below (alt+p expands paste chips)") + "\n")
+		b.WriteString(muted.Render(clampCells("  esc cancel · paste the redirect URL or code in the input below if needed", max(1, inner))) + "\n")
 	case loginConfirmOAuth:
 		q(fmt.Sprintf("logged in — switch providers.%s.auth to \"oauth\" in the config?  [y/N]", s.provider))
 	}
-	return strings.TrimRight(b.String(), "\n")
+	return renderCard(title, strings.TrimRight(b.String(), "\n"), width, m.th.separatorStyle(m.darkBG), muted)
 }
 
 // writeChoiceRows draws the wizard's list like the picker's: the same window,
 // following the cursor, so a 30-provider list cannot push the frame off the
 // screen (Task 5 row 10).
-func (m *model) writeChoiceRows(b *strings.Builder, s *loginState) {
+func (m *model) writeChoiceRows(b *strings.Builder, s *loginState, inner int, legend string) {
 	limit := m.listLimit(pickRows)
 	start, end := windowRange(s.cursor, len(s.items), limit)
 	for i := start; i < end; i++ {
-		b.WriteString(choiceRow(i == s.cursor, s.items[i].label) + "\n")
+		b.WriteString(m.styledChoiceRow(i == s.cursor, s.items[i].label, inner) + "\n")
 	}
 	if len(s.items) > limit {
-		b.WriteString(m.th.mutedStyle(m.darkBG).Render(fmt.Sprintf("  %d/%d", s.cursor+1, len(s.items))) + "\n")
+		legend = fmt.Sprintf("%d/%d · ", s.cursor+1, len(s.items)) + legend
 	}
+	b.WriteString(m.th.mutedStyle(m.darkBG).Render(clampCells("  "+legend, max(1, inner))) + "\n")
 }
 
-func choiceRow(active bool, label string) string {
+func (m *model) styledChoiceRow(active bool, label string, inner int) string {
+	text := clampCells(Sanitize(label), max(1, inner-2))
 	if active {
-		return "❯ " + Sanitize(label)
+		return m.th.accentStyle(m.darkBG).Render("❯ ") + bold.Render(text)
 	}
-	return "  " + Sanitize(label)
+	return "  " + text
 }
 
 // masked renders the key buffer as dots, capped so a long key cannot wrap the
