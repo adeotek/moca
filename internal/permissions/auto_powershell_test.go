@@ -2,6 +2,7 @@ package permissions
 
 import (
 	"errors"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -115,12 +116,14 @@ func TestAutoWindowsConfinedMutators(t *testing.T) {
 		"Tee-Object -FilePath out.txt":     {},
 		"Get-ChildItem | Out-File out.txt": {},
 		// outside, a drive path, a provider path, .git and the guarded root
-		`Set-Content C:\Windows\x hi`:   {every: []string{"set-content"}},
-		`Copy-Item a.txt C:\temp\b.txt`: {every: []string{"copy-item"}},
-		`New-Item -Path .`:              {},
-		"Move-Item x .git/y":            {every: []string{"move-item"}},
-		"Set-Content . hi":              {every: []string{"set-content"}},
-		`Out-File HKLM:\x`:              {every: []string{"out-file"}},
+		`Set-Content C:\Windows\x hi`:          {every: []string{"set-content"}},
+		`Set-Content safe.txt,..\* hi`:         {every: []string{"set-content"}},
+		`Set-Content safe.txt,C:\Windows\* hi`: {every: []string{"set-content"}},
+		`Copy-Item a.txt C:\temp\b.txt`:        {every: []string{"copy-item"}},
+		`New-Item -Path .`:                     {},
+		"Move-Item x .git/y":                   {every: []string{"move-item"}},
+		"Set-Content . hi":                     {every: []string{"set-content"}},
+		`Out-File HKLM:\x`:                     {every: []string{"out-file"}},
 		// a tree merged into the workdir root may carry .git: the classifier
 		// judges it (the Unix `cp -r evil/. .` rule)
 		"Copy-Item -Recurse . .": {unsure: []string{"copy-item"}},
@@ -293,7 +296,8 @@ func TestAutoWindowsQuotedLiterals(t *testing.T) {
 		}
 	}
 	// The skills guard is the point of the literal flag: quoting the path must not
-	// downgrade the refusal to a prompt.
+	// downgrade the refusal to a prompt (when the skills dir is enabled).
+	s.SetSkillDir(filepath.Join(s.jail.Root(), ".moca", "skills"))
 	for _, c := range []string{
 		`Set-Content '.moca/skills/x/SKILL.md' hi`,
 		`Out-File '.moca/skills/x/SKILL.md'`,
@@ -332,13 +336,18 @@ func TestWindowsDefaultAllowlistIsAllLearnable(t *testing.T) {
 func TestAutoWindowsRelativeGlobReads(t *testing.T) {
 	s := winAuto(t)
 	for _, cmd := range []string{
-		`dir *.go`, `Get-ChildItem *.go`, `Get-ChildItem *`,
+		`dir *.go`, `Get-ChildItem *.go`,
 		`Select-String -Path *.go -Pattern x`, `Get-Content [a-z]*.md`,
 		`sls -Path */*.go -Pattern x`, `Test-Path *.go`,
 	} {
 		if need, every, unsure, err := s.Check(cmd); err != nil || len(need)+len(every)+len(unsure) != 0 {
 			t.Errorf("%q: need=%v every=%v unsure=%v err=%v, want cleared", cmd, need, every, unsure, err)
 		}
+	}
+	// The test root carries `escape -> outside`: `*` expands to that symlink,
+	// so the glob must not clear (reading through it would leave the jail).
+	if _, _, unsure, err := s.Check(`Get-ChildItem *`); err != nil || len(unsure) == 0 {
+		t.Errorf("Get-ChildItem * with an outside symlink in the workdir: unsure=%v err=%v, want unsure", unsure, err)
 	}
 	for _, cmd := range []string{
 		`Get-ChildItem ..\*.go`, `Get-ChildItem C:\*.go`, `Get-Content $env:TEMP\*.txt`,
@@ -410,7 +419,7 @@ func TestAutoWindowsParsedScript(t *testing.T) {
 // TestAutoWindowsParsedQuiet: the shapes this layer exists for are cleared, not guessed.
 func TestAutoWindowsParsedQuiet(t *testing.T) {
 	for _, ps := range []parsedScript{
-		{Cmds: []psCmd{psC("Get-ChildItem", psP("Path"), psVal("*"), psPV("Filter", "*.go"))}},
+		{Cmds: []psCmd{psC("Get-ChildItem", psP("Path"), psVal("*.go"), psPV("Filter", "*.go"))}},
 		{Cmds: []psCmd{psC("Copy-Item", psPV("Path", "a.txt"), psPV("Destination", `C:\Windows\System32`))}}, // destination outside: still an ask, see below
 		{Cmds: []psCmd{psC("Select-String", psPV("Path", "go.mod"), psPV("Pattern", "x"))}},
 	} {
@@ -468,6 +477,7 @@ func TestAutoWindowsParseWrites(t *testing.T) {
 	}
 
 	skills := winAuto(t)
+	skills.SetSkillDir(filepath.Join(skills.jail.Root(), ".moca", "skills"))
 	_, fake = fakeParse(parsedScript{
 		Cmds:   []psCmd{psC("Get-ChildItem")},
 		Writes: []psWrite{{Target: ".moca/skills/x/SKILL.md"}},
@@ -479,7 +489,7 @@ func TestAutoWindowsParseWrites(t *testing.T) {
 }
 
 // TestAutoWindowsParseUnknowable: an operand nobody can place is judged by its role.
-// A filter's scriptblock is harmless; a read's path is exactly what was unknowable.
+// A filter's scriptblock runs arbitrary code and must ask; a read's dynamic path is unsure.
 func TestAutoWindowsParseUnknowable(t *testing.T) {
 	filter := winAuto(t)
 	_, fake := fakeParse(parsedScript{
@@ -487,10 +497,11 @@ func TestAutoWindowsParseUnknowable(t *testing.T) {
 			{Name: "Get-ChildItem", Static: true},
 			{Name: "Where-Object", Static: false, Args: []psArg{psDyn("ScriptBlockExpressionAst")}},
 		},
+		Dynamic: true,
 	})
 	filter.winParse = fake
-	if need, every, unsure, err := filter.Check("Get-ChildItem | Where-Object { $_.Length -gt 1 }"); err != nil || len(need)+len(every)+len(unsure) != 0 {
-		t.Errorf("filter: need=%v every=%v unsure=%v err=%v, want cleared", need, every, unsure, err)
+	if _, every, _, err := filter.Check("Get-ChildItem | Where-Object { $_.Length -gt 1 }"); err != nil || len(every) == 0 {
+		t.Errorf("filter scriptblock: every=%v err=%v, want an ask", every, err)
 	}
 
 	read := winAuto(t)
@@ -533,5 +544,345 @@ func TestAutoWindowsParseStateCarries(t *testing.T) {
 	s2.winParse = fake
 	if _, _, unsure, err := s2.Check("Set-Alias ll Remove-Item\nll x"); err != nil || len(unsure) == 0 {
 		t.Errorf("after Set-Alias: unsure=%v err=%v, want the call unsure", unsure, err)
+	}
+}
+
+// C-4: winCommentFree must be quote-aware and fail closed on ambiguous quoting.
+func TestWindowsCommentStrippingQuoteAware(t *testing.T) {
+	root, _, _ := setup(t)
+	j, _ := NewJail(root, nil, nil)
+	ask := NewShell(NewRules(), j, "windows")
+	auto := ask.AutoView(j)
+	for _, s := range []*Shell{ask, auto} {
+		for _, cmd := range []string{
+			`echo '<#'; format-volume -DriveLetter C; echo '#>'`,
+			"echo 'a\n#'; format-volume -DriveLetter C",
+			`echo "<#"; format-volume -DriveLetter C; echo "#>"`,
+			"echo `'<#'; format-volume -DriveLetter C; echo '#>'",
+		} {
+			if _, _, _, err := s.Check(cmd); err == nil || !strings.Contains(err.Error(), "hard-deny") {
+				t.Errorf("%q (auto=%v): err=%v, want hard-deny on format-volume", cmd, s.auto, err)
+			}
+		}
+	}
+}
+
+// C-5, C-6: checkParsed handles Dynamic/Exec/Assign, non-literal redirects,
+// .git redirects, rtk unwrapping, non-constant param args, and &/. InvocationOperator.
+func TestWindowsCheckParsedHardening(t *testing.T) {
+	// C-5 #1: .NET static call (zero CommandAsts, Dynamic/Exec=true) must ask.
+	s := winAuto(t)
+	_, s.winParse = fakeParse(parsedScript{Dynamic: true})
+	if _, every, _, err := s.Check(`[System.Diagnostics.Process]::Start('cmd', '/c whoami')`); err != nil || len(every) == 0 {
+		t.Errorf("dynamic with 0 cmds: every=%v err=%v, want ask", every, err)
+	}
+
+	// C-5 #1b: Exec=true alongside a benign command must still ask.
+	s = winAuto(t)
+	_, s.winParse = fakeParse(parsedScript{Cmds: []psCmd{psC("Get-ChildItem")}, Exec: true, Dynamic: true})
+	if _, every, _, err := s.Check(`Get-ChildItem; [System.IO.File]::Delete('x')`); err != nil || len(every) == 0 {
+		t.Errorf("Exec=true: every=%v err=%v, want ask", every, err)
+	}
+
+	// C-5 #2: word-model ForEach-Object $sb must ask.
+	s = winAuto(t)
+	if _, every, _, err := s.Check(`Get-ChildItem | ForEach-Object $sb`); err != nil || len(every) == 0 {
+		t.Errorf("ForEach-Object $sb: every=%v err=%v, want ask", every, err)
+	}
+
+	// C-5 #3: AssignmentStatementAst taints subsequent commands.
+	s = winAuto(t)
+	_, s.winParse = fakeParse(parsedScript{Cmds: []psCmd{psC("git", psVal("status"))}, Assign: true, Dynamic: true})
+	if _, _, unsure, err := s.Check(`$env:PATH = 'C:\evil'; git status`); err != nil || len(unsure) == 0 {
+		t.Errorf("Assign=true before git status: unsure=%v err=%v, want unsure", unsure, err)
+	}
+
+	// C-6 #1: non-literal redirect target refused (explicit Literal=false and legacy $HOME).
+	f := false
+	for _, w := range []psWrite{
+		{Target: `$HOME\pwned.txt`, Literal: &f},
+		{Target: `$HOME\pwned.txt`},
+		{Target: ""},
+	} {
+		s = winAuto(t)
+		_, s.winParse = fakeParse(parsedScript{Cmds: []psCmd{psC("echo", psVal("hi"))}, Writes: []psWrite{w}})
+		if _, _, _, err := s.Check(`echo hi > $HOME\pwned.txt`); err == nil {
+			t.Errorf("write %+v: want refusal, got nil", w)
+		}
+	}
+
+	// C-6 #2: .git redirect asks every time.
+	tr := true
+	s = winAuto(t)
+	_, s.winParse = fakeParse(parsedScript{
+		Cmds:   []psCmd{psC("echo", psVal("evil"))},
+		Writes: []psWrite{{Target: `.git\hooks\pre-commit`, Literal: &tr}},
+	})
+	if _, every, _, err := s.Check(`echo evil > .git\hooks\pre-commit`); err != nil || len(every) == 0 {
+		t.Errorf(".git redirect: every=%v err=%v, want ask", every, err)
+	}
+
+	// C-6 #3: rtk unwrap in checkParsed hard-denies format-volume and refuses rtk run -c.
+	root, _, _ := setup(t)
+	j, _ := NewJail(root, nil, nil)
+	rtkAuto := NewShell(RulesFromAllow([]string{"rtk"}), j, "windows").AutoView(j)
+	_, rtkAuto.winParse = fakeParse(parsedScript{Cmds: []psCmd{psC("rtk", psVal("bypass"), psVal("format-volume"))}})
+	if _, _, _, err := rtkAuto.Check("rtk bypass format-volume"); err == nil || !strings.Contains(err.Error(), "hard-deny") {
+		t.Errorf("parsed rtk bypass format-volume: err=%v, want hard-deny", err)
+	}
+
+	// C-6 #4: non-constant CommandParameterAst arg (-Path:$var) asks on write; InvocationOperator asks.
+	s = winAuto(t)
+	_, s.winParse = fakeParse(parsedScript{Cmds: []psCmd{{
+		Name:   "Set-Content",
+		Static: false,
+		Args:   []psArg{{Param: "Path", Dynamic: "VariableExpressionAst"}, psVal("hi")},
+	}}})
+	if _, every, _, err := s.Check(`Set-Content -Path:$var hi`); err != nil || len(every) == 0 {
+		t.Errorf("Set-Content -Path:$var: every=%v err=%v, want ask", every, err)
+	}
+	s = winAuto(t)
+	_, s.winParse = fakeParse(parsedScript{Cmds: []psCmd{{Name: `.\profile.ps1`, Static: true, Op: "."}}})
+	if _, every, _, err := s.Check(`. .\profile.ps1`); err != nil || len(every) == 0 {
+		t.Errorf("dot-source op: every=%v err=%v, want ask", every, err)
+	}
+}
+
+// H-7, M-1 (Windows), L-1: cmdlet parameter/role fixes, prefix abbreviations,
+// relGlob symlink check, and lowercased param keys.
+func TestAutoWindowsCmdletHardening(t *testing.T) {
+	s := winAuto(t)
+	cases := map[string]verdict{
+		// H-7 #1: New-Item -Path is pDst
+		`New-Item -Path .git\hooks\pre-commit -ItemType File -Value evil`: {every: []string{"new-item"}},
+		`New-Item -Path C:\outside\x -ItemType File`:                      {every: []string{"new-item"}},
+		// H-7 #2: Move-Item and Rename-Item sources and -NewName
+		`Move-Item .git\config moved`:              {every: []string{"move-item"}},
+		`Move-Item . moved`:                        {every: []string{"move-item"}},
+		`Rename-Item -Path .git -NewName .git_bak`: {every: []string{"rename-item"}},
+		`Rename-Item -Path foo -NewName .git`:      {every: []string{"rename-item"}},
+		`Rename-Item -Path foo -NewName ..\bar`:    {every: []string{"rename-item"}},
+		`Rename-Item -Path a.txt -NewName b.txt`:   {},
+		// H-7 #3: Select-String -Pattern passed by name -> first positional is path
+		`Select-String -Pattern foo C:\Windows\System32\drivers\etc\hosts`: {unsure: []string{"select-string"}},
+		`Select-String -Pattern foo README.md`:                             {},
+		// H-7 #4: mergeRoot regardless of arg order & for Move-Item without -Recurse
+		`Copy-Item -Recurse -Destination . evil`: {unsure: []string{"copy-item"}},
+		`Move-Item evil .`:                       {unsure: []string{"move-item"}},
+		`Move-Item -Destination . evil`:          {unsure: []string{"move-item"}},
+		// H-7 #5: PowerShell parameter prefix abbreviations
+		`Copy-Item -Dest C:\Windows\System32 a.txt`: {every: []string{"copy-item"}},
+		`Copy-Item -Rec -Dest . evil`:               {unsure: []string{"copy-item"}},
+		// M-1 (Windows): relGlob resolves static prefix against symlinks
+		`Get-Content escape\sec*`: {unsure: []string{"get-content"}},
+		`Get-Content inner\*.go`:  {},
+		// L-1: lowercased parameter keys
+		`Get-ChildItem | ConvertTo-Csv -UseCulture`:        {},
+		`Get-ChildItem | ConvertFrom-Csv -UseCulture`:      {},
+		`Get-ChildItem | ConvertTo-Xml -NoTypeInformation`: {},
+	}
+	for cmd, want := range cases {
+		need, every, unsure, err := s.Check(cmd)
+		assertVerdict(t, cmd, want, need, every, unsure, err)
+	}
+}
+
+// M-7: Windows skill writer aliases + skillDir gate, rtk run -c/--command,
+// and Windows plan-mode redirection enforcement.
+func TestWindowsWordModelGaps(t *testing.T) {
+	root, _, _ := setup(t)
+	j, _ := NewJail(root, nil, nil)
+
+	// Skill guard off when s.skillDir == "".
+	off := NewShell(RulesFromAllow([]string{"set-content", "ac", "ni", "cp", "mv", "ren", "tee"}), j, "windows")
+	if _, _, _, err := off.Check(`Set-Content .moca\skills\x\SKILL.md hi`); err != nil {
+		t.Errorf("skill guard must stay off when skillDir is empty: %v", err)
+	}
+
+	// Skill guard on: aliases canonicalize and refuse.
+	on := NewShell(RulesFromAllow([]string{"set-content", "ac", "ni", "si", "cpi", "cp", "mi", "mv", "ren", "rni", "tee"}), j, "windows")
+	on.SetSkillDir(filepath.Join(root, ".moca", "skills"))
+	for _, cmd := range []string{
+		`ac .moca\skills\x\SKILL.md hi`,
+		`ni .moca\skills\x\SKILL.md`,
+		`si .moca\skills\x\SKILL.md hi`,
+		`cpi a.md .moca\skills\x\SKILL.md`,
+		`cp a.md .moca\skills\x\SKILL.md`,
+		`mi a.md .moca\skills\x\SKILL.md`,
+		`mv a.md .moca\skills\x\SKILL.md`,
+		`ren a.md .moca\skills\x\SKILL.md`,
+		`rni a.md .moca\skills\x\SKILL.md`,
+		`echo hi | tee .moca\skills\x\SKILL.md`,
+	} {
+		if _, _, _, err := on.Check(cmd); !errors.Is(err, errSkillWrite) {
+			t.Errorf("%q: err=%v, want errSkillWrite", cmd, err)
+		}
+	}
+
+	// rtk run -c=... / --command=... refused on Windows.
+	rtk := NewShell(RulesFromAllow([]string{"rtk"}), j, "windows")
+	for _, cmd := range []string{
+		`rtk run -c=format-volume`,
+		`rtk run --command=format-volume`,
+		`rtk run -c format-volume`,
+	} {
+		if _, _, _, err := rtk.Check(cmd); err == nil || !strings.Contains(err.Error(), "cannot analyse") {
+			t.Errorf("%q: err=%v, want refusal", cmd, err)
+		}
+	}
+
+	// Plan mode on Windows confines redirections and tee to docs/plans/*.md.
+	plan := NewShell(RulesFromAllow([]string{"echo", "tee"}), j, "windows")
+	plan.SetPlanDir(filepath.Join(root, "docs", "plans"))
+	for _, bad := range []string{
+		`echo pwned > out.txt`,
+		`echo pwned >> docs\plans\p.txt`,
+		`echo pwned > ..\outside.md`,
+		`echo pwned > $env:TEMP\p.md`,
+		`echo pwned | tee out.txt`,
+	} {
+		if _, _, _, err := plan.Check(bad); err == nil {
+			t.Errorf("plan mode %q: want refusal, got nil", bad)
+		}
+	}
+	for _, okCmd := range []string{
+		`echo ok > docs\plans\p.md`,
+		`echo ok >> docs/plans/sub/p.md`,
+		`echo ok 2>&1`,
+		`echo ok > $null`,
+		`echo "a > b"`, // a quoted '>' is text, not a redirection
+	} {
+		if _, _, _, err := plan.Check(okCmd); err != nil {
+			t.Errorf("plan mode %q: unexpected refusal %v", okCmd, err)
+		}
+	}
+}
+
+// Regressions for the Windows review gaps: flattened PowerShell array
+// operands on posFirstWrite cmdlets, Tee-Object's plan zone on the parsed path,
+// the skill guard on non-literal redirects, and `> $null` as a null sink.
+func TestWindowsArrayFlatteningAndRedirectRegressions(t *testing.T) {
+	root, _, _ := setup(t)
+	j, _ := NewJail(root, nil, nil)
+
+	// Flattened array operands (`-Path a,b` arrives as -Path a b): an extra
+	// path-like positional must be write-checked, not treated as data.
+	auto := winAuto(t)
+	conf := winPathCheck(auto.pathCheck(false))
+	args := []Word{
+		{Text: "-Path", Literal: true}, {Text: "safe.txt", Literal: true},
+		{Text: `C:\outside\pwned.txt`, Literal: true},
+		{Text: "-Value", Literal: true}, {Text: "evil", Literal: true},
+	}
+	if v := winConfinedVerdict("set-content", args, winCmdlets["set-content"], conf); v != autoAsk {
+		t.Fatalf("flattened -Path array verdict = %v, want autoAsk", v)
+	}
+	// The harness's word model cannot express a comma array; the parsed path
+	// can: feed the wrapper's flattened payload.
+	ps := parsedScript{Cmds: []psCmd{psC("Set-Content", psP("Path"), psVal("safe.txt"), psVal(`C:\outside\pwned.txt`), psP("Value"), psVal("evil"))}}
+	_, fake := fakeParse(ps)
+	auto.winParse = fake
+	if _, every, _, err := auto.Check("Set-Content -Path safe.txt,C:\\outside\\pwned.txt -Value evil"); err != nil || len(every) == 0 {
+		t.Fatalf("flattened array must ask: every=%v err=%v", every, err)
+	}
+	// A positional content value is still data.
+	psContent := parsedScript{Cmds: []psCmd{psC("Set-Content", psVal("out.json"), psVal(`{"a":1}`))}}
+	_, fakeContent := fakeParse(psContent)
+	auto.winParse = fakeContent
+	if need, every, unsure, err := auto.Check(`Set-Content out.json '{"a":1}'`); err != nil || len(need)+len(every)+len(unsure) != 0 {
+		t.Fatalf("positional content value: need=%v every=%v unsure=%v err=%v, want cleared", need, every, unsure, err)
+	}
+
+	// Tee-Object's plan zone applies on the parsed path in auto+plan mode.
+	plan := NewShell(RulesFromAllow([]string{"echo", "tee"}), j, "windows")
+	plan.SetPlanDir(filepath.Join(root, "docs", "plans"))
+	psTee := parsedScript{Cmds: []psCmd{psC("Tee-Object", psP("FilePath"), psVal("out.txt"))}}
+	_, fakeTee := fakeParse(psTee)
+	plan.winParse = fakeTee
+	if _, _, _, err := plan.AutoView(j).Check("echo hi | Tee-Object -FilePath out.txt"); err == nil {
+		t.Fatal("parsed Tee-Object to out.txt must be refused in plan mode")
+	}
+	psTeeOK := parsedScript{Cmds: []psCmd{psC("Tee-Object", psP("FilePath"), psVal(`docs\plans\p.md`))}}
+	_, fakeTeeOK := fakeParse(psTeeOK)
+	plan.winParse = fakeTeeOK
+	if _, _, _, err := plan.AutoView(j).Check("echo hi | Tee-Object -FilePath docs\\plans\\p.md"); err != nil {
+		t.Fatalf("parsed Tee-Object to docs/plans must pass: %v", err)
+	}
+
+	// Ask mode with only the skill guard armed still refuses a non-literal
+	// redirect target (it could write a skill file).
+	ask := NewShell(NewRules(), j, "windows")
+	ask.SetSkillDir(filepath.Join(root, ".moca", "skills"))
+	if _, _, _, err := ask.Check(`echo evil > "$env:TEMP\evil.md"`); err == nil || !strings.Contains(err.Error(), "non-literal redirect target") {
+		t.Fatalf("non-literal redirect with the skill guard on: err=%v, want refusal", err)
+	}
+
+	// `> $null` is a null sink on the parsed path too (no write is checked).
+	psNull := parsedScript{Cmds: []psCmd{psC("Get-ChildItem")}, Writes: []psWrite{{Target: "$null"}}}
+	_, fakeNull := fakeParse(psNull)
+	auto.winParse = fakeNull
+	if need, every, unsure, err := auto.Check("Get-ChildItem > $null"); err != nil || len(need)+len(every)+len(unsure) != 0 {
+		t.Fatalf("> $null: need=%v every=%v unsure=%v err=%v, want cleared", need, every, unsure, err)
+	}
+
+	// Parsed wildcards must not auto-allow Remove-Item * or bypass globsWithinRoot.
+	psRmStar := parsedScript{Cmds: []psCmd{psC("Remove-Item", psP("Recurse"), psP("Force"), psVal("*"))}}
+	_, fakeRmStar := fakeParse(psRmStar)
+	auto.winParse = fakeRmStar
+	if _, every, _, err := auto.Check("Remove-Item -Recurse -Force *"); err != nil || len(every) == 0 {
+		t.Fatalf("parsed Remove-Item * must ask: every=%v err=%v", every, err)
+	}
+	psGlobLink := parsedScript{Cmds: []psCmd{psC("Get-Content", psVal(`*\secret`))}}
+	_, fakeGlobLink := fakeParse(psGlobLink)
+	auto.winParse = fakeGlobLink
+	if _, _, unsure, err := auto.Check(`Get-Content *\secret`); err != nil || len(unsure) == 0 {
+		t.Fatalf("parsed Get-Content *\\secret must be unsure: unsure=%v err=%v", unsure, err)
+	}
+	// Structured ArrayLiteralAst binds every element to -Path, catching bare symlinks.
+	psArrLink := parsedScript{Cmds: []psCmd{psC("Set-Content", psP("Path"), psArg{Arr: []psArg{psVal("safe.txt"), psVal("escape")}}, psP("Value"), psVal("evil"))}}
+	_, fakeArrLink := fakeParse(psArrLink)
+	auto.winParse = fakeArrLink
+	if _, every, _, err := auto.Check("Set-Content -Path safe.txt,escape -Value evil"); err != nil || len(every) == 0 {
+		t.Fatalf("array -Path with symlink element must ask: every=%v err=%v", every, err)
+	}
+	// winCommentFree: bare CR terminates # comments; mid-word quotes fail closed.
+	if got := winCommentFree("# x\rformat-volume -DriveLetter C"); !strings.Contains(got, "format-volume") {
+		t.Fatalf("CR-separated command after # comment was stripped: %q", got)
+	}
+	if got := winCommentFree("echo a' '<#'; format-volume -DriveLetter C; echo '#>' a'"); !strings.Contains(got, "format-volume") {
+		t.Fatalf("mid-word quote inverted comment state: %q", got)
+	}
+	// New-Item HardLink/SymbolicLink/Junction must ask.
+	auto2 := winAuto(t)
+	for _, cmd := range []string{
+		`New-Item -ItemType HardLink -Path leaked.txt -Value C:\secret`,
+		`New-Item -Type SymbolicLink -Path link.txt -Target C:\secret`,
+		`New-Item -ItemType Junction -Path junc -Value C:\secret`,
+	} {
+		if _, every, _, err := auto2.Check(cmd); err != nil || len(every) == 0 {
+			t.Errorf("%q must ask: every=%v err=%v", cmd, every, err)
+		}
+	}
+	// Colon-attached params and Remove-Item must not bypass Windows plan/skill guards.
+	if _, _, _, err := plan.Check(`echo pwned | tee -FilePath:out.txt`); err == nil {
+		t.Fatal("colon-attached tee -FilePath:out.txt must be refused in plan mode")
+	}
+	if _, _, _, err := plan.Check(`echo hi | Tee-Object -Encoding utf8 -FilePath docs\plans\p.md`); err != nil {
+		t.Fatalf("Tee-Object -Encoding utf8 to docs\\plans\\p.md must pass: %v", err)
+	}
+	if _, _, _, err := plan.Check(`echo hi > '$null'`); err == nil {
+		t.Fatal("quoted '$null' redirect is a literal filename and must be refused in plan mode")
+	}
+	if _, _, _, err := plan.Check(`echo hi > \outside.txt`); err == nil {
+		t.Fatal("drive-root redirect \\outside.txt must be refused in plan mode")
+	}
+	if _, _, _, err := plan.Check(`echo hi > D:outside.txt`); err == nil {
+		t.Fatal("drive-relative redirect D:outside.txt must be refused in plan mode")
+	}
+	if _, _, _, err := ask.Check(`Set-Content -Path:.moca\skills\x\SKILL.md hi`); err == nil {
+		t.Fatal("colon-attached -Path: into .moca/skills must be refused by skill guard")
+	}
+	if _, _, _, err := ask.Check(`Remove-Item .moca\skills\x\SKILL.md`); err == nil {
+		t.Fatal("Remove-Item on .moca/skills must be refused by skill guard")
 	}
 }

@@ -5,6 +5,7 @@ package acp
 // proved …" to the client as a user_message_chunk — words in the user's mouth.
 
 import (
+	"context"
 	"testing"
 
 	"github.com/adeotek/moca/internal/llm"
@@ -19,7 +20,7 @@ func TestReplaySkipsNudgeMessages(t *testing.T) {
 		{Role: llm.RoleAssistant, Content: []llm.ContentBlock{{Type: llm.BlockText, Text: "all green"}}},
 	}
 	s, ups := bareSession(t, false, true)
-	s.replayMessages(msgs, map[string]string{nudge: "record"})
+	s.replayMessages(context.Background(), msgs, map[string]string{nudge: "record"})
 	for _, u := range ups() {
 		if u["sessionUpdate"] != updUserMessage {
 			continue
@@ -46,7 +47,7 @@ func TestReplaySkipsNudgeMessages(t *testing.T) {
 
 	// Control: with no marker the same text is the user's own and is replayed.
 	s2, ups2 := bareSession(t, false, true)
-	s2.replayMessages(msgs, nil)
+	s2.replayMessages(context.Background(), msgs, nil)
 	var replayed bool
 	for _, u := range ups2() {
 		if txt, _ := u["content"].(map[string]any)["text"].(string); u["sessionUpdate"] == updUserMessage && txt == nudge {

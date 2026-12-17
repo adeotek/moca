@@ -74,3 +74,26 @@ func TestRunSkillsForkRefusals(t *testing.T) {
 		}
 	}
 }
+
+// L-20: `moca skills list` rejects extra args with exit 2, and `skills fork`
+// maps I/O errors to exit 1 (exitRuntime) instead of exit 2.
+func TestRunSkillsListExtraArgsAndForkIOError(t *testing.T) {
+	dir := skillsConfigDir(t)
+	var out, errb bytes.Buffer
+	if code := run(context.Background(), []string{"skills", "list", "extra"}, nil, &out, &errb); code != exitUsage {
+		t.Fatalf("skills list extra: exit %d want %d (stderr %q)", code, exitUsage, errb.String())
+	}
+
+	// Block the global skills path with a regular file so MkdirAll fails with an I/O error.
+	if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dir, []byte("not a dir"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errb.Reset()
+	if code := run(context.Background(), []string{"skills", "fork", "review"}, nil, &out, &errb); code != exitRuntime {
+		t.Fatalf("skills fork I/O error: exit %d want %d (stderr %q)", code, exitRuntime, errb.String())
+	}
+}

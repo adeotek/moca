@@ -56,8 +56,9 @@ func baseName(s string) string {
 // the head word and the rule's first word, and treats non-literal words as
 // possibly matching. Allow compares the head text exactly (so /tmp/x/git does
 // not satisfy `git *`) and matches non-literal words only with a standalone *.
-// fold relaxes the ALLOW arm to a case-insensitive comparison of every literal
-// word: Windows resolves a cmdlet name case-insensitively, so a rule written
+// fold relaxes every literal word comparison to case-insensitive (deny, ask and
+// allow alike, SPECS §11.0): Windows resolves a cmdlet name case-insensitively, so
+// a rule written in either casing matches every spelling.
 // `Get-ChildItem` must cover `get-childitem` there (and only there — the fold is
 // set from the shell's GOOS, never globally, because Linux paths are exact).
 func (r Rule) match(cmd []Word, conservative, fold bool) bool {
@@ -137,11 +138,15 @@ func (m *matcher) step(pi, wi int) bool {
 		// match a `git push *` rule, and the deny direction matters more than
 		// the allow one. Both spellings are tried against the same remainder,
 		// each folded when the shell is Windows.
+		p := pat[0]
+		if m.fold {
+			p = strings.ToLower(p)
+		}
 		for _, t := range textForms(ws[0].Text) {
 			if m.fold {
 				t = strings.ToLower(t)
 			}
-			if globWord(pat[0], t) && m.match(pi+1, wi+1) {
+			if globWord(p, t) && m.match(pi+1, wi+1) {
 				return true
 			}
 		}
@@ -209,12 +214,12 @@ func ParseRuleSet(name string, allow, ask, deny []string) (RuleSet, error) {
 
 func (rs RuleSet) decide(ws []Word, fold bool) (Decision, string) {
 	for _, r := range rs.Deny {
-		if r.match(ws, true, false) {
+		if r.match(ws, true, fold) {
 			return Deny, r.Src
 		}
 	}
 	for _, r := range rs.Ask {
-		if r.match(ws, true, false) {
+		if r.match(ws, true, fold) {
 			return Ask, r.Src
 		}
 	}

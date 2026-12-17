@@ -171,6 +171,8 @@ func runOneShot(ctx context.Context, o Options, cfg config.Config, stdout, stder
 	}
 	var out agent.Outcome
 	switch {
+	case o.Execute != "":
+		out, err = a.RunPlan(ctx, o.Execute, msg)
 	case kind == skills.ExpandRemember:
 		// `/remember` is the TUI's command, reserved on every headless surface
 		// through the shared expansion rule: the rule text is the user's own
@@ -179,8 +181,6 @@ func runOneShot(ctx context.Context, o Options, cfg config.Config, stdout, stder
 		_, rule := skills.SplitCommand(strings.TrimSpace(o.Prompt))
 		fmt.Fprintln(stderr, "note: /remember → recording a project rule")
 		out, err = a.Remember(ctx, rule)
-	case o.Execute != "":
-		out, err = a.RunPlan(ctx, o.Execute, msg)
 	default:
 		out, err = a.Run(ctx, msg)
 	}

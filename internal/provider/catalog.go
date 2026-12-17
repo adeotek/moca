@@ -179,6 +179,11 @@ type quirk struct {
 	Mode      string
 	Levels    map[llm.Effort]string
 	Replay    bool
+	// FillGaps marks a quirk whose metadata fills gaps in an id-only payload
+	// (api.openai.com/v1/models with an API key) without clobbering real
+	// window, price, or effort metadata published by the provider (such as
+	// Sign-in-with-ChatGPT subscription discovery).
+	FillGaps bool
 }
 
 func (q quirk) applies(providerName string) bool {
@@ -222,11 +227,16 @@ var catalogQuirks = map[string]quirk{
 	"claude-sonnet-5-5": {Provider: "anthropic", Cost: costQ(2, 10, 0.2, 2.5)},
 	"claude-haiku-4-5":  {Provider: "anthropic", Cost: costQ(1, 5, 0.1, 1.25)},
 
-	// openai: /models publishes an id and a shutdown date, nothing else.
+	// openai: /models with an API key publishes an id and a shutdown date,
+	// nothing else; a Sign-in-with-ChatGPT subscription publishes its own
+	// context_window and supported_reasoning_levels, which FillGaps preserves.
+	// luna's curated window is the subscription-measured 272k (the 1.05M it
+	// used to carry was 4x the real one and overflowed routes instead of
+	// compacting); its id-only API-key list publishes no window to fill.
 	"gpt-6-astra": {Provider: "openai", Window: 1_050_000, MaxOutput: 128_000,
-		Cost: costQ(10, 50, 1, 12.5), Mode: "openai", Levels: openaiReasoning},
-	"gpt-6-luna": {Provider: "openai", Window: 1_050_000, MaxOutput: 128_000,
-		Cost: costQ(0.1, 0.5, 0.01, 0.125), Mode: "openai", Levels: openaiReasoning},
+		Cost: costQ(10, 50, 1, 12.5), Mode: "openai", Levels: openaiReasoning, FillGaps: true},
+	"gpt-6-luna": {Provider: "openai", Window: 272_000, MaxOutput: 128_000,
+		Cost: costQ(0.1, 0.5, 0.01, 0.125), Mode: "openai", Levels: openaiReasoning, FillGaps: true},
 }
 
 // familyQuirk covers a vendor whose wire needs something no payload states:
@@ -265,29 +275,38 @@ func quirkFor(providerName, id string) (quirk, bool) {
 		q.Levels = own.Levels
 	}
 	q.Replay = q.Replay || own.Replay
+	q.FillGaps = own.FillGaps
 	return q, true
 }
 
 // applyQuirk overlays a quirk on a discovered row. It never invents a row: a
 // quirk for an id the provider does not list is dead weight, not a model.
-func applyQuirk(m Model, q quirk) Model {
-	if q.Protocol != "" {
+// When q.FillGaps is set, window, price, protocol, and effort defaults apply
+// only where the discovered row had a gap (windowKnown, !CostKnown, empty
+// ThinkingLevelMap), preserving facts the provider itself published. windowKnown
+// is the payload's own fact (the cached row's ContextWindow > 0), not the merged
+// row's: a provider's configured defaultContextWindow fills a missing window
+// without making it a published one.
+func applyQuirk(m Model, q quirk, windowKnown bool) Model {
+	if q.Protocol != "" && (!q.FillGaps || m.Protocol == "") {
 		m.Protocol = q.Protocol
 	}
-	if q.Window != 0 {
+	if q.Window != 0 && (!q.FillGaps || !windowKnown) {
 		m.ContextWindow, m.WindowAssumed = q.Window, false
 	}
 	if q.MaxOutput != 0 {
 		m.MaxOutput = q.MaxOutput
 	}
-	if q.Cost != nil {
+	if q.Cost != nil && (!q.FillGaps || !m.CostKnown) {
 		m.Cost, m.CostKnown = *q.Cost, true
 	}
-	if q.Mode != "" {
-		m.ThinkingMode = q.Mode
-	}
-	if len(q.Levels) > 0 {
-		m.ThinkingLevelMap = q.Levels
+	if !q.FillGaps || len(m.ThinkingLevelMap) == 0 {
+		if q.Mode != "" {
+			m.ThinkingMode = q.Mode
+		}
+		if len(q.Levels) > 0 {
+			m.ThinkingLevelMap = q.Levels
+		}
 	}
 	if q.Replay {
 		m.ReplayReasoning = true

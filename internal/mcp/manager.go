@@ -45,11 +45,12 @@ type Options struct {
 // state is one configured server's lifecycle: nothing runs until the first
 // describe/call (or an index-missing search); the idle timer stops it.
 type state struct {
-	mu    sync.Mutex
-	cfg   config.MCPServer
-	cl    *client
-	tools []Tool
-	timer *time.Timer
+	mu       sync.Mutex
+	cfg      config.MCPServer
+	cl       *client
+	tools    []Tool
+	timer    *time.Timer
+	timerGen uint64
 	// failErr/failedAt remember the last failed start (set only when the
 	// caller's own context was still live) for search's backoff.
 	failErr  error
@@ -78,7 +79,7 @@ type Manager struct {
 
 func NewManager(servers map[string]config.MCPServer, idle time.Duration, ix *Index, o Options) *Manager {
 	if o.HTTP == nil {
-		o.HTTP = &http.Client{Timeout: defaultHTTPTimeout}
+		o.HTTP = &http.Client{Timeout: defaultHTTPTimeout, CheckRedirect: mcpCheckRedirect}
 	}
 	if o.HandshakeTimeout <= 0 {
 		o.HandshakeTimeout = defaultHandshakeTimeout
@@ -134,6 +135,9 @@ func (m *Manager) get(name string) (*state, error) {
 // tools/list (every page), index refresh — all bounded by the handshake
 // timeout. Caller holds st.mu.
 func (m *Manager) ensure(ctx context.Context, name string, st *state) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if st.cl != nil {
 		return nil
 	}
@@ -245,9 +249,14 @@ func (m *Manager) armTimer(name string, st *state) {
 	if st.timer != nil {
 		st.timer.Stop()
 	}
+	st.timerGen++
+	gen := st.timerGen
 	st.timer = time.AfterFunc(m.idle, func() {
 		st.mu.Lock()
 		defer st.mu.Unlock()
+		if st.timerGen != gen {
+			return
+		}
 		if st.busy == 0 && st.cl != nil {
 			slog.Info("mcp server idle stop", "server", name)
 			st.cl.t.Close()
@@ -345,6 +354,13 @@ func (m *Manager) Describe(ctx context.Context, server, tool string) (Tool, erro
 // rejected it before processing), or the tool is read-only. Otherwise the
 // error says the call may have executed.
 func (m *Manager) Call(ctx context.Context, server, tool string, args json.RawMessage) (CallResult, Tool, error) {
+	dispatched := false
+	wrapPreDispatch := func(err error) error {
+		if dispatched {
+			return err
+		}
+		return &notStartedError{err: err}
+	}
 	for attempt := 0; ; attempt++ {
 		// One critical section: ensure + tool lookup + busy++ + timer stop.
 		// A lookup released the lock and re-locked in an earlier revision,
@@ -352,14 +368,22 @@ func (m *Manager) Call(ctx context.Context, server, tool string, args json.RawMe
 		// exactly at idle expiry then panicked on the nil client.
 		st, err := m.get(server)
 		if err != nil {
-			return CallResult{}, Tool{}, &notStartedError{err: err}
+			return CallResult{}, Tool{}, wrapPreDispatch(err)
 		}
 		st.mu.Lock()
 		if err := m.ensure(ctx, server, st); err != nil {
 			st.mu.Unlock()
 			// Tag the failure so the proxy can report a not_started host fact
-			// without parsing text: tools/call was never sent.
-			return CallResult{}, Tool{}, &notStartedError{err: err}
+			// without parsing text: tools/call was never sent (unless a prior
+			// attempt already dispatched it).
+			return CallResult{}, Tool{}, wrapPreDispatch(err)
+		}
+		if err := ctx.Err(); err != nil {
+			// A cancellation that landed after ensure's check (or while
+			// waiting on st.mu) must not dispatch tools/call: a warm server
+			// would otherwise receive it and execute an already-cancelled call.
+			st.mu.Unlock()
+			return CallResult{}, Tool{}, wrapPreDispatch(err)
 		}
 		var t Tool
 		for _, x := range st.tools {
@@ -370,9 +394,10 @@ func (m *Manager) Call(ctx context.Context, server, tool string, args json.RawMe
 		}
 		if t.Name == "" {
 			st.mu.Unlock()
-			return CallResult{}, Tool{}, &notStartedError{err: &unknownToolError{server: server, tool: tool}}
+			return CallResult{}, Tool{}, wrapPreDispatch(&unknownToolError{server: server, tool: tool})
 		}
 		st.busy++
+		st.timerGen++
 		if st.timer != nil {
 			st.timer.Stop()
 		}
@@ -401,7 +426,7 @@ func (m *Manager) Call(ctx context.Context, server, tool string, args json.RawMe
 		}
 		readOnly := isTrue(t.Annotations.ReadOnlyHint) && !isTrue(t.Annotations.DestructiveHint)
 		replaySafe := expired || errors.Is(err, errNotSent) || readOnly
-		retry := attempt == 0 && (expired || dead) && replaySafe && !m.closed.Load()
+		retry := attempt == 0 && (expired || dead) && replaySafe && ctx.Err() == nil && !m.closed.Load()
 		if expired || dead || timedOut {
 			slog.Info("mcp call failed", "server", server, "tool", tool, "timeout", timedOut, "dead", dead,
 				"expired", expired, "retry", retry)
@@ -411,6 +436,9 @@ func (m *Manager) Call(ctx context.Context, server, tool string, args json.RawMe
 		}
 		st.mu.Unlock()
 		if retry {
+			if !expired && !errors.Is(err, errNotSent) {
+				dispatched = true
+			}
 			continue
 		}
 		switch {
@@ -430,6 +458,10 @@ func (m *Manager) Call(ctx context.Context, server, tool string, args json.RawMe
 func (m *Manager) IndexAll(ctx context.Context) (map[string]int, map[string]error) {
 	counts, errs := map[string]int{}, map[string]error{}
 	for _, n := range m.Servers() {
+		if err := ctx.Err(); err != nil {
+			errs[n] = err
+			break
+		}
 		st := m.servers[n]
 		st.mu.Lock()
 		err := m.ensure(ctx, n, st)
@@ -439,6 +471,9 @@ func (m *Manager) IndexAll(ctx context.Context) (map[string]int, map[string]erro
 		st.mu.Unlock()
 		if err != nil {
 			errs[n] = err
+			if ctx.Err() != nil {
+				break
+			}
 		}
 	}
 	return counts, errs
@@ -448,6 +483,7 @@ func (m *Manager) Close() {
 	m.closed.Store(true)
 	for _, st := range m.servers {
 		st.mu.Lock()
+		st.timerGen++
 		if st.timer != nil {
 			st.timer.Stop()
 		}

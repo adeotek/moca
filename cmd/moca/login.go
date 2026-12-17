@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -9,8 +10,19 @@ import (
 	"strings"
 	"time"
 
+	"github.com/charmbracelet/x/term"
+
 	"github.com/adeotek/moca/internal/config"
 	"github.com/adeotek/moca/internal/provider"
+)
+
+// TTY hooks for API-key echo suppression; variables so tests can exercise the
+// TTY prompt and cancellation paths without allocating a real PTY.
+var (
+	isTerminalFD   = func(fd uintptr) bool { return term.IsTerminal(fd) }
+	readSecretLine = func(fd uintptr) ([]byte, error) { return term.ReadPassword(fd) }
+	getTermState   = func(fd uintptr) (*term.State, error) { return term.GetState(fd) }
+	restoreTerm    = func(fd uintptr, st *term.State) error { return term.Restore(fd, st) }
 )
 
 // oauthLookup resolves a provider's OAuth parameters; a variable so the CLI
@@ -68,7 +80,7 @@ func runLogin(ctx context.Context, o Options, cfg config.Config, cfgPath string,
 		fmt.Fprintf(stdout, "note: %s cannot use subscription OAuth: %s\n", p, reason)
 	}
 	if wantKey || !hasOAuth {
-		return loginAPIKey(p, pc.Auth, store, stdin, lines, stdout, stderr)
+		return loginAPIKey(ctx, p, pc.Auth, store, stdin, lines, stdout, stderr)
 	}
 
 	saved, hasSaved, err := store.Get(p)
@@ -106,7 +118,11 @@ func runLogin(ctx context.Context, o Options, cfg config.Config, cfgPath string,
 	}
 	if pc.Auth != "oauth" {
 		fmt.Fprintf(stdout, "Set \"auth\": \"oauth\" for providers.%s in %s to use your subscription.\n", p, cfgPath)
-		if yesNo(lines, stdout, "Switch it now? [y/N] ") {
+		ok, cancelled := yesNo(ctx, lines, stdout, "Switch it now? [y/N] ")
+		if cancelled {
+			return exitInterrupted
+		}
+		if ok {
 			if _, err := config.SetString(cfgPath, []string{"providers", p}, "auth", "oauth"); err != nil {
 				fmt.Fprintln(stderr, "moca:", err)
 				return exitRuntime
@@ -118,19 +134,64 @@ func runLogin(ctx context.Context, o Options, cfg config.Config, cfgPath string,
 }
 
 // loginAPIKey prompts for one API key line and stores it. The prompt is
-// shown only when stdin is a terminal (`echo -n "$KEY" | moca login <p>`
-// stores silently); a nil or exhausted stdin is a usage error.
-func loginAPIKey(p, authMode string, store *provider.Store, stdin io.Reader, lines *provider.LineReader, stdout, stderr io.Writer) int {
+// shown (with local echo disabled) only when stdin is a terminal (`echo -n
+// "$KEY" | moca login <p>` stores silently); a nil or exhausted stdin is a
+// usage error, and context cancellation exits 130.
+func loginAPIKey(ctx context.Context, p, authMode string, store *provider.Store, stdin io.Reader, lines *provider.LineReader, stdout, stderr io.Writer) int {
 	if lines == nil {
 		fmt.Fprintf(stderr, "moca: login %s needs stdin for the API key — run /login in the TUI, or set providers.%s.apiKey\n", p, p)
 		return exitUsage
 	}
-	if f, ok := stdin.(*os.File); ok {
-		if fi, err := f.Stat(); err == nil && fi.Mode()&os.ModeCharDevice != 0 {
-			fmt.Fprintf(stdout, "API key for %s: ", p)
+	if ctx.Err() != nil {
+		return exitInterrupted
+	}
+	var line string
+	if f, ok := stdin.(*os.File); ok && isTerminalFD(f.Fd()) {
+		fd := f.Fd()
+		fmt.Fprintf(stdout, "API key for %s: ", p)
+		oldState, stateErr := getTermState(fd)
+		type pwResult struct {
+			b   []byte
+			err error
+		}
+		readFn := readSecretLine
+		ch := make(chan pwResult, 1)
+		go func() {
+			b, err := readFn(fd)
+			ch <- pwResult{b, err}
+		}()
+		select {
+		case <-ctx.Done():
+			if stateErr == nil && oldState != nil {
+				_ = restoreTerm(fd, oldState)
+			}
+			fmt.Fprintln(stdout)
+			return exitInterrupted
+		case res := <-ch:
+			fmt.Fprintln(stdout)
+			if stateErr == nil && oldState != nil && (ctx.Err() != nil || res.err != nil) {
+				_ = restoreTerm(fd, oldState)
+			}
+			if ctx.Err() != nil {
+				return exitInterrupted
+			}
+			if res.err != nil && !errors.Is(res.err, io.EOF) {
+				fmt.Fprintln(stderr, "moca: could not read API key:", res.err)
+				return exitRuntime
+			}
+			line = string(res.b)
+		}
+	} else {
+		var err error
+		line, err = lines.Next(ctx.Done())
+		if ctx.Err() != nil || errors.Is(err, provider.ErrLineAbandoned) {
+			return exitInterrupted
+		}
+		if err != nil && !errors.Is(err, io.EOF) {
+			fmt.Fprintln(stderr, "moca: could not read API key:", err)
+			return exitRuntime
 		}
 	}
-	line, _ := lines.Next(nil)
 	key := strings.TrimSpace(line)
 	if key == "" {
 		fmt.Fprintln(stderr, "moca: no API key given")
@@ -185,18 +246,24 @@ func runLogout(ctx context.Context, o Options, cfg config.Config, stdout, stderr
 	return exitOK
 }
 
-func yesNo(lines *provider.LineReader, stdout io.Writer, prompt string) bool {
+func yesNo(ctx context.Context, lines *provider.LineReader, stdout io.Writer, prompt string) (ok, cancelled bool) {
 	if lines == nil {
-		return false
+		return false, false
+	}
+	if ctx.Err() != nil {
+		return false, true
 	}
 	fmt.Fprint(stdout, prompt)
-	line, err := lines.Next(nil)
+	line, err := lines.Next(ctx.Done())
+	if ctx.Err() != nil || errors.Is(err, provider.ErrLineAbandoned) {
+		return false, true
+	}
 	if err != nil && line == "" {
-		return false
+		return false, false
 	}
 	switch strings.ToLower(strings.TrimSpace(line)) {
 	case "y", "yes":
-		return true
+		return true, false
 	}
-	return false
+	return false, false
 }

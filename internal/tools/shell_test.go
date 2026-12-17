@@ -13,6 +13,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/adeotek/moca/internal/llm"
 )
@@ -831,6 +832,12 @@ func (f *fakeMCP) Run(ctx context.Context, _ *Env, input json.RawMessage) Result
 	f.mu.Lock()
 	fact := f.fact
 	f.mu.Unlock()
+	if fact.Outcome != EffectNotStarted && fact.Outcome != EffectRefused {
+		if err := MCPBeforeDispatch(ctx); err != nil {
+			ReportMCPFact(ctx, MCPFact{Outcome: EffectRefused})
+			return Result{Content: "refused: " + err.Error(), IsError: true}
+		}
+	}
 	ReportMCPFact(ctx, fact)
 	return Result{Content: f.content, IsError: f.isError}
 }
@@ -1113,6 +1120,38 @@ func TestLiveEffectJournalOrdersIntentBeforeOutcome(t *testing.T) {
 	}
 }
 
+// A failed first effect intent aborts the journal; the lane latches that state
+// so a guest catching the refusal and trying another effect is refused cleanly
+// without calling BeginLive a second time (which the real journal rejects with
+// "begin already recorded", obscuring the original journal failure).
+func TestLiveIntentFailureLatchesBrokenJournal(t *testing.T) {
+	env, root := liveEnv(t)
+	j := env.Journal.(*liveJournal)
+	j.fail = "intent"
+	r := liveRun(t, env, `const out=[]; for (let i=0;i<2;i++){`+
+		` try { await tools.shell({command:"printf x > p.txt"}); }`+
+		` catch(e){ out.push({cls:e.class, msg:e.message}); } } return out;`)
+	if r.IsError {
+		t.Fatalf("guest caught both refusals, program failed: %s", r.Content)
+	}
+	out := decodeLive(t, r)
+	if len(out.Effects) != 2 || out.Effects[0].Outcome != effectRefused || out.Effects[1].Outcome != effectRefused {
+		t.Fatalf("rows = %+v, want two refused rows", out.Effects)
+	}
+	if got := strings.Join(j.calls, ","); got != "live-begin,intent:1,abort" {
+		t.Fatalf("journal phases = %s, want live-begin,intent:1,abort", got)
+	}
+	if strings.Contains(string(out.Value), "begin already recorded") {
+		t.Fatalf("second effect reached BeginLive after the abort: %s", out.Value)
+	}
+	if !strings.Contains(string(out.Value), "no longer usable") {
+		t.Fatalf("second refusal did not explain the broken journal: %s", out.Value)
+	}
+	if _, err := os.Stat(filepath.Join(root, "p.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a refused command ran: %v", err)
+	}
+}
+
 // A live command is never run without a journal it can be recovered from.
 func TestLiveShellRefusesWithoutAJournal(t *testing.T) {
 	env, root := liveEnv(t)
@@ -1243,5 +1282,100 @@ func TestDirectShellRefusesWithoutARequiredJournal(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(root, "out.txt")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("the command ran unjournaled: %v", err)
+	}
+}
+
+// Regression test for L-7: liveLane.mcpCall journals BeginLive/EffectIntent
+// inside MCPBeforeDispatch (after user approval, right before dispatch), so a
+// denied call writes no journal records and a journal failure stops dispatch.
+func TestLiveMCPBeforeDispatchJournalsOnlyAfterApproval(t *testing.T) {
+	t.Run("denied writes nothing to journal", func(t *testing.T) {
+		env, _ := liveEnv(t)
+		j := env.Journal.(*liveJournal)
+		proxy := &askingMCP{}
+		env.MCP = proxy
+		env.Ask = func(context.Context, Question) Answer { return Deny }
+		r := liveRun(t, env, mcpCall(`{server:"srv", tool:"tool"}`))
+		if r.IsError {
+			t.Fatalf("program caught refusal: %s", r.Content)
+		}
+		if proxy.reached {
+			t.Fatal("denied MCP call reached server")
+		}
+		if len(j.calls) != 0 {
+			t.Fatalf("denied MCP call must not journal BeginLive/EffectIntent: %v", j.calls)
+		}
+	})
+
+	t.Run("approved journals after ask and before dispatch", func(t *testing.T) {
+		env, _ := liveEnv(t)
+		j := env.Journal.(*liveJournal)
+		proxy := &askingMCP{}
+		env.MCP = proxy
+		var order []string
+		env.Ask = func(context.Context, Question) Answer {
+			order = append(order, "ask")
+			if len(j.calls) != 0 {
+				t.Errorf("journal called before ask completed: %v", j.calls)
+			}
+			return AllowOnce
+		}
+		j.onIntent = func() {
+			order = append(order, "intent")
+			if proxy.reached {
+				t.Errorf("MCP call dispatched before journal intent")
+			}
+		}
+		j.onOutcome = func() { order = append(order, "outcome") }
+		r := liveRun(t, env, `const r = await tools.mcp.call({server:"srv", tool:"tool"}); return r.content;`)
+		if r.IsError {
+			t.Fatalf("approved MCP call failed: %s", r.Content)
+		}
+		if !proxy.reached {
+			t.Fatal("approved MCP call did not reach server")
+		}
+		if got, want := strings.Join(order, ","), "ask,intent,outcome"; got != want {
+			t.Fatalf("order = %q, want %q", got, want)
+		}
+		if got, want := strings.Join(j.calls, ","), "live-begin,intent:1,outcome:1:completed:"; got != want {
+			t.Fatalf("journal calls = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("journal failure inside before-dispatch stops call", func(t *testing.T) {
+		env, _ := liveEnv(t)
+		env.Journal = nil // missing journal must fail inside MCPBeforeDispatch
+		proxy := &askingMCP{}
+		env.MCP = proxy
+		env.Ask = func(context.Context, Question) Answer { return AllowOnce }
+		r := liveRun(t, env, mcpCall(`{server:"srv", tool:"tool"}`))
+		if r.IsError {
+			t.Fatalf("program caught refusal: %s", r.Content)
+		}
+		if proxy.reached {
+			t.Fatal("MCP call dispatched despite missing journal")
+		}
+		out := decodeLive(t, r)
+		if len(out.Effects) != 1 || out.Effects[0].Outcome != effectRefused || out.Effects[0].Cause != "journal" {
+			t.Fatalf("effects = %+v, want refused/journal", out.Effects)
+		}
+	})
+}
+
+// Regression test for L-9: shell summary truncation must stay valid UTF-8.
+func TestShellSummaryMultibyteValidUTF8(t *testing.T) {
+	env, _ := testEnv(t)
+	env.ShellEnv = os.Environ()
+	env.Commands = &fakeCmds{}
+	cmd := "echo " + strings.Repeat("日", 30) // 95 bytes > 60
+	r := run(t, shellTool{}, env, map[string]any{"command": cmd})
+	if r.IsError {
+		t.Fatalf("shell: %s", r.Content)
+	}
+	if !utf8.ValidString(r.Summary) {
+		t.Fatalf("shell summary split a UTF-8 rune: %q", r.Summary)
+	}
+	if !strings.Contains(r.Summary, "...") {
+		t.Fatalf("expected truncated summary, got %q", r.Summary)
 	}
 }

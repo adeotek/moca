@@ -348,3 +348,87 @@ func TestUpdateSeedSkillsMirrorsTheEmbeddedBundle(t *testing.T) {
 		t.Fatalf("deleted reference was not restored: %v", err)
 	}
 }
+
+// L-17: UpdateSeedSkills must check symlinks on nested subdirectories (such as
+// references/) and target files, not just the top-level skill directory, so it
+// never writes through a nested symlink.
+func TestUpdateSeedSkillsSkipsNestedSymlink(t *testing.T) {
+	dir := t.TempDir()
+	outside := t.TempDir()
+	skillDir := filepath.Join(dir, "rtk")
+	if err := os.MkdirAll(skillDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("v1 skill\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(skillDir, "references")); err != nil {
+		t.Skip("symlinks unavailable:", err)
+	}
+
+	ups, err := updateSeedSkills(updateFSFixture(), dir, false)
+	if err != nil || len(ups) != 1 {
+		t.Fatalf("ups=%+v err=%v", ups, err)
+	}
+	if ups[0].Skipped != "symlink" || len(ups[0].Changed) != 0 {
+		t.Fatalf("expected nested symlink skill to be skipped untouched, got %+v", ups[0])
+	}
+	if ents, _ := os.ReadDir(outside); len(ents) != 0 {
+		t.Fatalf("wrote through nested symlink into outside dir: %v", ents)
+	}
+	// Pre-check skips the whole skill before touching SKILL.md either.
+	if got := readFile(t, filepath.Join(skillDir, "SKILL.md")); got != "v1 skill\n" {
+		t.Fatalf("SKILL.md modified despite nested symlink: %q", got)
+	}
+
+	// File-where-directory-expected, directory-where-file-expected, and symlinked
+	// target file conflicts all refuse before modifying any sibling file.
+	for _, tc := range []struct {
+		name        string
+		wantSkipped bool
+		setup       func(sd string)
+		verify      func(t *testing.T, sd string)
+	}{
+		{"file-at-references", true, func(sd string) {
+			os.WriteFile(filepath.Join(sd, "SKILL.md"), []byte("v1 skill\n"), 0o644)
+			os.WriteFile(filepath.Join(sd, "references"), []byte("not-a-dir"), 0o644)
+		}, func(t *testing.T, sd string) {
+			if got := readFile(t, filepath.Join(sd, "SKILL.md")); got != "v1 skill\n" {
+				t.Fatalf("SKILL.md modified despite file-at-references: %q", got)
+			}
+		}},
+		{"dir-at-skillmd", false, func(sd string) {
+			os.MkdirAll(filepath.Join(sd, "SKILL.md"), 0o755)
+			os.MkdirAll(filepath.Join(sd, "references"), 0o755)
+			os.WriteFile(filepath.Join(sd, "references", "guide.md"), []byte("keep\n"), 0o644)
+		}, func(t *testing.T, sd string) {
+			if got := readFile(t, filepath.Join(sd, "references", "guide.md")); got != "keep\n" {
+				t.Fatalf("guide.md modified despite dir-at-skillmd: %q", got)
+			}
+		}},
+		{"symlink-at-skillmd", true, func(sd string) {
+			os.Symlink(filepath.Join(outside, "target.md"), filepath.Join(sd, "SKILL.md"))
+		}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := t.TempDir()
+			sd := filepath.Join(d, "rtk")
+			os.MkdirAll(sd, 0o755)
+			tc.setup(sd)
+			ups, err := updateSeedSkills(updateFSFixture(), d, false)
+			if len(ups) != 1 || len(ups[0].Changed) != 0 {
+				t.Fatalf("expected zero changes, got ups=%+v err=%v", ups, err)
+			}
+			if tc.wantSkipped {
+				if err != nil || ups[0].Skipped == "" {
+					t.Fatalf("expected symlink skip, got ups=%+v err=%v", ups, err)
+				}
+			} else if err == nil {
+				t.Fatalf("expected conflict error, got ups=%+v", ups)
+			}
+			if tc.verify != nil {
+				tc.verify(t, sd)
+			}
+		})
+	}
+}

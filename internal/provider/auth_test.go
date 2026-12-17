@@ -180,11 +180,12 @@ func TestRefreshKeepsExtrasWhenNotEchoed(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "auth.json")
 	s := NewStore(p)
 	if err := s.Put("openai", Token{Access: "old", Refresh: "r1", Expiry: time.Now().Add(-time.Second),
-		ClientID: "oaiapp_1", IDToken: "idt", Email: "u@e.com", AccountID: "sub1"}); err != nil {
+		ClientID: "oaiapp_1", IDToken: "idt", Email: "u@e.com", AccountID: "sub1",
+		Scopes: []string{"openid", "chatgpt.tokens.use.direct"}}); err != nil {
 		t.Fatal(err)
 	}
 	ref := func(context.Context, Token) (Token, error) {
-		// a refresh response without rotation and without echoed extras
+		// a refresh response without rotation and without echoed extras or scope (RFC 6749 §5.1)
 		return Token{Access: "new", Expiry: time.Now().Add(time.Hour)}, nil
 	}
 	c, err := s.CredentialFor("openai", ref)(context.Background(), llm.Request{})
@@ -192,8 +193,9 @@ func TestRefreshKeepsExtrasWhenNotEchoed(t *testing.T) {
 		t.Fatal(c, err)
 	}
 	tok, _, _ := s.Get("openai")
-	if tok.Refresh != "r1" || tok.ClientID != "oaiapp_1" || tok.IDToken != "idt" || tok.Email != "u@e.com" || tok.AccountID != "sub1" {
-		t.Fatal("extras lost", tok)
+	if tok.Refresh != "r1" || tok.ClientID != "oaiapp_1" || tok.IDToken != "idt" || tok.Email != "u@e.com" || tok.AccountID != "sub1" ||
+		strings.Join(tok.Scopes, ",") != "openid,chatgpt.tokens.use.direct" {
+		t.Fatal("extras or scopes lost", tok)
 	}
 }
 

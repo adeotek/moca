@@ -62,6 +62,10 @@ type Registry struct {
 	// discoveryErr is why a provider's last list fetch failed (absent when it
 	// succeeded, was served fresh from the cache, or never ran).
 	discoveryErr map[string]error
+	// overrideErr records per-provider declared-model override conflicts that
+	// only became detectable after discovery (e.g. temperature on an
+	// adaptive-thinking row absent from fallbackCatalog); Verify surfaces them.
+	overrideErr map[string]error
 	// ollamaErr is why the last discovery failed (nil when it succeeded or
 	// never ran); Verify cites it when a configured ollama model is missing.
 	ollamaErr error
@@ -78,8 +82,13 @@ func NewRegistry(cfg config.Config, hc *http.Client, notify func(RetryNotice)) (
 		oauth: map[string]CredentialFunc{}, sessionID: rand.Text(),
 		cache: NewModelsCache(config.ModelsCacheDir(), ModelsCacheTTL), discovered: map[string][]CachedModel{},
 		listRead:     map[string]bool{},
-		discoveryErr: map[string]error{}, resolved: map[string]Model{}}
+		discoveryErr: map[string]error{}, overrideErr: map[string]error{}, resolved: map[string]Model{}}
+	pnames := make([]string, 0, len(cfg.Providers))
 	for pname := range cfg.Providers {
+		pnames = append(pnames, pname)
+	}
+	slices.Sort(pnames)
+	for _, pname := range pnames {
 		if err := r.rebuildProviderLocked(pname); err != nil {
 			return nil, err
 		}
@@ -97,7 +106,14 @@ func NewRegistry(cfg config.Config, hc *http.Client, notify func(RetryNotice)) (
 func (r *Registry) applyModelOverrides(pname string, p config.ProviderConfig) error {
 	local := config.IsLocalProvider(pname)
 	_, builtin := config.BuiltinProviders[pname]
-	for mid, o := range p.Models {
+	ids := make([]string, 0, len(p.Models))
+	for mid := range p.Models {
+		ids = append(ids, mid)
+	}
+	slices.Sort(ids)
+	var errs []error
+	for _, mid := range ids {
+		o := p.Models[mid]
 		q := pname + "/" + mid
 		m, ok := r.models[q]
 		if !ok {
@@ -113,15 +129,16 @@ func (r *Registry) applyModelOverrides(pname string, p config.ProviderConfig) er
 				if p.DefaultContextWindow > 0 {
 					win = p.DefaultContextWindow
 				}
-				m.Protocol, m.ContextWindow = "openai-completions", win
+				m.Protocol, m.ContextWindow, m.WindowAssumed = "openai-completions", win, p.DefaultContextWindow == 0
 			}
 		}
 		if o.Protocol != "" {
 			m.Protocol = o.Protocol
 		}
 		if m.Protocol == "" {
-			return fmt.Errorf("model %q: declare its protocol under providers.%s.models.%s.protocol (%s)",
-				q, pname, mid, strings.Join(config.Protocols, "|"))
+			errs = append(errs, fmt.Errorf("model %q: declare its protocol under providers.%s.models.%s.protocol (%s)",
+				q, pname, mid, strings.Join(config.Protocols, "|")))
+			continue
 		}
 		if o.ContextWindow != 0 {
 			m.ContextWindow, m.WindowAssumed = o.ContextWindow, false
@@ -145,7 +162,8 @@ func (r *Registry) applyModelOverrides(pname string, p config.ProviderConfig) er
 		}
 		if len(o.ThinkingLevelMap) > 0 {
 			if m.ThinkingMode == "" || m.ThinkingMode == "none" {
-				return fmt.Errorf("providers.%s.models.%s: thinkingLevelMap needs a thinkingMode other than none (want %s)", pname, mid, strings.Join(config.ThinkingModes, "|"))
+				errs = append(errs, fmt.Errorf("providers.%s.models.%s: thinkingLevelMap needs a thinkingMode other than none (want %s)", pname, mid, strings.Join(config.ThinkingModes, "|")))
+				continue
 			}
 			levels := make(map[llm.Effort]string, len(o.ThinkingLevelMap))
 			for lvl, wire := range o.ThinkingLevelMap {
@@ -154,18 +172,21 @@ func (r *Registry) applyModelOverrides(pname string, p config.ProviderConfig) er
 			m.ThinkingLevelMap = levels
 		}
 		if m.ThinkingMode != "" && m.ThinkingMode != "none" && len(m.ThinkingLevelMap) == 0 {
-			return fmt.Errorf("providers.%s.models.%s: thinkingMode %q needs a thinkingLevelMap (levels: %s)", pname, mid, m.ThinkingMode, strings.Join(config.Efforts, ", "))
+			errs = append(errs, fmt.Errorf("providers.%s.models.%s: thinkingMode %q needs a thinkingLevelMap (levels: %s)", pname, mid, m.ThinkingMode, strings.Join(config.Efforts, ", ")))
+			continue
 		}
 		if o.Temperature != nil {
 			if m.Protocol == "anthropic-messages" {
 				if *o.Temperature > 1 {
-					return fmt.Errorf("model %q: temperature %g is out of range for anthropic-messages (0..1)", q, *o.Temperature)
+					errs = append(errs, fmt.Errorf("model %q: temperature %g is out of range for anthropic-messages (0..1)", q, *o.Temperature))
+					continue
 				}
 				if m.ThinkingMode == "adaptive" {
 					// The adapter drops temperature on any request that sends
 					// a thinking block, and adaptive rows always send one:
 					// a configured value would never take effect.
-					return fmt.Errorf("model %q: temperature is not available on an adaptive-thinking anthropic row (thinking is always on; set thinkingMode \"none\" to use it)", q)
+					errs = append(errs, fmt.Errorf("model %q: temperature is not available on an adaptive-thinking anthropic row (thinking is always on; set thinkingMode \"none\" to use it)", q))
+					continue
 				}
 			}
 			m.Temperature = o.Temperature
@@ -178,7 +199,7 @@ func (r *Registry) applyModelOverrides(pname string, p config.ProviderConfig) er
 		}
 		r.models[q] = m
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // Verify checks that the configured default and hard models exist, and
@@ -194,6 +215,18 @@ func (r *Registry) Verify() error {
 	cred := r.verifyCredentials()
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if len(r.overrideErr) > 0 {
+		pnames := make([]string, 0, len(r.overrideErr))
+		for pn := range r.overrideErr {
+			pnames = append(pnames, pn)
+		}
+		slices.Sort(pnames)
+		errs := make([]error, 0, len(pnames))
+		for _, pn := range pnames {
+			errs = append(errs, r.overrideErr[pn])
+		}
+		return errors.Join(errs...)
+	}
 	// The judge's model is not a start gate (an unusable judge asks), but
 	// it is remembered like the others when present.
 	if m, ok := r.models[r.cfg.Permissions.Auto.Model]; ok {
@@ -219,8 +252,9 @@ func (r *Registry) Verify() error {
 			derr := r.discoveryErr[pn]
 			remediation := "retry when the provider is reachable"
 			var he *HTTPError
-			if errors.As(derr, &he) && (he.Status == 401 || he.Status == 403) {
-				// A revoked or expired key is fixed by the key, not by retrying.
+			if (errors.As(derr, &he) && (he.Status == 401 || he.Status == 403)) ||
+				errors.Is(derr, ErrInvalidGrant) || errors.Is(derr, ErrInvalidClient) {
+				// A revoked or expired key/session is fixed by the credential, not by retrying.
 				remediation = "fix the provider's credential (update the key or log in again)"
 			}
 			return fmt.Errorf("model %q is not in the catalog and %s's model list could not be fetched (%v) — %s, or declare it under providers.%s.models", q, pn, derr, remediation, pn)

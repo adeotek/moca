@@ -62,14 +62,17 @@ func TestStartWithOllamaModel(t *testing.T) {
 	if err != nil || out.Text != "local hello" {
 		t.Fatalf("run: %q %v", out.Text, err)
 	}
-	var warned bool
+	var warned int
 	for _, e := range evs {
-		if w, ok := e.(Warning); ok && strings.Contains(w.Text, "assuming 16384") && strings.Contains(w.Text, "OLLAMA_CONTEXT_LENGTH") {
-			warned = true
+		if w, ok := e.(Warning); ok {
+			warned++
+			if !strings.Contains(w.Text, "assuming 16384") || !strings.Contains(w.Text, "OLLAMA_CONTEXT_LENGTH") {
+				t.Fatalf("unexpected ollama warning: %q", w.Text)
+			}
 		}
 	}
-	if !warned {
-		t.Fatalf("a guessed context window must be flagged: %v", evs)
+	if warned != 1 {
+		t.Fatalf("a guessed ollama context window must emit exactly one warning (got %d): %v", warned, evs)
 	}
 	if got := a.Status().Window; got != 16384 {
 		t.Fatalf("window %d", got)
@@ -139,6 +142,29 @@ func TestOllamaDeclaredWindowIsQuiet(t *testing.T) {
 	}
 	if a.Status().Window != 32768 {
 		t.Fatalf("declared window not in use: %d", a.Status().Window)
+	}
+}
+
+func TestOllamaDeclaredOnlyAssumedWindowWarns(t *testing.T) {
+	srv := ollamaServer(t, "") // /api/tags advertises llama3.1:8b only
+	var evs []Event
+	cfg := `{"providers":{"ollama":{"baseUrl":"` + srv.URL + `","models":{"ghost:7b":{}}}}}`
+	a, err := ollamaStart(t, cfg, "ollama/ghost:7b", &evs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	var warned bool
+	for _, e := range evs {
+		if w, ok := e.(Warning); ok && strings.Contains(w.Text, "assuming 16384") {
+			warned = true
+		}
+	}
+	if !warned {
+		t.Fatalf("a declared-only ollama model with no discovered window must warn: %v", evs)
+	}
+	if a.Status().Window != 16384 {
+		t.Fatalf("window %d, want assumed 16384", a.Status().Window)
 	}
 }
 

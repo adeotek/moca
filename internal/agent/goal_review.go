@@ -134,9 +134,9 @@ func (a *Agent) reviewGoal(ctx context.Context, g session.Goal) (goalVerdict, er
 	a.mu.Lock()
 	msgs := a.messagesLocked()
 	a.mu.Unlock()
-	msgs = TransformHistory(msgs, m.Qualified())
 	msgs = append(msgs, llm.Message{Role: llm.RoleUser,
 		Content: []llm.ContentBlock{{Type: llm.BlockText, Text: goalReviewPrompt(g.Objective)}}})
+	msgs = TransformHistory(msgs, m.Qualified())
 	effort := m.ClampEffort(llm.EffortMinimal)
 	v, err := a.reviewCall(ctx, m, ad, msgs, effort, reviewCeiling(m, effort))
 	if errors.Is(err, errReviewTruncated) {
@@ -169,6 +169,8 @@ func (a *Agent) reviewCall(ctx context.Context, m provider.Model, ad provider.Ad
 		return verdictContinue, fmt.Errorf("%w: %v", errReviewFailed, aerr)
 	}
 	switch {
+	case ctx.Err() != nil:
+		return verdictContinue, ctx.Err()
 	case errors.Is(err, provider.ErrContextOverflow):
 		return verdictContinue, errReviewOverflow
 	case err != nil:

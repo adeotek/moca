@@ -388,6 +388,10 @@ func (a *askingMCP) Run(ctx context.Context, env *Env, input json.RawMessage) Re
 		ReportMCPFact(ctx, MCPFact{Outcome: effectRefused})
 		return Result{Content: "refused: mcp: srv/tool", IsError: true}
 	}
+	if err := MCPBeforeDispatch(ctx); err != nil {
+		ReportMCPFact(ctx, MCPFact{Outcome: effectRefused})
+		return Result{Content: "refused: " + err.Error(), IsError: true}
+	}
 	a.reached = true
 	ReportMCPFact(ctx, MCPFact{Outcome: effectCompleted})
 	return Result{Content: "done"}

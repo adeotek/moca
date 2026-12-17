@@ -262,3 +262,44 @@ func TestCanonicalModeAndLegacySetMode(t *testing.T) {
 		t.Fatal("SetMode(ask) keeps plan; the front ends clear it explicitly")
 	}
 }
+
+// H-10: a trusted project config setting permissions.auto.classifier: false
+// disables the auto-mode judge, and a project true cannot re-enable a user
+// false.
+func TestProjectAutoClassifierFalseDisablesJudge(t *testing.T) {
+	f, tr := false, true
+	t.Run("project false disables judge", func(t *testing.T) {
+		a, _, _ := startTest(t, newScript(t), 40, func(o *StartOptions) {
+			o.Trusted = true
+			o.Mode = ModeAuto
+			o.Config.Project = &config.ProjectConfig{
+				Permissions: config.PermissionsConfig{
+					Auto: config.AutoConfig{Classifier: &f},
+				},
+			}
+		})
+		if a.opts.Env.Judge != nil {
+			t.Fatal("project permissions.auto.classifier: false must disable Env.Judge")
+		}
+		a.SetMode(ModeAsk)
+		a.SetMode(ModeAuto)
+		if a.opts.Env.Judge != nil {
+			t.Fatal("SetMode(ModeAuto) must keep Env.Judge disabled when project sets classifier: false")
+		}
+	})
+	t.Run("project true cannot override user false", func(t *testing.T) {
+		a, _, _ := startTest(t, newScript(t), 40, func(o *StartOptions) {
+			o.Trusted = true
+			o.Mode = ModeAuto
+			o.Config.Permissions.Auto.Classifier = &f
+			o.Config.Project = &config.ProjectConfig{
+				Permissions: config.PermissionsConfig{
+					Auto: config.AutoConfig{Classifier: &tr},
+				},
+			}
+		})
+		if a.opts.Env.Judge != nil {
+			t.Fatal("project permissions.auto.classifier: true must not re-enable user classifier: false")
+		}
+	})
+}

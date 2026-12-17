@@ -75,6 +75,9 @@ func TestGuestSurfaceIsPinned(t *testing.T) {
 	if guestByFrame["batch.read"].Frame == "" {
 		t.Fatal("batch.read is not addressable by frame name")
 	}
+	if !strings.Contains(TheABI.Guest["tools.search"].Returns, "shown") {
+		t.Fatalf("tools.search returns = %q, want shown field documented", TheABI.Guest["tools.search"].Returns)
+	}
 }
 
 // A contract that contradicts itself must be rejected, not carried into the

@@ -2,11 +2,14 @@ package agent
 
 import (
 	"context"
+	"log/slog"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/adeotek/moca/internal/llm"
+	"github.com/adeotek/moca/internal/provider"
 	"github.com/adeotek/moca/internal/session"
 )
 
@@ -205,5 +208,96 @@ func TestJudgeAccountsCost(t *testing.T) {
 	u1, _ := a.Totals()
 	if u1.Input <= u0.Input || u1.Output <= u0.Output {
 		t.Fatalf("the judge request must be accounted: usage %v -> %v", u0, u1)
+	}
+}
+
+// M-16 (1): thinking routes where reasoning shares max_tokens must receive
+// headroom instead of the bare 200-token ceiling.
+func TestJudgeCeilingLeavesThinkingRoom(t *testing.T) {
+	plain := provider.Model{ID: "m", MaxOutput: 100000}
+	if got := judgeCeiling(plain, llm.EffortOff); got != judgeMaxTokens {
+		t.Fatalf("plain ceiling = %d, want %d", got, judgeMaxTokens)
+	}
+	openai := provider.Model{ID: "t", MaxOutput: 100000, ThinkingMode: "openai",
+		ThinkingLevelMap: map[llm.Effort]string{llm.EffortLow: "low"}}
+	if got := judgeCeiling(openai, llm.EffortLow); got != judgeThinkingTokens {
+		t.Fatalf("thinking ceiling = %d, want %d", got, judgeThinkingTokens)
+	}
+	budget := provider.Model{ID: "b", MaxOutput: 100000, ThinkingMode: "budget"}
+	if got := judgeCeiling(budget, llm.EffortMinimal); got != judgeThinkingTokens {
+		t.Fatalf("budget ceiling = %d, want %d", got, judgeThinkingTokens)
+	}
+	small := provider.Model{ID: "s", MaxOutput: 1024, ThinkingMode: "openai",
+		ThinkingLevelMap: map[llm.Effort]string{llm.EffortLow: "low"}}
+	if got := judgeCeiling(small, llm.EffortLow); got != 1024 {
+		t.Fatalf("ceiling past model limit = %d, want 1024", got)
+	}
+}
+
+// M-16 (2): judgePayload must skip host-generated nudges (Nudge != "") and
+// pass the user's real request.
+func TestJudgePayloadSkipsHostNudges(t *testing.T) {
+	a, _ := judgeAgent(t, textTurn(`{"decision":"allow","reason":"ok"}`))
+	if err := a.nudge("verify", "You changed foo.go — run the project checks now."); err != nil {
+		t.Fatal(err)
+	}
+	payload := a.judgePayload("npm install left-pad")
+	if !strings.Contains(payload, "please run npm install left-pad") {
+		t.Fatalf("judgePayload missed the real user request: %q", payload)
+	}
+	if strings.Contains(payload, "You changed foo.go") {
+		t.Fatalf("judgePayload leaked a host nudge as the user request: %q", payload)
+	}
+}
+
+type judgeLogCapture struct {
+	mu      sync.Mutex
+	records []map[string]any
+}
+
+func (c *judgeLogCapture) Enabled(context.Context, slog.Level) bool { return true }
+func (c *judgeLogCapture) Handle(_ context.Context, r slog.Record) error {
+	if r.Message != "judge" {
+		return nil
+	}
+	m := map[string]any{}
+	r.Attrs(func(a slog.Attr) bool {
+		m[a.Key] = a.Value.Any()
+		return true
+	})
+	c.mu.Lock()
+	c.records = append(c.records, m)
+	c.mu.Unlock()
+	return nil
+}
+func (c *judgeLogCapture) WithAttrs([]slog.Attr) slog.Handler { return c }
+func (c *judgeLogCapture) WithGroup(string) slog.Handler      { return c }
+
+// M-16 (3): a live allow verdict must log cached=false, and only a subsequent
+// cached lookup logs cached=true.
+func TestJudgeLogsLiveAllowAsUncached(t *testing.T) {
+	cap := &judgeLogCapture{}
+	prev := slog.Default()
+	slog.SetDefault(slog.New(cap))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	a, _ := judgeAgent(t, textTurn(`{"decision":"allow","reason":"ok"}`))
+	if ok, _ := a.judge(context.Background(), "npm install left-pad"); !ok {
+		t.Fatal("first call must allow")
+	}
+	if ok, _ := a.judge(context.Background(), "npm install left-pad"); !ok {
+		t.Fatal("second call must allow")
+	}
+	cap.mu.Lock()
+	recs := append([]map[string]any(nil), cap.records...)
+	cap.mu.Unlock()
+	if len(recs) != 2 {
+		t.Fatalf("judge log records = %d, want 2: %+v", len(recs), recs)
+	}
+	if recs[0]["decision"] != "allow" || recs[0]["cached"] != false {
+		t.Fatalf("live allow must log cached=false, got %+v", recs[0])
+	}
+	if recs[1]["decision"] != "allow" || recs[1]["cached"] != true {
+		t.Fatalf("cached allow must log cached=true, got %+v", recs[1])
 	}
 }

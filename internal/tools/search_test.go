@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func write(t *testing.T, root, rel, body string) {
@@ -92,5 +93,22 @@ func TestSearchSkipsHugeFiles(t *testing.T) {
 	}
 	if strings.Contains(r.Content, "big.txt:1:needle") {
 		t.Fatal("huge file must be skipped, not read")
+	}
+}
+
+// Regression test for L-9: search line truncation must stay UTF-8 valid.
+func TestSearchLongMultibyteLineValidUTF8(t *testing.T) {
+	env, root := testEnv(t)
+	// "needle" + 150 3-byte runes ("日" = 3 bytes -> 450 bytes > 300).
+	write(t, root, "utf8.txt", "needle"+strings.Repeat("日", 150)+"\n")
+	r := run(t, searchTool{}, env, map[string]any{"pattern": "needle"})
+	if r.IsError {
+		t.Fatalf("search: %s", r.Content)
+	}
+	if !utf8.ValidString(r.Content) {
+		t.Fatalf("search truncation split a UTF-8 rune: %q", r.Content)
+	}
+	if !strings.HasSuffix(r.Content, "…") {
+		t.Fatalf("expected ellipsis on truncated line: %q", r.Content)
 	}
 }

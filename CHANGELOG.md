@@ -40,8 +40,38 @@ semantic badge color identity:
 
 Pinned by `TestPickerTypeToFilter`, `TestPickerEscClearsFilterBeforeCancel`,
 `TestPickerBackspaceCtrlUAndPaste`, `TestComposerAndCardWidthDiscipline`,
-`TestMarkdownHorizontalRule`, `TestExitLabelAndQuitAliasesInDropdownAndHelp`, and `test/tuigate`;
-SPECS §3.5/§3.5.1/§15, README and the self-knowledge mirrors updated (2200 tests across 24 packages).
+`TestMarkdownHorizontalRule`, `TestExitLabelAndQuitAliasesInDropdownAndHelp`, and `test/tuigate`.
+
+### Core functionality review fix pass, and follow-up reviews
+
+The full-repository review in `docs/reviews/2026-12-17-core-review.md` (all 95 findings across
+the 17 non-TUI core packages) is closed with regression tests: permission and shell hardening on
+Unix and Windows, the changeset journal and stage lane, elision and compaction, provider
+discovery and error classification, secret and log redaction, config/session/skills/update
+fixes, and the ACP, MCP and CLI edges (`--mode`'s usage and `moca acp --mode` now read
+`ask | auto | yolo | plan` — the legacy `default` stays accepted — and `moca execute <plan.md> -p …`
+no longer drops the plan or the stdin prompt; `moca login` and `mcp import` cancel on SIGINT and
+report read errors). Follow-up reviews of the same branch closed the defects
+it still had: the embedded QuickJS reactor was rebuilt with its C OOM/null-pointer guards
+(990,808 bytes; new pin and digest), ACP `$/cancel_request` binds the production HTTP client and
+a cancelled `session/load` fails with `-32800` instead of succeeding, MCP refuses to dispatch a
+cancelled `tools/call`, the OpenAI quirk window for `gpt-6-luna` is the measured 272k (not the
+4× overstated 1.05M), JSON-null error codes no longer become code `0`, config edits follow a
+dangling symlink instead of replacing it, the log scrubs unparseable URLs, seed updates refuse
+a file-vs-directory conflict before writing anything, `/undo` rolls back a failed writer append,
+skill command provenance fails closed on redirections, unclosed quotes and newlines while
+keeping quoted operators, and the Windows/PowerShell, `sed`, `make`, secret/applog redaction,
+config locking, agent preflight/elision, snapshot retention, `web`/`search`/`stageLane` and
+CLI/MCP/ACP guard gaps are closed. A final review pass closed the remaining edge defects:
+Bash/PowerShell bracket-glob forms that disagree with Go's matcher fail closed, PowerShell
+non-literal extra positional write operands ask, Windows flock no longer treats an absent lock
+in a create-denied readable directory as delete-pending, trust loading on a missing file creates
+no lock sidecar, a broken live-lane journal latches instead of re-calling `BeginLive`, config
+edits resolve dangling symlink targets physically, case-insensitive `relWithin` slices Unicode
+paths safely, PEM redaction covers same-line and short-tail fragments, `capRawInput` shrinks the
+cap until escaping fits, `psparse` bounds its timeout join, and `RunShell`'s post-reap release
+checks the process group first. SPECS §3.5/§3.5.1/§4/§7/§11/§15 (`2387 tests across 24 packages`),
+README, and the self-knowledge mirrors are updated and byte-identical.
 
 ## v0.9.2 (2026-12-15)
 

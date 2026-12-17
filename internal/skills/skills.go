@@ -46,6 +46,17 @@ func Discover(dirs []Dir) ([]Skill, []error) {
 				continue
 			}
 			p := filepath.Join(d.Path, e.Name(), "SKILL.md")
+			fi, err := os.Lstat(p)
+			if err != nil {
+				continue
+			}
+			if fi.Mode()&fs.ModeSymlink != 0 {
+				errs = append(errs, fmt.Errorf("%s: symlinked SKILL.md skipped (bodies load through the read jail; move the skill in or copy it)", p))
+				continue
+			}
+			if !fi.Mode().IsRegular() {
+				continue
+			}
 			data, err := os.ReadFile(p)
 			if err != nil {
 				continue
@@ -55,9 +66,22 @@ func Discover(dirs []Dir) ([]Skill, []error) {
 				errs = append(errs, fmt.Errorf("%s: %w", p, err))
 				continue
 			}
-			name := fm["name"]
+			if hasControlChar(e.Name()) {
+				errs = append(errs, fmt.Errorf("%s: skill directory name contains control characters; skill skipped", p))
+				continue
+			}
+			rawName := fm["name"]
+			if hasControlChar(rawName) {
+				errs = append(errs, fmt.Errorf("%s: skill name contains control characters; skill skipped", p))
+				continue
+			}
+			name := strings.TrimSpace(rawName)
 			if name == "" {
 				name = e.Name()
+			}
+			if hasControlChar(name) {
+				errs = append(errs, fmt.Errorf("%s: skill name contains control characters; skill skipped", p))
+				continue
 			}
 			if strings.TrimSpace(fm["description"]) == "" {
 				errs = append(errs, fmt.Errorf("%s: missing description; skill skipped", p))

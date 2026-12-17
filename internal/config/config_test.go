@@ -679,3 +679,59 @@ func TestProviderDefaultContextWindow(t *testing.T) {
 		t.Fatalf("below-minimum defaultContextWindow: %v", err)
 	}
 }
+
+// L-18: EnvRefs includes env: references from an attached project layer's MCP
+// servers; Validate rejects empty "env:" refs; applyDefaults opts in local
+// providers named by context.summaryModel.
+func TestConfigL18Fixes(t *testing.T) {
+	// 1. EnvRefs includes c.Project.MCP.Servers.
+	c := Default()
+	c.Project = &ProjectConfig{
+		MCP: MCPConfig{
+			Servers: map[string]MCPServer{
+				"proj": {
+					Command: "npx",
+					Env:     map[string]string{"A": "env:PROJ_ENV_SECRET"},
+					Headers: map[string]string{"X-Key": "env:PROJ_HDR_SECRET"},
+				},
+			},
+		},
+	}
+	refs := EnvRefs(c)
+	for _, want := range []string{"PROJ_ENV_SECRET", "PROJ_HDR_SECRET"} {
+		if !slices.Contains(refs, want) {
+			t.Errorf("EnvRefs missing %q: %v", want, refs)
+		}
+	}
+
+	// 2. Validate rejects empty, whitespace-padded, or malformed env: refs on apiKey fields.
+	for _, bad := range []string{
+		`{"providers":{"openai":{"apiKey":"env:"}}}`,
+		`{"providers":{"openai":{"apiKey":"env:   "}}}`,
+		`{"providers":{"openai":{"apiKey":"env: MY_KEY "}}}`,
+		`{"providers":{"openai":{"apiKey":"env:FOO=BAR"}}}`,
+		`{"web":{"search":{"apiKey":"env:"}}}`,
+		`{"web":{"search":{"apiKey":"env: "}}}`,
+	} {
+		if _, err := Parse([]byte(bad)); err == nil {
+			t.Errorf("Parse(%s) succeeded, want error for invalid env: ref", bad)
+		}
+	}
+
+	// 3. applyDefaults opts in local provider referenced by context.summaryModel
+	// and permissions.auto.model.
+	parsed, err := Parse([]byte(`{"context":{"summaryModel":"ollama/qwen3:8b"}}`))
+	if err != nil {
+		t.Fatalf("summaryModel referencing local provider ollama must opt in automatically: %v", err)
+	}
+	if _, ok := parsed.Providers["ollama"]; !ok {
+		t.Fatalf("ollama provider not opted in by context.summaryModel: %+v", parsed.Providers)
+	}
+	parsedAuto, err := Parse([]byte(`{"permissions":{"auto":{"model":"ollama/qwen3:8b"}}}`))
+	if err != nil {
+		t.Fatalf("permissions.auto.model referencing local provider ollama must opt in automatically: %v", err)
+	}
+	if _, ok := parsedAuto.Providers["ollama"]; !ok {
+		t.Fatalf("ollama provider not opted in by permissions.auto.model: %+v", parsedAuto.Providers)
+	}
+}

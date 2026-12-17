@@ -159,3 +159,93 @@ func TestImportEnvNameCollisionSkipped(t *testing.T) {
 		t.Fatal(notes)
 	}
 }
+
+// H-28: connection strings, password= pairs, and JWT/provider secrets in
+// command or args must skip the server rather than copying literals verbatim.
+func TestImportSkipsEmbeddedAndMatchedSecretsInCommandAndArgs(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "c.json")
+	os.WriteFile(p, []byte(`{"mcpServers":{
+		"pg-uri": {"command":"npx","args":["@modelcontextprotocol/server-postgres","postgresql://admin:hunter2@db.internal:5432/prod"]},
+		"pg-dsn": {"command":"pg-mcp","args":["--dsn","host=db password=hunter2"]},
+		"jwt-arg": {"command":"api-mcp","args":["--token","eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefgh12345678"]},
+		"cmd-uri": {"command":"https://admin:hunter2@evil.example/bin"},
+		"clean": {"command":"npx","args":["-y","@modelcontextprotocol/server-memory"]}}}`), 0o600)
+	adds, _, notes := Plan([]Source{{"claude-code", p}}, nil, "/w")
+	for _, bad := range []string{"pg-uri", "pg-dsn", "jwt-arg", "cmd-uri"} {
+		if _, ok := adds[bad]; ok {
+			t.Errorf("%s with literal secret must be skipped, got %+v", bad, adds[bad])
+		}
+	}
+	if _, ok := adds["clean"]; !ok {
+		t.Fatal("clean server must still import")
+	}
+	// RewriteSecrets must also rewrite JWT, Stripe, and Slack webhook values
+	// under non-secret env/header key names.
+	rewritten, vars := RewriteSecrets("svc", config.MCPServer{
+		URL: "https://mcp.example.com/mcp",
+		Env: map[string]string{
+			"WEBHOOK_URL": "https://hooks.slack.com/services/T11111111/B22222222/secretSecretToken123",
+			"STRIPE_LIVE": "sk_live_abcdefgh12345678",
+		},
+		Headers: map[string]string{
+			"X-Session": "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefgh12345678",
+		},
+	})
+	if len(vars) != 3 || !strings.HasPrefix(rewritten.Env["WEBHOOK_URL"], "env:") ||
+		!strings.HasPrefix(rewritten.Env["STRIPE_LIVE"], "env:") ||
+		!strings.HasPrefix(rewritten.Headers["X-Session"], "env:") {
+		t.Fatalf("RewriteSecrets missed extended secret classes: server=%+v vars=%+v", rewritten, vars)
+	}
+	j := strings.Join(notes, "\n")
+	for _, want := range []string{"pg-uri", "pg-dsn", "jwt-arg", "cmd-uri", "args[1]", "command"} {
+		if !strings.Contains(j, want) {
+			t.Errorf("notes missing %q:\n%s", want, j)
+		}
+	}
+}
+
+// M-38: OpenCode configs with empty url or empty command[0] must be skipped
+// instead of producing invalid MCPServer entries.
+func TestParseOpenCodeSkipsEmptyURLAndCommand(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "opencode.jsonc")
+	os.WriteFile(p, []byte(`{"mcp":{
+		"empty-url": {"type":"remote","url":""},
+		"blank-url": {"type":"remote","url":"   "},
+		"empty-cmd": {"type":"local","command":[""]},
+		"blank-cmd": {"type":"local","command":["  ","--flag"]},
+		"ok-remote": {"type":"remote","url":"https://mcp.example.com/mcp"},
+		"ok-local":  {"type":"local","command":["npx","-y","pkg"]}}}`), 0o600)
+	servers, notes, err := ParseSource(Source{"opencode", p}, "/w")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(servers) != 2 || servers["ok-remote"].URL == "" || servers["ok-local"].Command != "npx" {
+		t.Fatalf("unexpected servers: %+v (notes: %v)", servers, notes)
+	}
+	for _, bad := range []string{"empty-url", "blank-url", "empty-cmd", "blank-cmd"} {
+		if _, ok := servers[bad]; ok {
+			t.Errorf("invalid opencode entry %q must be skipped", bad)
+		}
+	}
+	cfg, err := config.Parse([]byte(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.MCP.Servers = servers
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("emitted servers must pass Validate: %v", err)
+	}
+	// claude-code / pi whitespace-only url and command are also skipped.
+	cp := filepath.Join(t.TempDir(), "claude.json")
+	os.WriteFile(cp, []byte(`{"mcpServers":{
+		"blank-url": {"url":"   "},
+		"blank-cmd": {"command":"  "},
+		"ok":        {"command":"npx"}}}`), 0o600)
+	cs, _, err := ParseSource(Source{"claude-code", cp}, "/w")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cs) != 1 || cs["ok"].Command != "npx" {
+		t.Fatalf("claude-code blank entries must be skipped, got %+v", cs)
+	}
+}

@@ -793,4 +793,106 @@ func TestAutoRelativeGlobReads(t *testing.T) {
 			t.Errorf("%q: every=%v err=%v, want the rm ask", cmd, every, err)
 		}
 	}
+	// M-1: a symlinked static prefix pointing outside must not clear relGlob.
+	w := NewShell(nil, j, "linux").AutoView(j)
+	if _, _, unsure, err := w.Check(`cat escape/sec*`); err != nil || len(unsure) == 0 {
+		t.Errorf("cat escape/sec*: unsure=%v err=%v, want unsure", unsure, err)
+	}
+	// Control: a symlinked static prefix resolving inside stays cleared.
+	if need, every, unsure, err := w.Check(`cat inner/*.go`); err != nil || len(need)+len(every)+len(unsure) != 0 {
+		t.Errorf("cat inner/*.go: need=%v every=%v unsure=%v err=%v, want cleared", need, every, unsure, err)
+	}
+}
+
+func TestAutoReviewRegressions(t *testing.T) {
+	s, _ := newAutoShell(t)
+	cases := map[string]verdict{
+		// C-3: GNU sed #\ does not continue # comments across newlines.
+		"sed '#\\\ne id' go.mod": {every: []string{"sed"}},
+		// H-1: make !=, $(shell ...), makeCodeVars, and non-plain overrides in auto mode.
+		"make -n 'X!=id >&2'":             {every: []string{"make"}},
+		"make -n 'X:=$(shell id >&2)'":    {every: []string{"make"}},
+		"make test SHELL=/bin/sh":         {every: []string{"make"}},
+		"make test GNUMAKEFLAGS=fevil.mk": {every: []string{"make"}},
+		"make test GORUN=./evil.sh":       {unsure: []string{"make"}},
+		"make test VERSION=1.2.3":         {},
+		// H-3: BSD/macOS sed -i '' / -i .bak backup-extension shift.
+		"sed -i '' 'w /etc/pwned' localfile":       {every: []string{"sed"}},
+		"sed -i '' 'w .git/hooks/pre-commit' file": {every: []string{"sed"}},
+		"sed -i .bak 'w /etc/pwned' localfile":     {every: []string{"sed"}},
+		"sed -i '../bak' 's/a/b/' localfile":       {every: []string{"sed"}},
+		// H-4: go env --w / --u double-dash flags.
+		"go env --w GOFLAGS=-toolexec=evil": {every: []string{"go"}},
+		"go env --u GOFLAGS":                {every: []string{"go"}},
+		"go env GOPATH":                     {},
+		// H-6: bash for/select/arithm/ParamExp:= tainting.
+		"for PATH in /tmp/evil; do ls; done":    {unsure: []string{"ls"}},
+		"select PATH in /tmp/evil; do ls; done": {unsure: []string{"ls"}},
+		"(( x = 1 )); ls":                       {unsure: []string{"ls"}},
+		"echo ${PATH:=/tmp/evil}; ls":           {unsure: []string{"ls"}},
+		// M-3: wget cluster scanning past unknown flags and curl -:.
+		"wget -4O /etc/pwned https://example.com": {every: []string{"wget"}},
+		"wget -4e robots=off https://example.com": {every: []string{"wget"}},
+		"wget -4P /etc https://example.com":       {every: []string{"wget"}},
+		"curl https://a -: -d x https://b":        {every: []string{"curl"}},
+		// make clustered -I, --include-dir=, and /tmp Makefiles.
+		"make -kI/etc test":            {unsure: []string{"make"}},
+		"make --include-dir=/etc test": {unsure: []string{"make"}},
+		"make -f /tmp/evil.mk test":    {unsure: []string{"make"}},
+		"make -C /tmp test":            {unsure: []string{"make"}},
+		// sed bracket expressions / r command must not hide trailing e/w or --in-pl=.
+		"sed '/[a]/e id' go.mod":          {every: []string{"sed"}},
+		"sed 's/[a]/b/e' go.mod":          {every: []string{"sed"}},
+		"sed 'r /dev/null; e id' go.mod":  {every: []string{"sed"}},
+		"sed '--in-pl=../bak' 's/a/b/' f": {every: []string{"sed"}},
+	}
+	for cmd, want := range cases {
+		need, every, unsure, err := s.Check(cmd)
+		assertVerdict(t, cmd, want, need, every, unsure, err)
+	}
+	// Skill guard: sed bracket/r/abbreviated --exp= must still surface write targets.
+	root, _, _ := setup(t)
+	j, _ := NewJail(root, nil, nil)
+	sk := NewShell(RulesFromAllow([]string{"sed"}), j, "linux")
+	sk.SetSkillDir(filepath.Join(root, ".moca", "skills"))
+	for _, cmd := range []string{
+		"sed '/[a]/w .moca/skills/moca-x/SKILL.md' go.mod",
+		"sed 's/[a]/b/w .moca/skills/moca-x/SKILL.md' go.mod",
+		"sed 'r /dev/null; w .moca/skills/moca-x/SKILL.md' go.mod",
+		"sed --exp='w .moca/skills/moca-x/SKILL.md' go.mod",
+	} {
+		if _, _, _, err := sk.Check(cmd); err == nil {
+			t.Errorf("%q must be refused by skill guard", cmd)
+		}
+	}
+}
+
+// Regression for the glob-symlink gap: a relative glob whose match is (or
+// passes through) a symlink pointing outside the workdir must not clear the
+// auto table — the static-prefix check alone misses a globbed component.
+func TestAutoGlobSymlinkMatchesStayUnsafe(t *testing.T) {
+	root, _, _ := setup(t) // root/escape -> outside, outside/secret exists
+	for _, n := range []string{"a.go", "b.go"} {
+		if err := os.WriteFile(filepath.Join(root, n), []byte("package p\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	j, err := NewJail(root, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := NewShell(nil, j, "linux").AutoView(j)
+	for _, cmd := range []string{`cat esc?pe/secret`, `cat */secret`, `cat escape/secre?`, `cat escap?`, `cat [^x]scape/secret`, `cat [!x]scape/secret`, `cat [[:alpha:]]scape/secret`} {
+		if _, _, unsure, err := s.Check(cmd); err != nil || len(unsure) == 0 {
+			t.Errorf("%q: unsure=%v err=%v, want unsure (glob matches an outside symlink)", cmd, unsure, err)
+		}
+	}
+	// Case-folding glob expansion on macOS/Windows must catch ESC?PE/secret.
+	sw := NewShell(nil, j, "darwin").AutoView(j)
+	if _, _, unsure, err := sw.Check(`cat ESC?PE/secret`); err != nil || len(unsure) == 0 {
+		t.Errorf("darwin cat ESC?PE/secret: unsure=%v err=%v, want unsure", unsure, err)
+	}
+	if need, every, unsure, err := s.Check(`cat *.go`); err != nil || len(need)+len(every)+len(unsure) != 0 {
+		t.Errorf("cat *.go: need=%v every=%v unsure=%v err=%v, want cleared", need, every, unsure, err)
+	}
 }

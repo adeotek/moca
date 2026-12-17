@@ -339,3 +339,71 @@ func TestLocalUnknownTool(t *testing.T) {
 		t.Fatal("NewLocal accepted a directory that does not exist")
 	}
 }
+
+// Regression tests for M-10: Local.search reports Complete=false when truncated
+// to searchCap or when >4 MiB files are skipped, and classifies active-clock
+// errBudgetExhausted as "timeout" rather than "cancelled".
+func TestLocalSearchCompleteAndBudgetTimeout(t *testing.T) {
+	t.Run("over searchCap is incomplete", func(t *testing.T) {
+		loc, dir := newLocal(t)
+		var sb strings.Builder
+		for i := range searchCap + 25 {
+			fmt.Fprintf(&sb, "match %d\n", i)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "many.txt"), []byte(sb.String()), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		v, cerr := call(t, loc, "search", `{"pattern":"match"}`)
+		if cerr != nil {
+			t.Fatalf("search: %v", cerr)
+		}
+		var sr SearchRecord
+		if err := json.Unmarshal(v, &sr); err != nil {
+			t.Fatal(err)
+		}
+		if sr.Complete || sr.Shown != searchCap || sr.Total != searchCap+25 {
+			t.Fatalf("search = %+v, want Complete=false Shown=%d Total=%d", sr, searchCap, searchCap+25)
+		}
+	})
+
+	t.Run("skipped large file is incomplete", func(t *testing.T) {
+		loc, dir := newLocal(t)
+		if err := os.WriteFile(filepath.Join(dir, "small.txt"), []byte("hit\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		bigPath := filepath.Join(dir, "big.txt")
+		f, err := os.Create(bigPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Truncate(searchMaxFileSize + 1024); err != nil {
+			f.Close()
+			t.Fatal(err)
+		}
+		f.Close()
+		v, cerr := call(t, loc, "search", `{"pattern":"hit"}`)
+		if cerr != nil {
+			t.Fatalf("search: %v", cerr)
+		}
+		var sr SearchRecord
+		if err := json.Unmarshal(v, &sr); err != nil {
+			t.Fatal(err)
+		}
+		if sr.Complete || sr.Total != 1 {
+			t.Fatalf("search = %+v, want Complete=false when a >4MB file was skipped", sr)
+		}
+	})
+
+	t.Run("errBudgetExhausted is timeout", func(t *testing.T) {
+		loc, dir := newLocal(t)
+		if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("hello\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancelCause(context.Background())
+		cancel(errBudgetExhausted)
+		_, cerr := loc.Dispatch(ctx, Call{Name: "search", Args: json.RawMessage(`{"pattern":"hello"}`)})
+		if cerr == nil || cerr.Class != "timeout" {
+			t.Fatalf("budget exhaustion = %+v, want Class timeout", cerr)
+		}
+	})
+}

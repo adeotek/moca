@@ -98,8 +98,16 @@ func ParseSource(src Source, cwd string) (map[string]config.MCPServer, []string,
 			case (s.Enabled != nil && !*s.Enabled) || (s.Disabled != nil && *s.Disabled):
 				notes = append(notes, fmt.Sprintf("skipped %s (%s): disabled", n, src.Tool))
 			case s.URL != "":
+				if strings.TrimSpace(s.URL) == "" {
+					notes = append(notes, fmt.Sprintf("skipped %s (%s): empty url", n, src.Tool))
+					continue
+				}
 				out[n] = config.MCPServer{URL: s.URL, Headers: s.Headers, Description: s.Description}
 			case s.Command != "":
+				if strings.TrimSpace(s.Command) == "" {
+					notes = append(notes, fmt.Sprintf("skipped %s (%s): empty command", n, src.Tool))
+					continue
+				}
 				out[n] = config.MCPServer{Command: s.Command, Args: s.Args, Env: s.Env, Description: s.Description}
 			}
 		}
@@ -133,8 +141,16 @@ func ParseSource(src Source, cwd string) (map[string]config.MCPServer, []string,
 			}
 			switch {
 			case s.Type == "remote":
+				if strings.TrimSpace(s.URL) == "" {
+					notes = append(notes, fmt.Sprintf("skipped %s (opencode): empty url", n))
+					continue
+				}
 				out[n] = config.MCPServer{URL: s.URL, Headers: s.Headers, Description: s.Description}
 			case len(s.Command) > 0:
+				if strings.TrimSpace(s.Command[0]) == "" {
+					notes = append(notes, fmt.Sprintf("skipped %s (opencode): empty command", n))
+					continue
+				}
 				out[n] = config.MCPServer{Command: s.Command[0], Args: s.Command[1:], Env: s.Environment, Description: s.Description}
 			}
 		}
@@ -147,21 +163,34 @@ var (
 	nonAlnum = regexp.MustCompile(`[^A-Z0-9]+`)
 )
 
+// hasLiteralSecret reports whether s carries a credential-shaped literal
+// (URL userinfo, token, password=… pair, JWT, PEM key, provider token, etc.).
+func hasLiteralSecret(s string) bool {
+	if s == "" {
+		return false
+	}
+	if secret.Embedded(s) {
+		return true
+	}
+	_, ok := secret.Match(s)
+	return ok
+}
+
 // literalSecretFields lists the fields of a server carrying a
 // credential-shaped literal that RewriteSecrets does not rewrite (it only
-// touches env/headers): command, args, or URL userinfo. Such a server is
-// skipped by Plan rather than imported with the secret copied verbatim.
+// touches env/headers): command, args, or URL. Such a server is skipped by
+// Plan rather than imported with the secret copied verbatim.
 func literalSecretFields(s config.MCPServer) []string {
 	var fields []string
-	if secret.Tokenish(s.Command) {
+	if hasLiteralSecret(s.Command) {
 		fields = append(fields, "command")
 	}
 	for i, a := range s.Args {
-		if secret.Tokenish(a) {
+		if hasLiteralSecret(a) {
 			fields = append(fields, fmt.Sprintf("args[%d]", i))
 		}
 	}
-	if s.URL != "" && (secret.Userinfo(s.URL) || secret.Tokenish(s.URL)) {
+	if hasLiteralSecret(s.URL) {
 		fields = append(fields, "url")
 	}
 	return fields
@@ -214,7 +243,7 @@ func RewriteSecrets(server string, s config.MCPServer) (config.MCPServer, []EnvV
 			switch {
 			case strings.HasPrefix(v, "env:"):
 				out[k] = v
-			case secret.Key(k) || secret.Value(v) || secret.Embedded(v):
+			case secret.Key(k) || secret.Value(v) || hasLiteralSecret(v):
 				name := envName(server, k)
 				out[k] = "env:" + name
 				vars = append(vars, EnvVar{Name: name, Server: server, Field: field, Key: k})

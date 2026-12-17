@@ -3,6 +3,7 @@ package applog
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/url"
 	"os"
@@ -33,7 +34,14 @@ func TestSegments(t *testing.T) {
 	cases := map[string][]string{
 		"api_key":       {"api", "key"},
 		"oauthToken":    {"oauth", "token"},
-		"APIKey":        {"apikey"},
+		"APIKey":        {"api", "key"},
+		"APIToken":      {"api", "token"},
+		"IDToken":       {"id", "token"},
+		"JWTToken":      {"jwt", "token"},
+		"SSHKey":        {"ssh", "key"},
+		"TLSKey":        {"tls", "key"},
+		"OAuthAPIKey":   {"o", "auth", "api", "key"},
+		"apikey":        {"apikey"},
 		"tokens_before": {"tokens", "before"},
 		"usage.in":      {"usage", "in"},
 		"x-api-key":     {"x", "api", "key"},
@@ -41,6 +49,57 @@ func TestSegments(t *testing.T) {
 	for in, want := range cases {
 		if got := segments(in); !slices.Equal(got, want) {
 			t.Errorf("segments(%q) = %v, want %v", in, got, want)
+		}
+	}
+}
+
+// M-28: string URL attributes, *url.Error / secret-bearing errors, and
+// uppercase acronym secret keys (APIToken, IDToken, JWTToken, SSHKey, TLSKey,
+// OAuthAPIKey) must all be scrubbed before reaching the log file.
+func TestRedactionStringURLsErrorsAndAcronyms(t *testing.T) {
+	var b bytes.Buffer
+	l := slog.New(slog.NewTextHandler(&b, &slog.HandlerOptions{ReplaceAttr: replaceAttr}))
+	uerr := &url.Error{
+		Op:  "Get",
+		URL: "https://alice:topsecret@api.example.com/v1/models?api_key=leakquery#frag",
+		Err: errors.New("connection refused"),
+	}
+	l.Info("discover",
+		"url", "https://bob:pw123@gw.example.com/v1?token=qsecret#h",
+		"wrapped_err", fmt.Errorf("fetch: %w", uerr),
+		"err", errors.New("upstream rejected Bearer sk-ant-api03-verysecretvalue1234"),
+		"APIToken", "v1",
+		"IDToken", "v2",
+		"JWTToken", "v3",
+		"SSHKey", "v4",
+		"TLSKey", "v5",
+		"OAuthAPIKey", "v6",
+		"safe_url", "https://api.example.com/v1/models",
+	)
+	out := b.String()
+	for _, leak := range []string{
+		"alice", "topsecret", "leakquery", "#frag",
+		"bob", "pw123", "qsecret", "#h",
+		"sk-ant-api03-verysecretvalue1234",
+		"=v1", "=v2", "=v3", "=v4", "=v5", "=v6",
+	} {
+		if strings.Contains(out, leak) {
+			t.Errorf("leaked %q in log output:\n%s", leak, out)
+		}
+	}
+	for _, keep := range []string{
+		"url=https://gw.example.com/v1",
+		"https://api.example.com/v1/models",
+		"APIToken=[redacted]",
+		"IDToken=[redacted]",
+		"JWTToken=[redacted]",
+		"SSHKey=[redacted]",
+		"TLSKey=[redacted]",
+		"OAuthAPIKey=[redacted]",
+		"[redacted:credential token]",
+	} {
+		if !strings.Contains(out, keep) {
+			t.Errorf("missing %q in log output:\n%s", keep, out)
 		}
 	}
 }
@@ -198,5 +257,53 @@ func TestPrune(t *testing.T) {
 		if gone != os.IsNotExist(err) {
 			t.Errorf("%s: gone=%v err=%v", name, gone, err)
 		}
+	}
+}
+
+// A URL the parser refuses (IPv6 literal before the query was excluded from the
+// token; invalid percent escape rejects url.Parse) must still have credentials,
+// query and fragment scrubbed from a logged string.
+func TestScrubTextUnparseableURLsLeakNothing(t *testing.T) {
+	cases := []struct {
+		in, keep string
+		leaks    []string
+	}{
+		{`GET http://[::1]:8080/v1?token=querysecret`, `http://[::1]:8080/v1`, []string{"querysecret"}},
+		{`see (https://host/path(a)?token=querysecret)`, `https://host/path%28a%29`, []string{"querysecret"}},
+		{`bad https://user:pass123@host/a%zz?token=querysecret#fragsecret`, `https://host/a%zz`, []string{"user", "pass123", "querysecret", "fragsecret"}},
+		{`bad https://literaluserinfo@host/x%zz`, `https://host/x%zz`, []string{"literaluserinfo"}},
+		{`bad https://alice:pa#ss@api.example.com/v1`, `https://[redacted]`, []string{"alice", "pa#ss", "pa"}},
+		{`bad https://alice:pa?ss@api.example.com/v1`, `https://[redacted]`, []string{"alice", "pa?ss"}},
+		{`bad https://alice:p/w@api.example.com/v1`, `https://[redacted]`, []string{"alice", "p/w"}},
+	}
+	for _, c := range cases {
+		got := scrubText(c.in)
+		for _, leak := range c.leaks {
+			if strings.Contains(got, leak) {
+				t.Errorf("scrubText(%q) = %q, leaked %q", c.in, got, leak)
+			}
+		}
+		if !strings.Contains(got, c.keep) {
+			t.Errorf("scrubText(%q) = %q, want to keep %q", c.in, got, c.keep)
+		}
+	}
+	if got := scrubText(`see (https://host/path(a)?token=querysecret)`); !strings.HasSuffix(got, ")") {
+		t.Errorf("parenthesised URL must keep its closing paren: %q", got)
+	}
+	// Typed-nil error must not panic in replaceAttr; *url.URL path secrets and
+	// []byte values must be scrubbed.
+	var nilURLErr *url.Error
+	gotNil := replaceAttr(nil, slog.Any("err", nilURLErr))
+	if gotNil.Value.String() != "<nil>" {
+		t.Errorf("typed-nil error attr = %v, want <nil>", gotNil)
+	}
+	webhookURL, _ := url.Parse("https://hooks.slack.com/services/T11111111/B22222222/secretSecretToken123")
+	gotURL := replaceAttr(nil, slog.Any("endpoint", webhookURL)).Value.String()
+	if strings.Contains(gotURL, "secretSecretToken123") {
+		t.Errorf("*url.URL path secret leaked: %q", gotURL)
+	}
+	gotBytes := replaceAttr(nil, slog.Any("body", []byte("hdr: sk-ant-api03-verysecret1234"))).Value.String()
+	if strings.Contains(gotBytes, "verysecret1234") {
+		t.Errorf("[]byte secret leaked: %q", gotBytes)
 	}
 }

@@ -19,6 +19,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -38,6 +39,11 @@ const (
 	// maxPackage caps a downloaded asset (and the extracted binary).
 	maxPackage = 64 << 20
 )
+
+// maxArchiveUncompressed caps total decompressed bytes read from a .tar.gz
+// release archive so a decompression bomb cannot exhaust memory or CPU while
+// skipping non-binary tar entries; a var so tests can lower it.
+var maxArchiveUncompressed int64 = 2 * maxPackage
 
 // Asset is one file attached to a GitHub release.
 type Asset struct {
@@ -120,6 +126,21 @@ func Compare(a, b Version) int {
 	return comparePre(a.Pre, b.Pre)
 }
 
+// parsePreNumeric parses a semver numeric prerelease identifier: solely ASCII
+// digits [0-9] (never a leading '+' or '-').
+func parsePreNumeric(s string) (uint64, bool) {
+	if s == "" {
+		return 0, false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return 0, false
+		}
+	}
+	n, err := strconv.ParseUint(s, 10, 64)
+	return n, err == nil
+}
+
 // comparePre orders prerelease identifier lists per semver (§11): a release
 // (no prerelease) is greater than any prerelease; identifiers compare
 // numerically when both are numeric, alphanumerically otherwise, and a
@@ -134,16 +155,16 @@ func comparePre(a, b []string) int {
 		return -1
 	}
 	for i := 0; i < len(a) && i < len(b); i++ {
-		an, aerr := strconv.Atoi(a[i])
-		bn, berr := strconv.Atoi(b[i])
+		an, aok := parsePreNumeric(a[i])
+		bn, bok := parsePreNumeric(b[i])
 		switch {
-		case aerr == nil && berr == nil:
+		case aok && bok:
 			if c := cmp.Compare(an, bn); c != 0 {
 				return c
 			}
-		case aerr == nil:
+		case aok:
 			return -1
-		case berr == nil:
+		case bok:
 			return 1
 		default:
 			if c := strings.Compare(a[i], b[i]); c != 0 {
@@ -311,7 +332,7 @@ func ExtractBinary(archive []byte, name string) ([]byte, error) {
 			return nil, fmt.Errorf("%s: %w", name, err)
 		}
 		for _, f := range zr.File {
-			if filepath.Base(f.Name) != "moca.exe" || !f.Mode().IsRegular() {
+			if archiveBase(f.Name) != "moca.exe" || !f.Mode().IsRegular() {
 				continue
 			}
 			rc, err := f.Open()
@@ -328,32 +349,53 @@ func ExtractBinary(archive []byte, name string) ([]byte, error) {
 			return nil, fmt.Errorf("%s: %w", name, err)
 		}
 		defer gz.Close()
-		tr := tar.NewReader(gz)
+		lr := &io.LimitedReader{R: gz, N: maxArchiveUncompressed + 1}
+		tr := tar.NewReader(lr)
 		for {
 			hdr, err := tr.Next()
 			if err == io.EOF {
+				if lr.N == 0 {
+					return nil, fmt.Errorf("%s: archive exceeds uncompressed limit", name)
+				}
 				break
 			}
 			if err != nil {
+				if lr.N == 0 {
+					return nil, fmt.Errorf("%s: archive exceeds uncompressed limit", name)
+				}
 				return nil, fmt.Errorf("%s: %w", name, err)
 			}
-			if filepath.Base(hdr.Name) != "moca" || hdr.Typeflag != tar.TypeReg {
+			if archiveBase(hdr.Name) != "moca" || hdr.Typeflag != tar.TypeReg {
 				continue
 			}
-			return readBinary(tr, name)
+			b, err := readBinary(tr, name)
+			if lr.N == 0 {
+				return nil, fmt.Errorf("%s: archive exceeds uncompressed limit", name)
+			}
+			if err != nil {
+				return nil, err
+			}
+			return b, nil
 		}
 		return nil, fmt.Errorf("%s: no moca binary inside", name)
 	}
 	return nil, fmt.Errorf("%s: unsupported package format", name)
 }
 
-// readBinary reads an extracted binary, refusing one past maxPackage rather
-// than installing a truncated file (the checksum covers the archive, not the
-// extracted bytes).
+func archiveBase(name string) string {
+	return path.Base(strings.ReplaceAll(name, `\`, "/"))
+}
+
+// readBinary reads an extracted binary, refusing an empty file or one past
+// maxPackage rather than installing a truncated file (the checksum covers the
+// archive, not the extracted bytes).
 func readBinary(r io.Reader, name string) ([]byte, error) {
 	b, err := io.ReadAll(io.LimitReader(r, maxPackage+1))
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", name, err)
+	}
+	if len(b) == 0 {
+		return nil, fmt.Errorf("%s: extracted binary is empty", name)
 	}
 	if len(b) > maxPackage {
 		return nil, fmt.Errorf("%s: binary exceeds %d MiB", name, maxPackage>>20)
@@ -462,6 +504,10 @@ func (c Client) Install(ctx context.Context, rel Release, asset Asset, exe strin
 	tmpName := tmp.Name()
 	defer os.Remove(tmpName) // no-op after a successful replace
 	if _, err := tmp.Write(bin); err != nil {
+		tmp.Close()
+		return verified, err
+	}
+	if err := tmp.Sync(); err != nil {
 		tmp.Close()
 		return verified, err
 	}

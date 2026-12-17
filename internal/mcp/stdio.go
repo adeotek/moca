@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -118,12 +119,18 @@ type stdioTransport struct {
 	dead    error
 	logs    *ring
 	done    chan struct{}
+	exited  atomic.Bool
 }
 
 // exitGrace bounds how long the exit handler waits for the stdout reader to
 // drain after the process is reaped (a grandchild holding the pipe open would
-// otherwise keep it waiting forever).
+// otherwise keep it waiting forever), and how long a failed stdin write waits
+// for the process exit to be observed.
 const exitGrace = 500 * time.Millisecond
+
+// maxStdioLine bounds one JSON-RPC line on a stdio server's stdout; a var so
+// tests can trigger bufio.ErrTooLong without allocating 64 MiB.
+var maxStdioLine = 64 << 20
 
 func startStdio(_ context.Context, name string, s config.MCPServer, baseEnv []string) (transport, error) {
 	env, err := serverEnv(baseEnv, s.Env)
@@ -172,6 +179,7 @@ func startStdio(_ context.Context, name string, s config.MCPServer, baseEnv []st
 		case <-readDone:
 		case <-time.After(exitGrace):
 		}
+		t.exited.Store(true)
 		pr.Close()
 		t.fail(fmt.Errorf("%w: server %s exited (%v): %s", errTransportDead, name, werr, logs.tail()))
 		close(t.done)
@@ -191,9 +199,20 @@ func (t *stdioTransport) fail(err error) {
 	}
 }
 
-func (t *stdioTransport) readLoop(r io.Reader) {
+func (t *stdioTransport) readLoop(r io.ReadCloser) {
+	// Server→client replies are written on a dedicated goroutine so a full
+	// stdin pipe can never deadlock the stdout reader.
+	replies := make(chan any, 64)
+	go func() {
+		for reply := range replies {
+			_ = t.write(reply)
+		}
+	}()
+	defer close(replies)
+
 	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 1<<20), 64<<20)
+	maxLine := maxStdioLine
+	sc.Buffer(make([]byte, min(1<<20, maxLine)), maxLine)
 	for sc.Scan() {
 		line := sc.Bytes()
 		var m response
@@ -207,7 +226,11 @@ func (t *stdioTransport) readLoop(r io.Reader) {
 				if m.Method == "ping" {
 					reply = map[string]any{"jsonrpc": "2.0", "id": m.ID, "result": map[string]any{}}
 				}
-				t.write(reply)
+				select {
+				case replies <- reply:
+				default:
+					slog.Debug("mcp server reply queue full", "server", t.name, "method", m.Method)
+				}
 			}
 			continue
 		}
@@ -225,6 +248,11 @@ func (t *stdioTransport) readLoop(r io.Reader) {
 		if ch != nil {
 			ch <- callResult{resp: m}
 		}
+	}
+	if err := sc.Err(); err != nil && !t.exited.Load() && !errors.Is(err, os.ErrClosed) {
+		t.fail(fmt.Errorf("%w: server %s stdout read error: %w", errTransportDead, t.name, err))
+		_ = r.Close()
+		tools.KillProcessGroup(t.cmd)
 	}
 }
 
@@ -256,12 +284,17 @@ func (t *stdioTransport) Call(ctx context.Context, method string, params any) (j
 		dead := t.dead
 		t.mu.Unlock()
 		if dead == nil {
-			// The pipe is gone: the server died. Wait for the exit to be
-			// observed so the caller gets the recorded error (with the stderr
-			// tail) rather than a bare EPIPE or a context error.
+			// The pipe is gone: the server died (or closed stdin without
+			// exiting). Wait briefly for the exit to be observed so the caller
+			// gets the recorded error (with the stderr tail) rather than a bare
+			// EPIPE, without hanging if the child stays alive.
+			timer := time.NewTimer(exitGrace)
 			select {
 			case <-t.done:
+				timer.Stop()
+			case <-timer.C:
 			case <-ctx.Done():
+				timer.Stop()
 			}
 			t.mu.Lock()
 			dead = t.dead
@@ -270,7 +303,12 @@ func (t *stdioTransport) Call(ctx context.Context, method string, params any) (j
 		if dead != nil {
 			return nil, fmt.Errorf("%w: %w", errNotSent, dead)
 		}
-		return nil, ctx.Err()
+		werr := fmt.Errorf("%w: server %s stdin write failed: %w", errTransportDead, t.name, err)
+		t.fail(werr)
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("%w: %w", errNotSent, ctx.Err())
+		}
+		return nil, fmt.Errorf("%w: %w", errNotSent, werr)
 	}
 	select {
 	case <-ctx.Done():

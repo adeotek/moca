@@ -197,3 +197,19 @@ func TestRunUpdateMissingPlatformPackage(t *testing.T) {
 		t.Fatalf("stderr:\n%s", errb.String())
 	}
 }
+
+// L-20: cancelled `moca update` exits 130 instead of 1.
+func TestRunUpdateCancelExits130(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+	t.Setenv("MOCA_UPDATE_API", srv.URL)
+	setVersion(t, "v1.0.0")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	var out, errb bytes.Buffer
+	if code := run(ctx, []string{"update", "--check"}, nil, &out, &errb); code != exitInterrupted {
+		t.Fatalf("cancelled update: exit %d want %d (stderr %q)", code, exitInterrupted, errb.String())
+	}
+}

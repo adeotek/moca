@@ -561,16 +561,50 @@ func TestValidateIDTokenKidSelection(t *testing.T) {
 	}
 }
 
-// A JWKS key with a nonsense public exponent is skipped, not used: the
-// whole token is refused rather than verified against a bogus modulus.
+// A JWKS key with a nonsense public exponent or incompatible use/alg is
+// skipped, not used: the whole token is refused rather than verified against a
+// bogus modulus or non-signing key (L-12).
 func TestJWKSExponentSanity(t *testing.T) {
 	f := newFakeAS(t)
-	f.jwksExponent = "AA" // e = 0
-	if _, err := jwksKey(context.Background(), f.srv.Client(), f.srv.URL+"/jwks", "test"); err == nil || !strings.Contains(err.Error(), "no RSA key matches") {
-		t.Fatalf("bogus exponent accepted: %v", err)
+	badExponents := []struct {
+		name string
+		raw  string
+	}{
+		{"zero", base64.RawURLEncoding.EncodeToString([]byte{0})},
+		{"one", base64.RawURLEncoding.EncodeToString([]byte{1})},
+		{"1<<31", base64.RawURLEncoding.EncodeToString([]byte{0x80, 0, 0, 0})},
+		// 9-byte big-endian value 2^64 + 3: e.Int64() wraps to 3 if IsInt64() is not checked.
+		{"overflow-int64", base64.RawURLEncoding.EncodeToString([]byte{1, 0, 0, 0, 0, 0, 0, 0, 3})},
 	}
+	for _, tc := range badExponents {
+		f.jwksExponent = tc.raw
+		if _, err := jwksKey(context.Background(), f.srv.Client(), f.srv.URL+"/jwks", "test"); err == nil || !strings.Contains(err.Error(), "no RSA key matches") {
+			t.Fatalf("%s: bogus exponent accepted: %v", tc.name, err)
+		}
+	}
+	f.jwksExponent = "AA"
 	if _, err := validateIDToken(context.Background(), f.srv.Client(), f.srv.URL+"/jwks", f.srv.URL, "oaiapp_test", "N1", f.idToken("oaiapp_test", "N1")); err == nil {
 		t.Fatal("token verified against a zero exponent")
+	}
+
+	// Non-sig use and non-RS256 alg keys must be skipped even when kid is empty.
+	n := base64.RawURLEncoding.EncodeToString(f.key.N.Bytes())
+	e := base64.RawURLEncoding.EncodeToString(big.NewInt(int64(f.key.E)).Bytes())
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"keys":[`+
+			`{"kty":"RSA","kid":"enc-1","use":"enc","alg":"RS256","n":%q,"e":%q},`+
+			`{"kty":"RSA","kid":"alg-1","use":"sig","alg":"RS512","n":%q,"e":%q}`+
+			`]}`, n, e, n, e)
+	}))
+	defer srv.Close()
+	if _, err := jwksKey(context.Background(), srv.Client(), srv.URL, ""); err == nil {
+		t.Fatal("non-sig or non-RS256 JWK accepted when kid is empty")
+	}
+	if _, err := jwksKey(context.Background(), srv.Client(), srv.URL, "enc-1"); err == nil {
+		t.Fatal("enc JWK accepted for signature verification")
+	}
+	if _, err := jwksKey(context.Background(), srv.Client(), srv.URL, "alg-1"); err == nil {
+		t.Fatal("RS512 JWK accepted for RS256 verification")
 	}
 }
 

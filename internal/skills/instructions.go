@@ -5,6 +5,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"unicode/utf8"
 )
 
 const instructionCap = 32_000
@@ -27,7 +28,11 @@ func LoadInstructions(globalDir, workdir string, trusted bool) ([]Instruction, e
 		}
 		in := Instruction{Path: p, Content: string(b)}
 		if len(in.Content) > instructionCap {
-			in.Content, in.Truncated = in.Content[:instructionCap]+"\n[… truncated at 32K chars]", true
+			cut := instructionCap
+			for cut > 0 && !utf8.RuneStart(in.Content[cut]) {
+				cut--
+			}
+			in.Content, in.Truncated = in.Content[:cut]+"\n[… truncated at 32K chars]", true
 		}
 		out = append(out, in)
 		return true, nil

@@ -39,12 +39,23 @@ func (e *EnvError) Error() string {
 	return fmt.Sprintf("environment variable %s is not set (referenced as %q)", e.Name, e.Ref)
 }
 
+// isValidEnvRef reports whether s is a well-formed "env:VAR" reference.
+func isValidEnvRef(s string) bool {
+	name, ok := strings.CutPrefix(s, envPrefix)
+	return ok && validEnvName(name)
+}
+
 // EnvRefs lists every variable named by an env: reference anywhere in the
-// config. The shell tool removes these from the model's environment (§4).
+// config (including an attached project layer's MCP servers). The shell tool
+// removes these from the model's environment (§4).
 func EnvRefs(c Config) []string {
 	var out []string
 	add := func(s string) {
-		if name, ok := strings.CutPrefix(s, envPrefix); ok && !slices.Contains(out, name) {
+		if !isValidEnvRef(s) {
+			return
+		}
+		name := strings.TrimPrefix(s, envPrefix)
+		if !slices.Contains(out, name) {
 			out = append(out, name)
 		}
 	}
@@ -52,13 +63,19 @@ func EnvRefs(c Config) []string {
 		add(p.APIKey)
 	}
 	add(c.Web.Search.APIKey)
-	for _, s := range c.MCP.Servers {
-		for _, v := range s.Env {
-			add(v)
+	addMCP := func(servers map[string]MCPServer) {
+		for _, s := range servers {
+			for _, v := range s.Env {
+				add(v)
+			}
+			for _, v := range s.Headers {
+				add(v)
+			}
 		}
-		for _, v := range s.Headers {
-			add(v)
-		}
+	}
+	addMCP(c.MCP.Servers)
+	if c.Project != nil {
+		addMCP(c.Project.MCP.Servers)
 	}
 	slices.Sort(out)
 	return out

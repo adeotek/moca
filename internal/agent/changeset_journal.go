@@ -149,7 +149,7 @@ func mcpIndexRead(call llm.ToolCall) bool {
 // for the whole call: a stage or effect that cannot record itself refuses
 // before writing or running.
 func (a *Agent) runTool(ctx context.Context, call llm.ToolCall, use session.Entry) (tools.Result, *session.Journal) {
-	if !a.codemode && (!tools.IsMutatingTool(call.Name) || mcpIndexRead(call)) {
+	if (!a.codemode || call.Name != "codemode") && (!tools.IsMutatingTool(call.Name) || mcpIndexRead(call)) {
 		return a.opts.Tools.Run(ctx, a.opts.Env, call), nil
 	}
 	j, ordinal, jerr := a.openCallJournal(use)

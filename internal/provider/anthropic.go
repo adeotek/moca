@@ -213,6 +213,9 @@ func (a *anthropicAdapter) Stream(ctx context.Context, req llm.Request, emit fun
 			u := ev.Message.Usage
 			out.Usage = llm.Usage{Input: u.Input, CacheRead: u.CacheRead, CacheWrite: u.CacheWrite, Output: u.Output}
 		case "content_block_start":
+			if _, exists := blocks[ev.Index]; exists {
+				return fmt.Errorf("anthropic: stream corruption: duplicate content block index %d", ev.Index)
+			}
 			cb := &llm.ContentBlock{}
 			switch ev.ContentBlock.Type {
 			case "text":

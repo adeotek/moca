@@ -436,6 +436,86 @@ func TestModelTemperatureReachesRequests(t *testing.T) {
 	}
 }
 
+// H-23: non-codemode abort must pair by occurrence (session.RepairPairs) so a
+// reused provider call ID on a later turn still gets a synthetic tool_result
+// and emits ToolEnd for the aborted call rather than the earlier turn's call.
+func TestAbortNonCodemodeReusedCallIDRepairsSecondOccurrence(t *testing.T) {
+	a, _, evs := startTest(t, newScript(t), 40)
+	if a.codemode {
+		t.Fatal("expected non-codemode session")
+	}
+	m1, _ := a.append(session.Entry{Type: session.TypeMessage, Message: &llm.Message{Role: llm.RoleAssistant}})
+	a.append(session.Entry{Type: session.TypeToolUse, ToolUse: &session.ToolUse{
+		MessageID: m1.ID, Call: llm.ToolCall{ID: "call_0", Name: "read", Input: json.RawMessage(`{"path":"a.go"}`)},
+	}})
+	a.append(session.Entry{Type: session.TypeToolResult, ToolResult: &llm.ToolResult{CallID: "call_0", Content: "first result"}})
+
+	m2, _ := a.append(session.Entry{Type: session.TypeMessage, Message: &llm.Message{Role: llm.RoleAssistant}})
+	a.append(session.Entry{Type: session.TypeToolUse, ToolUse: &session.ToolUse{
+		MessageID: m2.ID, Call: llm.ToolCall{ID: "call_0", Name: "shell", Input: json.RawMessage(`{"command":"go test"}`)},
+	}})
+
+	*evs = nil
+	a.abort(session.AbortedByUser)
+
+	entries, err := session.ReadFile(a.Session().Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var results []session.Entry
+	for _, e := range entries {
+		if e.Type == session.TypeToolResult && e.ToolResult != nil && e.ToolResult.CallID == "call_0" {
+			results = append(results, e)
+		}
+	}
+	if len(results) != 2 || !results[1].ToolResult.IsError || results[1].ToolResult.Content != session.AbortedByUser {
+		t.Fatalf("reused call_0 results = %+v, want committed + synthetic abort", results)
+	}
+	var ends []ToolEnd
+	for _, e := range *evs {
+		if te, ok := e.(ToolEnd); ok {
+			ends = append(ends, te)
+		}
+	}
+	if len(ends) != 1 || ends[0].Call.Name != "shell" {
+		t.Fatalf("emitted ToolEnd = %+v, want single ToolEnd for second turn's shell call", ends)
+	}
+}
+
+// L-10: Agent.Totals must be race-free when called concurrently with Run.
+func TestTotalsConcurrentWithRun(t *testing.T) {
+	s := newScript(t,
+		toolTurn([2]string{"ls", `{}`}),
+		toolTurn([2]string{"ls", `{}`}),
+		textTurn("done"),
+	)
+	a, _, _ := startTest(t, s, 40)
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				_, _ = a.Totals()
+			}
+		}
+	}()
+	if _, err := a.Run(context.Background(), "list"); err != nil {
+		close(stop)
+		<-done
+		t.Fatal(err)
+	}
+	close(stop)
+	<-done
+	u, _ := a.Totals()
+	if u.Input == 0 {
+		t.Fatalf("expected non-zero input usage after run, got %+v", u)
+	}
+}
+
 // TestMain isolates the package from this host's real environment: an ambient
 // provider key makes a built-in provider ready, and discovery then calls its
 // real endpoint from a unit test (slow, flaky, and it changes the model lists

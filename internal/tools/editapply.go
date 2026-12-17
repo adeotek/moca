@@ -99,11 +99,31 @@ func joinInts(xs []int) string {
 	return strings.Join(s, ", ")
 }
 
-// replaceExact replaces every exact occurrence; each hunk spans the whole
-// lines touched by one occurrence.
+// splitEOF splits the final segment of text/out matching splitLines' trailing-
+// newline convention so a hunk touching EOF never carries a phantom trailing "".
+func splitEOF(seg string, atStart bool) []string {
+	if atStart {
+		return splitLines(seg)
+	}
+	if seg == "" {
+		return nil
+	}
+	return strings.Split(strings.TrimSuffix(seg, "\n"), "\n")
+}
+
+// replaceExact replaces every exact occurrence; matches whose affected line
+// spans overlap (such as multiple hits on one line with replace_all) are merged
+// into a single hunk so diffs, line counts, and shifts stay disjoint.
 func replaceExact(text, oldS, newS string) (string, []hunk) {
+	type match struct {
+		start, end int
+	}
+	type group struct {
+		ls, le  int
+		matches []match
+	}
 	var sb strings.Builder
-	var hunks []hunk
+	var groups []group
 	off := 0
 	for {
 		i := strings.Index(text[off:], oldS)
@@ -116,24 +136,62 @@ func replaceExact(text, oldS, newS string) (string, []hunk) {
 		if j := strings.IndexByte(text[end:], '\n'); j >= 0 {
 			le = end + j
 		}
-		hunks = append(hunks, hunk{
-			Line: lineOf(text, ls),
-			Old:  strings.Split(text[ls:le], "\n"),
-			New:  strings.Split(text[ls:start]+newS+text[end:le], "\n"),
-		})
+		m := match{start: start, end: end}
+		if n := len(groups); n > 0 && ls <= groups[n-1].le {
+			if le > groups[n-1].le {
+				groups[n-1].le = le
+			}
+			groups[n-1].matches = append(groups[n-1].matches, m)
+		} else {
+			groups = append(groups, group{ls: ls, le: le, matches: []match{m}})
+		}
 		sb.WriteString(text[off:start])
 		sb.WriteString(newS)
 		off = end
 	}
 	sb.WriteString(text[off:])
+
+	hunks := make([]hunk, 0, len(groups))
+	for _, g := range groups {
+		var seg strings.Builder
+		pos := g.ls
+		for _, m := range g.matches {
+			seg.WriteString(text[pos:m.start])
+			seg.WriteString(newS)
+			pos = m.end
+		}
+		seg.WriteString(text[pos:g.le])
+		oldSeg := text[g.ls:g.le]
+		newSeg := seg.String()
+		var oldLines, newLines []string
+		if g.le == len(text) {
+			oldLines = splitEOF(oldSeg, g.ls == 0)
+			newLines = splitEOF(newSeg, g.ls == 0)
+		} else {
+			oldLines = strings.Split(oldSeg, "\n")
+			newLines = strings.Split(newSeg, "\n")
+		}
+		hunks = append(hunks, hunk{
+			Line: lineOf(text, g.ls),
+			Old:  oldLines,
+			New:  newLines,
+		})
+	}
 	return sb.String(), hunks
 }
 
 func indentOf(s string) string { return s[:len(s)-len(strings.TrimLeft(s, " \t"))] }
 
 func replaceFuzzy(text, oldS, newS string) (string, []hunk, error) {
-	fileLines := strings.Split(text, "\n")
 	oldLines := splitLines(oldS)
+	if text == "" || len(oldLines) == 0 {
+		msg := "old_string not found (exact or whitespace-insensitive); re-read the relevant lines and retry with the exact text"
+		if lineNumPrefix.MatchString(oldS) {
+			msg += "; old_string looks like it includes read's `N|` line-number prefixes — drop them"
+		}
+		return "", nil, errors.New(msg)
+	}
+	fileLines := strings.Split(text, "\n")
 	norm := func(s string) string { return strings.TrimSpace(s) }
 	var starts []int
 	for i := 0; i+len(oldLines) <= len(fileLines); i++ {
@@ -224,13 +282,16 @@ func formatDiff(path string, orig, upd []string, hunks []hunk) string {
 		for suf < len(o)-pre && suf < len(n)-pre && o[len(o)-1-suf] == n[len(n)-1-suf] {
 			suf++
 		}
-		oStart := h.Line - 1 + pre // 0-based first changed orig line
+		oStart := min(max(0, h.Line-1+pre), len(orig)) // 0-based first changed orig line
 		oDel := o[pre : len(o)-suf]
 		nAdd := n[pre : len(n)-suf]
+		oEnd := min(len(orig), oStart+len(oDel))
 		ctxA := max(0, oStart-3)
-		ctxB := min(len(orig), oStart+len(oDel)+3)
+		ctxB := min(len(orig), oEnd+3)
 		nStart := ctxA + shift
-		fmt.Fprintf(&sb, "@@ -%d,%d +%d,%d @@\n", ctxA+1, ctxB-ctxA, nStart+1, ctxB-ctxA-len(oDel)+len(nAdd))
+		oldCount := (oStart - ctxA) + len(oDel) + (ctxB - oEnd)
+		newCount := (oStart - ctxA) + len(nAdd) + (ctxB - oEnd)
+		fmt.Fprintf(&sb, "@@ -%d,%d +%d,%d @@\n", ctxA+1, oldCount, nStart+1, newCount)
 		for _, l := range orig[ctxA:oStart] {
 			sb.WriteString(" " + l + "\n")
 		}
@@ -240,7 +301,7 @@ func formatDiff(path string, orig, upd []string, hunks []hunk) string {
 		for _, l := range nAdd {
 			sb.WriteString("+" + l + "\n")
 		}
-		for _, l := range orig[oStart+len(oDel) : ctxB] {
+		for _, l := range orig[oEnd:ctxB] {
 			sb.WriteString(" " + l + "\n")
 		}
 		shift += len(nAdd) - len(oDel)

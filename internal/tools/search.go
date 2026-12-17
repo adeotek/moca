@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io/fs"
-	"os"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -67,7 +66,7 @@ func (searchTool) Run(ctx context.Context, env *Env, input json.RawMessage) Resu
 	var rules []ignoreRule
 	loadIgnores := func(dirAbs, rel string) {
 		for _, n := range []string{".gitignore", ".ignore"} {
-			if b, err := os.ReadFile(filepath.Join(dirAbs, n)); err == nil {
+			if b, err := readRegularPrefix(filepath.Join(dirAbs, n), 1<<20); err == nil && len(b) <= 1<<20 {
 				rules = append(rules, parseIgnore(rel, b)...)
 			}
 		}
@@ -139,8 +138,15 @@ func (searchTool) Run(ctx context.Context, env *Env, input json.RawMessage) Resu
 			skippedLarge++
 			return nil
 		}
-		data, err := os.ReadFile(p)
-		if err != nil || bytes.IndexByte(data[:min(len(data), 8192)], 0) >= 0 {
+		data, err := readRegularPrefix(p, searchMaxFileSize)
+		if err != nil {
+			return nil
+		}
+		if len(data) > searchMaxFileSize {
+			skippedLarge++
+			return nil
+		}
+		if bytes.IndexByte(data[:min(len(data), 8192)], 0) >= 0 {
 			return nil
 		}
 		sc := bufio.NewScanner(bytes.NewReader(data))
@@ -159,7 +165,7 @@ func (searchTool) Run(ctx context.Context, env *Env, input json.RawMessage) Resu
 				break
 			}
 			if len(line) > 300 {
-				line = line[:300] + "…"
+				line = runePrefix(line, 300) + "…"
 			}
 			hits = append(hits, fmt.Sprintf("%s:%d:%s", disp, n, line))
 		}

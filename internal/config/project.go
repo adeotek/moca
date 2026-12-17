@@ -42,6 +42,19 @@ func (p *ProjectConfig) Mode() string {
 	return p.Permissions.DefaultMode
 }
 
+// ResolveAutoClassifier reports whether the auto-mode classifier is enabled.
+// A trusted project file may only tighten (set classifier: false) and can
+// never re-enable a classifier the user disabled (SPECS §4).
+func ResolveAutoClassifier(c Config) bool {
+	if !c.Permissions.Auto.ClassifierOn() {
+		return false
+	}
+	if c.Project != nil && c.Project.Permissions.Auto.Classifier != nil && !*c.Project.Permissions.Auto.Classifier {
+		return false
+	}
+	return true
+}
+
 // LoadProject reads the project file; nil, nil when absent.
 func LoadProject(workdir string) (*ProjectConfig, error) {
 	path := ProjectConfigFile(workdir)

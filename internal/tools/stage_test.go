@@ -1911,3 +1911,160 @@ func TestReceiptsDeriveFromPerTargetOutcomes(t *testing.T) {
 		}
 	})
 }
+
+// allowedOutsideChecker mirrors auto temp-dir / yolo PathChecker: Resolve
+// permits writes under extra (outside root) without Approvable.
+type allowedOutsideChecker struct {
+	root  string
+	extra string
+}
+
+func (c allowedOutsideChecker) Resolve(p string, _ bool) (string, error) {
+	if !filepath.IsAbs(p) {
+		p = filepath.Join(c.root, p)
+	}
+	p = filepath.Clean(p)
+	inRoot := p == c.root || strings.HasPrefix(p, c.root+string(filepath.Separator))
+	inExtra := p == c.extra || strings.HasPrefix(p, c.extra+string(filepath.Separator))
+	if !inRoot && !inExtra {
+		return "", fmt.Errorf("%s is outside allowed roots", p)
+	}
+	return p, nil
+}
+
+func (c allowedOutsideChecker) ReadRoots() []string { return []string{c.root, c.extra} }
+
+// Allowed outside-root edits keep the investigation guard: the singleton path
+// promises the same failing-test rule as the direct edit tool regardless of
+// which writable root the target lives under.
+func TestStageOutsideEditHonoursTheInvestigationGuard(t *testing.T) {
+	root := t.TempDir()
+	extra := t.TempDir()
+	env := &Env{Root: root, Paths: allowedOutsideChecker{root: root, extra: extra}, Reads: NewReadTracker(), Trusted: true, Mode: "auto"}
+	p := filepath.Join(extra, "note.txt")
+	if err := os.WriteFile(p, []byte("old\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if rr := (readTool{}).Run(context.Background(), env, json.RawMessage(fmt.Sprintf(`{"path":%q}`, p))); rr.IsError {
+		t.Fatalf("read: %s", rr.Content)
+	}
+	env.TestFailed, env.TestSeen, env.Searched = true, true, false
+	lane := stageLaneFor(env)
+	if _, cerr := lane.stageEdit(laneArgs(t, map[string]any{"path": p, "old_string": "old", "new_string": "new"})); cerr != nil {
+		t.Fatalf("stage: %+v", cerr)
+	}
+	if _, _, cerr := lane.apply(context.Background()); cerr == nil || cerr.Class != "refused" || !strings.Contains(cerr.Message, "tests are failing") {
+		t.Fatalf("apply = %+v, want the investigation refusal", cerr)
+	}
+	if b, _ := os.ReadFile(p); string(b) != "old\n" {
+		t.Fatalf("the refused outside edit landed: %q", b)
+	}
+}
+
+// Regression test for M-9: allowed outside-root singletons (auto temp dir,
+// yolo) succeed without asking while multi-file batches still refuse them, and
+// ask-write singletons are revalidated after askOutsideWrite.
+func TestStageSingleOutsideAllowedRootSucceeds(t *testing.T) {
+	root := t.TempDir()
+	extra := t.TempDir()
+	env := &Env{Root: root, Paths: allowedOutsideChecker{root: root, extra: extra}, Reads: NewReadTracker(), Trusted: true, Mode: "auto"}
+	env.Ask = func(context.Context, Question) Answer {
+		t.Fatal("an allowed outside root must not prompt on a singleton")
+		return Deny
+	}
+	dst := filepath.Join(extra, "sub", "note.txt")
+	r := stageRun(t, env, `return await tools.stageWrite({path:`+fmt.Sprintf("%q", dst)+`, content:"temp\n"});`)
+	if r.IsError {
+		t.Fatalf("allowed outside singleton failed: %s", r.Content)
+	}
+	if b, err := os.ReadFile(dst); err != nil || string(b) != "temp\n" {
+		t.Fatalf("landed = %q / %v", b, err)
+	}
+	// A multi-file batch touching the outside root is still ineligible.
+	r2 := stageRun(t, env,
+		`await tools.stageWrite({path:"inside.txt", content:"in\n"});`+
+			` await tools.stageWrite({path:`+fmt.Sprintf("%q", filepath.Join(extra, "b.txt"))+`, content:"out\n"}); return 2;`)
+	if !r2.IsError || !strings.Contains(r2.Content, "outside the workdir") {
+		t.Fatalf("batch touching outside root must stay ineligible: %s", r2.Content)
+	}
+}
+
+func TestStageSingleAskWriteRevalidatesAfterApproval(t *testing.T) {
+	root := t.TempDir()
+	prompts := filepath.Join(t.TempDir(), "prompts")
+	if err := os.MkdirAll(prompts, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	env := &Env{Root: root, Paths: askRootChecker{root, prompts}, Reads: NewReadTracker()}
+	existing := filepath.Join(prompts, "existing.md")
+	if err := os.WriteFile(existing, []byte("one\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if rr := (readTool{}).Run(context.Background(), env, json.RawMessage(fmt.Sprintf(`{"path":%q}`, existing))); rr.IsError {
+		t.Fatalf("read: %s", rr.Content)
+	}
+	// Delete the file while the approval prompt is open: revalidate after
+	// askOutsideWrite must catch it and refuse to resurrect the deleted file.
+	env.Ask = func(_ context.Context, _ Question) Answer {
+		_ = os.Remove(existing)
+		return AllowOnce
+	}
+	r := stageRun(t, env, `return await tools.stageEdit({path:`+fmt.Sprintf("%q", existing)+`, old_string:"one", new_string:"two"});`)
+	if !r.IsError || !strings.Contains(r.Content, "disappeared") {
+		t.Fatalf("deleted ask-write target must refuse instead of resurrecting: %s", r.Content)
+	}
+	if _, err := os.Stat(existing); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("deleted ask-write target was resurrected: %v", err)
+	}
+}
+
+// Regression test for L-6: lookup, overlayRead, withinRoot, and revalidate use samePath.
+func TestStageLookupAndOverlayUseSamePath(t *testing.T) {
+	old := caseInsensitiveFS
+	caseInsensitiveFS = true
+	t.Cleanup(func() { caseInsensitiveFS = old })
+
+	env, root := testEnv(t)
+	lane := newStageLane(env, "stage")
+	if _, cerr := lane.stageWrite(laneArgs(t, map[string]any{"path": "Note.txt", "content": "v1\n"})); cerr != nil {
+		t.Fatalf("stage 1: %v", cerr)
+	}
+	// On case-insensitive filesystems (macOS/Windows), a case variant must
+	// deduplicate into the same target and hit overlayRead.
+	if _, cerr := lane.stageWrite(laneArgs(t, map[string]any{"path": "note.txt", "content": "v2\n"})); cerr != nil {
+		t.Fatalf("stage 2: %v", cerr)
+	}
+	if len(lane.targets) != 1 {
+		t.Fatalf("targets = %d, want 1 deduplicated target", len(lane.targets))
+	}
+	rec, ok, cerr := lane.overlayRead(laneArgs(t, map[string]any{"path": "NOTE.TXT"}))
+	if !ok || cerr != nil || !strings.Contains(string(rec), "v2") {
+		t.Fatalf("overlayRead = ok:%v cerr:%v rec:%s", ok, cerr, rec)
+	}
+	// withinRoot must accept case-folded root prefixes too.
+	if !lane.withinRoot(filepath.Join(strings.ToUpper(root), "Note.txt")) {
+		t.Fatalf("withinRoot must match case-variant root on case-insensitive FS")
+	}
+	// revalidate must accept a target whose canonical path matches case-insensitively.
+	lane.targets[0].path = filepath.Join(strings.ToUpper(root), "Note.txt")
+	if err := lane.revalidate(lane.targets[0]); err != nil {
+		t.Fatalf("revalidate rejected case-variant path on case-insensitive FS: %v", err)
+	}
+}
+
+// relWithin's case-insensitive fallback must slice the original path by encoded
+// prefix length, not by len(base): Unicode simple case folding changes byte
+// length (İ 2→1, ẞ 3→2) and the old indexing could return garbage or panic.
+func TestRelWithinCaseInsensitiveUnicodeFold(t *testing.T) {
+	old := caseInsensitiveFS
+	caseInsensitiveFS = true
+	t.Cleanup(func() { caseInsensitiveFS = old })
+
+	sep := string(filepath.Separator)
+	base := sep + "İİİ"
+	abs := sep + "iii" + sep + "x"
+	rel, ok := relWithin(base, abs)
+	if !ok || rel != "x" {
+		t.Fatalf("relWithin(%q, %q) = %q/%v, want x/true", base, abs, rel, ok)
+	}
+}

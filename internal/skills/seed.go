@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"embed"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -143,6 +144,43 @@ func updateSeedOne(fsys fs.FS, name, dir string, dryRun bool) (SeedUpdate, error
 		return up, nil
 	case !fi.IsDir():
 		up.Skipped = "not a directory"
+		return up, nil
+	}
+	// Pre-check every nested directory and target file under dst with Lstat
+	// before modifying anything: a symlinked subdirectory (e.g. references/) or
+	// symlinked target file must be skipped instead of written through.
+	if err := fs.WalkDir(fsys, root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || p == root {
+			return err
+		}
+		rel := strings.TrimPrefix(strings.TrimPrefix(p, root), "/")
+		target := filepath.Join(dst, filepath.FromSlash(rel))
+		lfi, lerr := os.Lstat(target)
+		if errors.Is(lerr, fs.ErrNotExist) {
+			return nil
+		}
+		if lerr != nil {
+			return lerr
+		}
+		if lfi.Mode()&fs.ModeSymlink != 0 {
+			up.Skipped = "symlink"
+			return fs.SkipAll
+		}
+		if d.IsDir() && !lfi.IsDir() {
+			up.Skipped = "not a directory"
+			return fs.SkipAll
+		}
+		if !d.IsDir() && lfi.IsDir() {
+			return fmt.Errorf("%s: target is a directory, not a file", target)
+		}
+		if !d.IsDir() && !lfi.Mode().IsRegular() {
+			return fmt.Errorf("%s: target is not a regular file", target)
+		}
+		return nil
+	}); err != nil {
+		return up, err
+	}
+	if up.Skipped != "" {
 		return up, nil
 	}
 	bundle := map[string]bool{}

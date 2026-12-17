@@ -423,3 +423,93 @@ func TestSameHost(t *testing.T) {
 		}
 	}
 }
+
+// M-29: ExtractBinary must cap total uncompressed bytes read from a .tar.gz so
+// skipping oversized non-moca entries cannot drain unbounded bytes.
+func TestExtractBinaryCapsUncompressedTarGz(t *testing.T) {
+	old := maxArchiveUncompressed
+	maxArchiveUncompressed = 16 << 10
+	t.Cleanup(func() { maxArchiveUncompressed = old })
+
+	// Build a small compressed archive whose first entry ("padding.bin")
+	// inflates past maxArchiveUncompressed before "moca" is reached.
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	pad := make([]byte, 64<<10)
+	if err := tw.WriteHeader(&tar.Header{Name: "padding.bin", Mode: 0o644, Size: int64(len(pad))}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tw.Write(pad); err != nil {
+		t.Fatal(err)
+	}
+	want := []byte("moca")
+	if err := tw.WriteHeader(&tar.Header{Name: "moca", Mode: 0o755, Size: int64(len(want))}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tw.Write(want); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := ExtractBinary(buf.Bytes(), "moca-v9.9.9-linux-amd64.tar.gz"); err == nil || !strings.Contains(err.Error(), "uncompressed limit") {
+		t.Fatalf("decompression bomb: err = %v, want uncompressed limit error", err)
+	}
+
+	// Exact maxArchiveUncompressed+1 landing on the moca entry itself must also fail.
+	var exactBuf bytes.Buffer
+	gz2 := gzip.NewWriter(&exactBuf)
+	tw2 := tar.NewWriter(gz2)
+	// Tar header is 512 bytes; write a moca entry whose end crosses maxArchiveUncompressed.
+	payload := make([]byte, maxArchiveUncompressed-512+1)
+	if err := tw2.WriteHeader(&tar.Header{Name: "moca", Mode: 0o755, Size: int64(len(payload))}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tw2.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	_ = tw2.Close()
+	_ = gz2.Close()
+	if _, err := ExtractBinary(exactBuf.Bytes(), "moca-v9.9.9-linux-amd64.tar.gz"); err == nil || !strings.Contains(err.Error(), "uncompressed limit") {
+		t.Fatalf("exact boundary moca entry: err = %v, want uncompressed limit error", err)
+	}
+
+	// 0-byte extracted binary must be rejected.
+	var emptyBuf bytes.Buffer
+	gz3 := gzip.NewWriter(&emptyBuf)
+	tw3 := tar.NewWriter(gz3)
+	if err := tw3.WriteHeader(&tar.Header{Name: "moca", Mode: 0o755, Size: 0}); err != nil {
+		t.Fatal(err)
+	}
+	_ = tw3.Close()
+	_ = gz3.Close()
+	if _, err := ExtractBinary(emptyBuf.Bytes(), "moca-v9.9.9-linux-amd64.tar.gz"); err == nil || !strings.Contains(err.Error(), "empty") {
+		t.Fatalf("empty moca binary: err = %v, want empty error", err)
+	}
+}
+
+// L-18: semver prerelease numeric identifiers are strictly unsigned ASCII
+// digits; signed tokens like "-1" or "+1" are alphanumeric (greater than any
+// numeric identifier, compared lexically).
+func TestComparePreRejectsSignedNumerics(t *testing.T) {
+	// Numeric "0" < alphanumeric "-1" and "+1".
+	if got := comparePre([]string{"0"}, []string{"-1"}); got >= 0 {
+		t.Fatalf("comparePre([0], [-1]) = %d, want < 0", got)
+	}
+	if got := comparePre([]string{"0"}, []string{"+1"}); got >= 0 {
+		t.Fatalf("comparePre([0], [+1]) = %d, want < 0", got)
+	}
+	// "-1" and "+1" compare lexically ('+' 0x2b < '-' 0x2d), NOT numerically (-1 < +1).
+	if got := comparePre([]string{"+1"}, []string{"-1"}); got >= 0 {
+		t.Fatalf("comparePre([+1], [-1]) = %d, want < 0 (lexical)", got)
+	}
+	// Plain numeric comparison still orders 2 < 10.
+	if got := comparePre([]string{"2"}, []string{"10"}); got >= 0 {
+		t.Fatalf("comparePre([2], [10]) = %d, want < 0", got)
+	}
+}

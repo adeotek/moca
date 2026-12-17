@@ -45,18 +45,21 @@ const (
 type winParam int
 
 const (
-	pSwitch winParam = iota // takes no value
-	pValue                  // takes a value that is not a path
-	pPath                   // takes a path operand it reads
-	pDst                    // takes a path operand it writes
+	pSwitch   winParam = iota // takes no value
+	pValue                    // takes a value that is not a path
+	pPath                     // takes a path operand it reads
+	pDst                      // takes a path operand it writes
+	pSrcWrite                 // takes a source path operand that is modified/moved (guarded write)
+	pNewName                  // takes a Rename-Item -NewName leaf name
 )
 
 // winSpec is one cmdlet's row.
 type winSpec struct {
-	kind   winKind
-	guard  rootGuard           // confined only: which operands are guarded
-	pos    winPos              // positional operand roles
-	params map[string]winParam // parameter names, lowercased, without '-'
+	kind     winKind
+	guard    rootGuard           // confined only: which operands are guarded
+	pos      winPos              // positional operand roles
+	srcWrite bool                // sources are mutated (Move-Item, Rename-Item)
+	params   map[string]winParam // parameter names, lowercased, without '-'
 }
 
 // winCommonParams are the parameters every cmdlet accepts. The switches are
@@ -113,33 +116,33 @@ var winCmdlets = map[string]winSpec{
 	// Reads. Every one of these may read outside the confinement — that lands
 	// in the unsure tier (readOK, as on Unix), never in an allow.
 	"get-childitem": {kind: winKindRead, pos: posReadAll, params: wp(map[string]winParam{
-		"path": pPath, "literalpath": pPath,
+		"path": pPath, "literalpath": pPath, "lp": pPath,
 		"filter": pValue, "include": pValue, "exclude": pValue, "depth": pValue, "attributes": pValue,
 		"recurse": pSwitch, "name": pSwitch, "file": pSwitch, "directory": pSwitch,
 		"hidden": pSwitch, "readonly": pSwitch, "system": pSwitch, "followsymlink": pSwitch,
 	})},
 	"get-item": {kind: winKindRead, pos: posReadAll, params: wp(map[string]winParam{
-		"path": pPath, "literalpath": pPath, "stream": pValue,
+		"path": pPath, "literalpath": pPath, "lp": pPath, "stream": pValue,
 	})},
 	"get-content": {kind: winKindRead, pos: posReadAll, params: wp(map[string]winParam{
-		"path": pPath, "literalpath": pPath,
+		"path": pPath, "literalpath": pPath, "lp": pPath,
 		"readcount": pValue, "totalcount": pValue, "tail": pValue, "head": pValue,
 		"delimiter": pValue, "encoding": pValue, "stream": pValue,
 		"raw": pSwitch, "wait": pSwitch, "asbytestream": pSwitch,
 	})},
 	"select-string": {kind: winKindRead, pos: posPatternThenPaths, params: wp(map[string]winParam{
-		"pattern": pValue, "path": pPath, "literalpath": pPath,
+		"pattern": pValue, "path": pPath, "literalpath": pPath, "lp": pPath,
 		"include": pValue, "exclude": pValue, "context": pValue, "encoding": pValue,
 		"simplematch": pSwitch, "casesensitive": pSwitch, "notmatch": pSwitch,
 		"quiet": pSwitch, "list": pSwitch, "allmatches": pSwitch, "raw": pSwitch,
 	})},
 	"test-path": {kind: winKindRead, pos: posReadAll, params: wp(map[string]winParam{
-		"path": pPath, "literalpath": pPath,
+		"path": pPath, "literalpath": pPath, "lp": pPath,
 		"type": pValue, "filter": pValue, "isvalid": pValue, "pathtype": pValue,
 		"olderthan": pValue, "newerthan": pValue,
 	})},
 	"resolve-path": {kind: winKindRead, pos: posReadAll, params: wp(map[string]winParam{
-		"path": pPath, "literalpath": pPath, "relative": pValue, "relativebasepath": pValue,
+		"path": pPath, "literalpath": pPath, "lp": pPath, "relative": pValue, "relativebasepath": pValue,
 	})},
 
 	// Object-and-pipeline cmdlets: positional words are property names or
@@ -214,13 +217,13 @@ var winCmdlets = map[string]winSpec{
 		"depth": pValue, "ashashtable": pSwitch,
 	})},
 	"convertto-csv": {kind: winKindRead, pos: posNone, params: wp(map[string]winParam{
-		"delimiter": pValue, "useCulture": pSwitch, "notypeinformation": pSwitch,
+		"delimiter": pValue, "useculture": pSwitch, "notypeinformation": pSwitch,
 	})},
 	"convertfrom-csv": {kind: winKindRead, pos: posNone, params: wp(map[string]winParam{
-		"delimiter": pValue, "useCulture": pSwitch,
+		"delimiter": pValue, "useculture": pSwitch,
 	})},
 	"convertto-xml": {kind: winKindRead, pos: posNone, params: wp(map[string]winParam{
-		"depth": pValue, "as": pValue, "inputobject": pValue, "noTypeInformation": pSwitch,
+		"depth": pValue, "as": pValue, "inputobject": pValue, "notypeinformation": pSwitch,
 	})},
 	"convertfrom-xml": {kind: winKindRead, pos: posNone, params: wp(nil)},
 
@@ -243,35 +246,35 @@ var winCmdlets = map[string]winSpec{
 	// (Unix guardNone) and asks for the ones that write into a file (the Unix
 	// tee/set-content shape, writeTargets allowRoot=false).
 	"new-item": {kind: winKindConfined, guard: guardNone, pos: posFirstWrite, params: wp(map[string]winParam{
-		"path": pPath, "name": pDst, "itemtype": pValue, "value": pValue,
+		"path": pDst, "name": pDst, "itemtype": pValue, "type": pValue, "value": pValue, "target": pValue,
 	})},
 	"copy-item": {kind: winKindConfined, guard: guardNone, pos: posSrcsDst, params: wp(map[string]winParam{
-		"path": pPath, "literalpath": pPath, "destination": pDst,
+		"path": pPath, "literalpath": pPath, "lp": pPath, "destination": pDst,
 		"container": pSwitch, "recurse": pSwitch,
 		"filter": pValue, "include": pValue, "exclude": pValue,
 	})},
-	"move-item": {kind: winKindConfined, guard: guardNone, pos: posSrcsDst, params: wp(map[string]winParam{
-		"path": pPath, "literalpath": pPath, "destination": pDst, "recurse": pSwitch,
+	"move-item": {kind: winKindConfined, guard: guardSources, pos: posSrcsDst, srcWrite: true, params: wp(map[string]winParam{
+		"path": pSrcWrite, "literalpath": pSrcWrite, "lp": pSrcWrite, "destination": pDst, "recurse": pSwitch,
 		"filter": pValue, "include": pValue, "exclude": pValue,
 	})},
-	"rename-item": {kind: winKindConfined, guard: guardNone, pos: posSrcsDst, params: wp(map[string]winParam{
-		"path": pPath, "literalpath": pPath, "destination": pDst, "newname": pValue,
+	"rename-item": {kind: winKindConfined, guard: guardSources, pos: posSrcsDst, srcWrite: true, params: wp(map[string]winParam{
+		"path": pSrcWrite, "literalpath": pSrcWrite, "lp": pSrcWrite, "destination": pDst, "newname": pNewName,
 	})},
 	"set-content": {kind: winKindConfined, guard: guardAll, pos: posFirstWrite, params: wp(map[string]winParam{
-		"path": pDst, "literalpath": pDst, "value": pValue, "encoding": pValue, "stream": pValue,
+		"path": pDst, "literalpath": pDst, "lp": pDst, "value": pValue, "encoding": pValue, "stream": pValue,
 		"nonewline": pSwitch, "append": pSwitch, "asbytestream": pSwitch,
 	})},
 	"add-content": {kind: winKindConfined, guard: guardAll, pos: posFirstWrite, params: wp(map[string]winParam{
-		"path": pDst, "literalpath": pDst, "value": pValue, "encoding": pValue, "stream": pValue,
+		"path": pDst, "literalpath": pDst, "lp": pDst, "value": pValue, "encoding": pValue, "stream": pValue,
 		"nonewline": pSwitch, "append": pSwitch, "asbytestream": pSwitch,
 	})},
 	"out-file": {kind: winKindConfined, guard: guardAll, pos: posFirstWrite, params: wp(map[string]winParam{
-		"path": pDst, "literalpath": pDst, "filepath": pDst,
+		"path": pDst, "literalpath": pDst, "lp": pDst, "filepath": pDst,
 		"encoding": pValue, "width": pValue,
 		"append": pSwitch, "nonewline": pSwitch, "noclobber": pSwitch,
 	})},
 	"tee-object": {kind: winKindConfined, guard: guardAll, pos: posFirstWrite, params: wp(map[string]winParam{
-		"path": pDst, "literalpath": pDst, "filepath": pDst,
+		"path": pDst, "literalpath": pDst, "lp": pDst, "filepath": pDst,
 		"variable": pValue, "encoding": pValue, "append": pSwitch,
 	})},
 }
@@ -291,7 +294,25 @@ const (
 	opData = iota
 	opRead
 	opWrite
+	opSrcWrite
+	opNewName
+	opMaybeWrite
 )
+
+// winPathLike reports a literal extra positional word that could be a path
+// (an array destination element flattened by the parser): it carries a
+// separator, a drive letter, or a path-relative spelling. Plain content strings
+// (a positional -Value) are not path-like.
+func winPathLike(text string) bool {
+	t := strings.TrimSpace(strings.Trim(text, `"'`))
+	if t == "" {
+		return false
+	}
+	if strings.ContainsAny(t, `/\`) || (len(t) >= 2 && t[1] == ':') {
+		return true
+	}
+	return strings.HasPrefix(t, ".") || strings.HasPrefix(t, "~") || strings.HasPrefix(t, "$")
+}
 
 // winCanon resolves an alias to its cmdlet.
 func winCanon(name string) string {
@@ -325,10 +346,16 @@ func winVerdict(ws []Word, conf pathFunc) (autoVerdict, bool) {
 	case winKindRead:
 		return winReadVerdict(ws[1:], spec, conf), true
 	case winKindConfined:
-		return winConfinedVerdict(ws[1:], spec, conf), true
+		return winConfinedVerdict(name, ws[1:], spec, conf), true
 	case winKindFilter:
-		// Reached only when the args carry no scriptblock (winVerdict asked
-		// above), so there is no code to run.
+		// Reached only when the args carry no literal scriptblock syntax,
+		// but any non-literal argument (e.g. a parsed scriptblock or `$sb`
+		// variable) may still carry executable code: ask every time.
+		for _, a := range ws[1:] {
+			if !a.Literal {
+				return autoAsk, true
+			}
+		}
 		return autoAllow, true
 	default:
 		return autoUnsure, false
@@ -338,7 +365,7 @@ func winVerdict(ws []Word, conf pathFunc) (autoVerdict, bool) {
 // winReadVerdict judges a read cmdlet: every path operand must be readable,
 // and a read outside the confinement is the classifier's call (as on Unix).
 func winReadVerdict(args []Word, spec winSpec, conf pathFunc) autoVerdict {
-	ops, v := winOperands(args, spec)
+	ops, _, v := winOperands(args, spec)
 	for _, op := range ops {
 		if op.role != opRead {
 			continue
@@ -348,30 +375,67 @@ func winReadVerdict(args []Word, spec winSpec, conf pathFunc) autoVerdict {
 	return v
 }
 
+// winResolveParam matches a PowerShell parameter name against spec.params:
+// exact match first, then an unambiguous prefix abbreviation (matching
+// PowerShell's own parameter binder).
+func winResolveParam(name string, params map[string]winParam) (string, winParam, bool) {
+	if p, ok := params[name]; ok {
+		return name, p, true
+	}
+	if name == "" {
+		return "", 0, false
+	}
+	var match string
+	var mp winParam
+	n := 0
+	for full, p := range params {
+		if strings.HasPrefix(full, name) {
+			match, mp, n = full, p, n+1
+		}
+	}
+	if n == 1 {
+		return match, mp, true
+	}
+	return "", 0, false
+}
+
 // winOperands splits a cmdlet's arguments into positional operands (with their
 // roles) and a verdict for the parameters it could not model. A parameter is
 // consumed with its value; an attached value (`-Path:x`) is judged on its raw
 // text, because a non-literal word still says whether it is absolute.
-func winOperands(args []Word, spec winSpec) ([]winOp, autoVerdict) {
+func winOperands(args []Word, spec winSpec) ([]winOp, bool, autoVerdict) {
 	var ops []winOp
 	v := autoAllow
+	hasPattern, hasDst, recursive, afterDash := false, false, false, false
 	for i := 0; i < len(args); i++ {
 		a := args[i]
-		if strings.HasPrefix(a.Text, "-") && a.Text != "-" && a.Text != "--" {
+		if !afterDash && a.Literal && a.Text == "--" {
+			afterDash = true
+			continue
+		}
+		if !afterDash && strings.HasPrefix(a.Text, "-") && a.Text != "-" {
 			name, _, has := winParamName(a.Text)
-			p, known := spec.params[name]
+			full, p, known := winResolveParam(name, spec.params)
 			if !known {
 				v = v.and(autoUnsure)
 				continue
 			}
+			if full == "pattern" {
+				hasPattern = true
+			}
+			if full == "recurse" {
+				recursive = true
+			}
+			if p == pDst || p == pNewName {
+				hasDst = true
+			}
 			if has {
 				// `-Name:value`: the value rides in the word, so it cannot be
-				// placed — but a write target that names a drive or provider
-				// path still asks, which is the one fact the text carries.
+				// placed — but a write target still asks.
 				switch p {
 				case pPath:
 					v = v.and(autoUnsure)
-				case pDst:
+				case pDst, pSrcWrite, pNewName:
 					v = v.and(autoAsk)
 				}
 				continue
@@ -382,12 +446,19 @@ func winOperands(args []Word, spec winSpec) ([]winOp, autoVerdict) {
 				if i+1 < len(args) {
 					i++
 				}
-			case pPath, pDst:
+			case pPath, pDst, pSrcWrite, pNewName:
 				if i+1 < len(args) {
 					i++
-					role := opRead
-					if p == pDst {
+					var role int
+					switch p {
+					case pDst:
 						role = opWrite
+					case pSrcWrite:
+						role = opSrcWrite
+					case pNewName:
+						role = opNewName
+					default:
+						role = opRead
 					}
 					ops = append(ops, winOp{w: args[i], role: role, set: true})
 				}
@@ -396,14 +467,22 @@ func winOperands(args []Word, spec winSpec) ([]winOp, autoVerdict) {
 		}
 		ops = append(ops, winOp{w: a})
 	}
-	winRoles(ops, spec.pos)
-	return ops, v
+	winRoles(ops, spec.pos, spec.srcWrite, hasPattern, hasDst)
+	return ops, recursive, v
 }
 
 // winRoles assigns each positional operand its role from the row's winPos. An
 // operand a parameter already placed keeps that role: `Select-String -Path *.go
-// -Pattern x` must judge the glob, not relabel the pattern as the path.
-func winRoles(ops []winOp, pos winPos) {
+// -Pattern x` must judge the glob, not relabel the pattern as the path, and
+// `Select-String -Pattern x C:\etc\hosts` knows the pattern was already supplied.
+func winRoles(ops []winOp, pos winPos, srcWrite, hasPattern, hasDst bool) {
+	lastUnset := -1
+	for i := range ops {
+		if !ops[i].set {
+			lastUnset = i
+		}
+	}
+	unsetIdx := 0
 	for i := range ops {
 		if ops[i].set {
 			continue
@@ -412,26 +491,33 @@ func winRoles(ops []winOp, pos winPos) {
 		case posReadAll:
 			ops[i].role = opRead
 		case posPatternThenPaths:
-			if i == 0 {
+			if !hasPattern && unsetIdx == 0 {
 				ops[i].role = opData
 			} else {
 				ops[i].role = opRead
 			}
 		case posSrcsDst:
-			if i == len(ops)-1 {
+			if !hasDst && i == lastUnset {
 				ops[i].role = opWrite
+			} else if srcWrite {
+				ops[i].role = opSrcWrite
 			} else {
 				ops[i].role = opRead
 			}
 		case posFirstWrite:
-			if i == 0 {
+			if !hasDst && unsetIdx == 0 {
 				ops[i].role = opWrite
 			} else {
-				ops[i].role = opData
+				// A PowerShell array argument is flattened by the parser into
+				// separate plain values (`-Path a,b` → `-Path a b`), so an
+				// extra positional may be another destination element or a
+				// positional -Value; judge the path-like ones as writes.
+				ops[i].role = opMaybeWrite
 			}
 		default: // posNone
 			ops[i].role = opData
 		}
+		unsetIdx++
 	}
 }
 
@@ -459,17 +545,16 @@ func winOperand(w Word, conf pathFunc, write, guarded bool) autoVerdict {
 			// (which cannot place it either). This is the existing `tee` rule.
 			return autoAsk
 		}
-		if relGlob(w.Text) {
+		if relGlobOK(w.Text, conf) {
 			// A relative wildcard read: `dir *.go`, `Get-ChildItem *.go`,
-			// `Select-String -Path *.go`. It can name only what is inside the
-			// workdir (relGlob refuses `..`, a drive, a provider, a root), the
-			// same guarantee a literal relative path gets.
+			// `Select-String -Path *.go`. Its static prefix resolved inside
+			// the confinement and relGlob refuses `..`, drives, providers, roots.
 			return autoAllow
 		}
 		return autoUnsure
 	}
 	if write {
-		switch conf(w.Text, true) {
+		switch conf(strings.Trim(w.Text, `"'`), true) {
 		case pathOK:
 			return autoAllow
 		case pathRoot:
@@ -488,27 +573,111 @@ func winOperand(w Word, conf pathFunc, write, guarded bool) autoVerdict {
 	return autoUnsure
 }
 
-// winConfinedVerdict judges a writer: every source must be readable, every
-// destination must be a literal path inside the workdir or a temp root, and a
-// recursive copy or move onto the workdir root is the classifier's call — a
-// tree merged into the root may carry a .git (the Unix `cp -r evil/. .` rule).
-func winConfinedVerdict(args []Word, spec winSpec, conf pathFunc) autoVerdict {
-	ops, v := winOperands(args, spec)
-	guarded := spec.guard != guardNone
-	mergeRoot := spec.pos == posSrcsDst && winRecursive(args)
-	for i, op := range ops {
-		if op.role == opData {
+// winNewNameOperand validates a Rename-Item -NewName value: it must be a
+// literal single path component (no separators, drive colons, `..`, or `.git`).
+func winNewNameOperand(w Word, conf pathFunc) autoVerdict {
+	if !w.Literal {
+		return autoAsk
+	}
+	t := strings.Trim(w.Text, `"'`)
+	if t == "" || t == "." || t == ".." || strings.ContainsAny(t, `/\:`) || gitComponent(t) {
+		return autoAsk
+	}
+	if conf(t, true) != pathOK {
+		return autoAsk
+	}
+	return autoAllow
+}
+
+// winConfinedVerdict judges a writer: every source must be readable (or a
+// confined guarded write for Move-Item/Rename-Item), every destination must be
+// a literal path inside the workdir or a temp root, and a recursive copy or
+// any move onto the workdir root is the classifier's call — a tree merged into
+// the root may carry a .git (the Unix `cp -r evil/. .` / `mv evil .` rule).
+func winConfinedVerdict(name string, args []Word, spec winSpec, conf pathFunc) autoVerdict {
+	if name == "new-item" && winNewItemLinks(args, spec.params) {
+		return autoAsk
+	}
+	ops, recursive, v := winOperands(args, spec)
+	mergeRoot := name == "move-item" || (name == "copy-item" && (recursive || winRecursive(args)))
+	for _, op := range ops {
+		switch op.role {
+		case opData:
 			continue
+		case opNewName:
+			v = v.and(winNewNameOperand(op.w, conf))
+		case opSrcWrite:
+			// Source of Move-Item/Rename-Item: write-checked and root-guarded.
+			v = v.and(winOperand(op.w, conf, true, true))
+		case opWrite:
+			guarded := spec.guard == guardAll
+			ov := winOperand(op.w, conf, true, guarded)
+			if mergeRoot && op.w.Literal && conf(strings.Trim(op.w.Text, `"'`), true) == pathRoot {
+				ov = autoUnsure // the classifier judges it, as on Unix
+			}
+			v = v.and(ov)
+		case opMaybeWrite:
+			// Extra positional operand: an array destination element (literal
+			// values from a flattened all-constant array) or ordinary data
+			// (a positional -Value). A non-literal one may be a wildcard or a
+			// dynamic array destination (e.g. Set-Content safe,..\* — the
+			// wildcard marks the element non-literal), so it cannot be waved
+			// through as data. A path-like one is write-checked; after a cd
+			// every relative spelling is path-like too (conf("") is pathOut).
+			if !op.w.Literal {
+				v = v.and(autoAsk)
+				continue
+			}
+			t := strings.Trim(op.w.Text, `"'`)
+			if !winPathLike(op.w.Text) && conf(".", true) != pathOut && (strings.ContainsRune(t, ':') || conf(t, true) == pathOK) {
+				continue // plain content value (not a bare symlink/outside/.git path)
+			}
+			v = v.and(winOperand(op.w, conf, true, spec.guard == guardAll))
+		default: // opRead
+			v = v.and(winOperand(op.w, conf, false, false))
 		}
-		write := op.role == opWrite
-		ov := winOperand(op.w, conf, write, guarded)
-		if write && mergeRoot && i == len(ops)-1 && op.w.Literal &&
-			conf(op.w.Text, true) == pathRoot {
-			ov = autoUnsure // the classifier judges it, as on Unix
-		}
-		v = v.and(ov)
 	}
 	return v
+}
+
+// winNewItemLinks reports whether a New-Item call requests a filesystem link
+// (HardLink, SymbolicLink, Junction) or an unknowable -ItemType/-Type: creating
+// a link with -Value/-Target pointing outside the workdir escapes the jail.
+func winNewItemLinks(args []Word, params map[string]winParam) bool {
+	isLinkType := func(val string) bool {
+		switch strings.ToLower(strings.Trim(val, `"'`)) {
+		case "hardlink", "symboliclink", "junction":
+			return true
+		}
+		return false
+	}
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a.Literal && a.Text == "--" {
+			break
+		}
+		if !strings.HasPrefix(a.Text, "-") || a.Text == "-" {
+			continue
+		}
+		pname, attached, has := winParamName(a.Text)
+		full, _, known := winResolveParam(pname, params)
+		if !known || (full != "itemtype" && full != "type") {
+			continue
+		}
+		if has {
+			if !a.Literal || isLinkType(attached) {
+				return true
+			}
+			continue
+		}
+		if i+1 < len(args) {
+			i++
+			if !args[i].Literal || isLinkType(args[i].Text) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // winRecursive reports a recursive cmdlet invocation (-Recurse / -r).

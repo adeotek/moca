@@ -39,10 +39,6 @@ import (
 var psWrapper string
 
 const (
-	// psTimeout bounds one request. The spike measured 41-67 ms on a warm sidecar
-	// and ~400 ms for a 200-line script through a fresh child; 5 s is a wedge, not
-	// a slow parse.
-	psTimeout = 5 * time.Second
 	// psMaxResponse caps one response. A 200-line script with 400 commands is 25 KiB,
 	// so 1 MiB is four orders of magnitude of headroom for a script the analyser
 	// should refuse to reason about anyway.
@@ -50,6 +46,13 @@ const (
 )
 
 var (
+	// psTimeout bounds one request. The spike measured 41-67 ms on a warm sidecar
+	// and ~400 ms for a 200-line script through a fresh child; 5 s is a wedge, not
+	// a slow parse.
+	psTimeout = 5 * time.Second
+	// psKillGrace bounds the join of the stdout reader after a timed-out child
+	// is killed and, if it still lingers, after closing the stdout pipe.
+	psKillGrace        = time.Second
 	errPSNoInterpreter = errors.New("powershell parse: no pwsh or powershell.exe")
 	errPSTooLarge      = errors.New("powershell parse: response over 1 MiB")
 	errPSTimeout       = errors.New("powershell parse: timed out")
@@ -58,18 +61,20 @@ var (
 // psArg is one command element, as the wrapper emits it: a parameter (with a value
 // only for `-Param:value`), a plain value, or an element whose value is unknowable.
 type psArg struct {
-	Param   string  `json:"p"` // parameter name without the leading `-`
-	Value   *string `json:"v"` // value, for a parameter and for a bare word
-	Quoted  bool    `json:"q"` // not a bareword: the user quoted it
-	Numeric bool    `json:"n"` // a numeric constant
-	Dynamic string  `json:"d"` // the AST node kind whose value cannot be known
+	Param   string  `json:"p"`             // parameter name without the leading `-`
+	Value   *string `json:"v"`             // value, for a parameter and for a bare word
+	Quoted  bool    `json:"q"`             // not a bareword: the user quoted it
+	Numeric bool    `json:"n"`             // a numeric constant
+	Dynamic string  `json:"d"`             // the AST node kind whose value cannot be known
+	Arr     []psArg `json:"arr,omitempty"` // constant elements of an ArrayLiteralAst
 }
 
 // psWrite is a file redirection target: `>` and `>>` only. A stream merge (`2>&1`)
 // is not a write and does not appear here.
 type psWrite struct {
-	Target string `json:"t"`
-	Append bool   `json:"a"`
+	Target  string `json:"t"`
+	Append  bool   `json:"a"`
+	Literal *bool  `json:"lit,omitempty"` // true iff Location was a StringConstantExpressionAst
 }
 
 // psCmd is one parsed command. Static is the mapper's gate: false means at least one
@@ -79,12 +84,15 @@ type psCmd struct {
 	Name   string  `json:"n"`
 	Static bool    `json:"k"`
 	Args   []psArg `json:"a"`
+	Op     string  `json:"op,omitempty"` // "&" or "." when invoked via call/dot-source operator
 }
 
 // psPayload is the wrapper's reply.
 type psPayload struct {
 	Errors  []string  `json:"e"`
 	Dynamic bool      `json:"dyn"`
+	Exec    bool      `json:"x"`
+	Assign  bool      `json:"asgn"`
 	Writes  []psWrite `json:"w"`
 	Cmds    []psCmd   `json:"c"`
 }
@@ -93,7 +101,9 @@ type psPayload struct {
 type parsedScript struct {
 	Cmds    []psCmd
 	Writes  []psWrite
-	Dynamic bool // some scriptblock/subexpression/array/variable exists: ask once
+	Dynamic bool // some scriptblock/subexpression/array/variable/member-invoke exists
+	Exec    bool // non-CommandAst executable/control-flow node (InvokeMember, Type, loops, scriptblock, subexpr)
+	Assign  bool // AssignmentStatementAst present: taints subsequent commands
 }
 
 // psParseError is the wrapper answering "I read this and it is broken". It is
@@ -188,12 +198,13 @@ var psDefault = &psSidecar{}
 // when it cannot be kept alive. The spike says the difference is 293 ms vs 67 ms on
 // PowerShell 5.1, which is why the child is kept.
 type psSidecar struct {
-	mu     sync.Mutex
-	cmd    *exec.Cmd
-	in     io.WriteCloser
-	out    *bufio.Reader
-	path   string // resolved interpreter, "" until the first lookup
-	closed bool
+	mu      sync.Mutex
+	cmd     *exec.Cmd
+	in      io.WriteCloser
+	out     *bufio.Reader
+	outPipe io.ReadCloser // stdout pipe; closed to unblock a wedged reader
+	path    string        // resolved interpreter, "" until the first lookup
+	closed  bool
 }
 
 // parse answers from the sidecar, restarting it once if it broke, and falls back to a
@@ -245,20 +256,62 @@ func (p *psSidecar) request(script string) ([]byte, error) {
 	}
 	ch := make(chan reply, 1)
 	go func() {
-		b, err := p.out.ReadBytes('\n')
+		b, err := readLineLimited(p.out, psMaxResponse)
 		ch <- reply{b, err}
 	}()
 	select {
 	case r := <-ch:
 		if r.err != nil {
+			if errors.Is(r.err, errPSTooLarge) {
+				return nil, errPSTooLarge
+			}
 			return nil, fmt.Errorf("powershell parse: read: %w", r.err)
-		}
-		if len(r.b) > psMaxResponse {
-			return nil, errPSTooLarge
 		}
 		return bytes.TrimSpace(r.b), nil
 	case <-time.After(psTimeout):
+		// Kill the wedged child and join the reader goroutine before returning
+		// so stop()'s cmd.Wait() never races with a live StdoutPipe read. The
+		// join is bounded: if the kill fails or a descendant keeps stdout open,
+		// close the pipe and wait one more grace instead of blocking forever
+		// while holding p.mu (which would wedge every later parse).
+		var killErr error
+		if p.cmd != nil && p.cmd.Process != nil {
+			killErr = p.cmd.Process.Kill()
+		}
+		select {
+		case <-ch:
+		case <-time.After(psKillGrace):
+			if p.outPipe != nil {
+				_ = p.outPipe.Close()
+			}
+			select {
+			case <-ch:
+			case <-time.After(psKillGrace):
+			}
+		}
+		if killErr != nil {
+			return nil, fmt.Errorf("%w (kill: %v)", errPSTimeout, killErr)
+		}
 		return nil, errPSTimeout
+	}
+}
+
+// readLineLimited reads one '\n'-terminated line from r without buffering more
+// than max bytes in memory.
+func readLineLimited(r *bufio.Reader, max int) ([]byte, error) {
+	var buf []byte
+	for {
+		frag, err := r.ReadSlice('\n')
+		if len(buf)+len(frag) > max {
+			return nil, errPSTooLarge
+		}
+		buf = append(buf, frag...)
+		if err == nil {
+			return buf, nil
+		}
+		if !errors.Is(err, bufio.ErrBufferFull) {
+			return nil, err
+		}
 	}
 }
 
@@ -304,7 +357,7 @@ func (p *psSidecar) start() error {
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("powershell parse: start: %w", err)
 	}
-	p.cmd, p.in, p.out = cmd, in, bufio.NewReaderSize(stdout, 1<<16)
+	p.cmd, p.in, p.out, p.outPipe = cmd, in, bufio.NewReaderSize(stdout, 1<<16), stdout
 	return nil
 }
 
@@ -314,6 +367,9 @@ func (p *psSidecar) start() error {
 func (p *psSidecar) stop() {
 	if p.in != nil {
 		_ = p.in.Close()
+	}
+	if p.outPipe != nil {
+		_ = p.outPipe.Close()
 	}
 	if p.cmd != nil {
 		done := make(chan struct{})
@@ -330,7 +386,7 @@ func (p *psSidecar) stop() {
 			<-done
 		}
 	}
-	p.cmd, p.in, p.out = nil, nil, nil
+	p.cmd, p.in, p.out, p.outPipe = nil, nil, nil, nil
 }
 
 // Close ends the sidecar for good: later parses use a child per call.
@@ -394,7 +450,7 @@ func decodePS(raw []byte) (parsedScript, error) {
 	if len(pl.Errors) > 0 {
 		return parsedScript{}, psParseError{Msgs: pl.Errors}
 	}
-	return parsedScript{Cmds: pl.Cmds, Writes: pl.Writes, Dynamic: pl.Dynamic}, nil
+	return parsedScript{Cmds: pl.Cmds, Writes: pl.Writes, Dynamic: pl.Dynamic, Exec: pl.Exec, Assign: pl.Assign}, nil
 }
 
 // limitedBuf stops a runaway reply from being buffered in full.
@@ -405,9 +461,9 @@ type limitedBuf struct {
 }
 
 func (l *limitedBuf) Write(b []byte) (int, error) {
-	if l.buf.Len()+len(b) > l.max {
+	if l.over || l.buf.Len()+len(b) > l.max {
 		l.over = true
-		return 0, nil // swallow: the caller reports the failure once the child exits
+		return len(b), nil // satisfy io.Writer without buffering past max
 	}
 	return l.buf.Write(b)
 }

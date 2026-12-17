@@ -41,28 +41,31 @@ func cacheFiles(t *testing.T, c *ModelsCache) []string {
 func TestModelsCacheTTLAndBaseURL(t *testing.T) {
 	c, now := newTestCache(t)
 	const base = "https://gw.example/api/v1"
-	if err := c.Put("gw", base, []CachedModel{{ID: "m", Ctx: 1000}}); err != nil {
+	if err := c.Put("gw", base, "api_key", []CachedModel{{ID: "m", Ctx: 1000}}); err != nil {
 		t.Fatal(err)
 	}
-	if models, found, fresh := c.Load("gw", base); !found || !fresh || len(models) != 1 || models[0].ID != "m" {
+	if models, found, fresh := c.Load("gw", base, "api_key"); !found || !fresh || len(models) != 1 || models[0].ID != "m" {
 		t.Fatalf("fresh entry: %v %v %v", models, found, fresh)
 	}
 	*now = now.Add(23*time.Hour + 59*time.Minute)
-	if _, _, fresh := c.Load("gw", base); !fresh {
+	if _, _, fresh := c.Load("gw", base, "api_key"); !fresh {
 		t.Fatal("23h59m must still be fresh")
 	}
 	*now = now.Add(2 * time.Minute) // 24h01m
-	models, found, fresh := c.Load("gw", base)
+	models, found, fresh := c.Load("gw", base, "api_key")
 	if fresh {
 		t.Fatal("past 24h must be stale")
 	}
 	if !found || len(models) != 1 {
 		t.Fatal("a stale entry is still an entry, and it returns its rows (served while refetching)")
 	}
-	if _, found, _ := c.Load("gw", "https://other.example/v1"); found {
+	if _, found, _ := c.Load("gw", "https://other.example/v1", "api_key"); found {
 		t.Fatal("a changed base URL invalidates the entry")
 	}
-	if _, found, _ := c.Load("other-provider", base); found {
+	if _, found, _ := c.Load("gw", base, "oauth"); found {
+		t.Fatal("a changed auth mode invalidates the entry")
+	}
+	if _, found, _ := c.Load("other-provider", base, "api_key"); found {
 		t.Fatal("entries are per provider")
 	}
 }
@@ -71,10 +74,10 @@ func TestModelsCacheTTLAndBaseURL(t *testing.T) {
 // list, and losing one file costs only that provider's refetch.
 func TestModelsCacheOneFilePerProvider(t *testing.T) {
 	c, _ := newTestCache(t)
-	if err := c.Put("anthropic", "https://a", []CachedModel{{ID: "claude-x"}}); err != nil {
+	if err := c.Put("anthropic", "https://a", "api_key", []CachedModel{{ID: "claude-x"}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.Put("openrouter", "https://o", []CachedModel{{ID: "vendor/y"}}); err != nil {
+	if err := c.Put("openrouter", "https://o", "api_key", []CachedModel{{ID: "vendor/y"}}); err != nil {
 		t.Fatal(err)
 	}
 	if got := strings.Join(cacheFiles(t, c), ","); got != "anthropic.json,openrouter.json" {
@@ -90,7 +93,7 @@ func TestModelsCacheOneFilePerProvider(t *testing.T) {
 	if err := os.Remove(filepath.Join(c.Dir(), "openrouter.json")); err != nil {
 		t.Fatal(err)
 	}
-	if models, found, fresh := c.Load("anthropic", "https://a"); !found || !fresh || len(models) != 1 {
+	if models, found, fresh := c.Load("anthropic", "https://a", "api_key"); !found || !fresh || len(models) != 1 {
 		t.Fatal("removing one provider's file must leave the others")
 	}
 }
@@ -102,7 +105,7 @@ func TestModelsCacheFileNamesAreSafe(t *testing.T) {
 	c, _ := newTestCache(t)
 	names := []string{"my/gw", "..", `a:b\c`, "Ünï"}
 	for _, n := range names {
-		if err := c.Put(n, "https://x", []CachedModel{{ID: "m-" + n}}); err != nil {
+		if err := c.Put(n, "https://x", "api_key", []CachedModel{{ID: "m-" + n}}); err != nil {
 			t.Fatalf("%q: %v", n, err)
 		}
 	}
@@ -120,7 +123,7 @@ func TestModelsCacheFileNamesAreSafe(t *testing.T) {
 		t.Fatalf("a name escaped the cache dir: %q", sib)
 	}
 	for _, n := range names {
-		if models, found, fresh := c.Load(n, "https://x"); !found || !fresh || len(models) != 1 || models[0].ID != "m-"+n {
+		if models, found, fresh := c.Load(n, "https://x", "api_key"); !found || !fresh || len(models) != 1 || models[0].ID != "m-"+n {
 			t.Fatalf("%q does not round-trip: %v %v %v", n, models, found, fresh)
 		}
 	}
@@ -130,7 +133,7 @@ func TestModelsCacheFileNamesAreSafe(t *testing.T) {
 // system "GW" and "gw" share a file, and one must never read as the other.
 func TestModelsCacheFileOfAnotherProviderIsAMiss(t *testing.T) {
 	c, _ := newTestCache(t)
-	if err := c.Put("gw", "https://x", []CachedModel{{ID: "m"}}); err != nil {
+	if err := c.Put("gw", "https://x", "api_key", []CachedModel{{ID: "m"}}); err != nil {
 		t.Fatal(err)
 	}
 	b, err := os.ReadFile(filepath.Join(c.Dir(), "gw.json"))
@@ -140,14 +143,14 @@ func TestModelsCacheFileOfAnotherProviderIsAMiss(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(c.Dir(), "other.json"), b, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if models, found, _ := c.Load("other", "https://x"); found || len(models) != 0 {
+	if models, found, _ := c.Load("other", "https://x", "api_key"); found || len(models) != 0 {
 		t.Fatalf("gw's list was read as other's: %v", models)
 	}
 }
 
 func TestModelsCacheFileShape(t *testing.T) {
 	c, _ := newTestCache(t)
-	if err := c.Put("gw", "https://gw", []CachedModel{{ID: "m", CostKnown: true}}); err != nil {
+	if err := c.Put("gw", "https://gw", "api_key", []CachedModel{{ID: "m", CostKnown: true}}); err != nil {
 		t.Fatal(err)
 	}
 	path := filepath.Join(c.Dir(), "gw.json")
@@ -171,13 +174,13 @@ func TestModelsCacheFileShape(t *testing.T) {
 	if err := os.WriteFile(path, []byte("{not json"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, found, fresh := c.Load("gw", "https://gw"); found || fresh {
+	if _, found, fresh := c.Load("gw", "https://gw", "api_key"); found || fresh {
 		t.Fatal("corrupt cache must load as a miss")
 	}
-	if err := os.WriteFile(path, []byte(`{"version":99,"provider":"gw","baseUrl":"https://gw","models":[]}`), 0o600); err != nil {
+	if err := os.WriteFile(path, []byte(`{"version":99,"provider":"gw","baseUrl":"https://gw","auth":"api_key","models":[]}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, found, fresh := c.Load("gw", "https://gw"); found || fresh {
+	if _, found, fresh := c.Load("gw", "https://gw", "api_key"); found || fresh {
 		t.Fatal("another schema version must load as a miss")
 	}
 }
@@ -190,12 +193,12 @@ func TestModelsCacheParallelProvidersAndClear(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_ = c.Put(fmt.Sprintf("p%d", i), "https://gw", []CachedModel{{ID: "m"}})
+			_ = c.Put(fmt.Sprintf("p%d", i), "https://gw", "api_key", []CachedModel{{ID: "m"}})
 		}()
 	}
 	wg.Wait()
 	for i := range 8 {
-		if _, _, fresh := c.Load(fmt.Sprintf("p%d", i), "https://gw"); !fresh {
+		if _, _, fresh := c.Load(fmt.Sprintf("p%d", i), "https://gw", "api_key"); !fresh {
 			t.Fatalf("p%d lost its entry to a parallel write", i)
 		}
 	}
@@ -223,31 +226,31 @@ func TestModelsCacheEmptyListIsAnAnswer(t *testing.T) {
 		{"nil-then-null", nil},
 		{"empty", []CachedModel{}},
 	} {
-		if err := c.Put("gw", "https://gw", tc.models); err != nil {
+		if err := c.Put("gw", "https://gw", "api_key", tc.models); err != nil {
 			t.Fatalf("%s: %v", tc.name, err)
 		}
-		models, found, fresh := c.Load("gw", "https://gw")
+		models, found, fresh := c.Load("gw", "https://gw", "api_key")
 		if !found || !fresh || len(models) != 0 {
 			t.Fatalf("%s: an empty answer is a cached entry, found=%v fresh=%v models=%v", tc.name, found, fresh, models)
 		}
 		// Stale is still found: the entry says the list was read.
 		*now = now.Add(25 * time.Hour)
-		if _, found, fresh := c.Load("gw", "https://gw"); !found || fresh {
+		if _, found, fresh := c.Load("gw", "https://gw", "api_key"); !found || fresh {
 			t.Fatalf("%s: a stale empty answer is still an entry, found=%v fresh=%v", tc.name, found, fresh)
 		}
 	}
 	// A provider with no file at all is the miss.
-	if _, found, fresh := c.Load("other", "https://gw"); found || fresh {
+	if _, found, fresh := c.Load("other", "https://gw", "api_key"); found || fresh {
 		t.Fatal("a provider that was never asked is a miss")
 	}
 }
 
 // TestModelsCacheVersionIsRead: a file written by another schema is a miss. The
-// version field was written but never read until v3, which is how a stale
-// authoritative-empty openai list outlived the parser that produced it.
+// version field was written but never read until v3, and v4 added Auth to key
+// api_key vs oauth catalogs separately.
 func TestModelsCacheVersionIsRead(t *testing.T) {
 	c, _ := newTestCache(t)
-	if err := c.Put("openai", "https://api.openai.com/v1", nil); err != nil {
+	if err := c.Put("openai", "https://api.openai.com/v1", "oauth", nil); err != nil {
 		t.Fatal(err)
 	}
 	path := filepath.Join(c.Dir(), "openai.json")
@@ -255,15 +258,17 @@ func TestModelsCacheVersionIsRead(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Rewrite the file with an older version, exactly as a previous moca left it.
-	old := strings.Replace(string(raw), `"version":`+strconv.Itoa(modelsCacheVersion), `"version":2`, 1)
-	if old == string(raw) {
-		t.Fatalf("payload did not name the version: %s", raw)
-	}
-	if err := os.WriteFile(path, []byte(old), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if models, found, _ := c.Load("openai", "https://api.openai.com/v1"); found || len(models) != 0 {
-		t.Fatalf("a v2 file was served: found=%v models=%v", found, models)
+	for _, oldVer := range []string{"2", "3"} {
+		// Rewrite the file with an older version, exactly as a previous moca left it.
+		old := strings.Replace(string(raw), `"version":`+strconv.Itoa(modelsCacheVersion), `"version":`+oldVer, 1)
+		if old == string(raw) {
+			t.Fatalf("payload did not name the version: %s", raw)
+		}
+		if err := os.WriteFile(path, []byte(old), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if models, found, _ := c.Load("openai", "https://api.openai.com/v1", "oauth"); found || len(models) != 0 {
+			t.Fatalf("a v%s file was served: found=%v models=%v", oldVer, found, models)
+		}
 	}
 }

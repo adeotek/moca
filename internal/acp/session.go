@@ -400,6 +400,7 @@ func (s *session) stopReason(ctx context.Context, out agent.Outcome, err error) 
 		var r agent.UserRefusal
 		errors.As(err, &r)
 		s.send(s.chunk(updAgentMessage, r.Msg))
+		s.nextMessage()
 		return PromptResponse{StopReason: stopEndTurn}, nil
 	case err != nil:
 		slog.Info("acp prompt failed", "session", s.id)

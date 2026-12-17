@@ -188,7 +188,7 @@ func modelFromShow(id string, sh ollamaShow, known bool, defaultWindow int) (m M
 		}
 	}
 	m = Model{Provider: "ollama", ID: id, Protocol: "openai-completions", ContextWindow: window,
-		MaxOutput: min(max(window/4, 2048), 16384), ThinkingMode: "none",
+		WindowAssumed: assumed, MaxOutput: min(max(window/4, 2048), 16384), ThinkingMode: "none",
 		CostKnown: true} // a local server: free, and known to be
 	switch {
 	case sh.Thinking != nil && len(sh.Thinking.Values) > 0:
@@ -352,8 +352,10 @@ func (r *Registry) DiscoverOllama(ctx context.Context) (Discovery, error) {
 	}
 	// Declared models win over what the server said.
 	if err := r.applyModelOverrides("ollama", p); err != nil {
+		r.overrideErr["ollama"] = err
 		return d, err
 	}
+	delete(r.overrideErr, "ollama")
 	// A declared window is a decision, not a guess: it never raises the
 	// "assumed" hint (the hint tells the user to declare a window).
 	// Windows keeps the server's own answer — ground truth for the

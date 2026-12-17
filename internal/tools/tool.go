@@ -259,6 +259,23 @@ func ReportMCPFact(ctx context.Context, f MCPFact) {
 	}
 }
 
+type mcpBeforeDispatchKey struct{}
+
+// WithMCPBeforeDispatch attaches a hook invoked immediately before the MCP
+// proxy dispatches tools/call (after validation, server startup, and user
+// approval). If it returns an error, the proxy refuses without dispatching.
+func WithMCPBeforeDispatch(ctx context.Context, fn func() error) context.Context {
+	return context.WithValue(ctx, mcpBeforeDispatchKey{}, fn)
+}
+
+// MCPBeforeDispatch invokes any pre-dispatch hook attached to ctx.
+func MCPBeforeDispatch(ctx context.Context) error {
+	if fn, ok := ctx.Value(mcpBeforeDispatchKey{}).(func() error); ok && fn != nil {
+		return fn()
+	}
+	return nil
+}
+
 // ApprovablePaths is the optional PathChecker capability behind ask-write
 // roots: a jail may point out a refused write the user can approve (the
 // global prompt templates). permissions.Jail implements it.

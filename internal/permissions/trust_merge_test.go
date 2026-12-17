@@ -115,3 +115,81 @@ func TestTrustStoreSetRemainsUsableAfterAnError(t *testing.T) {
 	}
 	_ = context.Background()
 }
+
+func TestTrustStoreLoadMissingFileWorksInReadOnlyDir(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "trust.json")
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Skipf("chmod read-only dir: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	probe := filepath.Join(dir, "probe")
+	if f, err := os.Create(probe); err == nil {
+		_ = f.Close()
+		_ = os.Remove(probe)
+		t.Skip("directory remains writable (root or platform ACL)")
+	}
+	s, err := LoadTrust(p)
+	if err != nil {
+		t.Fatalf("LoadTrust on missing file in read-only dir: %v", err)
+	}
+	if s == nil {
+		t.Fatal("LoadTrust returned nil store")
+	}
+	if _, err := os.Stat(p + ".lock"); !os.IsNotExist(err) {
+		t.Fatalf("LoadTrust created a lock sidecar for a missing store: %v", err)
+	}
+}
+
+func TestTrustStoreSetRefreshesInMemoryMapAndCleansTempOnFailure(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "trust.json")
+	a, err := LoadTrust(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := LoadTrust(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d1, d2 := t.TempDir(), t.TempDir()
+	if err := a.Set(d1, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Set(d2, true); err != nil {
+		t.Fatal(err)
+	}
+	// b's in-memory map must reflect d1 merged from disk.
+	if v, known := b.Lookup(d1); !known || v {
+		t.Fatalf("b.Lookup(d1) = (%v, %v), want (false, true)", v, known)
+	}
+	// Null JSON root must be rejected cleanly (not panic on map write).
+	nullPath := filepath.Join(dir, "null.json")
+	if err := os.WriteFile(nullPath, []byte("null"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadTrust(nullPath); err == nil {
+		t.Fatal("LoadTrust must reject null JSON root")
+	}
+	if err := (&TrustStore{path: nullPath, m: map[string]bool{}}).Set(d1, true); err == nil {
+		t.Fatal("Set must reject null JSON root without panicking")
+	}
+	// Non-existent file whose directory target prevents rename: verify no .tmp leak.
+	badPath := filepath.Join(dir, "asdir")
+	if err := os.Mkdir(badPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	bad := &TrustStore{path: badPath, m: map[string]bool{}}
+	if err := bad.Set(d1, true); err == nil {
+		t.Fatal("Set onto directory target must fail")
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if filepath.Ext(e.Name()) == ".tmp" {
+			t.Fatalf("leaked temp file %q after failed Set", e.Name())
+		}
+	}
+}

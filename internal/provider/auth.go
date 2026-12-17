@@ -357,6 +357,9 @@ func (s *Store) CredentialFor(p string, refresh Refresher) CredentialFunc {
 			if nt.AccountID == "" {
 				nt.AccountID = t.AccountID
 			}
+			if len(nt.Scopes) == 0 {
+				nt.Scopes = t.Scopes
+			}
 			f.Providers[p] = nt
 			tok = nt
 			return s.write(f)

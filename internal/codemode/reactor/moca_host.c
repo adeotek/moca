@@ -49,6 +49,7 @@ static JSValue js_alloc(JSContext *c, JSValueConst this_val, int argc, JSValueCo
     int32_t n = 0;
     if (JS_ToInt32(c, &n, argv[0]) < 0 || n < 0) return JS_EXCEPTION;
     void *p = malloc((size_t)n > 0 ? (size_t)n : 1);
+    if (!p) return JS_ThrowOutOfMemory(c);
     return JS_NewInt32(c, (int32_t)(intptr_t)p);
 }
 
@@ -63,6 +64,7 @@ static JSValue js_store(JSContext *c, JSValueConst this_val, int argc, JSValueCo
     int32_t p = 0, b = 0;
     if (JS_ToInt32(c, &p, argv[0]) < 0) return JS_EXCEPTION;
     if (JS_ToInt32(c, &b, argv[1]) < 0) return JS_EXCEPTION;
+    if (p <= 0) return JS_ThrowRangeError(c, "null pointer");
     ((uint8_t *)(intptr_t)p)[0] = (uint8_t)(b & 0xff);
     return JS_UNDEFINED;
 }
@@ -73,6 +75,7 @@ static JSValue js_slice(JSContext *c, JSValueConst this_val, int argc, JSValueCo
     int32_t p = 0, n = 0;
     if (JS_ToInt32(c, &p, argv[0]) < 0) return JS_EXCEPTION;
     if (JS_ToInt32(c, &n, argv[1]) < 0 || n < 0) return JS_EXCEPTION;
+    if (p <= 0 && n > 0) return JS_ThrowRangeError(c, "null pointer");
     JSValue arr = JS_NewArray(c);
     if (JS_IsException(arr)) return arr;
     const uint8_t *base = (const uint8_t *)(intptr_t)p;
@@ -365,6 +368,7 @@ int32_t qjs_run(int32_t src_ptr, int32_t src_len, int32_t out_ptr, int32_t out_c
     return f.status;
 }
 
+/* Returns NULL (0) on OOM; the host checks for 0 and reports clean `oom`. */
 EXPORT(moca_alloc)
 void *moca_alloc(size_t n) { return malloc(n > 0 ? n : 1); }
 

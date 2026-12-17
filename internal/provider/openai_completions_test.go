@@ -268,3 +268,96 @@ func TestCompletionsTemperature(t *testing.T) {
 		t.Fatalf("temperature = %v, want 0.2", got)
 	}
 }
+
+// TestCompletionsReasoningDeduplicatesAliases (M-22): gateways that populate
+// both `reasoning_content` and `reasoning` on the same delta must not double
+// reasoning tokens; `reasoning` still serves as fallback when empty.
+func TestCompletionsReasoningDeduplicatesAliases(t *testing.T) {
+	stream := "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"step 1 \",\"reasoning\":\"step 1 \"}}]}\n\n" +
+		"data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\"step 2\"}}]}\n\n" +
+		"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n" +
+		"data: [DONE]\n\n"
+	srv := sseServer(t, 200, stream, nil, nil)
+	defer srv.Close()
+	a := newOpenAICompletions(Model{ID: "m", ThinkingMode: "none"}, srv.URL, keyCred("K"), srv.Client())
+	var streamed strings.Builder
+	resp, err := a.Stream(context.Background(), llm.Request{Model: "m", MaxTokens: 16}, func(e llm.Event) {
+		if e.Type == llm.EventThinking {
+			streamed.WriteString(e.Text)
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if streamed.String() != "step 1 step 2" {
+		t.Fatalf("streamed thinking = %q, want %q", streamed.String(), "step 1 step 2")
+	}
+	if len(resp.Message.Content) < 1 || resp.Message.Content[0].Text != "step 1 step 2" {
+		t.Fatalf("assembled thinking = %+v", resp.Message.Content)
+	}
+}
+
+// TestCompletionsInStreamErrorsClassified (M-24): in-stream 200-SSE error
+// chunks (OpenRouter rate-limit/5xx, context overflow) classify into
+// ErrContextOverflow or retryable *HTTPError instead of opaque errors.
+func TestCompletionsInStreamErrorsClassified(t *testing.T) {
+	cases := []struct {
+		name     string
+		chunk    string
+		overflow bool
+		retry    bool
+		wantCode int
+	}{
+		{"overflow-code", `data: {"error":{"code":"context_length_exceeded","message":"too many tokens"}}`, true, false, 0},
+		{"overflow-msg", `data: {"error":{"message":"maximum context length is 8192"}}`, true, false, 0},
+		{"openrouter-429", `data: {"error":{"code":429,"message":"rate limited"}}`, false, true, 429},
+		{"openrouter-502", `data: {"error":{"code":502,"message":"bad gateway"}}`, false, true, 502},
+		{"server-error-type", `data: {"error":{"type":"server_error","message":"upstream oops"}}`, false, true, 500},
+		{"rate-limit-type", `data: {"error":{"code":"rate_limit_exceeded","message":"slow down"}}`, false, true, 429},
+		{"bad-request", `data: {"error":{"code":"invalid_request_error","message":"bad param"}}`, false, false, 0},
+		{"vendor-code-1210", `data: {"error":{"code":1210,"message":"invalid parameter"}}`, false, false, 0},
+		{"vendor-code-40001", `data: {"error":{"code":"40001","message":"quota config error"}}`, false, false, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := sseServer(t, 200, tc.chunk+"\n\n", nil, nil)
+			defer srv.Close()
+			a := newOpenAICompletions(Model{ID: "m", ThinkingMode: "none"}, srv.URL, keyCred("K"), srv.Client())
+			_, err := a.Stream(context.Background(), llm.Request{Model: "m", MaxTokens: 16}, func(llm.Event) {})
+			if err == nil {
+				t.Fatal("want error")
+			}
+			if errors.Is(err, ErrContextOverflow) != tc.overflow {
+				t.Fatalf("overflow=%v, want %v (err=%v)", errors.Is(err, ErrContextOverflow), tc.overflow, err)
+			}
+			if retryable(err) != tc.retry {
+				t.Fatalf("retryable=%v, want %v (err=%v)", retryable(err), tc.retry, err)
+			}
+			if tc.wantCode != 0 {
+				var he *HTTPError
+				if !errors.As(err, &he) || he.Status != tc.wantCode {
+					t.Fatalf("status=%v, want HTTP %d", err, tc.wantCode)
+				}
+			}
+		})
+	}
+}
+
+// TestCompletionsUsageClampsNegativeInput (L-14): gateways that report
+// cached_tokens separately from prompt_tokens must never produce negative
+// Usage.Input.
+func TestCompletionsUsageClampsNegativeInput(t *testing.T) {
+	stream := "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n" +
+		"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"prompt_tokens_details\":{\"cached_tokens\":50}}}\n\n" +
+		"data: [DONE]\n\n"
+	srv := sseServer(t, 200, stream, nil, nil)
+	defer srv.Close()
+	a := newOpenAICompletions(Model{ID: "m", ThinkingMode: "none"}, srv.URL, keyCred("K"), srv.Client())
+	resp, err := a.Stream(context.Background(), llm.Request{Model: "m", MaxTokens: 16}, func(llm.Event) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Usage != (llm.Usage{Input: 0, CacheRead: 50, Output: 5}) {
+		t.Fatalf("usage = %+v, want Input clamped to 0", resp.Usage)
+	}
+}

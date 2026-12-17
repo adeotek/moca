@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -25,14 +26,25 @@ type ShellOutput struct {
 var forcedEnv = []string{"PAGER=cat", "GIT_PAGER=cat", "GIT_EDITOR=true", "GIT_TERMINAL_PROMPT=0"}
 
 func ShellEnv(base []string, strip []string) []string {
+	return shellEnvFor(runtime.GOOS, base, strip)
+}
+
+func shellEnvFor(goos string, base, strip []string) []string {
+	fold := goos == "windows"
+	key := func(k string) string {
+		if fold {
+			return strings.ToUpper(k)
+		}
+		return k
+	}
 	drop := map[string]bool{"PAGER": true, "GIT_PAGER": true, "GIT_EDITOR": true, "GIT_TERMINAL_PROMPT": true}
 	for _, s := range strip {
-		drop[s] = true
+		drop[key(s)] = true
 	}
 	var out []string
 	for _, kv := range base {
 		k, _, _ := strings.Cut(kv, "=")
-		if !drop[k] {
+		if !drop[key(k)] {
 			out = append(out, kv)
 		}
 	}
@@ -46,11 +58,17 @@ func RunShell(ctx context.Context, dir string, env []string, command string, tim
 	if err != nil {
 		return ShellOutput{}, err
 	}
-	cmd := exec.Command(name, args...)
+	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Dir, cmd.Env = dir, env
 	// After a kill, do not wait on stragglers (setsid descendants) holding
 	// the output pipe.
 	cmd.WaitDelay = 2 * time.Second
+	// Cancel kills the whole process group before Wait reaps the child,
+	// avoiding any race with PID reuse on cancel/timeout.
+	cmd.Cancel = func() error {
+		KillProcessGroup(cmd)
+		return nil
+	}
 	devnull, _ := os.Open(os.DevNull)
 	defer devnull.Close()
 	cmd.Stdin = devnull
@@ -68,17 +86,14 @@ func RunShell(ctx context.Context, dir string, env []string, command string, tim
 		// path exists to end, and a quiet fallback would hide it again.
 		slog.Warn("containment: unavailable", "reason", cerr)
 	} else {
+		// On Windows release() closes the Job Object handle and must always
+		// run. On Unix release() checks the process group first and kills it
+		// only while it still exists: this keeps killing a racing surviving
+		// member even after cmd.Cancel, while avoiding a signal to a recycled
+		// pgid when the group is already empty.
 		defer release()
 	}
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
-	var werr error
-	select {
-	case werr = <-done:
-	case <-ctx.Done():
-		KillProcessGroup(cmd)
-		werr = <-done
-	}
+	werr := cmd.Wait()
 	out := ShellOutput{Output: strings.ToValidUTF8(w.String(), "\uFFFD"), Started: true}
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		out.TimedOut = true
@@ -88,9 +103,14 @@ func RunShell(ctx context.Context, dir string, env []string, command string, tim
 	case werr == nil:
 	case errors.Is(werr, exec.ErrWaitDelay):
 		// the command exited; a straggler kept the output pipe open
+	case errors.Is(werr, context.DeadlineExceeded):
+		out.TimedOut = true
 	case errors.As(werr, &ee):
 		out.ExitCode = ee.ExitCode()
 	default:
+		if ctx.Err() != nil && !out.TimedOut {
+			return out, ctx.Err()
+		}
 		return out, werr
 	}
 	if ctx.Err() != nil && !out.TimedOut {

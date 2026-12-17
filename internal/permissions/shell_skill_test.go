@@ -34,6 +34,8 @@ func TestShellRefusesSkillWrites(t *testing.T) {
 		"cp a.md .moca/skills/moca-x/SKILL.md",
 		"mv a.md .moca/skills/moca-x/SKILL.md",
 		"sed -i s/a/b/ .moca/skills/moca-x/SKILL.md",
+		"sed -Ee'w .moca/skills/moca-x/SKILL.md' localfile",
+		"sed -ne'w .moca/skills/moca-x/SKILL.md' localfile",
 		"rm .moca/skills/moca-x/SKILL.md",
 		"truncate -s 0 .moca/skills/moca-x/SKILL.md",
 		"install -m 644 a.md .moca/skills/moca-x/SKILL.md",

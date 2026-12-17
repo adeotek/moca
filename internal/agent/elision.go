@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"path/filepath"
-	"strings"
 
 	"github.com/adeotek/moca/internal/compact"
 	"github.com/adeotek/moca/internal/session"
@@ -36,16 +35,28 @@ type agedCand struct {
 // reserves the spill stub's own text.
 func agedResults(live []compact.Entry, keepRecent int) ([]agedCand, int) {
 	protect := max(20_000, min(keepRecent, 40_000))
-	paths := map[string]string{} // call id -> canonical path
-	for _, e := range live {
-		if e.Kind != compact.KindToolUse || e.Call == nil {
-			continue
-		}
-		var in struct {
-			Path string `json:"path"`
-		}
-		if json.Unmarshal(e.Call.Input, &in) == nil && in.Path != "" {
-			paths[e.Call.ID] = filepath.Clean(in.Path)
+	// Pair each result with the call that preceded it (sequentially, because
+	// providers may reuse call IDs across turns).
+	resultPath := make([]string, len(live))
+	calls := map[string]string{} // active call id -> canonical path
+	for i, e := range live {
+		switch e.Kind {
+		case compact.KindToolUse:
+			if e.Call == nil {
+				continue
+			}
+			p := ""
+			var in struct {
+				Path string `json:"path"`
+			}
+			if json.Unmarshal(e.Call.Input, &in) == nil && in.Path != "" {
+				p = filepath.Clean(in.Path)
+			}
+			calls[e.Call.ID] = p
+		case compact.KindToolResult:
+			if e.Result != nil {
+				resultPath[i] = calls[e.Result.CallID]
+			}
 		}
 	}
 	latest := map[string]bool{}
@@ -57,19 +68,24 @@ func agedResults(live []compact.Entry, keepRecent int) ([]agedCand, int) {
 		if e.Kind == compact.KindUser {
 			userTurns++
 		}
-		if e.Kind != compact.KindToolResult || e.Result == nil || e.Result.Content == session.ElidedStub {
+		if e.Kind != compact.KindToolResult || e.Result == nil {
+			continue
+		}
+		// Track the newest non-error result per path before the protected-suffix
+		// skip, so a recent read in the suffix lets older reads of the same path
+		// be pruned instead of pinning them as "latest".
+		path := resultPath[i]
+		isLatest := false
+		if path != "" && !e.Result.IsError && !latest[path] {
+			latest[path] = true
+			isLatest = true
+		}
+		if e.Elided {
 			continue
 		}
 		tokens += compact.EntryTokens(e)
-		if userTurns < 2 || tokens <= protect || e.Result.IsError {
+		if userTurns < 2 || tokens <= protect || e.Result.IsError || isLatest {
 			continue
-		}
-		path := paths[e.Result.CallID]
-		if path != "" {
-			if !latest[path] {
-				latest[path] = true
-				continue // the newest result for this path is the working set
-			}
 		}
 		out = append(out, agedCand{id: e.ID, content: e.Result.Content, tokens: compact.EntryTokens(e)})
 		saved += max(0, compact.EntryTokens(e)-80) // spill stub headroom
@@ -114,7 +130,7 @@ func staleResults(live []compact.Entry) ([]string, int) {
 	var ids []string
 	saved := 0
 	for i, r := range order {
-		if r.e.Result.Content == session.ElidedStub {
+		if r.e.Elided {
 			continue
 		}
 		for _, later := range order[i+1:] {
@@ -162,26 +178,52 @@ func shouldElide(saved int, force, historyBound bool) bool {
 // compaction, which resets the cache anyway). Older completed results are
 // pruned only when forced and only with a verified spill pointer.
 func (a *Agent) elide(force bool) error {
+	if !force && a.model.HistoryBound() {
+		return nil
+	}
 	live, _ := a.liveEntries()
 	ids, saved := staleResults(live)
-	stubs := map[string]string{}
+	var cands []agedCand
+	agedSaved := 0
 	if a.opts.Env != nil {
-		cands, agedSaved := agedResults(live, a.Budget().KeepRecent)
+		raw, _ := agedResults(live, a.Budget().KeepRecent)
+		if len(raw) > 0 {
+			stale := make(map[string]bool, len(ids))
+			for _, id := range ids {
+				stale[id] = true
+			}
+			for _, c := range raw {
+				if stale[c.id] {
+					continue
+				}
+				est := max(0, c.tokens-80)
+				if est == 0 {
+					continue
+				}
+				cands = append(cands, c)
+				agedSaved += est
+			}
+		}
 		// Mid-run pruning rewrites the prompt cache: only cross the 25K/25%
 		// gate when a summary will not reset it anyway. A forced pass (at a
 		// compaction boundary) takes everything eligible.
-		if force || agedSaved >= max(25_000, a.ContextTokens()/4) {
-			for _, c := range cands {
-				note, err := tools.Spill(a.opts.Env, "prune", c.content)
-				if err != nil || note == "" {
-					continue
-				}
-				stub := "[pruned: " + note + "]"
-				stubs[c.id] = stub
-				ids = append(ids, c.id)
-				saved += max(0, c.tokens-compact.Tokens(len(stub)))
-			}
+		if !force && agedSaved < max(25_000, a.ContextTokens()/4) {
+			cands, agedSaved = nil, 0
 		}
+	}
+	if !shouldElide(saved+agedSaved, force, a.model.HistoryBound()) {
+		return nil
+	}
+	stubs := map[string]string{}
+	for _, c := range cands {
+		note, err := tools.Spill(a.opts.Env, "prune", c.content)
+		if err != nil || note == "" {
+			continue
+		}
+		stub := "[pruned: " + note + "]"
+		stubs[c.id] = stub
+		ids = append(ids, c.id)
+		saved += max(0, c.tokens-compact.Tokens(len(stub)))
 	}
 	if len(ids) == 0 || !shouldElide(saved, force, a.model.HistoryBound()) {
 		return nil
@@ -212,8 +254,7 @@ func (a *Agent) pruneProtected() error {
 	stubs := map[string]string{}
 	saved := 0
 	for _, e := range live {
-		if e.Kind != compact.KindToolResult || e.Result == nil || e.Result.IsError ||
-			e.Result.Content == session.ElidedStub || strings.HasPrefix(e.Result.Content, "[pruned:") {
+		if e.Kind != compact.KindToolResult || e.Result == nil || e.Result.IsError || e.Elided {
 			continue
 		}
 		note, err := tools.Spill(a.opts.Env, "prune", e.Result.Content)

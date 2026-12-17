@@ -245,3 +245,74 @@ func TestWriterSyncUsesTheDurabilitySeam(t *testing.T) {
 		t.Fatalf("a deferred writer has nothing to sync: err=%v calls=%d", err, calls)
 	}
 }
+
+// M-25: trimPartialLine must require a valid Entry object with a non-empty Type
+// rather than bare json.Valid, so non-object JSON tails ("123", "true", "\"x\"",
+// "{}") are truncated instead of poisoning ReadFile for all future appends.
+func TestTrimPartialLineTruncatesNonEntryJSONTails(t *testing.T) {
+	for _, tail := range []string{"123", "true", `"x"`, "{}", `{"id":"1"}`} {
+		t.Run(tail, func(t *testing.T) {
+			dir := t.TempDir()
+			w, err := Create(dir, Header{Workdir: "/w", Model: "a/b"}, "trim")
+			if err != nil {
+				t.Fatal(err)
+			}
+			path := w.Path()
+			if err := w.Close(); err != nil {
+				t.Fatal(err)
+			}
+			f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0o600)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.WriteString(tail); err != nil {
+				f.Close()
+				t.Fatal(err)
+			}
+			f.Close()
+
+			w2, entries, err := Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(entries) != 1 || entries[0].Type != TypeSession {
+				w2.Close()
+				t.Fatalf("before append: entries=%+v", entries)
+			}
+			if _, err := w2.Append(Entry{Type: TypeError, Error: &ErrorInfo{Message: "after"}}); err != nil {
+				w2.Close()
+				t.Fatal(err)
+			}
+			w2.Close()
+
+			got, err := ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(got) != 2 || got[1].Type != TypeError || got[1].Error.Message != "after" {
+				t.Fatalf("tail %q hid subsequent entries: %+v", tail, got)
+			}
+		})
+	}
+}
+
+// L-18: Writer.Close must clear w.f so double Close is a safe no-op and
+// subsequent Append calls fail with ErrClosed instead of re-materializing.
+func TestWriterCloseIsIdempotentAndRejectsAppend(t *testing.T) {
+	w, err := Create(t.TempDir(), Header{Workdir: "/w", Model: "a/b"}, "close")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("first Close: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("second Close must be a no-op: %v", err)
+	}
+	if !w.Created() {
+		t.Fatal("Created() must stay true after closing a materialized session")
+	}
+	if _, err := w.Append(Entry{Type: TypeError, Error: &ErrorInfo{Message: "late"}}); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("Append after Close = %v, want ErrClosed", err)
+	}
+}

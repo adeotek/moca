@@ -14,15 +14,16 @@ import (
 	"time"
 
 	"github.com/tetratelabs/wazero"
+	"github.com/tetratelabs/wazero/api"
 )
 
-// TestReactorPin is the artifact pin the plan names: 990,613 bytes, the
+// TestReactorPin is the artifact pin the plan names: 990,808 bytes, the
 // recorded digest, a linear memory declared min=max 512 pages and the qjs_run
 // export. The file on disk and the embedded bytes must be the same artifact.
 func TestReactorPin(t *testing.T) {
 	const (
-		wantBytes = 990613
-		wantSHA   = "ca1cc9cbb0efae25cd4a01e09bd17553227cfbf4b2356db40f0ca08a19ac8d72"
+		wantBytes = 990808
+		wantSHA   = "4e010d826bb174b03a4f6e39660ef403e6e3e13b09aa4517d493bcfceeed05d4"
 	)
 	onDisk, err := os.ReadFile("reactor/qjs-moca-reactor.wasm")
 	if err != nil {
@@ -279,5 +280,41 @@ func TestPackageIsALeaf(t *testing.T) {
 				t.Fatalf("%s imports %s — internal/codemode must stay a leaf", name, p)
 			}
 		}
+	}
+}
+
+type stubNullAllocFn struct{ api.Function }
+
+func (stubNullAllocFn) Call(context.Context, ...uint64) ([]uint64, error) {
+	return []uint64{0}, nil
+}
+
+type stubNullAllocMod struct{ api.Module }
+
+func (stubNullAllocMod) Memory() api.Memory { return nil }
+
+func (stubNullAllocMod) ExportedFunction(name string) api.Function {
+	switch name {
+	case "qjs_run", "moca_alloc", "moca_free", "qjs_init", "qjs_destroy":
+		return stubNullAllocFn{}
+	}
+	return nil
+}
+
+// Regression test for L-8: a 0 (NULL) return from moca_alloc must report clean
+// `oom` instead of writing to linear address 0 (both in instance.alloc and
+// instance.init), and the prelude must guard null returns from __alloc.
+func TestAllocNullReturnsOOM(t *testing.T) {
+	in := &instance{allocFn: stubNullAllocFn{}}
+	if ptr, cerr := in.alloc(context.Background(), 64); cerr == nil || cerr.Class != "oom" || ptr != 0 {
+		t.Fatalf("alloc(null) = (%d, %+v), want (0, Class:oom)", ptr, cerr)
+	}
+	in2 := &instance{mod: stubNullAllocMod{}, allocFn: stubNullAllocFn{}}
+	if cerr := in2.init(context.Background()); cerr == nil || cerr.Class != "oom" {
+		t.Fatalf("init(null alloc) = %+v, want Class:oom", cerr)
+	}
+	src := PreludeSource()
+	if !strings.Contains(src, "if (!resPtr)") || !strings.Contains(src, "if (!reqPtr)") {
+		t.Fatal("rendered prelude is missing null-pointer guards on __alloc")
 	}
 }

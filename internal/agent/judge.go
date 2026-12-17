@@ -14,10 +14,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/adeotek/moca/internal/compact"
 	"github.com/adeotek/moca/internal/llm"
 	"github.com/adeotek/moca/internal/permissions"
 	"github.com/adeotek/moca/internal/provider"
+	"github.com/adeotek/moca/internal/session"
 )
 
 const (
@@ -34,6 +34,7 @@ const (
 
 	judgeContextTimeout = 20 * time.Second
 	judgeMaxTokens      = 200
+	judgeThinkingTokens = 2048
 	// Input caps: a huge command or user request must not push the
 	// classifier prompt into the window's budget.
 	judgeUserMax = 2000
@@ -44,22 +45,47 @@ const (
 // tests can shrink it (20s in production, inside a 20s context anyway).
 var judgeTimeout = judgeContextTimeout
 
+// judgeCeiling gives a thinking route headroom when reasoning shares
+// max_tokens (same rule as reviewCeiling in goal_review.go).
+func judgeCeiling(m provider.Model, e llm.Effort) int {
+	if reviewSendsThinking(m, e, judgeThinkingTokens) {
+		return retryCeiling(m, judgeThinkingTokens)
+	}
+	return retryCeiling(m, judgeMaxTokens)
+}
+
 // judgePayload is the judge request's user text: the workdir and the temp
 // dirs, the user's latest request and the command — nothing else. No tool
 // outputs, ever.
 func (a *Agent) judgePayload(command string) string {
-	// The live window's last user text message (post-compaction): compact
-	// entries carry the message verbatim in Msg.
+	// The live window's last genuine user text message (post-compaction,
+	// skipping host-generated nudges whose Nudge metadata is non-empty).
 	var msg string
-	live, _ := a.liveEntries()
-	for i := len(live) - 1; i >= 0; i-- {
-		e := live[i]
-		if e.Kind != compact.KindUser || e.Msg == nil {
+	a.mu.Lock()
+	entries := append([]session.Entry(nil), a.entries...)
+	a.mu.Unlock()
+	start := 0
+	if c, idx := session.LatestCompaction(entries); c != nil {
+		start = idx
+		for i, e := range entries {
+			if e.ID == c.FirstKeptEntryID {
+				start = i
+				break
+			}
+		}
+	}
+	trims := session.Trims(entries)
+	for i := len(entries) - 1; i >= start; i-- {
+		e := entries[i]
+		if e.Type != session.TypeMessage || e.Message == nil || e.Message.Role != llm.RoleUser || e.Nudge != "" {
 			continue
 		}
-		for _, b := range e.Msg.Content {
-			if b.Type == llm.BlockText {
+		for _, b := range e.Message.Content {
+			if b.Type == llm.BlockText && b.Text != "" {
 				msg = b.Text
+				if t, ok := trims[e.ID]; ok {
+					msg = session.ApplyTrim(msg, t)
+				}
 				break
 			}
 		}
@@ -101,11 +127,12 @@ func (a *Agent) judgeCmd(ctx context.Context, command string) (bool, string, err
 	}
 	cctx, cancel := context.WithTimeout(ctx, judgeTimeout)
 	defer cancel()
+	effort := m.ClampEffort(llm.EffortMinimal)
 	resp, err := ad.Stream(cctx, llm.Request{
 		Model:        m.ID,
 		System:       judgeSystem,
-		MaxTokens:    judgeMaxTokens,
-		Effort:       m.ClampEffort(llm.EffortMinimal),
+		MaxTokens:    judgeCeiling(m, effort),
+		Effort:       effort,
 		NoCacheWrite: true,
 		Temperature:  m.Temperature,
 		Messages:     []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{{Type: llm.BlockText, Text: a.judgePayload(command)}}}},
@@ -136,16 +163,16 @@ func (a *Agent) judge(ctx context.Context, command string) (bool, string) {
 	start := time.Now()
 	allow, reason, err := a.judgeCmd(ctx, command)
 	// Metadata only (SPECS §13.5): never the command or the reason text.
-	decision, hit := "ask", false
+	decision := "ask"
 	if allow {
-		decision, hit = "allow", true
+		decision = "allow"
 		a.judgeCache[command] = true
 	}
 	ms := time.Since(start).Round(time.Millisecond)
 	if err != nil {
 		a.logger().Debug("judge", "decision", "ask", "ms", ms, "cached", false, "error", "provider")
 	} else {
-		a.logger().Debug("judge", "decision", decision, "ms", ms, "cached", hit)
+		a.logger().Debug("judge", "decision", decision, "ms", ms, "cached", false)
 	}
 	return allow, reason
 }

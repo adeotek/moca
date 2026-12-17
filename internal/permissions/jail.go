@@ -93,7 +93,7 @@ func (j *Jail) WithWritable(roots ...string) *Jail {
 			continue
 		}
 		res, err := resolveDeep(abs)
-		if err != nil || filepath.Dir(res) == res || (home != "" && within(res, home)) {
+		if err != nil || filepath.Dir(res) == res || (home != "" && homeWithin(res, home)) {
 			continue
 		}
 		if !slices.Contains(c.writable, res) {
@@ -131,6 +131,15 @@ func withinAny(bases []string, p string) bool {
 		}
 	}
 	return false
+}
+
+// homeWithin is the $HOME exclusion for WithWritable: macOS volumes fold case
+// even when the confinement predicate must not.
+func homeWithin(p, home string) bool {
+	if runtime.GOOS == "darwin" {
+		return withinFoldCase(p, home)
+	}
+	return within(p, home)
 }
 
 func canonical(p string) (string, error) {
@@ -171,17 +180,21 @@ func resolveDeep(p string) (string, error) {
 			if rerr != nil {
 				return "", rerr
 			}
-			if !filepath.IsAbs(target) {
-				target = filepath.Join(filepath.Dir(cur), target)
+			nextCur, extraTail, derr := walkSymlinkTarget(cur, target)
+			if derr != nil {
+				return "", derr
 			}
-			cur = filepath.Clean(target)
+			if len(extraTail) > 0 {
+				tail = append(extraTail, tail...)
+			}
+			cur = nextCur
 			continue
 		case lerr != nil && !errors.Is(lerr, fs.ErrNotExist):
 			return "", lerr
 		}
 		parent := filepath.Dir(cur)
 		if parent == cur {
-			return p, nil
+			return filepath.Join(append([]string{cur}, tail...)...), nil
 		}
 		tail = append([]string{filepath.Base(cur)}, tail...)
 		cur = parent
@@ -189,11 +202,107 @@ func resolveDeep(p string) (string, error) {
 }
 
 func within(base, p string) bool {
-	if runtime.GOOS == "windows" {
-		base, p = strings.ToLower(filepath.ToSlash(base)), strings.ToLower(filepath.ToSlash(p))
-		return p == base || strings.HasPrefix(p, base+"/")
+	return withinOS(base, p, runtime.GOOS)
+}
+
+// withinFoldCase is the case-folded containment test used only where the
+// platform's own filesystem layouts fold case for a fixed root ($HOME and a
+// stray TMPDIR on macOS). Confinement checks stay byte-exact: on a
+// case-sensitive volume /work and /WORK are different directories.
+func withinFoldCase(base, p string) bool {
+	return withinOS(strings.ToLower(base), strings.ToLower(p), "linux")
+}
+
+func withinOS(base, p, goos string) bool {
+	if base == "" {
+		return false
 	}
-	return p == base || strings.HasPrefix(p, base+string(filepath.Separator))
+	if goos == "windows" {
+		base = strings.ToLower(strings.ReplaceAll(base, `\`, "/"))
+		p = strings.ToLower(strings.ReplaceAll(p, `\`, "/"))
+		if p == base {
+			return true
+		}
+		if strings.HasSuffix(base, "/") {
+			return strings.HasPrefix(p, base)
+		}
+		return strings.HasPrefix(p, base+"/")
+	}
+	if p == base {
+		return true
+	}
+	const sep = "/"
+	if strings.HasSuffix(base, sep) {
+		return strings.HasPrefix(p, base)
+	}
+	return strings.HasPrefix(p, base+sep)
+}
+
+// walkSymlinkTarget resolves a symlink target component-by-component so that
+// a `symlink/..` inside a dangling symlink target is never lexically collapsed
+// before the kernel would follow `symlink`. If an intermediate component is
+// itself a dangling symlink, it returns that symlink as nextCur along with the
+// unwalked remaining components so the outer loop continues with its hop budget.
+func walkSymlinkTarget(linkPath, target string) (nextCur string, rem []string, err error) {
+	var base string
+	var rest string
+	if filepath.IsAbs(target) {
+		vol := filepath.VolumeName(target)
+		base = vol + string(filepath.Separator)
+		rest = strings.TrimLeft(target[len(vol):], `/\`)
+	} else {
+		base, err = filepath.EvalSymlinks(filepath.Dir(linkPath))
+		if err != nil {
+			return "", nil, err
+		}
+		rest = target
+	}
+	parts := strings.FieldsFunc(rest, func(r rune) bool {
+		return r == '/' || (runtime.GOOS == "windows" && r == '\\')
+	})
+	cur := base
+	for i, comp := range parts {
+		switch comp {
+		case "", ".":
+			continue
+		case "..":
+			cur = filepath.Dir(cur)
+		default:
+			next := filepath.Join(cur, comp)
+			if r, e := filepath.EvalSymlinks(next); e == nil {
+				cur = r
+				continue
+			} else if !errors.Is(e, fs.ErrNotExist) {
+				return "", nil, e
+			}
+			if fi, le := os.Lstat(next); le == nil && fi.Mode()&os.ModeSymlink != 0 {
+				return next, parts[i+1:], nil
+			} else if le != nil && !errors.Is(le, fs.ErrNotExist) {
+				return "", nil, le
+			}
+			cur = next
+		}
+	}
+	return cur, nil, nil
+}
+
+// isWindowsRelativeEscape reports Windows drive-root-relative (`\x`, `/x`)
+// and drive-relative (`D:x`) paths that filepath.IsAbs reports false for on
+// Windows, preventing filepath.Join(root, path) from silently anchoring them
+// inside the workdir.
+func isWindowsRelativeEscape(p string) bool {
+	if p == "" {
+		return false
+	}
+	if strings.HasPrefix(p, "/") || strings.HasPrefix(p, `\`) {
+		return true
+	}
+	if len(p) >= 2 && ((p[0] >= 'a' && p[0] <= 'z') || (p[0] >= 'A' && p[0] <= 'Z')) && p[1] == ':' {
+		if len(p) == 2 || (p[2] != '/' && p[2] != '\\') {
+			return true
+		}
+	}
+	return false
 }
 
 // ReadRoots names every canonical path this jail admits for reading: the
@@ -246,6 +355,9 @@ func (j *Jail) resolve(path string) (string, error) {
 		path = filepath.Join(home, strings.TrimPrefix(path, "~"))
 	}
 	if !filepath.IsAbs(path) {
+		if runtime.GOOS == "windows" && isWindowsRelativeEscape(path) {
+			return "", fmt.Errorf("%s: drive-relative or root-relative path is not resolved inside the workdir", path)
+		}
 		path = filepath.Join(j.root, path)
 	}
 	return resolveDeep(filepath.Clean(path))

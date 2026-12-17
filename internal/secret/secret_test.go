@@ -1,6 +1,9 @@
 package secret
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestTokenish(t *testing.T) {
 	yes := []string{
@@ -218,5 +221,135 @@ func TestMatchSchemeProse(t *testing.T) {
 		if class, ok := Match(s); !ok || class != "credential token" {
 			t.Errorf("Match(%q) = %q/%v, want credential token", s, class, ok)
 		}
+	}
+}
+
+func TestRedactSpansFullPEMAndPGPBlocks(t *testing.T) {
+	pem := "before\n-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA1234567890\nabcdefghijklmnopqrstuvwxyz\n-----END RSA PRIVATE KEY-----\nafter"
+	got, n := RedactSpans(pem)
+	if n != 1 || got != "before\n[redacted:private key]\nafter" {
+		t.Fatalf("RedactSpans(PEM) = %q, %d; want full block redacted", got, n)
+	}
+	pgp := "key:\n-----BEGIN PGP PRIVATE KEY BLOCK-----\nlQOYBG...\n-----END PGP PRIVATE KEY BLOCK-----\ndone"
+	got, n = RedactSpans(pgp)
+	if n != 1 || got != "key:\n[redacted:private key]\ndone" {
+		t.Fatalf("RedactSpans(PGP) = %q, %d; want full PGP block redacted", got, n)
+	}
+	if class, ok := Match(pgp); !ok || class != "private key" {
+		t.Fatalf("Match(PGP) = %q/%v, want private key/true", class, ok)
+	}
+	// Two separate PEM blocks keep the text between them.
+	two := "-----BEGIN PRIVATE KEY-----\nAAA\n-----END PRIVATE KEY-----\nkeep\n-----BEGIN EC PRIVATE KEY-----\nBBB\n-----END EC PRIVATE KEY-----"
+	got, n = RedactSpans(two)
+	if n != 2 || got != "[redacted:private key]\nkeep\n[redacted:private key]" {
+		t.Fatalf("RedactSpans(two PEMs) = %q, %d", got, n)
+	}
+	// Truncated PEM block without END footer still redacts its base64 body.
+	trunc := "before\n-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nMIIEpAIBAAKCAQEA1234567890\nabcdefghijklmnopqrstuvwxyz==\nplain trailing sentence"
+	got, n = RedactSpans(trunc)
+	if n != 1 || strings.Contains(got, "MIIEpAIBAAKCAQEA") || strings.Contains(got, "abcdefghijklmnopqrstuvwxyz") || !strings.Contains(got, "plain trailing sentence") {
+		t.Fatalf("RedactSpans(truncated PEM) = %q, %d", got, n)
+	}
+}
+
+func TestRedactSpansMergesPartialOverlaps(t *testing.T) {
+	in := "password=Bearer REAL_SECRET_TOKEN_12345"
+	got, n := RedactSpans(in)
+	if n != 1 || got != "[redacted:password]" {
+		t.Fatalf("RedactSpans(%q) = %q, %d; want %q, 1", in, got, n, "[redacted:password]")
+	}
+}
+
+func TestOnlyVarRefDoesNotStripEqualsOutsidePasswordKV(t *testing.T) {
+	cases := []string{
+		"Authorization: Bearer real_secret_token=$FOO",
+		"Authorization: Basic real_creds=$BAR",
+		"postgres://app:real=$FOO@localhost/db",
+		"password=real=$FOO",
+	}
+	for _, s := range cases {
+		if _, ok := Match(s); !ok {
+			t.Errorf("Match(%q) = false, want true", s)
+		}
+		got, n := RedactSpans(s)
+		if n == 0 || got == s {
+			t.Errorf("RedactSpans(%q) = %q, %d; want redaction", s, got, n)
+		}
+	}
+}
+
+func TestCaseInsensitiveSchemesAndExtendedPrefixes(t *testing.T) {
+	tokens := []string{
+		"bearer abc123def456",
+		"BASIC dXNlcjpwYXNz",
+		"ASIA1234567890ABCDEF",
+		"ghu_abcdefgh1234",
+		"ghs_abcdefgh1234",
+		"ghr_abcdefgh1234",
+		"xoxr-1234567890",
+		"xoxs-1234567890",
+	}
+	for _, tok := range tokens {
+		if !Value(tok) {
+			t.Errorf("Value(%q) = false, want true", tok)
+		}
+		if !Tokenish(tok) {
+			t.Errorf("Tokenish(%q) = false, want true", tok)
+		}
+		if class, ok := Match(tok); !ok || class != "credential token" {
+			t.Errorf("Match(%q) = %q/%v, want credential token/true", tok, class, ok)
+		}
+		if got, n := RedactSpans("hdr: " + tok); n != 1 || got != "hdr: [redacted:credential token]" {
+			t.Errorf("RedactSpans(%q) = %q, %d", tok, got, n)
+		}
+	}
+	// Lowercase scheme prose stays ignored.
+	for _, prose := range []string{"basic validation runs here", "bearer authentication-free mode"} {
+		if class, ok := Match(prose); ok {
+			t.Errorf("Match(%q) = %q, want no match (prose)", prose, class)
+		}
+	}
+	// Word-internal "bearer"/"basic" must never swallow a following prefixed token.
+	for _, s := range []string{
+		"nonbasic ghp_abcdefgh1234",
+		"cupbearer AKIA1234567890AB",
+		"authBearer sk-ant-api03-verysecret1234",
+	} {
+		if _, ok := Match(s); !ok {
+			t.Errorf("Match(%q) = false, want true", s)
+		}
+		if got, n := RedactSpans(s); n == 0 || got == s {
+			t.Errorf("RedactSpans(%q) = %q, %d; want redaction", s, got, n)
+		}
+	}
+	// Digitless uppercase/underscore/dotted Bearer/Basic credentials must not be treated as prose.
+	for _, s := range []string{
+		"Bearer MY_SECRET_API_KEY",
+		"Basic ABCDEFGHIJKLMNOP",
+		"Bearer secret_api_token",
+		"Bearer abcdefgh.ijklmnop",
+	} {
+		if _, ok := Match(s); !ok {
+			t.Errorf("Match(%q) = false, want true", s)
+		}
+		if got, n := RedactSpans(s); n != 1 || got != "[redacted:credential token]" {
+			t.Errorf("RedactSpans(%q) = %q, %d; want redacted", s, got, n)
+		}
+	}
+}
+
+// Truncated PEM blocks with non-standard layouts must not leak key material:
+// a body on the same line as the header, and a short final base64 fragment.
+func TestRedactSpansTruncatedPEMEdgeForms(t *testing.T) {
+	hdr := "-----BEGIN " + "RSA PRIVATE KEY-----"
+	sameLine := "before\n" + hdr + "MIIEpAIBAAKCAQEA1234567890\nplain trailing sentence"
+	got, n := RedactSpans(sameLine)
+	if n != 1 || strings.Contains(got, "MIIEpAIBAAKCAQEA") || !strings.Contains(got, "plain trailing sentence") {
+		t.Fatalf("RedactSpans(same-line PEM body) = %q, %d", got, n)
+	}
+	shortTail := "before\n" + hdr + "\nMIIEpAIBAAKCAQEA1234567890\nabc"
+	got, n = RedactSpans(shortTail)
+	if n != 1 || strings.Contains(got, "MIIEpAIBAAKCAQEA") || strings.Contains(got, "abc") {
+		t.Fatalf("RedactSpans(short tail PEM) = %q, %d", got, n)
 	}
 }

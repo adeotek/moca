@@ -22,6 +22,18 @@ type TrustStore struct {
 
 func LoadTrust(path string) (*TrustStore, error) {
 	t := &TrustStore{path: path, m: map[string]bool{}}
+	// A missing store is an empty store and must not require creating or
+	// locking a sidecar in the config directory (which may be read-only).
+	if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
+		return t, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	unlock, err := flock.Lock(ctx, path+".lock")
+	if err != nil {
+		return nil, fmt.Errorf("trust store busy: %w", err)
+	}
+	defer unlock()
 	b, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return t, nil
@@ -31,6 +43,9 @@ func LoadTrust(path string) (*TrustStore, error) {
 	}
 	if err := json.Unmarshal(b, &t.m); err != nil {
 		return nil, err
+	}
+	if t.m == nil {
+		return nil, fmt.Errorf("trust store %s is malformed: null root", path)
 	}
 	return t, nil
 }
@@ -78,6 +93,9 @@ func (t *TrustStore) Set(dir string, trusted bool) error {
 		if err := json.Unmarshal(b, &cur); err != nil {
 			return fmt.Errorf("trust store %s is malformed: %w", t.path, err)
 		}
+		if cur == nil {
+			return fmt.Errorf("trust store %s is malformed: null root", t.path)
+		}
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
@@ -86,15 +104,34 @@ func (t *TrustStore) Set(dir string, trusted bool) error {
 	if err != nil {
 		return err
 	}
-	tmp := t.path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+	f, err := os.CreateTemp(filepath.Dir(t.path), filepath.Base(t.path)+".*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if _, err := f.Write(b); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
 		return err
 	}
 	if err := os.Rename(tmp, t.path); err != nil {
 		return err
 	}
+	cleanup = false
 	t.mu.Lock()
-	t.m[c] = trusted
+	t.m = cur
 	t.mu.Unlock()
 	return nil
 }

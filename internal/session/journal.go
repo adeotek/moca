@@ -33,6 +33,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/adeotek/moca/internal/flock"
 )
@@ -499,6 +500,17 @@ func (j *Journal) begin(entryID string, ordinal int, targets []JournalTarget, li
 	if err := j.claim(); err != nil {
 		return err
 	}
+	if j.recs == nil {
+		if _, err := os.Stat(j.path); err == nil {
+			if err := j.readLocked(); err != nil {
+				j.releaseLock()
+				return err
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			j.releaseLock()
+			return err
+		}
+	}
 	if len(j.recs) > 0 {
 		if !j.terminal {
 			// Evidence from an unfinished batch is never mixed with a new
@@ -675,6 +687,12 @@ func removeIfExists(path string) error {
 func clip(s string, n int) string {
 	if len(s) <= n {
 		return s
+	}
+	if n < 0 {
+		n = 0
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
 	}
 	return s[:n] + "…"
 }

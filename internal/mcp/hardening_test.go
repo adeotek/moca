@@ -3,6 +3,7 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -433,5 +434,84 @@ func TestIndexSaveMergesConcurrentWriters(t *testing.T) {
 	}
 	if left, _ := filepath.Glob(p + ".*.tmp"); len(left) != 0 {
 		t.Fatalf("temp files left behind: %v", left)
+	}
+}
+
+// M-31: a stale idle-timer callback that fired before a re-arm must not close
+// the server when it acquires st.mu after timerGen advanced.
+func TestIdleTimerStaleCallbackIgnored(t *testing.T) {
+	ix, _ := LoadIndex(filepath.Join(t.TempDir(), "ix.json"))
+	m := NewManager(map[string]config.MCPServer{"s": {Command: "noop"}}, 10*time.Millisecond, ix, Options{})
+	defer m.Close()
+
+	st := m.servers["s"]
+	st.mu.Lock()
+	st.cl = &client{t: &recTransport{}, name: "s"}
+	m.armTimer("s", st) // T1 armed with gen=1
+	// Hold st.mu past m.idle so T1 fires and blocks on st.mu.Lock().
+	time.Sleep(40 * time.Millisecond)
+	// Re-arm with a long idle (gen=2) before releasing st.mu.
+	m.idle = time.Hour
+	m.armTimer("s", st)
+	st.mu.Unlock()
+
+	// Give T1's goroutine time to acquire st.mu and observe timerGen != 1.
+	time.Sleep(40 * time.Millisecond)
+	st.mu.Lock()
+	alive := st.cl != nil
+	st.mu.Unlock()
+	if !alive {
+		t.Fatal("stale idle timer callback closed the active server")
+	}
+}
+
+// L-20: pre-cancelled contexts in ensure/IndexAll must not spawn subprocesses.
+func TestPreCancelledContextDoesNotSpawn(t *testing.T) {
+	skipWindows(t)
+	s, starts := crashingServer(t, "")
+	ix, _ := LoadIndex(filepath.Join(t.TempDir(), "ix.json"))
+	m := NewManager(map[string]config.MCPServer{"docs": s}, time.Minute, ix, Options{BaseEnv: os.Environ()})
+	defer m.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	if _, _, err := m.Call(ctx, "docs", "read_doc", nil); err == nil {
+		t.Fatal("Call with cancelled ctx must fail")
+	}
+	if _, err := m.Describe(ctx, "docs", "read_doc"); err == nil {
+		t.Fatal("Describe with cancelled ctx must fail")
+	}
+	_, errs := m.IndexAll(ctx)
+	if errs["docs"] == nil {
+		t.Fatal("IndexAll with cancelled ctx must report error")
+	}
+	if got := starts(); got != 0 {
+		t.Fatalf("pre-cancelled context spawned %d subprocess(es), want 0", got)
+	}
+}
+
+// A pre-cancelled Call against an already-warm server must fail as not started
+// and must not dispatch tools/call (the ensure warm fast path skipped ctx.Err).
+func TestWarmPreCancelledCallDoesNotDispatch(t *testing.T) {
+	skipWindows(t)
+	calls := filepath.Join(t.TempDir(), "calls")
+	s := fakeServer("")
+	s.Env["MOCA_FAKE_CALLS"] = calls
+	ix, _ := LoadIndex(filepath.Join(t.TempDir(), "ix.json"))
+	m := NewManager(map[string]config.MCPServer{"docs": s}, time.Minute, ix, Options{BaseEnv: os.Environ()})
+	defer m.Close()
+	if _, err := m.Describe(context.Background(), "docs", "read_doc"); err != nil {
+		t.Fatalf("warm server: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, _, err := m.Call(ctx, "docs", "read_doc", nil)
+	if err == nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("warm cancelled Call: err=%v, want context.Canceled", err)
+	}
+	time.Sleep(80 * time.Millisecond)
+	if b, _ := os.ReadFile(calls); len(b) != 0 {
+		t.Fatalf("warm cancelled Call dispatched %d tools/call(s), want 0", len(b))
 	}
 }

@@ -1,6 +1,7 @@
 package acp
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"path/filepath"
@@ -44,11 +45,23 @@ func toolKind(name string) string {
 }
 
 // parseInput decodes call input; a cut-off or invalid input yields ok=false.
+// The meta fields that feed Title, Locations and diff Path are capped: a huge
+// model-supplied path/pattern/url must not put a megabyte string into the
+// frame even though RawInput itself is capped.
 func parseInput(raw json.RawMessage) (toolInput, bool) {
 	var in toolInput
 	if !json.Valid(raw) || json.Unmarshal(raw, &in) != nil {
 		return toolInput{}, false
 	}
+	in.Path = capHead(in.Path, outputCap)
+	in.Pattern = capHead(in.Pattern, outputCap)
+	in.Command = capHead(in.Command, outputCap)
+	in.URL = capHead(in.URL, outputCap)
+	in.Query = capHead(in.Query, outputCap)
+	in.Action = capHead(in.Action, outputCap)
+	in.Server = capHead(in.Server, outputCap)
+	in.Tool = capHead(in.Tool, outputCap)
+	in.Op = capHead(in.Op, outputCap)
 	return in, true
 }
 
@@ -102,15 +115,69 @@ func absPath(cwd, p string) string {
 // it when available and SHOULD NOT change it later (updates omit it).
 func startUpdate(id, cwd string, call llm.ToolCall) ToolCall {
 	in, ok := parseInput(call.Input)
-	u := ToolCall{SessionUpdate: updToolCall, ToolCallID: id, Name: call.Name, Title: toolTitle(call.Name, in, ok),
+	u := ToolCall{SessionUpdate: updToolCall, ToolCallID: id, Name: call.Name, Title: capHead(toolTitle(call.Name, in, ok), outputCap),
 		Kind: toolKind(call.Name), Status: statusInProgress}
 	if ok {
-		u.RawInput = call.Input
+		u.RawInput = capRawInput(call.Input, outputCap)
 		if in.Path != "" && call.Name != "web" && call.Name != "mcp" {
 			u.Locations = []ToolCallLocation{{Path: absPath(cwd, in.Path)}}
 		}
 	}
 	return u
+}
+
+// capRawInput bounds rawInput JSON so a large write/edit call cannot emit an
+// oversized JSON-RPC frame (F-7). Inputs within limit pass through unchanged;
+// larger JSON objects have their string fields capped at limit, and if JSON
+// escaping still expands the encoded result past the budget the string cap is
+// halved and re-encoded until it fits. Only a structurally huge object (keys
+// alone past the budget) is omitted.
+func capRawInput(raw json.RawMessage, limit int) json.RawMessage {
+	if len(raw) <= limit {
+		return raw
+	}
+	if limit <= 0 {
+		return nil
+	}
+	maxBytes := 3*limit + 512
+	for capN := limit; ; capN /= 2 {
+		var obj map[string]any
+		if json.Unmarshal(raw, &obj) != nil {
+			return nil
+		}
+		capJSONValue(obj, capN)
+		var buf bytes.Buffer
+		enc := json.NewEncoder(&buf)
+		enc.SetEscapeHTML(false)
+		if err := enc.Encode(obj); err != nil {
+			return nil
+		}
+		b := bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
+		if len(b) <= maxBytes {
+			return b
+		}
+		if capN == 0 {
+			return nil
+		}
+	}
+}
+
+func capJSONValue(v any, limit int) any {
+	switch x := v.(type) {
+	case string:
+		return capHead(x, limit)
+	case map[string]any:
+		for k, val := range x {
+			x[k] = capJSONValue(val, limit)
+		}
+		return x
+	case []any:
+		for i, val := range x {
+			x[i] = capJSONValue(val, limit)
+		}
+		return x
+	}
+	return v
 }
 
 // endUpdate reports a finished call: a diff for write/edit, the summary for

@@ -684,7 +684,7 @@ lock defect; all are why a cross-build is not verification.
   only after a successful return; commands and MCP calls run only in live; a dedicated guest rename
   or delete is not offered.
 - **2026-11-29 — checked-in reactor (operator).** A pure-Go `wazero` dependency and a checked-in
-  990,613-byte QuickJS-NG reactor (SHA-256 `ca1cc9cb…`) with its build script, licence and a rebuild/hash CI job on x86_64
+  990,808-byte QuickJS-NG reactor (SHA-256 `4e010d82…`) with its build script, licence and a rebuild/hash CI job on x86_64
   Linux only (the one platform the build script accepts, with wasi-sdk 29 pinned by size and
   SHA-256; a skipped job counts as failed). Build-at-release and git-lfs were rejected so a fresh
   clone and `go test` see the same bytes.

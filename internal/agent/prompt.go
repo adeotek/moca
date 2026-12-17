@@ -145,11 +145,12 @@ func BuildSystemPrompt(in PromptInput) string {
 			b.WriteString("# Skills\nLoad a skill's instructions with read on its path when the task matches.\n")
 		}
 		for _, s := range in.Skills {
+			p := strings.NewReplacer("\r", " ", "\n", " ").Replace(s.Path)
 			if s.Auto {
-				fmt.Fprintf(&b, "- %s: %s (%s) (auto)\n", s.Name, oneLine(s.Description), s.Path)
+				fmt.Fprintf(&b, "- %s: %s (%s) (auto)\n", oneLine(s.Name), oneLine(s.Description), p)
 				continue
 			}
-			fmt.Fprintf(&b, "- %s: %s (%s)\n", s.Name, oneLine(s.Description), s.Path)
+			fmt.Fprintf(&b, "- %s: %s (%s)\n", oneLine(s.Name), oneLine(s.Description), p)
 		}
 		// Artifact-keyed, not switch-keyed: a session must know these lines are
 		// dated self-report from past agent sessions even when the feature is

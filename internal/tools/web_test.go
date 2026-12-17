@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"strings"
 	"testing"
@@ -402,19 +403,35 @@ func TestWebFetchPrivateAddressNeedsApproval(t *testing.T) {
 }
 
 func TestWebFetchRedirectToPrivateAddressNeedsApproval(t *testing.T) {
-	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	// Same-origin redirect (same scheme, host, and port) asks once.
+	sameOrigin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/start" {
+			http.Redirect(w, r, "/final", http.StatusFound)
+			return
+		}
 		w.Write([]byte("internal"))
 	}))
-	defer target.Close()
-	// Both hops are private: the first is approved, the redirect must not
-	// be asked again.
-	hop := httptest.NewServer(http.RedirectHandler(target.URL, http.StatusFound))
-	defer hop.Close()
+	defer sameOrigin.Close()
 	n := 0
 	allow := func(context.Context, Question) Answer { n++; return AllowOnce }
-	r := webTool{}.Run(context.Background(), &Env{Ask: allow}, json.RawMessage(`{"op":"fetch","url":"`+hop.URL+`/"}`))
+	r := webTool{}.Run(context.Background(), &Env{Ask: allow}, json.RawMessage(`{"op":"fetch","url":"`+sameOrigin.URL+`/start"}`))
 	if r.IsError || r.Content != "internal" || n != 1 {
-		t.Errorf("redirect: asked %d times, got %+v", n, r)
+		t.Errorf("same-origin redirect: asked %d times, got %+v", n, r)
+	}
+
+	// Cross-port redirect on localhost pivots to a different local service and
+	// must ask again with NoSession=true.
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Write([]byte("other-service"))
+	}))
+	defer target.Close()
+	hop := httptest.NewServer(http.RedirectHandler(target.URL, http.StatusFound))
+	defer hop.Close()
+	var asked []Question
+	askCross := func(_ context.Context, q Question) Answer { asked = append(asked, q); return AllowOnce }
+	r2 := webTool{}.Run(context.Background(), &Env{Ask: askCross}, json.RawMessage(`{"op":"fetch","url":"`+hop.URL+`/"}`))
+	if r2.IsError || r2.Content != "other-service" || len(asked) != 2 || !asked[1].NoSession {
+		t.Errorf("cross-port redirect: asked=%+v got=%+v", asked, r2)
 	}
 }
 
@@ -632,5 +649,71 @@ func TestWebFetchRedirectHopToSessionHostStillAsks(t *testing.T) {
 	}
 	if strings.Contains(asked[0].Detail, "redirected") {
 		t.Fatalf("a fetch's own host is not a redirect: %q", asked[0].Detail)
+	}
+}
+
+// Regression tests for H-18 & web.go:205: special-use IP ranges, fail-closed
+// dialer control, per-host approved IP isolation, and URL credential redaction.
+func TestWebPrivateHostSpecialRanges(t *testing.T) {
+	for _, host := range []string{
+		"64:ff9b::169.254.169.254",
+		"64:ff9b:1::1",
+		"0.1.2.3",
+		"::127.0.0.1",
+		"::ffff:127.0.0.1",
+		"::ffff:8.8.8.8",
+		"2002:7f00:0001::1",
+		"2001:0::1",
+		"240.0.0.1",
+		"255.255.255.255",
+		"224.0.0.1",
+		"ff02::1",
+		"fec0::1",
+		"::ffff:0:127.0.0.1",
+	} {
+		if !webPrivateHost(host) {
+			t.Errorf("webPrivateHost(%q) = false, want true", host)
+		}
+	}
+}
+
+func TestWebCheckDialAddressFailClosedAndPerHost(t *testing.T) {
+	// Malformed or unparseable socket addresses must fail closed.
+	if err := webCheckDialAddress("example.com", "not-host-port", nil); err == nil {
+		t.Fatal("malformed address must fail closed")
+	}
+	if err := webCheckDialAddress("example.com", "notanip:80", nil); err == nil {
+		t.Fatal("unparseable IP must fail closed")
+	}
+	// Zoned link-local IPv6 must be refused unless approved for this host.
+	if err := webCheckDialAddress("fe80::1%eth0", "[fe80::1%eth0]:80", nil); err == nil {
+		t.Fatal("unapproved zoned IPv6 must fail closed")
+	}
+	// Approving 127.0.0.1 for local.example does not approve it for attacker.example.
+	okIPs := map[string]map[netip.Addr]bool{
+		"local.example": {netip.MustParseAddr("127.0.0.1"): true},
+	}
+	if err := webCheckDialAddress("local.example", "127.0.0.1:80", okIPs["local.example"]); err != nil {
+		t.Fatalf("approved host should pass: %v", err)
+	}
+	if err := webCheckDialAddress("attacker.example", "127.0.0.1:80", okIPs["attacker.example"]); err == nil {
+		t.Fatal("cross-host okIPs reuse must be refused")
+	}
+}
+
+func TestWebFetchLogRedactsCredentials(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		io.WriteString(w, "ok")
+	}))
+	defer srv.Close()
+	credURL := strings.Replace(srv.URL, "http://", "http://alice:supersecret@", 1) + "/page"
+	log := captureLog(t, slog.LevelDebug)
+	r := webTool{}.Run(context.Background(), &Env{Ask: AutoAllow}, json.RawMessage(`{"op":"fetch","url":"`+credURL+`"}`))
+	if r.IsError {
+		t.Fatalf("fetch failed: %s", r.Content)
+	}
+	if strings.Contains(log.String(), "supersecret") {
+		t.Fatalf("web fetch debug log leaked credentials:\n%s", log.String())
 	}
 }

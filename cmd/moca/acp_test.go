@@ -91,3 +91,16 @@ func TestACPBadFlags(t *testing.T) {
 		}
 	}
 }
+
+// L-20: `moca acp --help` advertises canonical `ask` mode, not legacy `default`.
+func TestACPHelpUsesAskMode(t *testing.T) {
+	isolate(t)
+	cfg := writeCfg(t, acpCfg)
+	var out, errb bytes.Buffer
+	if code := run(context.Background(), []string{"--config", cfg, "acp", "--help"}, strings.NewReader(""), &out, &errb); code != exitOK {
+		t.Fatalf("exit %d stderr %q", code, errb.String())
+	}
+	if !strings.Contains(out.String(), "ask|auto|yolo|plan") || strings.Contains(out.String(), "default|auto|yolo|plan") {
+		t.Fatalf("acp help = %q", out.String())
+	}
+}

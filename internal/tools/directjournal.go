@@ -15,11 +15,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
-	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/adeotek/moca/internal/codemode"
 )
 
 // IsMutatingTool reports whether a direct tool call can change state outside
@@ -49,7 +51,9 @@ func journalDisplay(env *Env, abs string) string {
 // absent=true when there is nothing there. It streams, so a large preimage
 // costs memory only in the hash.
 func fileDigest(path string) (digest string, absent bool, err error) {
-	f, err := os.Open(path)
+	// Non-blocking open: a FIFO planted at the target must not hang the write
+	// before its regular-file check runs (H-16 class).
+	f, err := codemode.OpenRegularFile(path)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return "", true, nil
@@ -57,6 +61,11 @@ func fileDigest(path string) (digest string, absent bool, err error) {
 		return "", false, err
 	}
 	defer f.Close()
+	if fi, err := f.Stat(); err != nil {
+		return "", false, err
+	} else if !fi.Mode().IsRegular() {
+		return "", false, fmt.Errorf("%s is not a regular file", path)
+	}
 	h := sha256.New()
 	if _, err := io.Copy(h, f); err != nil {
 		return "", false, err
@@ -100,6 +109,7 @@ func beginDirectFile(env *Env, op, display, abs string, post []byte) (*JournalTa
 		return nil, &r
 	}
 	if err := env.Journal.Intent(JournalTarget{Op: op, Path: display, Absent: absent}); err != nil {
+		_ = env.Journal.Abort("intent failed")
 		r := errorf("refused: the crash journal could not record this %s's intent (%v); nothing was written (%s)", op, err, JournalRemedy)
 		return nil, &r
 	}
@@ -109,11 +119,11 @@ func beginDirectFile(env *Env, op, display, abs string, post []byte) (*JournalTa
 // verifyDirectPost is the postimage check: the file on disk is exactly the
 // bytes the tool wrote. Hashing the buffer is not verification.
 func verifyDirectPost(abs string, want []byte) error {
-	got, err := os.ReadFile(abs)
+	got, err := readRegularPrefix(abs, int64(len(want)))
 	if err != nil {
 		return err
 	}
-	if !bytes.Equal(got, want) {
+	if len(got) != len(want) || !bytes.Equal(got, want) {
 		return errors.New("the file on disk is not the image that was written")
 	}
 	return nil

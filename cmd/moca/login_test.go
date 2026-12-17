@@ -9,16 +9,21 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/charmbracelet/x/term"
 
 	"github.com/adeotek/moca/internal/config"
 	"github.com/adeotek/moca/internal/provider"
@@ -242,5 +247,222 @@ func TestLogoutRevokeIsBounded(t *testing.T) {
 	}
 	if _, ok, _ := store.Get("openai"); ok {
 		t.Fatal("the local registration must be cleared")
+	}
+}
+
+type signalReader struct {
+	r       io.Reader
+	started chan struct{}
+	once    sync.Once
+}
+
+func (s *signalReader) Read(p []byte) (int, error) {
+	s.once.Do(func() { close(s.started) })
+	return s.r.Read(p)
+}
+
+type errPartialReader struct {
+	partial string
+	err     error
+}
+
+func (e errPartialReader) Read(p []byte) (int, error) {
+	n := copy(p, e.partial)
+	return n, e.err
+}
+
+// M-36: cancelling ctx during API-key input exits 130 promptly without
+// waiting for Enter/EOF.
+func TestLoginAPIKeyCancelExits130(t *testing.T) {
+	isolate(t)
+	cfg := writeCfg(t, `{}`)
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	sr := &signalReader{r: pr, started: make(chan struct{})}
+	ctx, cancel := context.WithCancel(context.Background())
+	var out, errb lockedBuf
+	codeCh := make(chan int, 1)
+	go func() {
+		codeCh <- run(ctx, []string{"--config", cfg, "login", "anthropic"}, sr, &out, &errb)
+	}()
+	<-sr.started
+	cancel()
+	select {
+	case c := <-codeCh:
+		if c != exitInterrupted {
+			t.Fatalf("exit %d, want %d (stderr %q)", c, exitInterrupted, errb.String())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("loginAPIKey ignored ctx cancellation")
+	}
+
+	// Non-TTY non-EOF read error with partial bytes must exit runtime error
+	// and never store the truncated key.
+	var out2, errb2 lockedBuf
+	er := errPartialReader{partial: "sk-trunc", err: io.ErrUnexpectedEOF}
+	if code := run(context.Background(), []string{"--config", cfg, "login", "anthropic"}, er, &out2, &errb2); code != exitRuntime {
+		t.Fatalf("non-TTY read error: exit %d, want %d (stderr %q)", code, exitRuntime, errb2.String())
+	}
+	if _, ok, _ := provider.NewDefaultStore().GetAPIKey("anthropic"); ok {
+		t.Fatal("non-TTY read error must not store truncated key")
+	}
+}
+
+// M-36: TTY API-key input suppresses echo via readSecretLine and restores
+// terminal state on cancellation.
+func TestLoginAPIKeyTTYSuppressesEchoAndRestoresOnCancel(t *testing.T) {
+	isolate(t)
+	cfg := writeCfg(t, `{}`)
+	tmp, err := os.Create(filepath.Join(t.TempDir(), "tty"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tmp.Close()
+
+	oldIsTerm, oldRead, oldGet, oldRestore := isTerminalFD, readSecretLine, getTermState, restoreTerm
+	defer func() {
+		isTerminalFD, readSecretLine, getTermState, restoreTerm = oldIsTerm, oldRead, oldGet, oldRestore
+	}()
+
+	isTerminalFD = func(uintptr) bool { return true }
+	fakeState := &term.State{}
+	getTermState = func(uintptr) (*term.State, error) { return fakeState, nil }
+	restored := false
+	restoreTerm = func(_ uintptr, st *term.State) error {
+		if st == fakeState {
+			restored = true
+		}
+		return nil
+	}
+
+	// 1. Normal TTY read stores key from readSecretLine.
+	calledRead := false
+	readSecretLine = func(uintptr) ([]byte, error) {
+		calledRead = true
+		return []byte("sk-tty-secret"), nil
+	}
+	var out, errb lockedBuf
+	if code := run(context.Background(), []string{"--config", cfg, "login", "opencode-go"}, tmp, &out, &errb); code != exitOK {
+		t.Fatalf("TTY login: exit %d stderr %q", code, errb.String())
+	}
+	if !calledRead || !strings.Contains(out.String(), "API key for opencode-go: ") {
+		t.Fatalf("calledRead=%v out=%q", calledRead, out.String())
+	}
+	if k, ok, _ := provider.NewDefaultStore().GetAPIKey("opencode-go"); !ok || k != "sk-tty-secret" {
+		t.Fatalf("stored key = %q %v", k, ok)
+	}
+
+	// 2. Cancelled TTY read restores terminal state and exits 130.
+	started := make(chan struct{})
+	unblock := make(chan struct{})
+	doneRead := make(chan struct{})
+	readSecretLine = func(uintptr) ([]byte, error) {
+		close(started)
+		<-unblock
+		close(doneRead)
+		return nil, io.EOF
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	codeCh := make(chan int, 1)
+	go func() {
+		codeCh <- run(ctx, []string{"--config", cfg, "login", "opencode-go"}, tmp, &out, &errb)
+	}()
+	<-started
+	cancel()
+	select {
+	case c := <-codeCh:
+		if c != exitInterrupted {
+			t.Fatalf("cancelled TTY login: exit %d, want %d", c, exitInterrupted)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("cancelled TTY login hung")
+	}
+	close(unblock)
+	<-doneRead
+	if !restored {
+		t.Fatal("terminal state was not restored on cancellation")
+	}
+
+	// 3. TTY io.EOF with empty input is a usage error ("no API key given"), not runtime.
+	readSecretLine = func(uintptr) ([]byte, error) { return nil, io.EOF }
+	var outEOF, errbEOF lockedBuf
+	if code := run(context.Background(), []string{"--config", cfg, "login", "opencode-go"}, tmp, &outEOF, &errbEOF); code != exitUsage || !strings.Contains(errbEOF.String(), "no API key given") {
+		t.Fatalf("TTY EOF: exit %d stderr %q, want exitUsage", code, errbEOF.String())
+	}
+}
+
+// F-7: a read error from the TTY secret prompt is a runtime error, not an
+// empty key (or partial bytes stored as the key).
+func TestLoginAPIKeyTTYReadErrorIsRuntime(t *testing.T) {
+	isolate(t)
+	cfg := writeCfg(t, `{}`)
+	tmp, err := os.Create(filepath.Join(t.TempDir(), "tty"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tmp.Close()
+	oldIsTerm, oldRead, oldGet, oldRestore := isTerminalFD, readSecretLine, getTermState, restoreTerm
+	defer func() {
+		isTerminalFD, readSecretLine, getTermState, restoreTerm = oldIsTerm, oldRead, oldGet, oldRestore
+	}()
+	isTerminalFD = func(uintptr) bool { return true }
+	fakeState := &term.State{}
+	getTermState = func(uintptr) (*term.State, error) { return fakeState, nil }
+	restored := false
+	restoreTerm = func(_ uintptr, st *term.State) error {
+		if st == fakeState {
+			restored = true
+		}
+		return nil
+	}
+	readSecretLine = func(uintptr) ([]byte, error) { return []byte("partial-key"), errors.New("terminal read failed") }
+	var out, errb lockedBuf
+	code := run(context.Background(), []string{"--config", cfg, "login", "opencode-go"}, tmp, &out, &errb)
+	if code != exitRuntime {
+		t.Fatalf("TTY read error: exit %d, want %d (stderr %q)", code, exitRuntime, errb.String())
+	}
+	if !strings.Contains(errb.String(), "could not read API key") || !strings.Contains(errb.String(), "terminal read failed") {
+		t.Fatalf("stderr %q, want the read error surfaced", errb.String())
+	}
+	if !restored {
+		t.Fatal("terminal state was not restored on read error")
+	}
+	if _, ok, _ := provider.NewDefaultStore().GetAPIKey("opencode-go"); ok {
+		t.Fatal("a failed TTY read must not store a key")
+	}
+}
+
+// M-36: cancelling ctx during the "Switch it now? [y/N] " prompt exits 130.
+func TestLoginYesNoCancelExits130(t *testing.T) {
+	isolate(t)
+	oc := fakeSIWC(t)
+	old := oauthLookup
+	oauthLookup = func(p string) (provider.OAuthConfig, bool) { return oc, p == "openai" }
+	defer func() { oauthLookup = old }()
+	cfg := writeCfg(t, `{}`)
+
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	var out, errb lockedBuf
+	codeCh := make(chan int, 1)
+	go func() {
+		codeCh <- run(ctx, []string{"--config", cfg, "login", "openai", "--no-browser"}, pr, &out, &errb)
+	}()
+	waitFor(t, &out, "/authorize?")
+	resp, err := http.Get(authURLFrom(t, &out))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	waitFor(t, &out, "Switch it now?")
+	cancel()
+	select {
+	case c := <-codeCh:
+		if c != exitInterrupted {
+			t.Fatalf("cancelled yesNo: exit %d, want %d", c, exitInterrupted)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("yesNo ignored ctx cancellation")
 	}
 }

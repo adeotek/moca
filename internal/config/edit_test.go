@@ -1,10 +1,14 @@
 package config
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/adeotek/moca/internal/flock"
 )
 
 func TestAppendStringExistingArray(t *testing.T) {
@@ -133,6 +137,33 @@ func TestAppendStringThroughSymlinkKeepsLinkAndMode(t *testing.T) {
 	}
 	if fi, _ := os.Stat(real); fi.Mode().Perm() != 0o644 {
 		t.Fatalf("mode changed to %v", fi.Mode().Perm())
+	}
+}
+
+// A dangling symlink (a dotfile-managed config whose target does not exist yet)
+// must be created through the link: the link survives and the managed target
+// holds the new content, exactly as an existing symlink's target is edited.
+func TestAppendStringThroughDanglingSymlinkCreatesTarget(t *testing.T) {
+	d := t.TempDir()
+	dir := filepath.Join(d, "dotfiles")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	real := filepath.Join(dir, "real.jsonc")
+	link := filepath.Join(d, "link.jsonc")
+	if err := os.Symlink(real, link); err != nil {
+		t.Skip("symlinks unavailable")
+	}
+	if err := AppendStrings(link, []string{"permissions", "allow"}, []string{"git"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Lstat(link)
+	if err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("dangling symlink was replaced instead of followed: fi=%v err=%v", fi, err)
+	}
+	b, err := os.ReadFile(real)
+	if err != nil || !strings.Contains(string(b), `"git"`) {
+		t.Fatalf("symlink target not created with the edit: %q err=%v", b, err)
 	}
 }
 
@@ -274,4 +305,248 @@ func TestSetStringRefusesNonString(t *testing.T) {
 	if b, _ := os.ReadFile(p); string(b) != src {
 		t.Fatalf("refused write must leave the file untouched: %s", b)
 	}
+}
+
+// H-12: JSON `null` is neither a JSON array nor a JSON string. Both
+// AppendStrings and SetString must refuse it cleanly instead of corrupting the
+// file or silently replacing it.
+func TestEditRefusesNullArrayAndNullString(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "c.jsonc")
+	src := `{"permissions":{"allow":null}}`
+	if err := os.WriteFile(p, []byte(src), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := AppendStrings(p, []string{"permissions", "allow"}, []string{"git"}, nil); err == nil || !strings.Contains(err.Error(), "not a string array") {
+		t.Fatalf("AppendStrings on null array: got err=%v, want not a string array", err)
+	}
+	if b, _ := os.ReadFile(p); string(b) != src {
+		t.Fatalf("AppendStrings corrupted null array file: %s", b)
+	}
+
+	p2 := filepath.Join(t.TempDir(), "s.jsonc")
+	src2 := `{"providers":{"openai":{"auth":null}}}`
+	if err := os.WriteFile(p2, []byte(src2), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := SetString(p2, []string{"providers", "openai"}, "auth", "oauth"); err == nil || !strings.Contains(err.Error(), "not a string") {
+		t.Fatalf("SetString on null value: got err=%v, want not a string", err)
+	}
+	if b, _ := os.ReadFile(p2); string(b) != src2 {
+		t.Fatalf("SetString modified null string file: %s", b)
+	}
+}
+
+// H-12: comments sitting between the last array element and a trailing comma
+// must survive AppendStrings intact.
+func TestAppendStringsPreservesCommentBeforeTrailingComma(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+		keep string
+	}{
+		{
+			in:   "{\"shell\":{\"allow\":[\"go\" /* note */, // trailing\n]}}",
+			want: "{\"shell\":{\"allow\":[\"go\" /* note */, \"x\" // trailing\n]}}",
+			keep: "/* note */",
+		},
+		{
+			in:   "{\"shell\":{\"allow\":[\"go\" // keep me\n  , // trailing\n]}}",
+			want: "{\"shell\":{\"allow\":[\"go\" // keep me\n  , \"x\" // trailing\n]}}",
+			keep: "// keep me",
+		},
+	}
+	for _, tc := range cases {
+		p := filepath.Join(t.TempDir(), "c.jsonc")
+		if err := os.WriteFile(p, []byte(tc.in), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := AppendStrings(p, []string{"shell", "allow"}, []string{"x"}, nil); err != nil {
+			t.Fatal(err)
+		}
+		got, _ := os.ReadFile(p)
+		if string(got) != tc.want {
+			t.Errorf("in  %q\ngot %q\nwant %q", tc.in, got, tc.want)
+		}
+		if !strings.Contains(string(got), tc.keep) {
+			t.Errorf("lost comment %q in %q", tc.keep, got)
+		}
+		if _, err := Parse(got); err != nil {
+			t.Errorf("result invalid JSONC: %v\n%s", err, got)
+		}
+	}
+}
+
+// M-30: creating a missing config file in AppendStrings and SetObjectEntry must
+// acquire flock.Lock and merge if another process creates the file while waiting.
+func TestCreateMissingConfigHonoursLockAndMerges(t *testing.T) {
+	t.Run("AppendStrings", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), "c.jsonc")
+		unlock, err := flock.Lock(context.Background(), p+".lock")
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() {
+			done <- AppendStrings(p, []string{"permissions", "allow"}, []string{"make *"}, nil)
+		}()
+		// Wait briefly to ensure AppendStrings blocks on the lock rather than
+		// writing unlocked.
+		time.Sleep(40 * time.Millisecond)
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			unlock()
+			t.Fatal("AppendStrings created file while lock was held")
+		}
+		// Simulate the lock holder creating the file with its own rule before unlocking.
+		if err := os.WriteFile(p, []byte("{\n  \"permissions\": { \"allow\": [\"git status\"] }\n}\n"), 0o600); err != nil {
+			unlock()
+			t.Fatal(err)
+		}
+		unlock()
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		b, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c, err := Parse(b)
+		if err != nil {
+			t.Fatalf("merged config invalid: %v\n%s", err, b)
+		}
+		if len(c.Permissions.Allow) != 2 || c.Permissions.Allow[0] != "git status" || c.Permissions.Allow[1] != "make *" {
+			t.Fatalf("expected merged rules, got %v", c.Permissions.Allow)
+		}
+	})
+
+	t.Run("SetObjectEntry", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), "c.jsonc")
+		unlock, err := flock.Lock(context.Background(), p+".lock")
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() {
+			_, err := SetObjectEntry(p, []string{"mcp", "servers"}, "b", `{"command":"y"}`)
+			done <- err
+		}()
+		time.Sleep(40 * time.Millisecond)
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			unlock()
+			t.Fatal("SetObjectEntry created file while lock was held")
+		}
+		if err := os.WriteFile(p, []byte("{\n  \"mcp\": { \"servers\": { \"a\": {\"url\":\"https://x\"} } }\n}\n"), 0o600); err != nil {
+			unlock()
+			t.Fatal(err)
+		}
+		unlock()
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		b, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c, err := Parse(b)
+		if err != nil {
+			t.Fatalf("merged config invalid: %v\n%s", err, b)
+		}
+		if c.MCP.Servers["a"].URL != "https://x" || c.MCP.Servers["b"].Command != "y" {
+			t.Fatalf("expected both servers after create race, got %+v", c.MCP.Servers)
+		}
+	})
+
+	t.Run("SetString", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), "c.jsonc")
+		unlock, err := flock.Lock(context.Background(), p+".lock")
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() {
+			_, err := SetString(p, []string{"providers", "openai"}, "auth", "oauth")
+			done <- err
+		}()
+		time.Sleep(40 * time.Millisecond)
+		// Peer creates the file with auth="api_key" while lock is held; SetString
+		// must update it to "oauth" instead of leaving "api_key" untouched.
+		if err := os.WriteFile(p, []byte("{\n  \"providers\": { \"openai\": { \"auth\": \"api_key\" } }\n}\n"), 0o600); err != nil {
+			unlock()
+			t.Fatal(err)
+		}
+		unlock()
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		b, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c, err := Parse(b)
+		if err != nil {
+			t.Fatalf("merged config invalid: %v\n%s", err, b)
+		}
+		if c.Providers["openai"].Auth != "oauth" {
+			t.Fatalf("SetString lost update on create race: auth = %q, want oauth", c.Providers["openai"].Auth)
+		}
+	})
+
+	t.Run("DanglingRelativeSymlinkInSymlinkedParent", func(t *testing.T) {
+		base := t.TempDir()
+		physParent := filepath.Join(base, "dotfiles", "moca")
+		sharedDir := filepath.Join(base, "dotfiles", "shared")
+		if err := os.MkdirAll(physParent, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(sharedDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		linkDir := filepath.Join(base, "config", "moca")
+		if err := os.MkdirAll(filepath.Dir(linkDir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(physParent, linkDir); err != nil {
+			t.Fatal(err)
+		}
+		dangling := filepath.Join(linkDir, "config.jsonc")
+		if err := os.Symlink(filepath.Join("..", "shared", "config.jsonc"), dangling); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := SetString(dangling, []string{"providers", "openai"}, "auth", "oauth"); err != nil {
+			t.Fatalf("SetString through dangling relative symlink: %v", err)
+		}
+		wantTarget := filepath.Join(sharedDir, "config.jsonc")
+		if _, err := os.Stat(wantTarget); err != nil {
+			t.Fatalf("expected physical target %s to be created: %v", wantTarget, err)
+		}
+	})
+
+	t.Run("DanglingSymlinkDoubleDotThroughSymlinkedComponent", func(t *testing.T) {
+		base := t.TempDir()
+		parent := filepath.Join(base, "config", "moca")
+		if err := os.MkdirAll(parent, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		subTarget := filepath.Join(base, "elsewhere", "deep", "sub")
+		if err := os.MkdirAll(subTarget, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(subTarget, filepath.Join(parent, "sub2")); err != nil {
+			t.Fatal(err)
+		}
+		link := filepath.Join(parent, "link.jsonc")
+		if err := os.Symlink("sub2/../cfg.jsonc", link); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := SetString(link, []string{"providers", "openai"}, "auth", "oauth"); err != nil {
+			t.Fatalf("SetString through double-dot symlink: %v", err)
+		}
+		want := filepath.Join(base, "elsewhere", "deep", "cfg.jsonc")
+		if _, err := os.Stat(want); err != nil {
+			t.Fatalf("expected physical target %s to be created: %v", want, err)
+		}
+		wrong := filepath.Join(parent, "cfg.jsonc")
+		if _, err := os.Stat(wrong); !os.IsNotExist(err) {
+			t.Fatalf("lexical resolution wrote the wrong file %s (err=%v)", wrong, err)
+		}
+	})
 }

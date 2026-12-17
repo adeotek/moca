@@ -153,3 +153,84 @@ func TestDashDashOperands(t *testing.T) {
 	mustAllow(t, s, "printf x | tee -- out.txt")
 	mustAllow(t, s, "printf x | tee -a out.txt")
 }
+
+// C-1, C-2: env -C + time -o and non-literal / empty time -o targets must fail closed.
+func TestEnvChdirTimeOutputAndNonLiteralTargets(t *testing.T) {
+	s, root, outside := confinementShell(t)
+	s.SetPlanDir(filepath.Join(root, "docs", "plans"))
+
+	for _, cmd := range []string{
+		"env -C " + outside + " time -f 'payload' -o pwned.txt true",
+		"env --chdir=" + outside + " time -o pwned.txt true",
+		"env -C .. time -o docs/plans/x.md true",
+		"env -C .moca/skills time -o a/SKILL.md true",
+		"/usr/bin/time -f 'payload' -o $HOME/.bashrc true",
+		"/usr/bin/time -o .moca/skills/$(echo x)/SKILL.md true",
+		`/usr/bin/time -o "" true`,
+	} {
+		mustRefuse(t, s, cmd)
+	}
+	// Also in auto mode with no plan zone.
+	a, _, _ := confinementShell(t)
+	auto := a.AutoView(a.jail)
+	for _, cmd := range []string{
+		"env -C " + outside + " time -f 'payload' -o pwned.txt true",
+		"/usr/bin/time -f 'payload' -o $HOME/.bashrc true",
+		"env -C .moca/skills time -o a/SKILL.md true",
+	} {
+		mustRefuse(t, auto, cmd)
+	}
+}
+
+// H-5: make -- option continuation, innerDotDot on -C, and GNUMAKEFLAGS.
+func TestMakeGenericRunnerEdgeCases(t *testing.T) {
+	s, root, outside := confinementShell(t)
+	if err := os.Symlink(outside, filepath.Join(root, "outlink")); err != nil {
+		t.Fatal(err)
+	}
+	for _, cmd := range []string{
+		"make -k test -- -I bootstrap",
+		"make -C outlink/.. test",
+		"make --directory=outlink/.. test",
+		"env -C outlink/.. make test",
+		"make test GNUMAKEFLAGS=fevil.mk",
+	} {
+		mustRefuse(t, s, cmd)
+	}
+	mustAllow(t, s, "make -- test")
+}
+
+// M-2: writeOperands permutation/clusters/abbreviations, skillTarget innerDotDot,
+// and case-folded writer names on macOS.
+func TestSkillGuardHardening(t *testing.T) {
+	s, root, _ := confinementShell(t)
+	sub := filepath.Join(root, ".moca", "skills", "moca-x", "nested")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(sub, filepath.Join(root, "slink")); err != nil {
+		t.Fatal(err)
+	}
+	for _, cmd := range []string{
+		"cp src.md .moca/skills/moca-x/SKILL.md -S .bak",
+		"cp -rt .moca/skills/moca-x src.md",
+		"cp --target-dir=.moca/skills/moca-x src.md",
+		"cp src.md slink/../SKILL.md",
+		"sed -i '' 'w .moca/skills/moca-x/SKILL.md' localfile",
+		"sed 's/a/b/w .moca/skills/moca-x/SKILL.md' localfile",
+	} {
+		mustRefuse(t, s, cmd)
+	}
+	// Case-variant writer commands on darwin must still hit skill/tee guards.
+	darwinShell := NewShell(RulesFromAllow([]string{"CP", "MV", "TEE", "SED", "RM"}), s.jail, "darwin")
+	darwinShell.SetSkillDir(s.skillDir)
+	for _, cmd := range []string{
+		"CP src.md .moca/skills/moca-x/SKILL.md",
+		"MV src.md .moca/skills/moca-x/SKILL.md",
+		"echo hi | TEE .moca/skills/moca-x/SKILL.md",
+		"SED -i s/a/b/ .moca/skills/moca-x/SKILL.md",
+		"RM .moca/skills/moca-x/SKILL.md",
+	} {
+		mustRefuse(t, darwinShell, cmd)
+	}
+}

@@ -458,6 +458,9 @@ func (in *instance) init(ctx context.Context) *CallError {
 	if err != nil || len(res) != 1 {
 		return &CallError{Class: "crash", Message: "moca_alloc for the result buffer failed"}
 	}
+	if uint32(res[0]) == 0 {
+		return &CallError{Class: "oom", Message: "moca_alloc for the result buffer returned null"}
+	}
 	in.outPtr, in.outCap = uint32(res[0]), uint32(capacity)
 	return nil
 }
@@ -623,7 +626,7 @@ func (in *instance) write(ctx context.Context, b []byte) (uint32, *CallError) {
 
 func (in *instance) alloc(ctx context.Context, n uint64) (uint32, *CallError) {
 	res, err := in.allocFn.Call(ctx, n)
-	if err != nil || len(res) != 1 {
+	if err != nil || len(res) != 1 || uint32(res[0]) == 0 {
 		return 0, &CallError{Class: "oom", Message: "moca_alloc failed"}
 	}
 	return uint32(res[0]), nil

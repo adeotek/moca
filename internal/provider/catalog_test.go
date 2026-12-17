@@ -76,7 +76,7 @@ func wireModel(providerName, id string) Model {
 	m := Model{Provider: providerName, ID: id, Protocol: defaultProtocolFor(providerName),
 		ContextWindow: 1_000_000, MaxOutput: 8192, ThinkingMode: "openai"}
 	if q, ok := quirkFor(providerName, id); ok {
-		m = applyQuirk(m, q)
+		m = applyQuirk(m, q, m.ContextWindow > 0)
 	}
 	return m
 }

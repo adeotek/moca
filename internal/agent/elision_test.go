@@ -192,7 +192,7 @@ func TestAgedPruneSpillsAndStubs(t *testing.T) {
 		for i := 0; i < 3; i++ {
 			id := fmt.Sprintf("c%d", len(a.entries))
 			if _, err := a.append(session.Entry{Type: session.TypeToolUse, ToolUse: &session.ToolUse{
-				MessageID: "m", Call: llm.ToolCall{ID: id, Name: "shell", Input: json.RawMessage(`{"command":"build"}`)},
+				MessageID: "m", Call: llm.ToolCall{ID: id, Name: "shell", Input: json.RawMessage(fmt.Sprintf(`{"command":"build %s"}`, id))},
 			}}); err != nil {
 				t.Fatal(err)
 			}
@@ -222,5 +222,233 @@ func TestAgedPruneSpillsAndStubs(t *testing.T) {
 		if !strings.Contains(stub, "pruned:") || !strings.Contains(stub, "saved to") {
 			t.Fatalf("stub %s: %q", id, stub)
 		}
+	}
+}
+
+// H-20: already-pruned results must not be re-spilled or have their spill
+// pointers overwritten on subsequent forced elisions; stale and aged sets must
+// not overlap; unforced elide on HistoryBound models must not spill orphan
+// files to disk; and agedResults must track latest[path] across the protected
+// suffix with sequential call pairing.
+func TestElideDoesNotRePruneAlreadyPrunedStubs(t *testing.T) {
+	a, _, _ := startTestWith(t, newScript(t), "", minWindowModel)
+	appendMsg := func(text string) {
+		if _, err := a.append(session.Entry{Type: session.TypeMessage, Message: userText(text)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	appendMsg("turn 1")
+	for i := 0; i < 4; i++ {
+		id := fmt.Sprintf("c%d", i)
+		if _, err := a.append(session.Entry{Type: session.TypeToolUse, ToolUse: &session.ToolUse{
+			MessageID: "m", Call: llm.ToolCall{ID: id, Name: "shell", Input: json.RawMessage(fmt.Sprintf(`{"command":"cmd %d"}`, i))},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.append(session.Entry{Type: session.TypeToolResult, ToolResult: &llm.ToolResult{
+			CallID: id, Content: strings.Repeat(fmt.Sprintf("payload-%d-", i), 5_000),
+		}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	appendMsg("turn 2")
+	for i := 4; i < 7; i++ {
+		id := fmt.Sprintf("c%d", i)
+		if _, err := a.append(session.Entry{Type: session.TypeToolUse, ToolUse: &session.ToolUse{
+			MessageID: "m", Call: llm.ToolCall{ID: id, Name: "shell", Input: json.RawMessage(fmt.Sprintf(`{"command":"cmd %d"}`, i))},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.append(session.Entry{Type: session.TypeToolResult, ToolResult: &llm.ToolResult{
+			CallID: id, Content: strings.Repeat("y", 50_000),
+		}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	appendMsg("turn 3")
+
+	if err := a.elide(true); err != nil {
+		t.Fatal(err)
+	}
+	stubs1 := session.ElidedStubs(a.entries)
+	if len(stubs1) == 0 {
+		t.Fatal("first forced elide must prune aged results")
+	}
+	elisions1 := 0
+	for _, e := range a.entries {
+		if e.Type == session.TypeElision {
+			elisions1++
+		}
+	}
+	if err := a.elide(true); err != nil {
+		t.Fatal(err)
+	}
+	elisions2 := 0
+	for _, e := range a.entries {
+		if e.Type == session.TypeElision {
+			elisions2++
+		}
+	}
+	if elisions2 != elisions1 {
+		t.Fatalf("second forced elide re-pruned already-pruned entries: %d -> %d", elisions1, elisions2)
+	}
+	stubs2 := session.ElidedStubs(a.entries)
+	for id, want := range stubs1 {
+		if got := stubs2[id]; got != want {
+			t.Fatalf("spill pointer for %s corrupted: %q -> %q", id, want, got)
+		}
+	}
+}
+
+func TestElideDeduplicatesStaleAndAged(t *testing.T) {
+	a, _, _ := startTestWith(t, newScript(t), "", minWindowModel)
+	appendMsg := func(text string) {
+		if _, err := a.append(session.Entry{Type: session.TypeMessage, Message: userText(text)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	appendMsg("turn 1")
+	// Old identical shell call that will be superseded by turn 2's call.
+	a.append(session.Entry{Type: session.TypeToolUse, ToolUse: &session.ToolUse{
+		MessageID: "m", Call: llm.ToolCall{ID: "c1", Name: "shell", Input: json.RawMessage(`{"command":"go test"}`)},
+	}})
+	r1, _ := a.append(session.Entry{Type: session.TypeToolResult, ToolResult: &llm.ToolResult{
+		CallID: "c1", Content: strings.Repeat("a", 50_000),
+	}})
+	appendMsg("turn 2")
+	// Large filler so r1 sits beyond the 20K protected suffix.
+	a.append(session.Entry{Type: session.TypeToolUse, ToolUse: &session.ToolUse{
+		MessageID: "m", Call: llm.ToolCall{ID: "c2", Name: "shell", Input: json.RawMessage(`{"command":"go test"}`)},
+	}})
+	a.append(session.Entry{Type: session.TypeToolResult, ToolResult: &llm.ToolResult{
+		CallID: "c2", Content: strings.Repeat("b", 90_000),
+	}})
+	appendMsg("turn 3")
+
+	if err := a.elide(true); err != nil {
+		t.Fatal(err)
+	}
+	var el *session.Elision
+	for _, e := range a.entries {
+		if e.Type == session.TypeElision {
+			el = e.Elision
+		}
+	}
+	if el == nil {
+		t.Fatal("expected an elision entry")
+	}
+	count := 0
+	for _, id := range el.IDs {
+		if id == r1.ID {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Fatalf("stale result %s appeared %d times in elision IDs (want 1): %v", r1.ID, count, el.IDs)
+	}
+	if _, spilled := el.Stubs[r1.ID]; spilled {
+		t.Fatalf("superseded result %s must get plain stale stub, not be spilled as aged", r1.ID)
+	}
+	if ents, err := os.ReadDir(a.opts.Env.SpillDir); err == nil && len(ents) != 0 {
+		t.Fatalf("superseded result must not create spill files: %d", len(ents))
+	}
+}
+
+func TestElideUnforcedOnHistoryBoundDoesNotSpillToDisk(t *testing.T) {
+	a, _, _ := startTestWith(t, newScript(t), "", minWindowModel)
+	a.model.ThinkingMode = "adaptive" // HistoryBound() == true
+	appendMsg := func(text string) {
+		a.append(session.Entry{Type: session.TypeMessage, Message: userText(text)})
+	}
+	appendMsg("turn 1")
+	for i := 0; i < 4; i++ {
+		id := fmt.Sprintf("u%d", i)
+		a.append(session.Entry{Type: session.TypeToolUse, ToolUse: &session.ToolUse{
+			MessageID: "m", Call: llm.ToolCall{ID: id, Name: "shell", Input: json.RawMessage(fmt.Sprintf(`{"command":"step %d"}`, i))},
+		}})
+		a.append(session.Entry{Type: session.TypeToolResult, ToolResult: &llm.ToolResult{
+			CallID: id, Content: strings.Repeat("x", 60_000),
+		}})
+	}
+	appendMsg("turn 2")
+	a.append(session.Entry{Type: session.TypeToolUse, ToolUse: &session.ToolUse{
+		MessageID: "m", Call: llm.ToolCall{ID: "u99", Name: "shell", Input: json.RawMessage(`{"command":"recent"}`)},
+	}})
+	a.append(session.Entry{Type: session.TypeToolResult, ToolResult: &llm.ToolResult{
+		CallID: "u99", Content: strings.Repeat("y", 90_000),
+	}})
+	appendMsg("turn 3")
+
+	if err := a.elide(false); err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range a.entries {
+		if e.Type == session.TypeElision {
+			t.Fatal("HistoryBound model must not elide unforced")
+		}
+	}
+	if ents, err := os.ReadDir(a.opts.Env.SpillDir); err == nil && len(ents) != 0 {
+		t.Fatalf("unforced elide on HistoryBound model leaked %d orphan spill file(s)", len(ents))
+	}
+}
+
+func TestAgedResultsTracksLatestPathAcrossSuffixAndReusedCallIDs(t *testing.T) {
+	use := func(entryID, callID, name, in string) compact.Entry {
+		return compact.Entry{ID: entryID, Kind: compact.KindToolUse, Call: &llm.ToolCall{ID: callID, Name: name, Input: json.RawMessage(in)}}
+	}
+	res := func(entryID, callID, content string) compact.Entry {
+		return compact.Entry{ID: entryID, Kind: compact.KindToolResult, Result: &llm.ToolResult{CallID: callID, Content: content}}
+	}
+	usr := func(id string) compact.Entry {
+		return compact.Entry{ID: id, Kind: compact.KindUser, Msg: userText(id)}
+	}
+	live := []compact.Entry{
+		usr("t1"),
+		use("u1", "call_0", "read", `{"path":"a.go","offset":1}`),
+		res("r1", "call_0", strings.Repeat("a", 50_000)),
+		use("u2", "call_1", "read", `{"path":"b.go"}`),
+		res("r2", "call_1", strings.Repeat("b", 50_000)),
+		usr("t2"),
+		// Reuses call_0 for a newer read of a.go inside the protected suffix,
+		// plus a large shell output so r1/r2 sit past the 20K protect window.
+		use("u3", "call_0", "read", `{"path":"a.go","offset":100}`),
+		res("r3", "call_0", strings.Repeat("c", 4_000)),
+		use("u4", "call_2", "shell", `{"command":"go test"}`),
+		res("r4", "call_2", strings.Repeat("d", 90_000)),
+		usr("t3"),
+	}
+	cands, _ := agedResults(live, 4096)
+	got := map[string]bool{}
+	for _, c := range cands {
+		got[c.id] = true
+	}
+	if !got["r1"] {
+		t.Fatalf("older read of a.go (r1) must be prunable once a newer read of a.go (r3) sits in the suffix; got=%v", got)
+	}
+	if got["r2"] {
+		t.Fatalf("latest read of b.go (r2) must stay protected; got=%v", got)
+	}
+	// Already-pruned stub (marked Elided out-of-band) must be skipped by
+	// staleResults, while genuine non-elided output starting with "[pruned:"
+	// remains eligible for elision.
+	elidedRes := res("r1", "c1", "[pruned: saved to /tmp/p.txt — read it]")
+	elidedRes.Elided = true
+	prunedLive := []compact.Entry{
+		use("u1", "c1", "read", `{"path":"a.go"}`),
+		elidedRes,
+		use("u2", "c2", "read", `{"path":"a.go"}`),
+		res("r2", "c2", strings.Repeat("z", 4000)),
+	}
+	if ids, _ := staleResults(prunedLive); len(ids) != 0 {
+		t.Fatalf("staleResults must skip already-pruned stubs, got %v", ids)
+	}
+	literalPrunedLive := []compact.Entry{
+		use("u1", "c1", "read", `{"path":"a.go"}`),
+		res("r1", "c1", "[pruned: literal log line from file]"),
+		use("u2", "c2", "read", `{"path":"a.go"}`),
+		res("r2", "c2", strings.Repeat("z", 4000)),
+	}
+	if ids, _ := staleResults(literalPrunedLive); len(ids) != 1 || ids[0] != "r1" {
+		t.Fatalf("staleResults must still elide genuine tool output starting with [pruned:, got %v", ids)
 	}
 }

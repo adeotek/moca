@@ -70,11 +70,13 @@ func Trims(entries []Entry) map[string]Trim {
 // ApplyTrim replaces s with the head and tail named by t plus its notice.
 // Byte cuts are snapped to rune boundaries. The transcript keeps the original.
 func ApplyTrim(s string, t Trim) string {
-	if len(s) <= t.HeadBytes+t.TailBytes {
+	headBytes := max(0, t.HeadBytes)
+	tailBytes := max(0, t.TailBytes)
+	if headBytes >= len(s) || tailBytes >= len(s) || len(s)-headBytes <= tailBytes {
 		return s
 	}
-	head := trimPrefix(s, t.HeadBytes)
-	tail := trimSuffix(s, t.TailBytes)
+	head := trimPrefix(s, headBytes)
+	tail := trimSuffix(s, tailBytes)
 	notice := t.Notice
 	if notice == "" {
 		notice = "[trimmed to fit the context]"
@@ -83,6 +85,9 @@ func ApplyTrim(s string, t Trim) string {
 }
 
 func trimPrefix(s string, n int) string {
+	if n <= 0 {
+		return ""
+	}
 	if n >= len(s) {
 		return s
 	}
@@ -93,6 +98,9 @@ func trimPrefix(s string, n int) string {
 }
 
 func trimSuffix(s string, n int) string {
+	if n <= 0 {
+		return ""
+	}
 	if n >= len(s) {
 		return s
 	}
@@ -361,10 +369,9 @@ func AnsweredUses(entries []Entry) map[string]bool {
 	return out
 }
 
-// RepairPairs is Repair for on mode: one synthetic result per genuinely
-// unanswered occurrence, paired with the use it answers so the caller reports
-// the right call even when provider call ids repeat across turns. Off keeps
-// Repair's historic bare-CallID behaviour.
+// RepairPairs emits one synthetic result per genuinely unanswered occurrence,
+// paired with the use it answers so the caller reports the right call even
+// when provider call ids repeat across turns.
 func RepairPairs(entries []Entry, reason string) []RepairPair {
 	var out []RepairPair
 	for _, u := range Unanswered(entries) {

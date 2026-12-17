@@ -1,6 +1,7 @@
 package acp
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"log/slog"
@@ -38,21 +39,21 @@ func (srv *Server) listSessions(params json.RawMessage) (any, error) {
 	return out, nil
 }
 
-func (srv *Server) loadSession(params json.RawMessage) (any, error) {
+func (srv *Server) loadSession(ctx context.Context, params json.RawMessage) (any, error) {
 	req, err := decode[LoadSessionRequest](params)
 	if err != nil {
 		return nil, err
 	}
-	return srv.reopen(req.SessionID, req.Cwd, true)
+	return srv.reopen(ctx, req.SessionID, req.Cwd, true)
 }
 
 // resumeSession is session/load without the history replay.
-func (srv *Server) resumeSession(params json.RawMessage) (any, error) {
+func (srv *Server) resumeSession(ctx context.Context, params json.RawMessage) (any, error) {
 	req, err := decode[ResumeSessionRequest](params)
 	if err != nil {
 		return nil, err
 	}
-	r, err := srv.reopen(req.SessionID, req.Cwd, false)
+	r, err := srv.reopen(ctx, req.SessionID, req.Cwd, false)
 	if err != nil {
 		return nil, err
 	}
@@ -61,7 +62,10 @@ func (srv *Server) resumeSession(params json.RawMessage) (any, error) {
 
 // reopen serves session/load (replay) and session/resume (no replay): an
 // open session is reused, a stored one resumed in its own workdir only.
-func (srv *Server) reopen(id, cwd string, replay bool) (LoadSessionResponse, error) {
+func (srv *Server) reopen(ctx context.Context, id, cwd string, replay bool) (LoadSessionResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return LoadSessionResponse{}, err
+	}
 	if !id8.MatchString(id) {
 		return LoadSessionResponse{}, invalidParams("sessionId must be a moca session id (8 hex chars), got %q", id)
 	}
@@ -70,10 +74,19 @@ func (srv *Server) reopen(id, cwd string, replay bool) (LoadSessionResponse, err
 			return LoadSessionResponse{}, invalidParams("session %s belongs to another directory (%s)", id, s.cwd)
 		}
 		r, err := s.idle(func() (any, error) {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			if replay {
-				s.replay()
+				s.replay(ctx)
+			}
+			if err := ctx.Err(); err != nil {
+				return nil, err
 			}
 			s.sendCommands()
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			return LoadSessionResponse{Modes: s.modeState(), ConfigOptions: s.configOptions()}, nil
 		})
 		if err != nil {
@@ -92,21 +105,56 @@ func (srv *Server) reopen(id, cwd string, replay bool) (LoadSessionResponse, err
 	if !msession.InWorkdir(path, cwd) {
 		return LoadSessionResponse{}, invalidParams("session %s belongs to another directory (%s)", id, msession.WorkdirOf(path))
 	}
+	if err := ctx.Err(); err != nil {
+		return LoadSessionResponse{}, err
+	}
 	s := newSession(srv, cwd, trusted)
 	s.titled = true // a stored session already has its title
-	a, err := agent.Resume(srv.startOptions(cfg, s), path)
+	o := srv.startOptions(cfg, s)
+	o.InitCtx = ctx
+	var detach func()
+	o.HTTP, detach = bindInitHTTP(ctx, o.HTTP)
+	defer detach()
+	a, err := agent.Resume(o, path)
 	if err != nil {
+		if ctx.Err() != nil {
+			return LoadSessionResponse{}, ctx.Err()
+		}
 		return LoadSessionResponse{}, &RPCError{Code: codeInternal, Message: err.Error()}
 	}
+	if err := ctx.Err(); err != nil {
+		a.Close()
+		return LoadSessionResponse{}, err
+	}
 	s.attach(a)
+	discard := func(err error) (LoadSessionResponse, error) {
+		s.shutdown()
+		return LoadSessionResponse{}, err
+	}
 	s.reloadCommands()
-	srv.add(s)
+	if err := ctx.Err(); err != nil {
+		return discard(err)
+	}
+	// Finish replay and command advertisement before publishing s in srv so
+	// pipelined session/prompt or session/close requests cannot race with
+	// history replay or close s.agent mid-replay.
 	s.markReady() // the client named this id: updates may flow now
+	// A $/cancel_request that lands while replay or the command list is being
+	// written must fail the load (-32800), not finish and answer success. The
+	// session was not published yet, so close its agent and leave it out.
 	if replay {
-		s.replay()
+		s.replay(ctx)
+	}
+	if err := ctx.Err(); err != nil {
+		return discard(err)
 	}
 	s.sendCommands()
-	return LoadSessionResponse{Modes: s.modeState(), ConfigOptions: s.configOptions()}, nil
+	if err := ctx.Err(); err != nil {
+		return discard(err)
+	}
+	resp := LoadSessionResponse{Modes: s.modeState(), ConfigOptions: s.configOptions()}
+	srv.add(s)
+	return resp, nil
 }
 
 func (srv *Server) closeSession(params json.RawMessage) (any, error) {
@@ -165,13 +213,18 @@ func (srv *Server) deleteSession(params json.RawMessage) (any, error) {
 
 // replay streams the whole conversation as the model sees it (after any
 // compaction summary): user and agent text, thinking, and each tool call
-// with its recorded result. ACP clients rebuild their view from it.
-func (s *session) replay() { s.replayMessages(s.agent.History(), s.agent.NudgeTexts()) }
+// with its recorded result. ACP clients rebuild their view from it. It stops
+// between messages once ctx is cancelled: a cancelled load must not keep
+// writing replay notifications.
+func (s *session) replay(ctx context.Context) {
+	s.replayMessages(ctx, s.agent.History(), s.agent.NudgeTexts())
+}
 
 // replayMessages streams msgs (see replay): user and agent text, thinking,
 // tool calls with their results; the compaction summary as a compaction
 // (client extension) or as one summarized-note chunk.
-func (s *session) replayMessages(msgs []llm.Message, nudges map[string]string) {
+func (s *session) replayMessages(ctx context.Context, msgs []llm.Message, nudges map[string]string) {
+	defer s.nextMessage()
 	results := map[string]llm.ToolResult{}
 	for _, m := range msgs {
 		for _, b := range m.Content {
@@ -181,7 +234,13 @@ func (s *session) replayMessages(msgs []llm.Message, nudges map[string]string) {
 		}
 	}
 	for _, m := range msgs {
+		if ctx.Err() != nil {
+			return
+		}
 		for _, b := range m.Content {
+			if ctx.Err() != nil {
+				return
+			}
 			switch {
 			case b.Type == llm.BlockText && m.Role == llm.RoleUser:
 				if strings.HasPrefix(strings.TrimSpace(b.Text), msession.SummaryPrefix) {

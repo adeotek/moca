@@ -136,3 +136,46 @@ func TestPLeavesAnUnknownSlashWordAlone(t *testing.T) {
 		t.Fatalf("nothing was expanded, so nothing may be announced: %s", errb.String())
 	}
 }
+
+// L-19: `moca execute <plan.md> -p "/remember ..."` must execute the plan
+// rather than dropping plan execution and running Agent.Remember.
+func TestExecuteWithRememberPromptRunsPlan(t *testing.T) {
+	isolate(t)
+	work := t.TempDir()
+	planPath := filepath.Join(work, "plan.md")
+	if err := os.WriteFile(planPath, []byte("# Plan\n- [ ] step one\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(work)
+
+	var mu sync.Mutex
+	var bodies []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		bodies = append(bodies, string(b))
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n"+
+			"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}\n\ndata: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	cfg := writeCfg(t, `{"model":"loc/m","providers":{"loc":{"baseUrl":"`+srv.URL+`","protocol":"openai-completions",`+
+		`"auth":"api_key","apiKey":"env:MOCA_T_EXEC_KEY","models":{"m":{"contextWindow":32768}}}}}`)
+	t.Setenv("MOCA_T_EXEC_KEY", "k")
+
+	var out, errb bytes.Buffer
+	code := run(context.Background(), []string{"--config", cfg, "execute", "plan.md", "-p", "/remember keep commits small"}, nil, &out, &errb)
+	if code != 0 {
+		t.Fatalf("execute with /remember note failed: code %d stderr %q", code, errb.String())
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(bodies) == 0 || !strings.Contains(bodies[0], "plan.md") {
+		t.Fatalf("plan execution was dropped; model bodies: %v", bodies)
+	}
+	if strings.Contains(errb.String(), "note: /remember") {
+		t.Fatalf("execute must not divert to /remember: stderr %q", errb.String())
+	}
+}

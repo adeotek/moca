@@ -24,11 +24,13 @@ import (
 var ErrInUse = errors.New("session is open in another moca process")
 
 type Writer struct {
-	mu   sync.Mutex
-	f    *os.File
-	path string
-	id8  string
-	last string
+	mu      sync.Mutex
+	f       *os.File
+	created bool
+	closed  bool
+	path    string
+	id8     string
+	last    string
 	// A deferred writer (CreateLazy) has no file yet: the session is an id,
 	// a path and the header in memory, and the file appears with the first
 	// conversational entry. Until then, metadata entries (a model or mode
@@ -133,16 +135,17 @@ func Open(path string) (*Writer, []Entry, error) {
 		}
 		return nil, nil, err
 	}
-	entries, err := ReadFile(path)
-	if err == nil {
-		err = trimPartialLine(path)
+	if err := trimPartialLine(path); err != nil {
+		f.Close()
+		return nil, nil, err
 	}
+	entries, err := ReadFile(path)
 	if err != nil {
 		f.Close()
 		return nil, nil, err
 	}
 	base := strings.TrimSuffix(filepath.Base(path), ".jsonl")
-	w := &Writer{f: f, path: path, id8: base[max(0, len(base)-8):]}
+	w := &Writer{f: f, created: true, path: path, id8: base[max(0, len(base)-8):]}
 	if len(entries) > 0 {
 		w.last = entries[len(entries)-1].ID
 	}
@@ -173,7 +176,8 @@ func trimPartialLine(path string) error {
 	if _, err := f.ReadAt(tail, lastNL); err != nil && !errors.Is(err, io.EOF) {
 		return err
 	}
-	if json.Valid(tail) {
+	var e Entry
+	if json.Unmarshal(tail, &e) == nil && e.Type != "" {
 		_, err = f.WriteAt([]byte{'\n'}, fi.Size())
 		return err
 	}
@@ -225,6 +229,9 @@ func (w *Writer) Append(e Entry) (Entry, error) {
 func (w *Writer) appendEntry(e Entry, sync bool) (Entry, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.closed {
+		return e, fs.ErrClosed
+	}
 	if e.ID == "" {
 		e.ID = newID()
 	}
@@ -303,11 +310,13 @@ func (w *Writer) materializeLocked() error {
 			return discard(err)
 		}
 		w.f = f
+		w.created = true
 		// The header leads, then whatever was buffered behind it — in the
 		// order it was appended, so the parentId chain and the replay read
 		// the same session a prompt-first start would have written.
 		for _, e := range append([]Entry{w.head}, w.pending...) {
 			if err := w.write(e); err != nil {
+				w.created = false
 				return discard(err)
 			}
 		}
@@ -346,16 +355,19 @@ func (w *Writer) ID8() string {
 func (w *Writer) Created() bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return w.f != nil
+	return w.created
 }
 
 func (w *Writer) Close() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	w.closed = true
 	if w.f == nil {
-		return nil // a deferred session that never got a prompt: nothing to close
+		return nil // a deferred session that never got a prompt (or already closed): nothing to close
 	}
-	return w.f.Close()
+	err := w.f.Close()
+	w.f = nil
+	return err
 }
 
 // ReadFile tolerates a truncated last line (crash mid-write).
@@ -370,7 +382,7 @@ func ReadFile(path string) ([]Entry, error) {
 	sc.Buffer(make([]byte, 1<<20), 64<<20)
 	for sc.Scan() {
 		var e Entry
-		if err := json.Unmarshal(sc.Bytes(), &e); err != nil {
+		if err := json.Unmarshal(sc.Bytes(), &e); err != nil || e.Type == "" {
 			break
 		}
 		out = append(out, e)
