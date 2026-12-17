@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"runtime"
 	"syscall"
 	"time"
 	"unsafe"
@@ -15,6 +16,11 @@ var (
 	kernel32       = syscall.NewLazyDLL("kernel32.dll")
 	procLockFileEx = kernel32.NewProc("LockFileEx")
 	procUnlockFile = kernel32.NewProc("UnlockFileEx")
+
+	ntdll                                   = syscall.NewLazyDLL("ntdll.dll")
+	procRtlDosPathNameToNtPathNameUWithStat = ntdll.NewProc("RtlDosPathNameToNtPathName_U_WithStatus")
+	procRtlFreeUnicodeString                = ntdll.NewProc("RtlFreeUnicodeString")
+	procNtQueryAttributesFile               = ntdll.NewProc("NtQueryAttributesFile")
 )
 
 const (
@@ -22,7 +28,36 @@ const (
 	lockfileExclusiveLock   = 0x2
 	errorLockViolation      = syscall.Errno(33)
 	fileShareDelete         = 0x4 // FILE_SHARE_DELETE
+
+	objCaseInsensitive       = 0x00000040
+	statusSuccess            = 0x00000000
+	statusObjectNameNotFound = 0xC0000034
+	statusDeletePending      = 0xC0000056
 )
+
+type ntUnicodeString struct {
+	length        uint16
+	maximumLength uint16
+	buffer        *uint16
+}
+
+type ntObjectAttributes struct {
+	length                   uint32
+	rootDirectory            syscall.Handle
+	objectName               *ntUnicodeString
+	attributes               uint32
+	securityDescriptor       uintptr
+	securityQualityOfService uintptr
+}
+
+type ntFileBasicInfo struct {
+	creationTime   int64
+	lastAccessTime int64
+	lastWriteTime  int64
+	changeTime     int64
+	fileAttributes uint32
+	_              uint32
+}
 
 // openLockFile opens (creating if needed) a lock file shared for delete.
 //
@@ -46,28 +81,77 @@ func openLockFile(path string) (*os.File, error) {
 	return os.NewFile(uintptr(h), path), nil
 }
 
-// tryOpenLock opens path, reporting pending=true when path is in Windows'
-// FILE_SHARE_DELETE delete-pending window (a lock holder unlinked the path
-// while still holding the handle open, which makes CreateFile fail with
-// ERROR_ACCESS_DENIED until the last handle closes).
+// queryPathNTStatus queries the filesystem's raw NTSTATUS for path via
+// NtQueryAttributesFile. Win32 CreateFile and GetFileAttributesEx collapse
+// both STATUS_DELETE_PENDING (0xC0000056) and STATUS_ACCESS_DENIED
+// (0xC0000022) into ERROR_ACCESS_DENIED; querying the NT status directly
+// distinguishes the transient FILE_SHARE_DELETE delete-pending window from a
+// permanent ACL or parent-directory denial.
+func queryPathNTStatus(path string) (uint32, bool) {
+	if procRtlDosPathNameToNtPathNameUWithStat.Find() != nil ||
+		procRtlFreeUnicodeString.Find() != nil ||
+		procNtQueryAttributesFile.Find() != nil {
+		return 0, false
+	}
+	p, err := syscall.UTF16PtrFromString(path)
+	if err != nil {
+		return 0, false
+	}
+	var ntPath ntUnicodeString
+	st, _, _ := procRtlDosPathNameToNtPathNameUWithStat.Call(
+		uintptr(unsafe.Pointer(p)),
+		uintptr(unsafe.Pointer(&ntPath)),
+		0, 0,
+	)
+	runtime.KeepAlive(p)
+	if uint32(st) != statusSuccess {
+		return 0, false
+	}
+	defer procRtlFreeUnicodeString.Call(uintptr(unsafe.Pointer(&ntPath)))
+
+	oa := ntObjectAttributes{
+		length:     uint32(unsafe.Sizeof(ntObjectAttributes{})),
+		objectName: &ntPath,
+		attributes: objCaseInsensitive,
+	}
+	var fbi ntFileBasicInfo
+	qst, _, _ := procNtQueryAttributesFile.Call(
+		uintptr(unsafe.Pointer(&oa)),
+		uintptr(unsafe.Pointer(&fbi)),
+	)
+	runtime.KeepAlive(&ntPath)
+	runtime.KeepAlive(&oa)
+	return uint32(qst), true
+}
+
+// tryOpenLock opens path, reporting pending=true only when path is genuinely
+// in Windows' FILE_SHARE_DELETE delete-pending window (STATUS_DELETE_PENDING,
+// where a lock holder marked the path for deletion while still holding its
+// handle open, causing CreateFile to fail with ERROR_ACCESS_DENIED until the
+// last handle closes). Permanent ACL or parent-directory denials return the
+// underlying ERROR_ACCESS_DENIED error immediately.
 func tryOpenLock(path string) (f *os.File, pending bool, err error) {
 	f, err = openLockFile(path)
 	if err == nil || !errors.Is(err, syscall.ERROR_ACCESS_DENIED) {
 		return f, false, err
 	}
-	_, serr := os.Stat(path)
-	if errors.Is(serr, syscall.ERROR_ACCESS_DENIED) {
-		return nil, true, nil
+	st, ok := queryPathNTStatus(path)
+	if !ok {
+		return nil, false, err
 	}
-	if errors.Is(serr, os.ErrNotExist) {
-		// The delete-pending entry may have finished unlinking between
-		// CreateFile and Stat; retry once before treating it as permanent.
+	switch st {
+	case statusDeletePending:
+		return nil, true, nil
+	case statusObjectNameNotFound, statusSuccess:
+		// The delete-pending entry may have finished unlinking (and possibly
+		// been recreated by a peer) between CreateFile and NtQueryAttributesFile;
+		// retry once before treating it as a permanent access error.
 		f, err = openLockFile(path)
 		if err == nil {
 			return f, false, nil
 		}
 		if errors.Is(err, syscall.ERROR_ACCESS_DENIED) {
-			if _, serr2 := os.Stat(path); errors.Is(serr2, syscall.ERROR_ACCESS_DENIED) {
+			if st2, ok2 := queryPathNTStatus(path); ok2 && st2 == statusDeletePending {
 				return nil, true, nil
 			}
 		}
