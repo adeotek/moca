@@ -1,14 +1,54 @@
 # Changelog
 
-## Unreleased
+## v0.9.3 (2026-12-17)
 
-### Core functionality review fix pass, and the follow-up review
+### TUI visual & UX redesign
+
+The inline TUI is refreshed for readability and day-to-day ergonomics while keeping native
+terminal scrollback, full-width message bands, and `moca`'s warm amber/orange (`#d97706`) and
+semantic badge color identity:
+
+- **Rounded modal cards** (`internal/tui/chrome.go`): every panel above the composer — the `/`
+  command dropdown, `@` file completion, `ctrl+r` history search, `/model`/`/resume`/`/sessions`/`/mode`
+  pickers, the `/login`/`/logout` wizard, and approval prompts — now renders inside a full-width
+  rounded card (`╭─ Title ───╮` … `╰───╯`) in `statusSep` grey (`warning` yellow for approvals and
+  delete confirmations), with an accent `❯ ` cursor indicator, bold active rows, and two-column
+  aligned descriptions in the dropdown.
+- **Live type-to-filter pickers** (`internal/tui/picker.go`): typing or pasting inside `/model`,
+  `/resume`, `/sessions`, or `/mode` filters rows live with case-insensitive multi-token matching
+  (e.g. `anth opus` → `anthropic/claude-opus-5`), showing a live `/ <query>▏ (N/M)` filter bar;
+  `backspace` and `ctrl+u` edit the query, and `esc` clears an active filter first before cancelling
+  the picker.
+- **`/help` as an alt-screen overlay** (`internal/tui/app.go`): `/help` now opens in the same
+  searchable, scrollable alt-screen overlay as `ctrl+/` (showing commands, prompts, skills, and the
+  key bindings catalog — the command column keeps the theme's `helpCmd` blue, and an applied
+  search switches the viewport to the plain listing so match highlights stay aligned) and leaves
+  nothing in the scrollback once closed.
+- **`/exit (quit)` label & alias matching** (`internal/tui/commands.go`, `internal/tui/dropdown.go`):
+  `/exit` is labelled `/exit (quit)` in `/help` and `exit (quit)` in the `/` command picker; typing
+  `/q`, `/qu`, or `/quit` surfaces it in the picker, `enter` submits exact aliases directly, and
+  `tab` completes to `/exit `.
+- **Composer, welcome & scrollback polish** (`internal/tui/app.go`, `internal/tui/message_style.go`,
+  `internal/tui/markdown.go`): the input area is framed by full-width accent-orange horizontal rules
+  with a flush-left accent `❯ ` prompt (no side borders); sessions open with a compact left-accent-bar
+  welcome block (`┃ moca <version>` + greeting + shortcut hints); submitted prompts in the scrollback
+  use the same `❯ ` chevron in the prompt's foreground color and are separated from previous output
+  by a full-width muted grey horizontal rule (with terminal dimensions seeded via `term.GetSize` at
+  startup so `--resume`/`--continue` replay is full width from frame 0); tool rows accent their `▸`
+  mark, the activity row uses an accent spinner and bold action verb, and assistant markdown renders
+  `---`/`***`/`___` horizontal rules.
+
+Pinned by `TestPickerTypeToFilter`, `TestPickerEscClearsFilterBeforeCancel`,
+`TestPickerBackspaceCtrlUAndPaste`, `TestComposerAndCardWidthDiscipline`,
+`TestMarkdownHorizontalRule`, `TestExitLabelAndQuitAliasesInDropdownAndHelp`, and `test/tuigate`.
+
+### Core functionality review fix pass, and follow-up reviews
 
 The full-repository review in `docs/reviews/2026-12-17-core-review.md` (all 95 findings across
 the 17 non-TUI core packages) is closed with regression tests: permission and shell hardening on
 Unix and Windows, the changeset journal and stage lane, elision and compaction, provider
 discovery and error classification, secret and log redaction, config/session/skills/update
-fixes, and the ACP, MCP and CLI edges. A follow-up review of the same branch closed the defects
+fixes, and the ACP, MCP and CLI edges. Follow-up reviews of the same branch closed the defects
 it still had: the embedded QuickJS reactor was rebuilt with its C OOM/null-pointer guards
 (990,808 bytes; new pin and digest), ACP `$/cancel_request` binds the production HTTP client and
 a cancelled `session/load` fails with `-32800` instead of succeeding, MCP refuses to dispatch a
@@ -19,8 +59,16 @@ a file-vs-directory conflict before writing anything, `/undo` rolls back a faile
 skill command provenance fails closed on redirections, unclosed quotes and newlines while
 keeping quoted operators, and the Windows/PowerShell, `sed`, `make`, secret/applog redaction,
 config locking, agent preflight/elision, snapshot retention, `web`/`search`/`stageLane` and
-CLI/MCP/ACP guard gaps are closed. SPECS §4/§7/§15 (`2381 tests`) and README updated; the
-self-knowledge mirrors are byte-identical. A final review pass closed the remaining edge defects: Bash/PowerShell bracket-glob forms that disagree with Go's matcher fail closed, PowerShell non-literal extra positional write operands ask, Windows flock no longer treats an absent lock in a create-denied readable directory as delete-pending, trust loading on a missing file creates no lock sidecar, a broken live-lane journal latches instead of re-calling BeginLive, config edits resolve dangling symlink targets physically, case-insensitive relWithin slices Unicode paths safely, PEM redaction covers same-line and short-tail fragments, capRawInput shrinks the cap until escaping fits, psparse bounds its timeout join, and RunShell's post-reap release checks the process group first; SPECS §11/§15 and the mirrors are updated.
+CLI/MCP/ACP guard gaps are closed. A final review pass closed the remaining edge defects:
+Bash/PowerShell bracket-glob forms that disagree with Go's matcher fail closed, PowerShell
+non-literal extra positional write operands ask, Windows flock no longer treats an absent lock
+in a create-denied readable directory as delete-pending, trust loading on a missing file creates
+no lock sidecar, a broken live-lane journal latches instead of re-calling `BeginLive`, config
+edits resolve dangling symlink targets physically, case-insensitive `relWithin` slices Unicode
+paths safely, PEM redaction covers same-line and short-tail fragments, `capRawInput` shrinks the
+cap until escaping fits, `psparse` bounds its timeout join, and `RunShell`'s post-reap release
+checks the process group first. SPECS §3.5/§3.5.1/§4/§7/§11/§15 (`2387 tests across 24 packages`),
+README, and the self-knowledge mirrors are updated and byte-identical.
 
 ## v0.9.2 (2026-12-15)
 

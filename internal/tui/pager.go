@@ -19,6 +19,13 @@ type pagerModel struct {
 	n     int // the item's number; 0 = unnumbered (the approval pager)
 	title string
 	body  string
+	// styledContent, when set, is the viewport content while no match
+	// highlight is drawn — the /help overlay's helpCmd-colored listing.
+	// body stays plain: matchRanges addresses its bytes and the viewport's
+	// own highlighter assumes escape-free content (parseMatches walks the
+	// ANSI-stripped graphemes while indexing the raw content), so search()
+	// swaps the plain body in and clear() swaps the styled listing back.
+	styledContent string
 
 	// pendingHint is the header segment shown while an approval waits behind
 	// this view: the pager points at `q`, the help overlay at its own chord.
@@ -170,10 +177,22 @@ func (p *pagerModel) paste(s string) {
 	p.query += s
 }
 
-// clear drops the applied query and its selection.
+// clear drops the applied query and its selection, restoring the styled
+// content (when the view has one) the search swapped out.
 func (p *pagerModel) clear() {
 	p.vp.ClearHighlights()
 	p.ranges, p.hits, p.cur, p.synced = nil, 0, 0, false
+	if p.styledContent != "" {
+		p.vp.SetContent(p.styledContent)
+	}
+}
+
+// showPlain gives the viewport the escape-free body, the only content the
+// match highlighter renders correctly (clear restores the styled one).
+func (p *pagerModel) showPlain() {
+	if p.styledContent != "" {
+		p.vp.SetContent(p.body)
+	}
 }
 
 // search applies the typed query from the top: YOffset(0) then SetHighlights
@@ -192,6 +211,7 @@ func (p *pagerModel) search() {
 	if p.hits == 0 {
 		return
 	}
+	p.showPlain() // the highlighter addresses escape-free content
 	p.selectMatch(0)
 	p.vp.SetYOffset(p.rowOf(p.lineOf(p.ranges[0][0])))
 }

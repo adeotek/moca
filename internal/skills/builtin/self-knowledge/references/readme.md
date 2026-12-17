@@ -257,7 +257,7 @@ Sessions are append-only files under `~/.local/share/moca/sessions/`, keyed by w
 | `ctrl+o` | pager on the latest item (full tool output / diff), or on the full command of a pending approval |
 | `alt+t` | pager on the latest thinking block (the whole reasoning chain) |
 | `[` / `]` | step to the previous/next numbered item in the pager (codemode receipt, thinking block, diff…) |
-| `ctrl+/` (`ctrl+_`) | key-reference overlay — searchable; `/help` ends with the same complete list |
+| `ctrl+/` (`ctrl+_`) | key-reference overlay — searchable; `/help` opens the same alt-screen overlay with commands, skills and keys |
 | `ctrl+v` | paste the clipboard at the cursor (a long paste becomes a chip) |
 | `alt+p` | paste chips (large pastes collapsed, buffer intact) |
 | `ctrl+r` | search prompt history (type to filter · `enter` uses the match, doesn't send) |
@@ -268,7 +268,7 @@ Sessions are append-only files under `~/.local/share/moca/sessions/`, keyed by w
 | `o` / `↑↓` `enter` / `s` / `a` / `d` | approval picker: allow once / move+confirm / allow for this session (memory only, never written) / allow always (saved into the project's `.moca/config.jsonc`) / deny (letters and arrows only after a 700 ms pause, arrows+enter only with an empty draft) |
 | `↑`/`↓` · `tab` · `esc` | in the `/` dropdown: pick · complete · dismiss |
 
-**Slash commands**: `/model` · `/clear-models-cache` · `/effort` · `/mode` · `/hard` · `/plan` · `/goal` · `/execute` · `/clear` · `/resume` · `/sessions` · `/compact` · `/cost` · `/undo` · `/copy` · `/show <n>` · `/remember <text>` · `/login` · `/logout` · `/help` · `/exit` (`/q`/`/quit`). Typing `/` opens a dropdown of every command, loaded template (`prompt:`) and skill (`skill:`) as you type — `↑`/`↓` pick, `tab` completes, `enter` on an exact name runs it, and the command echoes into the transcript like your messages before its output. `/help` also ends with the complete key reference — the same list `ctrl+/` shows.
+**Slash commands**: `/model` · `/clear-models-cache` · `/effort` · `/mode` · `/hard` · `/plan` · `/goal` · `/execute` · `/clear` · `/resume` · `/sessions` · `/compact` · `/cost` · `/undo` · `/copy` · `/show <n>` · `/remember <text>` · `/login` · `/logout` · `/help` · `/exit (quit)` (`/q`/`/quit`). Typing `/` opens a rounded dropdown card of every command, loaded template (`prompt:`) and skill (`skill:`) as you type (`/q` and `/quit` match `exit (quit)`) — `↑`/`↓` pick, `tab` completes, `enter` on an exact name or alias runs it, and the command echoes into the transcript like your messages before its output. `/help` opens as a searchable alt-screen overlay (like `ctrl+/`) and leaves nothing in the scrollback once closed. Modal pickers (`/model`, `/resume`, `/sessions`, `/mode`) support live multi-token type-to-filter search (`esc` clears the filter first, then cancels).
 
 Prompt templates (`~/.config/moca/prompts/<name>.md` becomes `/name`) and skills (every skill you add is invokable as `/name`; an agent-recorded `auto` note is listed but never a command) join the same dropdown. **`/create-command`** is a built-in skill (nothing is dropped into your config dir): run it and the agent writes or updates the command for you — personal commands in `~/.config/moca/prompts/` (moca asks you to approve a write outside the workdir — once or for the session, never persistently) or project ones in `.moca/prompts/`. New commands and skills are usable the moment the run that wrote them finishes — no restart.
 

@@ -142,8 +142,8 @@ func TestViewCursorInsideInputBox(t *testing.T) {
 			break
 		}
 	}
-	if top < 0 || v.Cursor.Position.Y != top+1+2 {
-		t.Fatalf("cursor row %d, want %d (box starts below the rule at %d)", v.Cursor.Position.Y, top+3, top)
+	if top < 0 || v.Cursor.Position.Y != top+1+2 || v.Cursor.Position.X < 2 {
+		t.Fatalf("cursor at %d:%d, want row %d col >=2 (box starts below top rule at %d)", v.Cursor.Position.X, v.Cursor.Position.Y, top+3, top)
 	}
 }
 

@@ -27,7 +27,7 @@ func styleBlock(st lipgloss.Style, s string, width int) string {
 	return styleBlockLead(st, s, width, "")
 }
 
-// styleBlockLead is styleBlock with a lead (the `› ` marker of a user
+// styleBlockLead is styleBlock with a lead (the `❯ ` marker of a user
 // message) on the first row; every other row is indented by the lead's width
 // so wrapped and multi-line text hangs under the first character of the text
 // instead of under the marker.
@@ -56,17 +56,24 @@ func styleBlockLead(st lipgloss.Style, s string, width int, lead string) string 
 
 // userMarker leads a submitted message; the text hangs under its first
 // character.
-const userMarker = "› "
+const userMarker = "❯ "
+
+// userSeparator is the full-width muted grey rule (same hue as thinking text)
+// printed above each submitted prompt in the scrollback to separate turns.
+func (m *model) userSeparator() string {
+	return m.th.mutedStyle(m.darkBG).Render(strings.Repeat("─", max(20, m.width)))
+}
 
 // printlnUser prints a submitted user message (full-row background), set
-// off from the output above by a blank line. A "› " prefix on s becomes the
-// hanging lead.
+// off from the output above by a blank line and a full-width muted grey rule.
+// A "❯ " prefix on s becomes the hanging lead.
 func (m *model) printlnUser(s string) tea.Cmd {
 	m.lastKind = kindUser
+	sep := "\n" + m.userSeparator() + "\n"
 	if text, ok := strings.CutPrefix(s, userMarker); ok {
-		return m.emit("\n" + styleBlockLead(m.th.userMsgStyle(m.darkBG), text, m.width, userMarker))
+		return m.emit(sep + styleBlockLead(m.th.userMsgStyle(m.darkBG), text, m.width, userMarker))
 	}
-	return m.emit("\n" + styleBlock(m.th.userMsgStyle(m.darkBG), s, m.width))
+	return m.emit(sep + styleBlock(m.th.userMsgStyle(m.darkBG), s, m.width))
 }
 
 // What the scrollback printed last; a response that follows tool or thinking
@@ -114,8 +121,13 @@ func (m *model) printItem(line string, failed bool) tea.Cmd {
 	if m.width > 0 && ansi.StringWidth(line) > m.width {
 		line = clampCells(line, m.width)
 	}
-	if mark, rest, ok := strings.Cut(line, " "); ok && failed {
-		return m.emit(m.th.errorStyle(m.darkBG).Render(mark) + " " + m.th.mutedStyle(m.darkBG).Render(rest))
+	if mark, rest, ok := strings.Cut(line, " "); ok {
+		if failed {
+			return m.emit(m.th.errorStyle(m.darkBG).Render(mark) + " " + m.th.mutedStyle(m.darkBG).Render(rest))
+		}
+		if mark == "▸" {
+			return m.emit(m.th.ruleStyle(m.darkBG).Render(mark) + " " + m.th.mutedStyle(m.darkBG).Render(rest))
+		}
 	}
 	return m.emit(m.th.mutedStyle(m.darkBG).Render(line))
 }

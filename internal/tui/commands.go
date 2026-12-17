@@ -40,6 +40,15 @@ var BuiltinCommands = []string{"model", "effort", "hard", "mode", "plan", "goal"
 // reserved.
 var builtinAliases = map[string]string{"q": "exit", "quit": "exit"}
 
+// builtinLabel is the display label for a built-in command in /help and the
+// `/` command picker (without the leading `/`).
+func builtinLabel(name string) string {
+	if name == "exit" {
+		return "exit (quit)"
+	}
+	return name
+}
+
 var builtinHelp = map[string]string{
 	"model":              "[provider/model]  pick a model or switch (forfeits prompt cache)",
 	"effort":             "[level]  show or set effort (off|minimal|low|medium|high|xhigh|max)",
@@ -153,11 +162,11 @@ func HelpText(prompts []skills.Prompt, sk []skills.Skill) string {
 	return helpText(prompts, sk, defaultKeyMaps())
 }
 
-// StyledHelpText is HelpText with the command column wrapped by cmd — `/help`'s
-// own print (v0.7.11: `helpCmd` blue, descriptions at the terminal's default
-// foreground). The column is measured and padded on the PLAIN text, so the
-// styled output strips back to exactly HelpText and the descriptions stay
-// aligned.
+// StyledHelpText is HelpText with the command column wrapped by cmd — the
+// /help overlay's command column (v0.7.11: `helpCmd` blue, descriptions at
+// the terminal's default foreground). The column is measured and padded on
+// the PLAIN text, so the styled output strips back to exactly HelpText and
+// the descriptions stay aligned.
 func StyledHelpText(prompts []skills.Prompt, sk []skills.Skill, cmd func(string) string) string {
 	return styledHelpText(prompts, sk, defaultKeyMaps(), cmd)
 }
@@ -206,7 +215,7 @@ func renderHelp(prompts []skills.Prompt, sk []skills.Skill, km keyMaps, cmdStyle
 
 	w := 0
 	for _, c := range BuiltinCommands {
-		w = max(w, lipgloss.Width(c))
+		w = max(w, lipgloss.Width(builtinLabel(c)))
 	}
 	for _, p := range listedPrompts {
 		w = max(w, lipgloss.Width(p.Name))
@@ -275,7 +284,7 @@ func renderHelp(prompts []skills.Prompt, sk []skills.Skill, km keyMaps, cmdStyle
 	// a list of blocks, not one undifferentiated run of rows (Task 5 row 18).
 	block("commands:")
 	for _, c := range BuiltinCommands {
-		row(w, "/"+c, builtinHelp[c])
+		row(w, "/"+builtinLabel(c), builtinHelp[c])
 	}
 	for _, p := range listedPrompts {
 		// Join, don't "%s %s": an empty argument hint would otherwise leave a

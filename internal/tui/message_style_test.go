@@ -20,7 +20,7 @@ import (
 // lines keep a band.
 func TestScrollbackMessageBackgrounds(t *testing.T) {
 	m := newTestModel()
-	user := printed(m.printlnUser("› hi"))
+	user := printed(m.printlnUser("❯ hi"))
 	ack(m)
 	resp := printed(m.printlnResponse("answer"))
 	ack(m)
@@ -36,7 +36,7 @@ func TestScrollbackMessageBackgrounds(t *testing.T) {
 	}
 	ack(m)
 	m.darkBG = false
-	if printed(m.printlnUser("› hi")) == user {
+	if printed(m.printlnUser("❯ hi")) == user {
 		t.Fatal("light and dark variants must differ")
 	}
 	ack(m)
@@ -45,20 +45,27 @@ func TestScrollbackMessageBackgrounds(t *testing.T) {
 	}
 }
 
-// A submitted message is set off from the output above by a blank line.
+// A submitted message is set off from the output above by a blank line and a
+// full-width muted grey horizontal rule (same hue as thinking text).
 func TestUserMessageStartsWithBlankLine(t *testing.T) {
 	m := newTestModel()
-	if got := printed(m.printlnUser("› hi")); !strings.HasPrefix(got, "{\n") {
+	got := printed(m.printlnUser("❯ hi"))
+	if !strings.HasPrefix(got, "{\n") {
 		t.Fatalf("no separating blank line: %q", got)
+	}
+	wantRule := m.th.mutedStyle(m.darkBG).Render(strings.Repeat("─", m.width))
+	if !strings.Contains(got, "\n"+wantRule+"\n") {
+		t.Fatalf("missing full-width muted grey rule above prompt: %q", got)
 	}
 }
 
 // A submitted / command echoes into the scrollback as a user message — the
-// same `›` band and blank line — and its output follows the echo.
+// same `❯` band and blank line — and its output follows the echo (/help is
+// exempt: it opens as an alt-screen overlay and leaves nothing in scrollback).
 func TestCommandEchoesAsUserMessage(t *testing.T) {
 	m := newAgentModel(t)
-	out := drained(m, tuiCmd(t, m, "/help"))
-	band := styleBlock(DefaultTheme().userMsgStyle(true), "› /help", m.width)
+	out := drained(m, tuiCmd(t, m, "/cost"))
+	band := styleBlock(DefaultTheme().userMsgStyle(true), "❯ /cost", m.width)
 	iBand := strings.Index(out, band)
 	if iBand < 0 {
 		t.Fatalf("no user-message band for the command:\n%q", out)
@@ -66,15 +73,18 @@ func TestCommandEchoesAsUserMessage(t *testing.T) {
 	if !strings.HasPrefix(out, "{\n") {
 		t.Fatalf("the echo must start with a blank line:\n%q", out)
 	}
-	marker := "type / for the command dropdown"
-	iHelp := strings.Index(out, marker)
-	if iHelp < 0 || iHelp < iBand {
+	if !strings.Contains(out, "in ") || strings.Index(out, "in ") < iBand {
 		t.Fatalf("the command output must follow the echo:\n%q", out)
 	}
+	// /help opens an alt-screen overlay and leaves nothing in scrollback.
+	if helpOut := drained(m, tuiCmd(t, m, "/help")); helpOut != "" || m.help == nil {
+		t.Fatalf("/help must open overlay without scrollback: out=%q help=%v", helpOut, m.help)
+	}
+	m.Update(key("q"))
 	// A refused command echoes too, before the refusal.
 	m.running = true
 	out = drained(m, tuiCmd(t, m, "/clear"))
-	if !strings.Contains(out, styleBlock(DefaultTheme().userMsgStyle(true), "› /clear", m.width)) {
+	if !strings.Contains(out, styleBlock(DefaultTheme().userMsgStyle(true), "❯ /clear", m.width)) {
 		t.Fatalf("refused command must echo:\n%q", out)
 	}
 	if !strings.Contains(out, "finish or interrupt the run first") {
@@ -89,7 +99,7 @@ func TestMutedLinesNoBackground(t *testing.T) {
 	m := newTestModel()
 	_, cmd := m.Update(agentEventMsg{agent.ToolEnd{Call: llm.ToolCall{Name: "ls"}, Result: tools.Result{Summary: "2 entries"}}})
 	got := printed(cmd)
-	if !strings.Contains(got, "▸ #1 ls 2 entries") || !strings.Contains(got, "38;2;150;160;164") || strings.Contains(got, "48;") {
+	if !strings.Contains(ansi.Strip(got), "▸ #1 ls 2 entries") || !strings.Contains(got, "38;2;150;160;164") || strings.Contains(got, "48;") {
 		t.Fatalf("tool line styling: %q", got)
 	}
 	ack(m)
