@@ -16,6 +16,7 @@ func TestRebuildPathsSurvivePayloadLessEntries(t *testing.T) {
 		{Type: TypeMessage},    // no Message
 		{Type: TypeToolUse},    // no ToolUse
 		{Type: TypeToolResult}, // no ToolResult
+		{Type: TypeSnapshot},   // no Snapshot (H-13)
 		{Type: TypeMessage, Message: &llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{{Type: llm.BlockText, Text: "hi"}}}},
 	}
 

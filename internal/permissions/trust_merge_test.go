@@ -115,3 +115,45 @@ func TestTrustStoreSetRemainsUsableAfterAnError(t *testing.T) {
 	}
 	_ = context.Background()
 }
+
+func TestTrustStoreSetRefreshesInMemoryMapAndCleansTempOnFailure(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "trust.json")
+	a, err := LoadTrust(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := LoadTrust(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d1, d2 := t.TempDir(), t.TempDir()
+	if err := a.Set(d1, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Set(d2, true); err != nil {
+		t.Fatal(err)
+	}
+	// b's in-memory map must reflect d1 merged from disk.
+	if v, known := b.Lookup(d1); !known || v {
+		t.Fatalf("b.Lookup(d1) = (%v, %v), want (false, true)", v, known)
+	}
+	// Rename failure (target path is a directory) must not leave a temp file behind.
+	badPath := filepath.Join(dir, "asdir")
+	if err := os.Mkdir(badPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	bad := &TrustStore{path: badPath, m: map[string]bool{}}
+	if err := bad.Set(d1, true); err == nil {
+		t.Fatal("Set onto directory target must fail")
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if filepath.Ext(e.Name()) == ".tmp" {
+			t.Fatalf("leaked temp file %q after failed Set", e.Name())
+		}
+	}
+}

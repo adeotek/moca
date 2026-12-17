@@ -109,6 +109,7 @@
   }
 
   var resPtr = __alloc(RES_MAX);
+  if (!resPtr) { throw { name: "InternalError", message: "out of memory" }; }
 
   function fail(cls, message) { throw { class: cls, message: message }; }
 
@@ -128,6 +129,7 @@
     var req = utf8encode(JSON.stringify(frame));
     if (req.length > REQ_MAX) { fail("limit", "the request frame is " + req.length + " bytes; the limit is " + REQ_MAX); }
     var reqPtr = __alloc(req.length);
+    if (!reqPtr) { throw { name: "InternalError", message: "out of memory" }; }
     for (var i = 0; i < req.length; i++) { __store(reqPtr + i, req[i]); }
     var n = __invoke(reqPtr, req.length, resPtr, RES_MAX);
     __free(reqPtr);

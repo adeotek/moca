@@ -172,7 +172,11 @@ func resolveDeep(p string) (string, error) {
 				return "", rerr
 			}
 			if !filepath.IsAbs(target) {
-				target = filepath.Join(filepath.Dir(cur), target)
+				dir, derr := filepath.EvalSymlinks(filepath.Dir(cur))
+				if derr != nil {
+					return "", derr
+				}
+				target = filepath.Join(dir, target)
 			}
 			cur = filepath.Clean(target)
 			continue
@@ -181,7 +185,7 @@ func resolveDeep(p string) (string, error) {
 		}
 		parent := filepath.Dir(cur)
 		if parent == cur {
-			return p, nil
+			return filepath.Join(append([]string{cur}, tail...)...), nil
 		}
 		tail = append([]string{filepath.Base(cur)}, tail...)
 		cur = parent
@@ -189,11 +193,35 @@ func resolveDeep(p string) (string, error) {
 }
 
 func within(base, p string) bool {
-	if runtime.GOOS == "windows" {
-		base, p = strings.ToLower(filepath.ToSlash(base)), strings.ToLower(filepath.ToSlash(p))
-		return p == base || strings.HasPrefix(p, base+"/")
+	return withinOS(base, p, runtime.GOOS)
+}
+
+func withinOS(base, p, goos string) bool {
+	if base == "" {
+		return false
 	}
-	return p == base || strings.HasPrefix(p, base+string(filepath.Separator))
+	if goos == "windows" {
+		base = strings.ToLower(strings.ReplaceAll(base, `\`, "/"))
+		p = strings.ToLower(strings.ReplaceAll(p, `\`, "/"))
+		if p == base {
+			return true
+		}
+		if strings.HasSuffix(base, "/") {
+			return strings.HasPrefix(p, base)
+		}
+		return strings.HasPrefix(p, base+"/")
+	}
+	if goos == "darwin" {
+		base, p = strings.ToLower(base), strings.ToLower(p)
+	}
+	if p == base {
+		return true
+	}
+	sep := string(filepath.Separator)
+	if strings.HasSuffix(base, sep) {
+		return strings.HasPrefix(p, base)
+	}
+	return strings.HasPrefix(p, base+sep)
 }
 
 // ReadRoots names every canonical path this jail admits for reading: the

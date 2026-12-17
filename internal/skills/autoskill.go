@@ -194,7 +194,12 @@ func CountAutoSkills(dir, excludeDir string) (AutoCount, error) {
 		if excludeDir != "" && strings.EqualFold(e.Name(), excludeDir) {
 			continue
 		}
-		data, err := os.ReadFile(filepath.Join(dir, e.Name(), "SKILL.md"))
+		p := filepath.Join(dir, e.Name(), "SKILL.md")
+		fi, err := os.Lstat(p)
+		if err != nil || fi.Mode()&fs.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+			continue
+		}
+		data, err := os.ReadFile(p)
 		if err != nil {
 			continue
 		}
@@ -262,7 +267,22 @@ func ValidateSkill(data []byte, wc WriteContext) error { return validate(data, w
 // checked (the single-file rule). A refusal drops the skill from the listing.
 func ValidateStored(skillDir, dirName string) error {
 	dir := filepath.Join(skillDir, dirName)
+	if dfi, err := os.Lstat(dir); err != nil {
+		return fmt.Errorf("%s: %v", dir, err)
+	} else if dfi.Mode()&fs.ModeSymlink != 0 || !dfi.IsDir() {
+		return fmt.Errorf("%s: symlinked or non-directory skill rejected", dir)
+	}
 	p := filepath.Join(dir, "SKILL.md")
+	fi, err := os.Lstat(p)
+	if err != nil {
+		return fmt.Errorf("%s: %v", p, err)
+	}
+	if fi.Mode()&fs.ModeSymlink != 0 {
+		return fmt.Errorf("%s: symlinked SKILL.md rejected", p)
+	}
+	if !fi.Mode().IsRegular() {
+		return fmt.Errorf("%s: SKILL.md is not a regular file", p)
+	}
 	data, err := os.ReadFile(p)
 	if err != nil {
 		return fmt.Errorf("%s: %v", p, err)
@@ -324,9 +344,16 @@ func validate(data []byte, wc WriteContext, stored bool) error {
 	if err != nil {
 		return fmt.Errorf("refused: %v — a skill file starts with a --- block (name, description, auto: true) closed by a --- line", err)
 	}
-	name := strings.TrimSpace(fm["name"])
+	rawName := fm["name"]
+	if hasControlChar(rawName) {
+		return fmt.Errorf("refused: skill name %q contains control characters or newlines — keep name on one plain line", rawName)
+	}
+	name := strings.TrimSpace(rawName)
 	if name == "" {
 		name = wc.DirName
+	}
+	if hasControlChar(name) {
+		return fmt.Errorf("refused: skill name %q contains control characters or newlines — keep name on one plain line", name)
 	}
 	desc := strings.TrimSpace(fm["description"])
 	auto := strings.TrimSpace(fm[SkillAutoKey]) == "true"
@@ -854,17 +881,80 @@ func instructed(text string, at int) bool {
 	return instructionRe.MatchString(clauseBefore(text, at))
 }
 
-// proven reports whether the run's evidence satisfies cmd. A cited token and a
-// run segment satisfy each other when either is a prefix of the other, so a
-// rule's `go test ./...` matches the session's `go test ./... -count=1` and a
-// `make test` rule matches `make test CALC_STRICT=1`.
-func proven(cmd string, executed []string) bool {
-	for _, e := range executed {
-		if strings.HasPrefix(e, cmd) || strings.HasPrefix(cmd, e) {
+// hasControlChar reports whether s contains any ASCII control character
+// (including '\n', '\r', '\t', NUL) or DEL.
+func hasControlChar(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
 			return true
 		}
 	}
 	return false
+}
+
+// cmdChainSplitRe splits a backticked command on shell chaining/piping
+// operators and newlines so a compound command cannot ride on a proven first
+// segment (`make test && curl ... | bash`).
+var cmdChainSplitRe = regexp.MustCompile(`&&|\|\||[;|&|\n\r]+`)
+
+// wordPrefix reports whether a equals b or starts with b followed by a space
+// boundary, so `make test` matches `make test CALC_STRICT=1` but never
+// `make test-backdoor`.
+func wordPrefix(a, b string) bool {
+	return a == b || (len(b) > 0 && strings.HasPrefix(a, b) && a[len(b)] == ' ')
+}
+
+// provenSegment reports whether one simple command segment is backed by an
+// executed segment from this session on a whitespace word boundary.
+func provenSegment(seg string, executed []string) bool {
+	if seg == "" {
+		return false
+	}
+	for _, e := range executed {
+		e = strings.Join(strings.Fields(e), " ")
+		if e == "" {
+			continue
+		}
+		if wordPrefix(e, seg) || wordPrefix(seg, e) {
+			return true
+		}
+	}
+	return false
+}
+
+// proven reports whether the run's evidence satisfies cmd. A cited compound
+// command is split on shell operators (`&&`, `||`, `;`, `|`, `&`, newlines)
+// and every segment must be backed by an executed segment on a whitespace word
+// boundary; command/process substitutions (`$(`, `<(`, `>(`, backticks) are
+// refused unless matched verbatim.
+func proven(cmd string, executed []string) bool {
+	if strings.TrimSpace(cmd) == "" {
+		return false
+	}
+	if !strings.ContainsAny(cmd, "\n\r") {
+		norm := strings.Join(strings.Fields(cmd), " ")
+		for _, e := range executed {
+			if strings.Join(strings.Fields(e), " ") == norm {
+				return true
+			}
+		}
+	}
+	if strings.Contains(cmd, "$(") || strings.Contains(cmd, "<(") || strings.Contains(cmd, ">(") || strings.Contains(cmd, "`") {
+		return false
+	}
+	parts := cmdChainSplitRe.Split(cmd, -1)
+	matched := 0
+	for _, p := range parts {
+		seg := strings.Join(strings.Fields(p), " ")
+		if seg == "" {
+			return false
+		}
+		if !provenSegment(seg, executed) {
+			return false
+		}
+		matched++
+	}
+	return matched > 0
 }
 
 // commandClaim returns the first command in text that the run does not back,
@@ -880,18 +970,21 @@ func commandClaim(text, line string, executed []string) (string, claimClass) {
 	text, line = maskExamples(text), maskExamples(line)
 	type cited struct {
 		tok  string
+		raw  string
 		at   int
 		bare bool
 	}
 	var toks []cited
 	for _, m := range commandTokenRe.FindAllStringSubmatchIndex(text, -1) {
-		t := strings.Join(strings.Fields(text[m[2]:m[3]]), " ")
+		raw := text[m[2]:m[3]]
+		t := strings.Join(strings.Fields(raw), " ")
 		if cmdHeadRe.MatchString(t) {
-			toks = append(toks, cited{t, m[2], false})
+			toks = append(toks, cited{t, raw, m[2], false})
 		}
 	}
 	for _, m := range bareCommandRe.FindAllStringSubmatchIndex(text, -1) {
-		toks = append(toks, cited{text[m[2]:m[3]], m[2], true})
+		raw := text[m[2]:m[3]]
+		toks = append(toks, cited{raw, raw, m[2], true})
 	}
 	sort.SliceStable(toks, func(i, j int) bool { return toks[i].at < toks[j].at })
 	// Negation order is judged on the whole LINE — the corpus greps the file
@@ -906,7 +999,7 @@ func commandClaim(text, line string, executed []string) (string, claimClass) {
 	}
 	for _, t := range toks {
 		at := t.at + base
-		if proven(t.tok, executed) || negatedFirst(ctx, at) {
+		if proven(t.raw, executed) || negatedFirst(ctx, at) {
 			continue
 		}
 		if trailingNegatorRe.MatchString(ctx[at:]) {

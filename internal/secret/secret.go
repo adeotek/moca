@@ -14,7 +14,7 @@ var (
 	// carries a credential.
 	secretKey = regexp.MustCompile(`(?i)key|token|secret|password|auth`)
 	// secretValue anchors a whole value that is a credential.
-	secretValue = regexp.MustCompile(`^(?:(?:Bearer|Basic) \S+|(?:sk-|ghp_|gho_|github_pat_|glpat-|xox[abp]-|AKIA)\S+)`)
+	secretValue = regexp.MustCompile(`^(?:(?i:Bearer|Basic) \S+|(?:sk-|gh[pousr]_|github_pat_|glpat-|xox[abprs]-|AKIA|ASIA)\S+)`)
 	// userinfo matches URL credentials like https://user:token@host/mcp.
 	userinfo = regexp.MustCompile(`://[^/@\s:]+:[^/@\s]+@`)
 	// passwordKV matches key=value connection-string secrets ("password=…").
@@ -22,12 +22,12 @@ var (
 	// tokenish matches credential-shaped tokens anywhere in a value, with a
 	// length floor so benign strings ("sk-1") do not trip it: the same
 	// prefixes as secretValue plus scheme-style header values.
-	tokenish = regexp.MustCompile(`(?:(?:sk-|ghp_|gho_|github_pat_|glpat-|xox[abp]-|AKIA)[A-Za-z0-9_-]{8,}|(?:Bearer|Basic)\s+\S{8,})`)
+	tokenish = regexp.MustCompile(`(?:(?:sk-|gh[pousr]_|github_pat_|glpat-|xox[abprs]-|AKIA|ASIA)[A-Za-z0-9_-]{8,}|(?i:Bearer|Basic)\s+\S{8,})`)
 )
 
 // Match's skill-only patterns: shapes the importer never needed to know.
 var (
-	pemKey   = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----`)
+	pemKey   = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:.*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----)?`)
 	jwtRe    = regexp.MustCompile(`eyJ[A-Za-z0-9_-]{6,}\.eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}`)
 	stripeRe = regexp.MustCompile(`(?:sk|rk)_live_[A-Za-z0-9]{8,}`)
 	googleRe = regexp.MustCompile(`AIza[A-Za-z0-9_-]{20,}`)
@@ -86,10 +86,10 @@ func Match(s string) (class string, ok bool) {
 				continue // the prefix sits inside a longer word
 			}
 			m := s[loc[0]:loc[1]]
-			if onlyVarRef(m) {
+			if onlyVarRefFor(c.re, m) {
 				continue
 			}
-			if c.re == userinfo && onlyVarRef(userinfoSecret(m)) {
+			if c.re == userinfo && onlyVarRefFor(nil, userinfoSecret(m)) {
 				continue // scheme://user:${PASS}@host names the variable, not the secret
 			}
 			if c.re == tokenish && schemeProse(m) {
@@ -126,10 +126,10 @@ func RedactSpans(text string) (string, int) {
 				continue // the prefix sits inside a longer word
 			}
 			m := text[loc[0]:loc[1]]
-			if onlyVarRef(m) {
+			if onlyVarRefFor(c.re, m) {
 				continue
 			}
-			if c.re == userinfo && onlyVarRef(userinfoSecret(m)) {
+			if c.re == userinfo && onlyVarRefFor(nil, userinfoSecret(m)) {
 				continue
 			}
 			if c.re == tokenish && schemeProse(m) {
@@ -147,21 +147,27 @@ func RedactSpans(text string) (string, int) {
 		}
 		return spans[i].end > spans[j].end
 	})
-	var b strings.Builder
-	pos, n := 0, 0
+	merged := spans[:0]
 	for _, s := range spans {
-		if s.start < pos {
-			continue // covered by a span already replaced
+		if len(merged) > 0 && s.start < merged[len(merged)-1].end {
+			if s.end > merged[len(merged)-1].end {
+				merged[len(merged)-1].end = s.end
+			}
+			continue
 		}
+		merged = append(merged, s)
+	}
+	var b strings.Builder
+	pos := 0
+	for _, s := range merged {
 		b.WriteString(text[pos:s.start])
 		b.WriteString("[redacted:")
 		b.WriteString(s.class)
 		b.WriteString("]")
 		pos = s.end
-		n++
 	}
 	b.WriteString(text[pos:])
-	return b.String(), n
+	return b.String(), len(merged)
 }
 
 // matchClasses is Match's table, built once.
@@ -199,7 +205,7 @@ func userinfoSecret(m string) string {
 // not overlap), so this is its only check.
 func schemeProse(m string) bool {
 	f := strings.Fields(m)
-	if len(f) != 2 || (f[0] != "Bearer" && f[0] != "Basic") || tokenish.MatchString(f[1]) {
+	if len(f) != 2 || (!strings.EqualFold(f[0], "Bearer") && !strings.EqualFold(f[0], "Basic")) || tokenish.MatchString(f[1]) {
 		return false
 	}
 	upper, lower := false, false
@@ -221,18 +227,28 @@ func wordChar(b byte) bool {
 	return b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9'
 }
 
-// onlyVarRef reports whether a matched value is nothing but an environment
-// variable reference — a skill may name the variable a secret lives in.
-func onlyVarRef(m string) bool {
+// onlyVarRefFor reports whether a matched value is nothing but an environment
+// variable reference — a skill may name the variable a secret lives in. Only
+// passwordKV splits on '=' (verifying the key name) so a literal credential
+// containing '=' before a variable name (e.g. "Bearer real_secret=$FOO") is
+// never mistaken for a pure variable reference.
+func onlyVarRefFor(re *regexp.Regexp, m string) bool {
 	s := strings.TrimSpace(m)
 	s = strings.Trim(s, "\"'`")
-	// A scheme word ("Bearer ${TOKEN}") or a key prefix ("password=$DB_PASS")
-	// is not the value.
-	if f := strings.Fields(s); len(f) == 2 && (strings.EqualFold(f[0], "bearer") || strings.EqualFold(f[0], "basic")) {
-		s = f[1]
-	}
-	if i := strings.IndexByte(s, '='); i >= 0 {
-		s = strings.TrimSpace(s[i+1:])
+	if re == tokenish {
+		if f := strings.Fields(s); len(f) == 2 && (strings.EqualFold(f[0], "bearer") || strings.EqualFold(f[0], "basic")) {
+			s = f[1]
+		}
+	} else if re == passwordKV {
+		k, v, ok := strings.Cut(s, "=")
+		if !ok {
+			return false
+		}
+		k = strings.ToLower(strings.TrimSpace(k))
+		if k != "password" && k != "passwd" && k != "pwd" {
+			return false
+		}
+		s = strings.TrimSpace(v)
 	}
 	s = strings.Trim(s, "\"'`")
 	var name string

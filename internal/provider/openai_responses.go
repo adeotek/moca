@@ -135,12 +135,18 @@ type responsesEvent struct {
 			} `json:"input_tokens_details"`
 		} `json:"usage"`
 		Error *struct {
-			Code    string `json:"code"`
-			Message string `json:"message"`
+			Type    string          `json:"type"`
+			Code    json.RawMessage `json:"code"`
+			Message string          `json:"message"`
 		} `json:"error"`
 	} `json:"response"`
-	Message string `json:"message"`
-	Code    string `json:"code"`
+	Message string          `json:"message"`
+	Code    json.RawMessage `json:"code"`
+	Error   *struct {
+		Type    string          `json:"type"`
+		Code    json.RawMessage `json:"code"`
+		Message string          `json:"message"`
+	} `json:"error"`
 }
 
 func (a *responsesAdapter) Stream(ctx context.Context, req llm.Request, emit func(llm.Event)) (llm.Response, error) {
@@ -229,23 +235,31 @@ func (a *responsesAdapter) Stream(ctx context.Context, req llm.Request, emit fun
 		case "response.completed", "response.incomplete":
 			done = true
 			u := ev.Response.Usage
-			out.Usage = llm.Usage{Input: u.Input - u.Details.Cached, CacheRead: u.Details.Cached, Output: u.Output}
-			if ev.Response.IncompleteDetails.Reason == "max_output_tokens" {
+			out.Usage = llm.Usage{Input: max(0, u.Input-u.Details.Cached), CacheRead: u.Details.Cached, Output: u.Output}
+			switch ev.Response.IncompleteDetails.Reason {
+			case "max_output_tokens":
 				out.Stop = llm.StopLength
+			case "content_filter":
+				out.Stop = llm.StopRefusal
 			}
 		case "response.failed":
 			if e := ev.Response.Error; e != nil {
-				if e.Code == "context_length_exceeded" {
-					return fmt.Errorf("%w: %s", ErrContextOverflow, e.Message)
-				}
-				if e.Code == "server_error" || e.Code == "rate_limit_exceeded" {
-					return &HTTPError{Status: 500, Body: e.Message}
-				}
-				return fmt.Errorf("openai-responses: %s: %s", e.Code, e.Message)
+				return openaiStreamError("openai-responses", e.Code, e.Type, e.Message)
 			}
 			return fmt.Errorf("openai-responses: response failed")
 		case "error":
-			return fmt.Errorf("openai-responses: %s: %s", ev.Code, ev.Message)
+			if e := ev.Error; e != nil {
+				code := e.Code
+				if len(code) == 0 {
+					code = ev.Code
+				}
+				msg := e.Message
+				if msg == "" {
+					msg = ev.Message
+				}
+				return openaiStreamError("openai-responses", code, e.Type, msg)
+			}
+			return openaiStreamError("openai-responses", ev.Code, "", ev.Message)
 		}
 		return nil
 	})

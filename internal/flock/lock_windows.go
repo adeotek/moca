@@ -46,6 +46,35 @@ func openLockFile(path string) (*os.File, error) {
 	return os.NewFile(uintptr(h), path), nil
 }
 
+// tryOpenLock opens path, reporting pending=true when path is in Windows'
+// FILE_SHARE_DELETE delete-pending window (a lock holder unlinked the path
+// while still holding the handle open, which makes CreateFile fail with
+// ERROR_ACCESS_DENIED until the last handle closes).
+func tryOpenLock(path string) (f *os.File, pending bool, err error) {
+	f, err = openLockFile(path)
+	if err == nil || !errors.Is(err, syscall.ERROR_ACCESS_DENIED) {
+		return f, false, err
+	}
+	_, serr := os.Stat(path)
+	if errors.Is(serr, syscall.ERROR_ACCESS_DENIED) {
+		return nil, true, nil
+	}
+	if errors.Is(serr, os.ErrNotExist) {
+		// The delete-pending entry may have finished unlinking between
+		// CreateFile and Stat; retry once before treating it as permanent.
+		f, err = openLockFile(path)
+		if err == nil {
+			return f, false, nil
+		}
+		if errors.Is(err, syscall.ERROR_ACCESS_DENIED) {
+			if _, serr2 := os.Stat(path); errors.Is(serr2, syscall.ERROR_ACCESS_DENIED) {
+				return nil, true, nil
+			}
+		}
+	}
+	return nil, false, err
+}
+
 // ErrHeld reports that an exclusive lock is already held by another process
 // (or another open handle): TryLock never waits for it.
 var ErrHeld = errors.New("lock is held by another process")
@@ -55,23 +84,27 @@ var ErrHeld = errors.New("lock is held by another process")
 // wait can be cancelled). The returned func releases it. The OS releases the
 // lock when the handle closes, so a crashed moca never wedges the store.
 func Lock(ctx context.Context, path string) (func(), error) {
-	f, err := openLockFile(path)
-	if err != nil {
-		return nil, err
-	}
+	var f *os.File
 	var ol syscall.Overlapped
 	for wait := time.Millisecond; ; wait = min(wait*2, 50*time.Millisecond) {
-		r, _, e := procLockFileEx.Call(f.Fd(), lockfileExclusiveLock|lockfileFailImmediately, 0, 1, 0, uintptr(unsafe.Pointer(&ol)))
-		if r != 0 {
-			break
+		var pending bool
+		var err error
+		f, pending, err = tryOpenLock(path)
+		if err != nil {
+			return nil, err
 		}
-		if e != errorLockViolation {
+		if !pending {
+			r, _, e := procLockFileEx.Call(f.Fd(), lockfileExclusiveLock|lockfileFailImmediately, 0, 1, 0, uintptr(unsafe.Pointer(&ol)))
+			if r != 0 {
+				break
+			}
 			f.Close()
-			return nil, e
+			if e != errorLockViolation {
+				return nil, e
+			}
 		}
 		select {
 		case <-ctx.Done():
-			f.Close()
 			return nil, ctx.Err()
 		case <-time.After(wait):
 		}
@@ -85,7 +118,10 @@ func Lock(ctx context.Context, path string) (func(), error) {
 // TryLock takes the same exclusive lock without waiting: it returns ErrHeld
 // when another handle holds it. The returned func releases it.
 func TryLock(path string) (func(), error) {
-	f, err := openLockFile(path)
+	f, pending, err := tryOpenLock(path)
+	if pending {
+		return nil, ErrHeld
+	}
 	if err != nil {
 		return nil, err
 	}

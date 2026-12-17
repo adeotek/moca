@@ -15,10 +15,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/charmbracelet/x/term"
 
 	"github.com/adeotek/moca/internal/config"
 	"github.com/adeotek/moca/internal/provider"
@@ -242,5 +246,141 @@ func TestLogoutRevokeIsBounded(t *testing.T) {
 	}
 	if _, ok, _ := store.Get("openai"); ok {
 		t.Fatal("the local registration must be cleared")
+	}
+}
+
+// M-36: cancelling ctx during API-key input exits 130 promptly without
+// waiting for Enter/EOF.
+func TestLoginAPIKeyCancelExits130(t *testing.T) {
+	isolate(t)
+	cfg := writeCfg(t, `{}`)
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	var out, errb lockedBuf
+	codeCh := make(chan int, 1)
+	go func() {
+		codeCh <- run(ctx, []string{"--config", cfg, "login", "anthropic"}, pr, &out, &errb)
+	}()
+	time.Sleep(20 * time.Millisecond)
+	cancel()
+	select {
+	case c := <-codeCh:
+		if c != exitInterrupted {
+			t.Fatalf("exit %d, want %d (stderr %q)", c, exitInterrupted, errb.String())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("loginAPIKey ignored ctx cancellation")
+	}
+}
+
+// M-36: TTY API-key input suppresses echo via readSecretLine and restores
+// terminal state on cancellation.
+func TestLoginAPIKeyTTYSuppressesEchoAndRestoresOnCancel(t *testing.T) {
+	isolate(t)
+	cfg := writeCfg(t, `{}`)
+	tmp, err := os.Create(filepath.Join(t.TempDir(), "tty"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tmp.Close()
+
+	oldIsTerm, oldRead, oldGet, oldRestore := isTerminalFD, readSecretLine, getTermState, restoreTerm
+	defer func() {
+		isTerminalFD, readSecretLine, getTermState, restoreTerm = oldIsTerm, oldRead, oldGet, oldRestore
+	}()
+
+	isTerminalFD = func(uintptr) bool { return true }
+	fakeState := &term.State{}
+	getTermState = func(uintptr) (*term.State, error) { return fakeState, nil }
+	restored := false
+	restoreTerm = func(_ uintptr, st *term.State) error {
+		if st == fakeState {
+			restored = true
+		}
+		return nil
+	}
+
+	// 1. Normal TTY read stores key from readSecretLine.
+	calledRead := false
+	readSecretLine = func(uintptr) ([]byte, error) {
+		calledRead = true
+		return []byte("sk-tty-secret"), nil
+	}
+	var out, errb lockedBuf
+	if code := run(context.Background(), []string{"--config", cfg, "login", "opencode-go"}, tmp, &out, &errb); code != exitOK {
+		t.Fatalf("TTY login: exit %d stderr %q", code, errb.String())
+	}
+	if !calledRead || !strings.Contains(out.String(), "API key for opencode-go: ") {
+		t.Fatalf("calledRead=%v out=%q", calledRead, out.String())
+	}
+	if k, ok, _ := provider.NewDefaultStore().GetAPIKey("opencode-go"); !ok || k != "sk-tty-secret" {
+		t.Fatalf("stored key = %q %v", k, ok)
+	}
+
+	// 2. Cancelled TTY read restores terminal state and exits 130.
+	started := make(chan struct{})
+	unblock := make(chan struct{})
+	doneRead := make(chan struct{})
+	readSecretLine = func(uintptr) ([]byte, error) {
+		close(started)
+		<-unblock
+		close(doneRead)
+		return nil, io.EOF
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	codeCh := make(chan int, 1)
+	go func() {
+		codeCh <- run(ctx, []string{"--config", cfg, "login", "opencode-go"}, tmp, &out, &errb)
+	}()
+	<-started
+	cancel()
+	select {
+	case c := <-codeCh:
+		if c != exitInterrupted {
+			t.Fatalf("cancelled TTY login: exit %d, want %d", c, exitInterrupted)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("cancelled TTY login hung")
+	}
+	close(unblock)
+	<-doneRead
+	if !restored {
+		t.Fatal("terminal state was not restored on cancellation")
+	}
+}
+
+// M-36: cancelling ctx during the "Switch it now? [y/N] " prompt exits 130.
+func TestLoginYesNoCancelExits130(t *testing.T) {
+	isolate(t)
+	oc := fakeSIWC(t)
+	old := oauthLookup
+	oauthLookup = func(p string) (provider.OAuthConfig, bool) { return oc, p == "openai" }
+	defer func() { oauthLookup = old }()
+	cfg := writeCfg(t, `{}`)
+
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	var out, errb lockedBuf
+	codeCh := make(chan int, 1)
+	go func() {
+		codeCh <- run(ctx, []string{"--config", cfg, "login", "openai", "--no-browser"}, pr, &out, &errb)
+	}()
+	waitFor(t, &out, "/authorize?")
+	resp, err := http.Get(authURLFrom(t, &out))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	waitFor(t, &out, "Switch it now?")
+	cancel()
+	select {
+	case c := <-codeCh:
+		if c != exitInterrupted {
+			t.Fatalf("cancelled yesNo: exit %d, want %d", c, exitInterrupted)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("yesNo ignored ctx cancellation")
 	}
 }

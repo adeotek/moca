@@ -137,11 +137,15 @@ func (m *matcher) step(pi, wi int) bool {
 		// match a `git push *` rule, and the deny direction matters more than
 		// the allow one. Both spellings are tried against the same remainder,
 		// each folded when the shell is Windows.
+		p := pat[0]
+		if m.fold {
+			p = strings.ToLower(p)
+		}
 		for _, t := range textForms(ws[0].Text) {
 			if m.fold {
 				t = strings.ToLower(t)
 			}
-			if globWord(pat[0], t) && m.match(pi+1, wi+1) {
+			if globWord(p, t) && m.match(pi+1, wi+1) {
 				return true
 			}
 		}
@@ -209,12 +213,12 @@ func ParseRuleSet(name string, allow, ask, deny []string) (RuleSet, error) {
 
 func (rs RuleSet) decide(ws []Word, fold bool) (Decision, string) {
 	for _, r := range rs.Deny {
-		if r.match(ws, true, false) {
+		if r.match(ws, true, fold) {
 			return Deny, r.Src
 		}
 	}
 	for _, r := range rs.Ask {
-		if r.match(ws, true, false) {
+		if r.match(ws, true, fold) {
 			return Ask, r.Src
 		}
 	}

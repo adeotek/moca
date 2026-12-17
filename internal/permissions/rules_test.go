@@ -347,4 +347,23 @@ func TestWindowsAllowRuleCaseFold(t *testing.T) {
 	if need, _, _, _ := NewShell(NewRules(rs2), j, "windows").Check("get-content README.MD"); len(need) != 0 {
 		t.Errorf("an argument pattern must fold on windows: need=%v", need)
 	}
+
+	// Uppercase argument patterns in Allow, Deny, and Ask rules fold on Windows.
+	rsUpperAllow, _ := ParseRuleSet("user", []string{"Get-ChildItem -Recurse"}, nil, nil)
+	if need, every, unsure, err := NewShell(NewRules(rsUpperAllow), j, "windows").Check("Get-ChildItem -Recurse"); err != nil || len(need)+len(every)+len(unsure) != 0 {
+		t.Errorf("windows allow rule with uppercase arg must match exact case: need=%v every=%v unsure=%v err=%v", need, every, unsure, err)
+	}
+	if need, every, unsure, err := NewShell(NewRules(rsUpperAllow), j, "windows").Check("get-childitem -recurse"); err != nil || len(need)+len(every)+len(unsure) != 0 {
+		t.Errorf("windows allow rule with uppercase arg must match lowercase: need=%v every=%v unsure=%v err=%v", need, every, unsure, err)
+	}
+
+	rsDeny, _ := ParseRuleSet("user", nil, nil, []string{"Remove-Item -Recurse *"})
+	if _, _, _, err := NewShell(NewRules(rsDeny), j, "windows").Check(`Remove-Item -recurse foo`); err == nil {
+		t.Error("windows deny rule with uppercase arg must match lowercase command arg")
+	}
+
+	rsAsk, _ := ParseRuleSet("user", []string{"Get-ChildItem *"}, []string{"Get-ChildItem -Force *"}, nil)
+	if _, every, _, err := NewShell(NewRules(rsAsk), j, "windows").Check("Get-ChildItem -force foo"); err != nil || len(every) == 0 {
+		t.Errorf("windows ask rule with uppercase arg must match lowercase command arg: every=%v err=%v", every, err)
+	}
 }

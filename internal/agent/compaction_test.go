@@ -479,3 +479,35 @@ func TestRepeatedCompactionBuildsOnThePreviousOne(t *testing.T) {
 		t.Fatalf("read-file list must accumulate across compactions: %v", comps[1].ReadFiles)
 	}
 }
+
+// M-17: when a completed StopLength turn triggers errOverflow (context full),
+// its billed usage and cost must still be booked in Totals(), Status(), and the
+// persisted transcript so resumed totals preserve them.
+func TestStopLengthOverflowBooksUsageAndSurvivesResume(t *testing.T) {
+	// smallModel: 32768 window, reserve 8192 -> input >= 24576 with StopLength triggers errOverflow.
+	stopLenFull := "data: {\"choices\":[{\"delta\":{\"content\":\"cut\"},\"finish_reason\":\"length\"}]}\n\n" +
+		"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":25000,\"completion_tokens\":500}}\n\ndata: [DONE]\n\n"
+	s := newScript(t, stopLenFull)
+	a, _, _ := startTestWith(t, s, "", smallModel)
+	if _, err := a.Run(context.Background(), "go"); err == nil {
+		t.Fatal("expected overflow error when nothing can be compacted")
+	}
+	u1, c1 := a.Totals()
+	if u1.Input != 25000 || u1.Output != 500 {
+		t.Fatalf("Totals() dropped StopLength overflow usage: %+v", u1)
+	}
+	if st := a.Status().Usage; st != u1 {
+		t.Fatalf("Status().Usage = %+v, want %+v", st, u1)
+	}
+	path := a.Session().Path()
+	a.Session().Close()
+	b, err := Resume(StartOptions{Config: a.opts.Config, Workdir: session.WorkdirOf(path), HTTP: s.srv.Client()}, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Session().Close()
+	u2, c2 := b.Totals()
+	if u2 != u1 || c2 != c1 {
+		t.Fatalf("resumed totals = %+v/%v, want %+v/%v", u2, c2, u1, c1)
+	}
+}

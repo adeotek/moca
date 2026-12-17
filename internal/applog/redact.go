@@ -3,10 +3,13 @@ package applog
 import (
 	"log/slog"
 	"net/url"
+	"regexp"
 	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/adeotek/moca/internal/secret"
 )
 
 // errMax caps error text (vendor errors can echo request details).
@@ -15,31 +18,44 @@ const errMax = 500
 var secretWords = map[string]bool{"key": true, "apikey": true, "token": true, "secret": true,
 	"password": true, "authorization": true, "cookie": true}
 
+// urlTokenRe finds scheme://... URLs embedded in log strings or error messages
+// (including *url.Error) so userinfo, query parameters and fragments can be
+// stripped even when the caller logged a plain string or an error.
+var urlTokenRe = regexp.MustCompile(`[A-Za-z][A-Za-z0-9+.-]*://[^\s"'<>)\]]+`)
+
 // replaceAttr is the handler's safety net. The policy is metadata-only call
 // sites; this catches mistakes: secret-named attributes, URLs carrying
-// credentials or queries, unbounded error text.
+// credentials or queries (whether *url.URL, string, or inside errors),
+// embedded credentials, and unbounded error text.
 func replaceAttr(groups []string, a slog.Attr) slog.Attr {
 	if isSecretKey(groups, a.Key) {
 		return slog.String(a.Key, "[redacted]")
 	}
-	if a.Value.Kind() != slog.KindAny {
-		return a
-	}
-	switch v := a.Value.Any().(type) {
-	case *url.URL:
-		if v != nil {
-			return slog.String(a.Key, safeURL(v))
+	switch a.Value.Kind() {
+	case slog.KindString:
+		s := a.Value.String()
+		if cleaned := scrubText(s); cleaned != s {
+			return slog.String(a.Key, cleaned)
 		}
-	case url.URL:
-		return slog.String(a.Key, safeURL(&v))
-	case error:
-		return slog.String(a.Key, cutString(v.Error(), errMax))
+		return a
+	case slog.KindAny:
+		switch v := a.Value.Any().(type) {
+		case *url.URL:
+			if v != nil {
+				return slog.String(a.Key, safeURL(v))
+			}
+		case url.URL:
+			return slog.String(a.Key, safeURL(&v))
+		case error:
+			return slog.String(a.Key, cutString(scrubText(v.Error()), errMax))
+		}
 	}
 	return a
 }
 
 // isSecretKey matches whole segments of the key and its groups, so
-// "tokens_before" stays readable while "api_key" and "oauthToken" do not.
+// "tokens_before" stays readable while "api_key", "oauthToken" and "APIToken"
+// do not.
 func isSecretKey(groups []string, key string) bool {
 	for _, part := range append(slices.Clone(groups), key) {
 		for _, seg := range segments(part) {
@@ -51,9 +67,11 @@ func isSecretKey(groups []string, key string) bool {
 	return false
 }
 
-// segments splits a key on '_', '-', '.' and lower→upper case changes,
-// lower-cased: "oauthToken" → oauth, token; "APIKey" → apikey.
+// segments splits a key on '_', '-', '.', lower/digit→upper, and
+// upper→upper+lower acronym boundaries, lower-cased:
+// "oauthToken" → oauth, token; "APIKey" → api, key; "OAuthAPIKey" → o, auth, api, key.
 func segments(s string) []string {
+	rs := []rune(s)
 	var out []string
 	var cur []rune
 	flush := func() {
@@ -62,21 +80,39 @@ func segments(s string) []string {
 			cur = cur[:0]
 		}
 	}
-	prevLower := false
-	for _, r := range s {
+	for i, r := range rs {
 		if r == '_' || r == '-' || r == '.' {
 			flush()
-			prevLower = false
 			continue
 		}
-		if unicode.IsUpper(r) && prevLower {
-			flush()
+		if len(cur) > 0 && unicode.IsUpper(r) {
+			prev := rs[i-1]
+			nextLower := i+1 < len(rs) && unicode.IsLower(rs[i+1])
+			if unicode.IsLower(prev) || unicode.IsDigit(prev) || (unicode.IsUpper(prev) && nextLower) {
+				flush()
+			}
 		}
 		cur = append(cur, r)
-		prevLower = unicode.IsLower(r) || unicode.IsDigit(r)
 	}
 	flush()
 	return out
+}
+
+// scrubText strips userinfo, queries and fragments from embedded URLs and
+// redacts recognised credential spans.
+func scrubText(s string) string {
+	if strings.Contains(s, "://") {
+		s = urlTokenRe.ReplaceAllStringFunc(s, func(raw string) string {
+			trimmed := strings.TrimRight(raw, ".,;:")
+			suffix := raw[len(trimmed):]
+			if u, err := url.Parse(trimmed); err == nil && u.Scheme != "" && u.Host != "" {
+				return safeURL(u) + suffix
+			}
+			return raw
+		})
+	}
+	s, _ = secret.RedactSpans(s)
+	return s
 }
 
 // safeURL keeps scheme, host and path: no userinfo, query or fragment.

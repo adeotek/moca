@@ -7,6 +7,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -136,5 +137,33 @@ func TestDeferredSessionSurvivesAPlanRoundTrip(t *testing.T) {
 	a.SetPlan(false)
 	if a.Session().Created() {
 		t.Fatal("a plan round trip before the first prompt must not create the session file")
+	}
+}
+
+// M-14: Start must not wrap config/env errors from build() in *StartError so
+// CLI exit mapping keeps them as usage/config errors (exit 2) rather than
+// runtime errors (exit 1).
+func TestStartBuildConfigErrorIsNotStartError(t *testing.T) {
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("MOCA_T_KEY", "k")
+	t.Setenv("MOCA_T_MISSING_WEB", "")
+	cfg, err := config.Parse([]byte(`{"model":"fake/m","providers":{"fake":{"baseUrl":"http://127.0.0.1:1",
+		"protocol":"openai-completions","auth":"api_key","apiKey":"env:MOCA_T_KEY","models":{"m":{"contextWindow":65536}}}},
+		"web":{"search":{"provider":"exa","apiKey":"env:MOCA_T_MISSING_WEB"}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = Start(StartOptions{Config: cfg, Workdir: t.TempDir(), Emit: func(Event) {}, Slug: "t"})
+	if err == nil {
+		t.Fatal("expected Start to fail on unset web.search.apiKey")
+	}
+	var ee *config.EnvError
+	if !errors.As(err, &ee) {
+		t.Fatalf("expected *config.EnvError, got %T: %v", err, err)
+	}
+	var se *StartError
+	if errors.As(err, &se) {
+		t.Fatalf("config.EnvError from build() must not be wrapped in *StartError: %v", err)
 	}
 }

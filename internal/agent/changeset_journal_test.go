@@ -999,3 +999,31 @@ func TestMCPIndexReadsAreNotJournaled(t *testing.T) {
 		t.Fatal("a non-mcp tool was read as an index read")
 	}
 }
+
+// L-11 (2): in codemode, a direct read-only `web` call must take the fast path
+// without opening a changeset journal or creating lock/journal sidecars.
+func TestCodemodeDirectWebCallSkipsJournal(t *testing.T) {
+	s := newScript(t)
+	a := startCodemode(t, s)
+	defer a.Session().Close()
+	m, err := a.append(session.Entry{Type: session.TypeMessage, Message: &llm.Message{Role: llm.RoleAssistant}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := llm.ToolCall{ID: "call_0", Name: "web", Input: json.RawMessage(`{"action":"fetch","url":"not-a-valid-url"}`)}
+	use, err := a.append(session.Entry{Type: session.TypeToolUse, ToolUse: &session.ToolUse{MessageID: m.ID, Call: call}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, j := a.runTool(context.Background(), call, use)
+	if j != nil {
+		_ = j.Close()
+		t.Fatal("direct web call in codemode must not open a changeset journal")
+	}
+	path := a.Session().Path()
+	for _, p := range []string{session.ChangesetJournalPath(path), session.ChangesetLockPath(path)} {
+		if _, err := os.Stat(p); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("direct web call in codemode created sidecar %s: %v", p, err)
+		}
+	}
+}

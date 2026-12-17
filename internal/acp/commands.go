@@ -100,8 +100,8 @@ func promptDirs(cwd string, trusted bool) []skills.Dir {
 
 // buildCommands lists prompt templates, then hand-written skills; the first
 // owner of a name wins (the TUI's precedence, minus its other built-ins).
-// remember reserves ACP's first built-in, only while the feature is on for the
-// session (SPECS §9.5); auto skills are never advertised as commands.
+// remember is always reserved and listed first (with a note when self-managed
+// skills are off, SPECS §9.5); auto skills are never advertised as commands.
 func buildCommands(prompts []skills.Prompt, sk []skills.Skill, remember bool) []AvailableCommand {
 	seen := map[string]bool{}
 	out := []AvailableCommand{}

@@ -472,15 +472,16 @@ func (l *Local) search(ctx context.Context, raw json.RawMessage) (json.RawMessag
 	if err != nil {
 		if ctx.Err() != nil {
 			// A cancelled run is not a deadline: the class tells the caller
-			// which fact ended the work.
-			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			// which fact ended the work (active-clock expiry is a timeout).
+			if cause := context.Cause(ctx); errors.Is(cause, errBudgetExhausted) ||
+				errors.Is(cause, context.DeadlineExceeded) {
 				return nil, &CallError{Class: "timeout", Message: "the program exceeded its deadline"}
 			}
 			return nil, &CallError{Class: "cancelled", Message: "the program was cancelled"}
 		}
 		return nil, statError(a.Path, err)
 	}
-	rec := SearchRecord{Total: len(hits), Complete: !capped}
+	rec := SearchRecord{Total: len(hits), Complete: !capped && len(hits) <= searchCap && skippedLarge == 0}
 	if len(hits) > searchCap {
 		rec.Hits = hits[:searchCap]
 		rec.Reasons = append(rec.Reasons, fmt.Sprintf("%d of %d hits shown; narrow the pattern or path", searchCap, len(hits)))

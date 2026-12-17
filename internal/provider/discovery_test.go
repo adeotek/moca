@@ -339,7 +339,7 @@ func TestClearModelsCacheRescansTheActiveProvider(t *testing.T) {
 	if rep.Rescan.Provider != "gw" || rep.Rescan.Err != nil || strings.Join(rep.Rescan.Models, ",") != "m" {
 		t.Fatalf("rescan report: %+v", rep.Rescan)
 	}
-	if _, _, fresh := reg.cache.Load("gw", rep.Rescan.Base); !fresh {
+	if _, _, fresh := reg.cache.Load("gw", rep.Rescan.Base, "api_key"); !fresh {
 		t.Fatal("the re-read recreates the provider's cache file")
 	}
 	if _, _, err := reg.Resolve("gw/m"); err != nil {
@@ -1117,5 +1117,287 @@ func TestFetchOpenAIModelsUnrecognisedPayload(t *testing.T) {
 	srv2 := jsonServer(t, nil, func(*http.Request) (int, string) { return 200, `{"models":[]}` })
 	if got, err := fetchOpenAIModels(context.Background(), srv2.Client(), srv2.URL, http.Header{}); err != nil || len(got) != 0 {
 		t.Fatalf("empty models: %v, %+v", err, got)
+	}
+}
+
+// TestOpenAISubscriptionQuirkPreservesWindowAndEfforts (H-25): FillGaps quirks
+// on OpenAI must fill gaps for id-only API-key payloads without clobbering
+// the real context_window or supported_reasoning_levels that a subscription
+// payload publishes.
+func TestOpenAISubscriptionQuirkPreservesWindowAndEfforts(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("testdata", "openai_models_subscription.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	subSrv := jsonServer(t, nil, func(*http.Request) (int, string) { return 200, string(raw) })
+	blankBuiltinKeys(t)
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	cfg := mustCfg(t, `{"providers":{"openai":{"auth":"oauth","baseUrl":"`+subSrv.URL+`"}}}`)
+	reg, err := NewRegistry(cfg, subSrv.Client(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg.SetOAuth("openai", func(context.Context, llm.Request) (Credential, error) {
+		return Credential{Token: "sub-tok", OAuth: true}, nil
+	})
+	reg.DiscoverModels(context.Background())
+
+	luna, ok := reg.Lookup("openai/gpt-6-luna")
+	if !ok {
+		t.Fatal("openai/gpt-6-luna missing after subscription discovery")
+	}
+	if luna.ContextWindow != 272000 || luna.WindowAssumed {
+		t.Fatalf("subscription window clobbered: got %d (assumed=%v), want 272000", luna.ContextWindow, luna.WindowAssumed)
+	}
+	if luna.ThinkingMode != "openai" {
+		t.Fatalf("thinking mode = %q, want openai", luna.ThinkingMode)
+	}
+	if _, hasMin := luna.ThinkingLevelMap[llm.EffortMinimal]; hasMin {
+		t.Fatalf("subscription gpt-6-luna must not gain unsupported minimal effort: %v", luna.ThinkingLevelMap)
+	}
+	if luna.ClampEffort(llm.EffortMinimal) != llm.EffortLow ||
+		luna.ClampEffort(llm.EffortXHigh) != llm.EffortXHigh ||
+		luna.ClampEffort(llm.EffortMax) != llm.EffortMax {
+		t.Fatalf("subscription effort clamping wrong: map=%v", luna.ThinkingLevelMap)
+	}
+	if !luna.CostKnown || luna.MaxOutput != 128_000 {
+		t.Fatalf("gap-fill cost/maxOutput should still fill gaps: %+v", luna)
+	}
+
+	// API-key id-only payload still receives the gap-fill defaults.
+	apiSrv := jsonServer(t, nil, func(*http.Request) (int, string) { return 200, `{"data":[{"id":"gpt-6-luna"}]}` })
+	blankBuiltinKeys(t)
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	t.Setenv("MOCA_OAI_KEY", "k")
+	apiCfg := mustCfg(t, `{"providers":{"openai":{"auth":"api_key","apiKey":"env:MOCA_OAI_KEY","baseUrl":"`+apiSrv.URL+`"}}}`)
+	apiReg, err := NewRegistry(apiCfg, apiSrv.Client(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	apiReg.DiscoverModels(context.Background())
+	apiLuna, ok := apiReg.Lookup("openai/gpt-6-luna")
+	if !ok {
+		t.Fatal("openai/gpt-6-luna missing after api_key discovery")
+	}
+	if apiLuna.ContextWindow != 1_050_000 || apiLuna.WindowAssumed {
+		t.Fatalf("api_key gap-fill window = %d (assumed=%v), want 1050000", apiLuna.ContextWindow, apiLuna.WindowAssumed)
+	}
+	if _, hasMin := apiLuna.ThinkingLevelMap[llm.EffortMinimal]; !hasMin {
+		t.Fatalf("api_key gap-fill levels = %v, want openaiReasoning", apiLuna.ThinkingLevelMap)
+	}
+}
+
+// TestDiscoverModelsCacheKeysAuthMode (H-26): switching a provider between
+// api_key and oauth on the same baseUrl must miss the cache and fetch the
+// catalog for the active auth mode.
+func TestDiscoverModelsCacheKeysAuthMode(t *testing.T) {
+	var hits atomic.Int32
+	srv := jsonServer(t, &hits, func(r *http.Request) (int, string) {
+		if r.Header.Get("Authorization") == "Bearer oauth-tok" {
+			return 200, `{"models":[{"slug":"gpt-sub-only","visibility":"list","context_window":272000}]}`
+		}
+		return 200, `{"data":[{"id":"gpt-api-only"}]}`
+	})
+	blankBuiltinKeys(t)
+	dataDir := t.TempDir()
+	t.Setenv("XDG_DATA_HOME", dataDir)
+	t.Setenv("MOCA_OAI_KEY", "api-tok")
+
+	apiCfg := mustCfg(t, `{"providers":{"openai":{"auth":"api_key","apiKey":"env:MOCA_OAI_KEY","baseUrl":"`+srv.URL+`"}}}`)
+	r1, err := NewRegistry(apiCfg, srv.Client(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r1.DiscoverModels(context.Background())
+	if _, ok := r1.Lookup("openai/gpt-api-only"); !ok || hits.Load() != 1 {
+		t.Fatalf("api_key discovery failed: hits=%d", hits.Load())
+	}
+
+	// Switch to oauth on the exact same baseUrl and cache dir: must miss and refetch.
+	oauthCfg := mustCfg(t, `{"providers":{"openai":{"auth":"oauth","baseUrl":"`+srv.URL+`"}}}`)
+	r2, err := NewRegistry(oauthCfg, srv.Client(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r2.SetOAuth("openai", func(context.Context, llm.Request) (Credential, error) {
+		return Credential{Token: "oauth-tok", OAuth: true}, nil
+	})
+	rep := r2.DiscoverModels(context.Background())
+	if hits.Load() != 2 {
+		t.Fatalf("switching auth mode must miss the cache and refetch, hits=%d", hits.Load())
+	}
+	if d, _ := rep.Provider("openai"); d.FromCache {
+		t.Fatalf("oauth run should not be served from api_key cache: %+v", d)
+	}
+	if _, ok := r2.Lookup("openai/gpt-sub-only"); !ok {
+		t.Fatal("oauth model missing after auth switch")
+	}
+	if _, ok := r2.Lookup("openai/gpt-api-only"); ok {
+		t.Fatal("stale api_key model leaked into oauth registry")
+	}
+}
+
+// TestApplyModelOverridesContinuesOnDiscoveredConflict (H-27): when a
+// declared-model override conflicts only after discovery reveals adaptive
+// thinking, valid sibling overrides still apply deterministically and Verify
+// surfaces the conflict instead of silently succeeding.
+func TestApplyModelOverridesContinuesOnDiscoveredConflict(t *testing.T) {
+	srv := jsonServer(t, nil, func(*http.Request) (int, string) {
+		return 200, `{"data":[
+			{"id":"a-opus-adaptive","lifecycle":"active","max_input_tokens":200000,"max_tokens":32000,
+			 "capabilities":{"thinking":{"types":{"adaptive":{"supported":true}}}}},
+			{"id":"z-haiku-plain","lifecycle":"active","max_input_tokens":200000,"max_tokens":16000}
+		]}`
+	})
+	blankBuiltinKeys(t)
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	t.Setenv("MOCA_ANT_KEY", "k")
+	cfg := mustCfg(t, `{"model":"anthropic/z-haiku-plain","providers":{"anthropic":{
+		"baseUrl":"`+srv.URL+`","apiKey":"env:MOCA_ANT_KEY",
+		"models":{
+			"a-opus-adaptive":{"protocol":"anthropic-messages","temperature":0.5},
+			"z-haiku-plain":{"protocol":"anthropic-messages","contextWindow":150000}
+		}}}}`)
+	reg, err := NewRegistry(cfg, srv.Client(), nil)
+	if err != nil {
+		t.Fatalf("NewRegistry before discovery should succeed: %v", err)
+	}
+	reg.DiscoverModels(context.Background())
+	// Sibling override after the failing key in sorted order must still apply.
+	if m, ok := reg.Lookup("anthropic/z-haiku-plain"); !ok || m.ContextWindow != 150000 {
+		t.Fatalf("sibling override was dropped: %+v (ok=%v)", m, ok)
+	}
+	// Verify must surface the post-discovery override conflict.
+	if err := reg.Verify(); err == nil || !strings.Contains(err.Error(), "a-opus-adaptive") || !strings.Contains(err.Error(), "adaptive-thinking") {
+		t.Fatalf("Verify() = %v, want adaptive-thinking conflict on a-opus-adaptive", err)
+	}
+}
+
+// TestDiscoveryNullAndInvalidMetadata (M-19 & L-16): JSON null in metadata
+// subtrees must not fabricate $0.00 prices, enable reasoning, pick null API
+// surfaces, or enable null Anthropic effort levels; negative/non-finite prices
+// are rejected, and Anthropic pagination URL-escapes after_id.
+func TestDiscoveryNullAndInvalidMetadata(t *testing.T) {
+	// OpenAI-compatible payload with JSON nulls and negative prices.
+	compatSrv := jsonServer(t, nil, func(*http.Request) (int, string) {
+		return 200, `{"data":[
+			{"id":"null-fields",
+			 "limit":null,
+			 "cost":{"text":{"input":{"price":null},"output":{"price":null}}},
+			 "capabilities":{"tools":null,"reasoning":null},
+			 "api":{"chat-completions":null,"messages":{}}},
+			{"id":"neg-price",
+			 "cost":{"text":{"input":{"price":-1},"output":{"price":2}}}},
+			{"id":"tier-null-and-neg",
+			 "cost":{"text":{"input":{"price":1,"cache":{"write":{"30m":null,"1h":-0.5,"12h":0.5}}},"output":{"price":2}}}},
+			{"id":"all-null-api",
+			 "api":{"chat-completions":null,"responses":null,"messages":null}}
+		]}`
+	})
+	got, err := fetchOpenAICompatibleModels(context.Background(), compatSrv.Client(), compatSrv.URL, http.Header{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	byID := map[string]CachedModel{}
+	for _, cm := range got {
+		byID[cm.ID] = cm
+	}
+	nf := byID["null-fields"]
+	if nf.CostKnown {
+		t.Fatalf("null prices must not set CostKnown: %+v", nf)
+	}
+	if nf.Reasons {
+		t.Fatalf("capabilities.reasoning:null must not set Reasons: %+v", nf)
+	}
+	if nf.Protocol != "anthropic-messages" {
+		t.Fatalf("api.chat-completions:null must skip to messages, got %q", nf.Protocol)
+	}
+	if byID["neg-price"].CostKnown {
+		t.Fatalf("negative price must be rejected: %+v", byID["neg-price"])
+	}
+	tn := byID["tier-null-and-neg"]
+	if !tn.CostKnown || tn.Cost.CacheWrite != 0.5 {
+		t.Fatalf("null/negative cache-write tiers must be skipped, got %+v", tn.Cost)
+	}
+	if byID["all-null-api"].Protocol != "" {
+		t.Fatalf("all-null api must yield empty protocol, got %q", byID["all-null-api"].Protocol)
+	}
+
+	// Anthropic payload: effort.max: null must not be treated as supported,
+	// and last_id with special query chars must be URL-escaped.
+	var seenAfter []string
+	var sawInjectedParam atomic.Bool
+	antSrv := jsonServer(t, nil, func(r *http.Request) (int, string) {
+		if r.URL.Query().Get("injected") != "" {
+			sawInjectedParam.Store(true)
+		}
+		after := r.URL.Query().Get("after_id")
+		seenAfter = append(seenAfter, after)
+		if after == "" {
+			return 200, `{"data":[{"id":"claude-1","lifecycle":"active","max_input_tokens":200000,"max_tokens":16000,` +
+				`"capabilities":{"effort":{"low":{"supported":true},"max":null},` +
+				`"thinking":{"types":{"adaptive":{"supported":true}}}}}],` +
+				`"has_more":true,"last_id":"claude+1&injected=1"}`
+		}
+		return 200, `{"data":[{"id":"claude-2","lifecycle":"active"}],"has_more":false}`
+	})
+	antModels, err := fetchAnthropicModels(context.Background(), antSrv.Client(), antSrv.URL, http.Header{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sawInjectedParam.Load() {
+		t.Fatal("after_id was not URL-escaped (injected query parameter appeared)")
+	}
+	if len(seenAfter) != 2 || seenAfter[1] != "claude+1&injected=1" {
+		t.Fatalf("after_id cursor mismatch: %q", seenAfter)
+	}
+	if len(antModels) != 2 || strings.Join(antModels[0].Efforts, ",") != "low" {
+		t.Fatalf("effort.max:null must be excluded, got %+v", antModels)
+	}
+
+	// L-16: perMillion must reject Inf, NaN, overflow, and non-positive values.
+	for _, bad := range []string{"", "0", "-1", "Inf", "+Inf", "-Inf", "NaN", "1e305"} {
+		if v := perMillion(bad); v != 0 || math.IsNaN(v) || math.IsInf(v, 0) {
+			t.Errorf("perMillion(%q) = %v, want 0", bad, v)
+		}
+	}
+}
+
+// TestDiscoverModelsSurfacesCredentialErrorWithoutRequest (M-20): when
+// resolving the credential fails (e.g. OAuth ErrInvalidGrant), discoverOne
+// records the auth error directly and never issues an unauthenticated request.
+func TestDiscoverModelsSurfacesCredentialErrorWithoutRequest(t *testing.T) {
+	var hits atomic.Int32
+	srv := jsonServer(t, &hits, func(*http.Request) (int, string) {
+		return http.StatusUnauthorized, `{"error":"unauthorized"}`
+	})
+	blankBuiltinKeys(t)
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	cfg := mustCfg(t, `{"model":"openai/gpt-missing","providers":{"openai":{"auth":"oauth","baseUrl":"`+srv.URL+`"}}}`)
+	reg, err := NewRegistry(cfg, srv.Client(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// First call (ProviderReady) succeeds? ProviderReady calls r.credential
+	// when r.oauth["openai"] is set, so simulate a token that passes readiness
+	// once and fails refresh on discovery (just like store-backed OAuth where
+	// ProviderReady only checks store presence and discovery triggers refresh).
+	var calls atomic.Int32
+	reg.SetOAuth("openai", func(context.Context, llm.Request) (Credential, error) {
+		if calls.Add(1) == 1 {
+			return Credential{Token: "ok", OAuth: true}, nil
+		}
+		return Credential{}, ErrInvalidGrant
+	})
+	rep := reg.DiscoverModels(context.Background())
+	if hits.Load() != 0 {
+		t.Fatalf("discovery issued %d unauthenticated HTTP requests after credential error, want 0", hits.Load())
+	}
+	d, ok := rep.Provider("openai")
+	if !ok || !errors.Is(d.Err, ErrInvalidGrant) {
+		t.Fatalf("discovery report error = %v, want ErrInvalidGrant", d.Err)
+	}
+	if err := reg.Verify(); err == nil || !strings.Contains(err.Error(), "invalid_grant") || !strings.Contains(err.Error(), "fix the provider's credential") {
+		t.Fatalf("Verify() = %v, want invalid_grant with credential remediation", err)
 	}
 }

@@ -81,9 +81,9 @@ func (srv *Server) Request(ctx context.Context, method string, params json.RawMe
 	case "initialize":
 		return srv.initialize(params)
 	case "authenticate":
-		return srv.authenticate(params)
+		return srv.authenticate(ctx, params)
 	case "session/new":
-		return srv.newSession(params)
+		return srv.newSession(ctx, params)
 	case "session/prompt":
 		return srv.prompt(ctx, params)
 	case "session/set_mode":
@@ -93,11 +93,11 @@ func (srv *Server) Request(ctx context.Context, method string, params json.RawMe
 	case "session/list":
 		return srv.listSessions(params)
 	case "session/load":
-		return srv.loadSession(params)
+		return srv.loadSession(ctx, params)
 	case "session/close":
 		return srv.closeSession(params)
 	case "session/resume":
-		return srv.resumeSession(params)
+		return srv.resumeSession(ctx, params)
 	case "session/delete":
 		return srv.deleteSession(params)
 	}
@@ -162,7 +162,10 @@ var authMethodLogin = AuthMethod{
 // success, or the same error `session/new` would have given, which names the
 // fix. It is never a bare no-op success: an editor that offers "Sign in" must
 // not be told it worked while no credential resolves.
-func (srv *Server) authenticate(params json.RawMessage) (any, error) {
+func (srv *Server) authenticate(ctx context.Context, params json.RawMessage) (any, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	req, err := decode[AuthenticateRequest](params)
 	if err != nil {
 		return nil, err
@@ -176,7 +179,7 @@ func (srv *Server) authenticate(params json.RawMessage) (any, error) {
 		return nil, srv.noModel()
 	}
 	o := agent.StartOptions{Config: srv.opts.Config, Model: srv.opts.Model, HTTP: srv.opts.HTTP}
-	if _, err := srv.checkModel(o); err != nil {
+	if _, err := srv.checkModel(ctx, o); err != nil {
 		return nil, err
 	}
 	return AuthenticateResponse{}, nil
@@ -282,16 +285,100 @@ func (srv *Server) noModel() *RPCError {
 // configured Ollama's included — discovered before Verify gates the model,
 // whose message names the nearest discovered ids for a typo). session/new
 // hands it to agent.Start, so a session discovers once.
-func (srv *Server) checkModel(o agent.StartOptions) (*provider.Registry, error) {
+// initTransport binds an initial request's context (e.g. session/new or
+// authenticate) to HTTP discovery calls until detach is called, so
+// $/cancel_request aborts in-flight discovery without tying later session turns
+// to the finished request context.
+type initTransport struct {
+	base http.RoundTripper
+	mu   sync.RWMutex
+	ctx  context.Context
+}
+
+type cancelBody struct {
+	io.ReadCloser
+	cleanup func()
+}
+
+func (b *cancelBody) Close() error {
+	err := b.ReadCloser.Close()
+	b.cleanup()
+	return err
+}
+
+func (t *initTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	base := t.base
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	t.mu.RLock()
+	c := t.ctx
+	t.mu.RUnlock()
+	if c == nil {
+		return base.RoundTrip(req)
+	}
+	if err := c.Err(); err != nil {
+		return nil, err
+	}
+	rctx, cancel := context.WithCancel(req.Context())
+	stop := context.AfterFunc(c, cancel)
+	resp, err := base.RoundTrip(req.Clone(rctx))
+	if err != nil {
+		stop()
+		cancel()
+		return nil, err
+	}
+	resp.Body = &cancelBody{
+		ReadCloser: resp.Body,
+		cleanup: func() {
+			stop()
+			cancel()
+		},
+	}
+	return resp, nil
+}
+
+func (t *initTransport) detach() {
+	t.mu.Lock()
+	t.ctx = nil
+	t.mu.Unlock()
+}
+
+func bindInitHTTP(ctx context.Context, hc *http.Client) (*http.Client, func()) {
+	if hc == nil {
+		return nil, func() {}
+	}
+	tr := &initTransport{base: hc.Transport, ctx: ctx}
+	c := *hc
+	c.Transport = tr
+	return &c, tr.detach
+}
+
+func (srv *Server) checkModel(ctx context.Context, o agent.StartOptions) (*provider.Registry, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var detach func()
+	o.HTTP, detach = bindInitHTTP(ctx, o.HTTP)
+	defer detach()
 	reg, err := agent.OpenRegistry(o)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, &RPCError{Code: codeInternal, Message: err.Error()}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	model := o.Model
 	if model == "" {
 		model = o.Config.Model
 	}
 	if err := reg.CheckCredential(model); err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, &RPCError{Code: codeInternal, Message: err.Error()}
 	}
 	return reg, nil
@@ -305,7 +392,10 @@ func (srv *Server) startOptions(cfg config.Config, s *session) agent.StartOption
 		HTTP: srv.opts.HTTP, Slug: "acp", ConfigPath: srv.opts.ConfigPath}
 }
 
-func (srv *Server) newSession(params json.RawMessage) (any, error) {
+func (srv *Server) newSession(ctx context.Context, params json.RawMessage) (any, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	req, err := decode[NewSessionRequest](params)
 	if err != nil {
 		return nil, err
@@ -321,14 +411,24 @@ func (srv *Server) newSession(params json.RawMessage) (any, error) {
 	// discovery warnings go to its emitter (held until the client has the id).
 	s := newSession(srv, req.Cwd, trusted)
 	o := srv.startOptions(cfg, s)
-	reg, err := srv.checkModel(o)
+	reg, err := srv.checkModel(ctx, o)
 	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	o.Registry = reg
 	a, err := agent.Start(o)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, &RPCError{Code: codeInternal, Message: err.Error()}
+	}
+	if err := ctx.Err(); err != nil {
+		a.Close()
+		return nil, err
 	}
 	s.attach(a)
 	srv.add(s)
@@ -384,7 +484,9 @@ func (srv *Server) prompt(ctx context.Context, params json.RawMessage) (any, err
 	if s.reloadCommands() {
 		s.sendCommands()
 	}
-	s.sendInfo(expanded)
+	if err == nil {
+		s.sendInfo(expanded)
+	}
 	s.reportConfig()
 	return s.stopReason(runCtx, out, err)
 }

@@ -1,6 +1,7 @@
 package acp
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/adeotek/moca/internal/config"
 )
@@ -256,5 +258,63 @@ func TestNewSessionDiscoversOnce(t *testing.T) {
 	c.newSession(t.TempDir())
 	if n := hits.Load(); n != 1 {
 		t.Fatalf("session/new must discover once; gw's list was asked %d times", n)
+	}
+}
+
+// L-20: $/cancel_request must cancel session/new and authenticate (and pre-cancelled
+// contexts on session/load and session/resume) with codeRequestCancelled (-32800).
+func TestCancelRequestOnSessionNewAndAuthenticate(t *testing.T) {
+	started := make(chan struct{}, 2)
+	block := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		<-r.Context().Done()
+	}))
+	t.Cleanup(block.Close)
+
+	o := testOptions(t, newScript(t))
+	gw, err := config.Parse([]byte(`{"providers":{"gw":{"baseUrl":"` + block.URL + `",
+		"protocol":"openai-completions","auth":"api_key","apiKey":"env:MOCA_T_KEY"}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	o.Config.Providers["gw"] = gw.Providers["gw"]
+	c := startClient(t, o)
+
+	for _, tc := range []struct {
+		method string
+		params any
+	}{
+		{"authenticate", AuthenticateRequest{MethodID: "login"}},
+		{"session/new", NewSessionRequest{Cwd: t.TempDir()}},
+	} {
+		id, done := c.callAsync(tc.method, tc.params)
+		select {
+		case <-started:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s never reached discovery", tc.method)
+		}
+		c.notify("$/cancel_request", map[string]int64{"requestId": id})
+		select {
+		case res := <-done:
+			if res.err == nil || res.err.Code != codeRequestCancelled {
+				t.Fatalf("%s after $/cancel_request: got %+v, want code %d", tc.method, res.err, codeRequestCancelled)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s hung after $/cancel_request", tc.method)
+		}
+	}
+
+	// Direct pre-cancelled context check for load/resume too.
+	srv := &Server{opts: o, sessions: map[string]*session{}}
+	cctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, m := range []string{"session/load", "session/resume"} {
+		_, rerr := srv.Request(cctx, m, json.RawMessage(`{"sessionId":"deadbeef","cwd":"`+t.TempDir()+`"}`))
+		if rerr != context.Canceled {
+			t.Fatalf("%s with cancelled ctx: got %v, want context.Canceled", m, rerr)
+		}
 	}
 }

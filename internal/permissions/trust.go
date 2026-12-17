@@ -22,6 +22,16 @@ type TrustStore struct {
 
 func LoadTrust(path string) (*TrustStore, error) {
 	t := &TrustStore{path: path, m: map[string]bool{}}
+	if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
+		return t, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	unlock, err := flock.Lock(ctx, path+".lock")
+	if err != nil {
+		return nil, fmt.Errorf("trust store busy: %w", err)
+	}
+	defer unlock()
 	b, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return t, nil
@@ -86,15 +96,34 @@ func (t *TrustStore) Set(dir string, trusted bool) error {
 	if err != nil {
 		return err
 	}
-	tmp := t.path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+	f, err := os.CreateTemp(filepath.Dir(t.path), filepath.Base(t.path)+".*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if _, err := f.Write(b); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
 		return err
 	}
 	if err := os.Rename(tmp, t.path); err != nil {
 		return err
 	}
+	cleanup = false
 	t.mu.Lock()
-	t.m[c] = trusted
+	t.m = cur
 	t.mu.Unlock()
 	return nil
 }

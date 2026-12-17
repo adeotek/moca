@@ -3,6 +3,7 @@ package applog
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/url"
 	"os"
@@ -33,7 +34,14 @@ func TestSegments(t *testing.T) {
 	cases := map[string][]string{
 		"api_key":       {"api", "key"},
 		"oauthToken":    {"oauth", "token"},
-		"APIKey":        {"apikey"},
+		"APIKey":        {"api", "key"},
+		"APIToken":      {"api", "token"},
+		"IDToken":       {"id", "token"},
+		"JWTToken":      {"jwt", "token"},
+		"SSHKey":        {"ssh", "key"},
+		"TLSKey":        {"tls", "key"},
+		"OAuthAPIKey":   {"o", "auth", "api", "key"},
+		"apikey":        {"apikey"},
 		"tokens_before": {"tokens", "before"},
 		"usage.in":      {"usage", "in"},
 		"x-api-key":     {"x", "api", "key"},
@@ -41,6 +49,57 @@ func TestSegments(t *testing.T) {
 	for in, want := range cases {
 		if got := segments(in); !slices.Equal(got, want) {
 			t.Errorf("segments(%q) = %v, want %v", in, got, want)
+		}
+	}
+}
+
+// M-28: string URL attributes, *url.Error / secret-bearing errors, and
+// uppercase acronym secret keys (APIToken, IDToken, JWTToken, SSHKey, TLSKey,
+// OAuthAPIKey) must all be scrubbed before reaching the log file.
+func TestRedactionStringURLsErrorsAndAcronyms(t *testing.T) {
+	var b bytes.Buffer
+	l := slog.New(slog.NewTextHandler(&b, &slog.HandlerOptions{ReplaceAttr: replaceAttr}))
+	uerr := &url.Error{
+		Op:  "Get",
+		URL: "https://alice:topsecret@api.example.com/v1/models?api_key=leakquery#frag",
+		Err: errors.New("connection refused"),
+	}
+	l.Info("discover",
+		"url", "https://bob:pw123@gw.example.com/v1?token=qsecret#h",
+		"wrapped_err", fmt.Errorf("fetch: %w", uerr),
+		"err", errors.New("upstream rejected Bearer sk-ant-api03-verysecretvalue1234"),
+		"APIToken", "v1",
+		"IDToken", "v2",
+		"JWTToken", "v3",
+		"SSHKey", "v4",
+		"TLSKey", "v5",
+		"OAuthAPIKey", "v6",
+		"safe_url", "https://api.example.com/v1/models",
+	)
+	out := b.String()
+	for _, leak := range []string{
+		"alice", "topsecret", "leakquery", "#frag",
+		"bob", "pw123", "qsecret", "#h",
+		"sk-ant-api03-verysecretvalue1234",
+		"=v1", "=v2", "=v3", "=v4", "=v5", "=v6",
+	} {
+		if strings.Contains(out, leak) {
+			t.Errorf("leaked %q in log output:\n%s", leak, out)
+		}
+	}
+	for _, keep := range []string{
+		"url=https://gw.example.com/v1",
+		"https://api.example.com/v1/models",
+		"APIToken=[redacted]",
+		"IDToken=[redacted]",
+		"JWTToken=[redacted]",
+		"SSHKey=[redacted]",
+		"TLSKey=[redacted]",
+		"OAuthAPIKey=[redacted]",
+		"[redacted:credential token]",
+	} {
+		if !strings.Contains(out, keep) {
+			t.Errorf("missing %q in log output:\n%s", keep, out)
 		}
 	}
 }

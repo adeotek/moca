@@ -35,7 +35,7 @@ func under(dir, p string) bool {
 func NewSnapshots(w *Writer, blobDir string, prior []Entry) *Snapshots {
 	s := &Snapshots{w: w, dir: blobDir}
 	for _, e := range prior {
-		if e.Type != TypeSnapshot {
+		if e.Type != TypeSnapshot || e.Snapshot == nil {
 			continue
 		}
 		if e.Snapshot.Blob == "undo" {
@@ -47,6 +47,55 @@ func NewSnapshots(w *Writer, blobDir string, prior []Entry) *Snapshots {
 		s.stack = append(s.stack, *e.Snapshot)
 	}
 	return s
+}
+
+// writeAtomicFile writes data to path via a sibling temp file + rename so
+// readers never see a half-written file and an existing symlink at path is
+// replaced rather than followed.
+func writeAtomicFile(path string, data []byte, mode fs.FileMode) error {
+	f, err := os.CreateTemp(filepath.Dir(path), ".moca-snap-*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	cleanup := func() {
+		f.Close()
+		os.Remove(tmp)
+	}
+	if _, err := f.Write(data); err != nil {
+		cleanup()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	if err := os.Chmod(tmp, mode); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+// writeBlob stores a content-addressed blob atomically if not already present,
+// so concurrent writers never truncate a blob another reader is reading.
+func writeBlob(path string, data []byte) error {
+	if _, err := os.Stat(path); err == nil {
+		return nil
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	if err := writeAtomicFile(path, data, 0o600); err != nil {
+		if _, serr := os.Stat(path); serr == nil {
+			return nil // another writer landed the identical content-addressed blob
+		}
+		return err
+	}
+	return nil
 }
 
 func sum(b []byte) string { h := sha256.Sum256(b); return hex.EncodeToString(h[:]) }
@@ -74,7 +123,7 @@ func (s *Snapshots) Guard(abs string, write func() error) error {
 		if err := os.MkdirAll(s.dir, 0o700); err != nil {
 			return err
 		}
-		if err := os.WriteFile(filepath.Join(s.dir, rec.Blob), prev, 0o600); err != nil {
+		if err := writeBlob(filepath.Join(s.dir, rec.Blob), prev); err != nil {
 			return err
 		}
 	case errors.Is(err, fs.ErrNotExist):
@@ -89,10 +138,14 @@ func (s *Snapshots) Guard(abs string, write func() error) error {
 		rec.After = sum(now)
 	}
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.w != nil {
+		if _, err := s.w.Append(Entry{Type: TypeSnapshot, Snapshot: &rec}); err != nil {
+			return err
+		}
+	}
 	s.stack = append(s.stack, rec)
-	s.mu.Unlock()
-	_, err = s.w.Append(Entry{Type: TypeSnapshot, Snapshot: &rec})
-	return err
+	return nil
 }
 
 // RefuseUnder bounds Undo: a snapshot of a file under this directory is not
@@ -111,16 +164,33 @@ func (s *Snapshots) Undo() (string, error) {
 	if under(s.refuseUnder, rec.Path) {
 		return "", fmt.Errorf("%s is a project skill file — undo does not roll skills back; edit it or ask moca to", rec.Path)
 	}
-	pop := func() {
+	pop := func() error {
+		if s.w != nil {
+			if _, err := s.w.Append(Entry{Type: TypeSnapshot, Snapshot: &SnapshotRec{Path: rec.Path, Blob: "undo"}}); err != nil {
+				return err
+			}
+		}
 		s.stack = s.stack[:len(s.stack)-1]
-		s.w.Append(Entry{Type: TypeSnapshot, Snapshot: &SnapshotRec{Path: rec.Path, Blob: "undo"}})
+		return nil
 	}
 	if rec.Git {
-		pop()
+		if err := pop(); err != nil {
+			return "", err
+		}
 		return fmt.Sprintf("%s was clean in git — restore it with: git restore -- %s", rec.Path, rec.Path), nil
 	}
+	fi, err := os.Lstat(rec.Path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", fmt.Errorf("%s changed since moca wrote it; undo refused", rec.Path)
+	}
+	if err != nil {
+		return "", err
+	}
+	if fi.Mode()&fs.ModeSymlink != 0 {
+		return "", fmt.Errorf("%s changed since moca wrote it; undo refused", rec.Path)
+	}
 	cur, err := os.ReadFile(rec.Path)
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+	if err != nil {
 		return "", err
 	}
 	if sum(cur) != rec.After {
@@ -130,7 +200,9 @@ func (s *Snapshots) Undo() (string, error) {
 		if err := os.Remove(rec.Path); err != nil {
 			return "", err
 		}
-		pop()
+		if err := pop(); err != nil {
+			return "", err
+		}
 		return fmt.Sprintf("removed %s (moca created it)", rec.Path), nil
 	}
 	b, err := os.ReadFile(filepath.Join(s.dir, rec.Blob))
@@ -141,13 +213,12 @@ func (s *Snapshots) Undo() (string, error) {
 	if rec.Mode != 0 {
 		mode = fs.FileMode(rec.Mode)
 	}
-	if err := os.WriteFile(rec.Path, b, mode); err != nil {
+	if err := writeAtomicFile(rec.Path, b, mode); err != nil {
 		return "", err
 	}
-	if err := os.Chmod(rec.Path, mode); err != nil {
+	if err := pop(); err != nil {
 		return "", err
 	}
-	pop()
 	return fmt.Sprintf("restored %s", rec.Path), nil
 }
 

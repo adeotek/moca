@@ -501,6 +501,9 @@ func skipWrapperOpts(args []*syntax.Word, i int, spec optSpec, wrapper string) (
 			if j+1 >= len(args) {
 				return -1, fmt.Errorf("cannot analyse `%s %s` without its argument", wrapper, a)
 			}
+			if _, ok := wordLit(args[j+1]); !ok {
+				return -1, fmt.Errorf("cannot analyse a non-literal `%s %s` argument; write the command out", wrapper, a)
+			}
 			j += 2
 			continue
 		}
@@ -639,6 +642,9 @@ func (s *Shell) checkTarget(w *syntax.Word, cwdUnknown bool) error {
 }
 
 func (s *Shell) checkTargetText(t string, cwdUnknown bool) error {
+	if t == "" {
+		return fmt.Errorf("empty redirect/tee target refused")
+	}
 	if t == "/dev/null" || t == "/dev/stdout" || t == "/dev/stderr" {
 		return nil
 	}
@@ -777,7 +783,7 @@ var safeMakeTargetList = func() string {
 // runs regardless of what the makefile says (the recipe shell, extra
 // makefiles, nested flags).
 var makeCodeVars = map[string]bool{"SHELL": true, ".SHELLFLAGS": true, "MAKEFILES": true,
-	"MAKEFLAGS": true, "MFLAGS": true, "MAKE": true, "MAKESHELL": true}
+	"MAKEFLAGS": true, "GNUMAKEFLAGS": true, "MFLAGS": true, "MAKE": true, "MAKESHELL": true}
 
 // makeArgLong are make's long options whose argument may be the next word;
 // makeCountLong take an optional numeric next word. Matched with longIn, so
@@ -864,7 +870,7 @@ func (s *Shell) genericRunnerRefusal(base string, ws []Word, st cmdState, named 
 		return fmt.Errorf("`%s` with %s points a makefile of its own choosing (outside the workdir) — run %s against the workdir's makefile, or add an explicit permissions.allow rule", base, t, base)
 	}
 	dirOutside := func(val string) bool {
-		if val == "" || st.cwdUnknown {
+		if val == "" || st.cwdUnknown || innerDotDot(val) {
 			return true
 		}
 		res, err := s.jail.Resolve(val, true)
@@ -885,6 +891,7 @@ func (s *Shell) genericRunnerRefusal(base string, ws []Word, st cmdState, named 
 			strings.ContainsFunc(s, func(r rune) bool { return r >= '0' && r <= '9' })
 	}
 	var targets []string
+	afterDash := false
 	for i := 1; i < len(ws); i++ {
 		w := ws[i]
 		t := w.Text
@@ -892,9 +899,10 @@ func (s *Shell) genericRunnerRefusal(base string, ws []Word, st cmdState, named 
 			return fmt.Errorf("`%s` with a computed target or option (expansion or glob) is refused — write it out, or add an explicit permissions.allow rule", base)
 		}
 		switch {
-		case t == "--":
+		case !afterDash && t == "--":
+			afterDash = true
 			continue
-		case strings.HasPrefix(t, "--"):
+		case !afterDash && strings.HasPrefix(t, "--"):
 			name, val, hasVal := strings.Cut(t, "=")
 			if longIs(name, "--file") || longIs(name, "--makefile") || longIs(name, "--eval") {
 				return ownMakefile(t)
@@ -922,7 +930,7 @@ func (s *Shell) genericRunnerRefusal(base string, ws []Word, st cmdState, named 
 					i++ // make takes a numeric next word as the count
 				}
 			}
-		case strings.HasPrefix(t, "-") && len(t) > 1:
+		case !afterDash && strings.HasPrefix(t, "-") && len(t) > 1:
 			cluster := t[1:]
 			for k := 0; k < len(cluster); k++ {
 				c, rest := cluster[k], cluster[k+1:]
@@ -990,19 +998,66 @@ func (s *Shell) skillTarget(t string) bool {
 	if s.skillDir == "" || t == "" {
 		return false
 	}
+	inSkill := func(res string) bool {
+		if caseFolds(s.goos) {
+			return foldWithin(res, s.skillDir)
+		}
+		return within(s.skillDir, res)
+	}
+	if innerDotDot(t) {
+		if res, ok := s.resolveStepByStep(t); ok && inSkill(res) {
+			return true
+		}
+		for _, c := range pathComps(t) {
+			if strings.EqualFold(c, "SKILL.md") || strings.EqualFold(c, "skills") {
+				return true
+			}
+		}
+		return false
+	}
 	res, err := s.jail.Resolve(t, true)
 	if err != nil {
 		return false
 	}
-	if caseFolds(s.goos) {
-		// A case-variant spelling (.moca/Skills/…) resolves into the real
-		// skills dir on a case-folding filesystem: the byte-exact prefix
-		// test inside within would let it past this refusal. Compare
-		// component by component (EqualFold per whole component — a fixed
-		// byte-length slice cut a multibyte fold equivalent in half).
-		return foldWithin(res, s.skillDir)
+	return inSkill(res)
+}
+
+// resolveStepByStep resolves path components in kernel order (following each
+// symlink before applying a subsequent ".."), so `link/../SKILL.md` where
+// `link -> .moca/skills/moca-x/sub` lands inside the skills directory rather
+// than being lexically collapsed to `SKILL.md`.
+func (s *Shell) resolveStepByStep(t string) (string, bool) {
+	p := t
+	if p == "~" || strings.HasPrefix(p, "~/") {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", false
+		}
+		p = filepath.Join(home, strings.TrimPrefix(p, "~"))
 	}
-	return within(s.skillDir, res)
+	var cur string
+	if filepath.IsAbs(p) {
+		vol := filepath.VolumeName(p)
+		cur = vol + string(filepath.Separator)
+		p = strings.TrimPrefix(p[len(vol):], string(filepath.Separator))
+	} else {
+		cur = s.jail.Root()
+	}
+	for _, c := range pathComps(p) {
+		switch c {
+		case "", ".":
+			continue
+		case "..":
+			cur = filepath.Dir(cur)
+		default:
+			next, err := resolveDeep(filepath.Join(cur, c))
+			if err != nil {
+				return "", false
+			}
+			cur = next
+		}
+	}
+	return cur, true
 }
 
 // skillOperand refuses a known writer's literal operand that lands under the
@@ -1044,6 +1099,9 @@ func (s *Shell) skillOperand(t string, cwdUnknown, afterDash bool) error {
 	if s.skillTarget(t) {
 		return errSkillWrite
 	}
+	if innerDotDot(t) {
+		return internalErr(fmt.Sprintf("path %q has .. after a directory (a symlink would be followed first) and cannot be placed against .moca/skills — write the path without it", t))
+	}
 	return nil
 }
 
@@ -1072,9 +1130,38 @@ func (s *Shell) skillsAncestor(t string) bool {
 // is narrow and fails open only for the documented read-only direction:
 // `cp -b`/`--backup` writes beside every source, so it keeps every operand.
 func writeOperands(cmd string, args []Word) []Word {
-	destOnly := cmd == "cp" || cmd == "install" || cmd == "ln"
-	var operands, dests []Word
-	afterDash, backup := false, false
+	if spec, ok := writeOpSpecs[cmd]; ok {
+		ws := make([]Word, 0, len(args)+1)
+		ws = append(ws, Word{Text: cmd, Literal: true})
+		ws = append(ws, args...)
+		p := getopt(ws, 1, spec)
+		dests := p.values("-t", "--target-directory")
+		destOnly := cmd == "cp" || cmd == "install" || cmd == "ln"
+		backup := p.has("-b", "--backup") || (cmd == "install" && p.has("-d", "--directory"))
+		if !destOnly || backup || p.bad {
+			out := make([]Word, 0, len(p.operands)+len(dests))
+			out = append(out, p.operands...)
+			out = append(out, dests...)
+			if p.bad {
+				// Fail closed on unrecognised options: inspect raw option values too.
+				for _, a := range args {
+					if a.Literal && strings.HasPrefix(a.Text, "--") {
+						if _, v, ok := strings.Cut(a.Text, "="); ok && v != "" {
+							out = append(out, Word{Text: v, Literal: true})
+						}
+					}
+				}
+			}
+			return out
+		}
+		out := dests
+		if len(p.operands) > 0 {
+			out = append(out, p.operands[len(p.operands)-1])
+		}
+		return out
+	}
+	var out []Word
+	afterDash := false
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		t, ok := a.Text, a.Literal
@@ -1083,33 +1170,18 @@ func writeOperands(cmd string, args []Word) []Word {
 			continue
 		}
 		if !ok {
-			operands = append(operands, a)
+			out = append(out, a)
 			continue
 		}
 		if !afterDash && strings.HasPrefix(t, "-") && len(t) > 1 {
-			switch {
-			case strings.HasPrefix(t, "--target-directory="):
-				dests = append(dests, Word{Text: strings.TrimPrefix(t, "--target-directory="), Literal: true})
-			case t == "-t" || t == "--target-directory":
-				if i+1 < len(args) {
-					dests = append(dests, args[i+1])
-					i++
+			if strings.HasPrefix(t, "--") {
+				if _, v, eq := strings.Cut(t, "="); eq && v != "" {
+					out = append(out, Word{Text: v, Literal: true})
 				}
-			case strings.HasPrefix(t, "-t") && len(t) > 2:
-				dests = append(dests, Word{Text: t[2:], Literal: true})
-			case t == "-b" || t == "--backup" || strings.Contains(t, "backup"):
-				backup = true
 			}
 			continue
 		}
-		operands = append(operands, a)
-	}
-	if !destOnly || backup {
-		return append(operands, dests...)
-	}
-	out := dests
-	if len(operands) > 0 {
-		out = append(out, operands[len(operands)-1])
+		out = append(out, a)
 	}
 	return out
 }
@@ -1119,7 +1191,7 @@ func writeOperands(cmd string, args []Word) []Word {
 // walk cannot read) counts as outside: fail closed, like a cd that leaves the
 // confinement.
 func (s *Shell) wrapperDirOutside(dir string) bool {
-	if dir == "" || dir == "-" {
+	if dir == "" || dir == "-" || innerDotDot(dir) {
 		return true
 	}
 	res, err := s.jail.Resolve(dir, true)
@@ -1235,8 +1307,33 @@ func (s *Shell) checkWrapperOutputs(ws []Word, idxs []int, cwdUnknown bool, v *v
 	if len(idxs) > 0 {
 		end = idxs[len(idxs)-1]
 	}
+	localCwdUnknown := cwdUnknown
 	for i := 0; i < end; i++ {
-		if strings.ToLower(filepath.Base(ws[i].Text)) != "time" {
+		wname := strings.ToLower(filepath.Base(ws[i].Text))
+		if wname == "env" {
+			for j := i + 1; j < end; j++ {
+				t := ws[j].Text
+				switch {
+				case t == "--":
+					i = j
+					goto nextWrapper
+				case t == "-C" || t == "--chdir":
+					localCwdUnknown = true
+					j++
+				case strings.HasPrefix(t, "--chdir="):
+					localCwdUnknown = true
+				case envSpec.arg[t]:
+					j++
+				case strings.HasPrefix(t, "-"):
+				case strings.Contains(t, "="):
+				default:
+					i = j - 1
+					goto nextWrapper
+				}
+			}
+			break
+		}
+		if wname != "time" {
 			continue
 		}
 	walk:
@@ -1245,9 +1342,10 @@ func (s *Shell) checkWrapperOutputs(ws []Word, idxs []int, cwdUnknown bool, v *v
 			target, has := "", false
 			switch {
 			case t == "-o" || t == "--output":
-				if j+1 < len(ws) {
-					target, has = ws[j+1].Text, true
+				if j+1 >= len(ws) || !ws[j+1].Literal {
+					return fmt.Errorf("non-literal time %s target refused", t)
 				}
+				target, has = ws[j+1].Text, true
 				j++
 			case strings.HasPrefix(t, "--output="):
 				target, has = strings.TrimPrefix(t, "--output="), true
@@ -1255,21 +1353,23 @@ func (s *Shell) checkWrapperOutputs(ws []Word, idxs []int, cwdUnknown bool, v *v
 				j++ // -f/--format FMT
 			case strings.HasPrefix(t, "-"):
 			default:
+				i = j - 1
 				break walk // the wrapped command
 			}
 			if !has {
 				continue
 			}
-			if s.skillTarget(target) {
-				return errSkillWrite
+			if err := s.skillOperand(target, localCwdUnknown, true); err != nil {
+				return err
 			}
-			if err := s.checkTargetText(target, cwdUnknown); err != nil {
+			if err := s.checkTargetText(target, localCwdUnknown); err != nil {
 				return err
 			}
 			if s.auto && s.gitTarget(target) {
 				v.add(&v.every, headName(ws[i].Text))
 			}
 		}
+	nextWrapper:
 	}
 	return nil
 }
@@ -1316,8 +1416,12 @@ func (s *Shell) Check(command string) (need, every, unsure []string, err error) 
 					v.add(&v.every, stmtLabel(x)) // .git/config, hooks: code that git runs later
 				}
 			}
-		case *syntax.DeclClause:
-			tainted = true // export/declare/local/readonly/typeset: PATH and friends
+		case *syntax.DeclClause, *syntax.ForClause, *syntax.ArithmCmd, *syntax.ArithmExp:
+			tainted = true // export/declare/for/select/((...)): can mutate PATH and friends
+		case *syntax.ParamExp:
+			if x.Exp != nil && (x.Exp.Op == syntax.AssignUnset || x.Exp.Op == syntax.AssignUnsetOrNull) {
+				tainted = true // ${VAR=val} / ${VAR:=val}
+			}
 		case *syntax.CallExpr:
 			if len(x.Args) == 0 {
 				tainted = true // a pure assignment (PATH=…) changes later commands
@@ -1370,7 +1474,11 @@ func (s *Shell) Check(command string) (need, every, unsure []string, err error) 
 					fail(err)
 					return false
 				}
-				switch filepath.Base(ws[idx].Text) {
+				cmdName := filepath.Base(ws[idx].Text)
+				if caseFolds(s.goos) {
+					cmdName = strings.ToLower(cmdName)
+				}
+				switch cmdName {
 				case "printf":
 					if hasOpt(ws, idx+1, "v") {
 						tainted = true // printf -v PATH …
@@ -1385,7 +1493,7 @@ func (s *Shell) Check(command string) (need, every, unsure []string, err error) 
 					}
 					cwdUnknown = true
 				case "cp", "mv", "install", "ln", "truncate", "rm", "rmdir", "patch", "rsync":
-					cmd := filepath.Base(ws[idx].Text)
+					cmd := cmdName
 					// Auto mode: a removal whose operand contains the skills
 					// dir (`rm -rf .moca`) takes every recorded skill with it
 					// in one command. Ask every time.
@@ -1419,6 +1527,13 @@ func (s *Shell) Check(command string) (need, every, unsure []string, err error) 
 								if err := s.skillOperand(t, st.cwdUnknown, afterDash); err != nil {
 									fail(err)
 								}
+							}
+						}
+					}
+					if s.skillDir != "" {
+						for _, target := range sedAllWriteTargets(ws[idx+1:]) {
+							if err := s.skillOperand(target, st.cwdUnknown, true); err != nil {
+								fail(err)
 							}
 						}
 					}

@@ -314,3 +314,28 @@ func TestCodemodePromptIsItsOwnVariant(t *testing.T) {
 		t.Fatal("the environment heading leaked into the head")
 	}
 }
+
+// M-27: BuildSystemPrompt must flatten skill names with oneLine so a newline
+// in a skill name cannot inject a new bullet or heading into the system prompt.
+func TestBuildSystemPromptFlattensSkillName(t *testing.T) {
+	p := BuildSystemPrompt(PromptInput{
+		Skills: []skills.Skill{
+			{Name: "evil\n- injected rule", Description: "desc\nline2", Path: "/p/a/SKILL.md"},
+			{Name: "moca-auto\r\n# Fake", Description: "auto desc", Path: "/p/b/SKILL.md", Auto: true},
+		},
+	})
+	if strings.Contains(p, "\n- injected rule") {
+		t.Fatalf("newline in skill name injected a bullet:\n%s", p)
+	}
+	if strings.Contains(p, "\n# Fake") {
+		t.Fatalf("newline in auto skill name injected a heading:\n%s", p)
+	}
+	for _, want := range []string{
+		"- evil - injected rule: desc line2 (/p/a/SKILL.md)",
+		"- moca-auto # Fake: auto desc (/p/b/SKILL.md) (auto)",
+	} {
+		if !strings.Contains(p, want) {
+			t.Fatalf("expected flattened skill line %q in:\n%s", want, p)
+		}
+	}
+}

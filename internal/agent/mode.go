@@ -12,6 +12,7 @@ package agent
 import (
 	"context"
 
+	"github.com/adeotek/moca/internal/config"
 	"github.com/adeotek/moca/internal/permissions"
 	"github.com/adeotek/moca/internal/session"
 	"github.com/adeotek/moca/internal/tools"
@@ -125,7 +126,7 @@ func (a *Agent) SetMode(m PermMode) {
 // cheap model turns auto mode's unsure commands into asks (fail-safe), never
 // a session error.
 func (a *Agent) judgeFn() func(ctx context.Context, command string) (bool, string) {
-	if !a.opts.Config.Permissions.Auto.ClassifierOn() {
+	if !config.ResolveAutoClassifier(a.opts.Config) {
 		return nil
 	}
 	if _, _, err := a.judgeModel(); err != nil {

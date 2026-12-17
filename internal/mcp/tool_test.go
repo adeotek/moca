@@ -323,3 +323,42 @@ func TestProxyDirectCallRefusesWhenTheJournalCannotRecordIntent(t *testing.T) {
 		t.Fatalf("result = %q, want the journal-intent refusal", r.Content)
 	}
 }
+
+// L-7: tools.MCPBeforeDispatch runs after Describe and user approval, and
+// immediately before p.m.Call. When it returns an error, the proxy sets
+// EffectRefused and returns an error without dispatching tools/call.
+func TestProxyMCPBeforeDispatchHook(t *testing.T) {
+	skipWindows(t)
+	// Use crashcall so if p.m.Call were ever dispatched, the subprocess would
+	// crash and return a transport error instead of our hook refusal.
+	s := fakeServer("crashcall")
+	servers := map[string]config.MCPServer{"docs": s}
+	ix, _ := LoadIndex(filepath.Join(t.TempDir(), "ix.json"))
+	m := NewManager(servers, time.Minute, ix, Options{BaseEnv: os.Environ()})
+	t.Cleanup(m.Close)
+	p := NewTool(m, servers)
+
+	// 1. User denies -> hook must NOT be called.
+	hookCalls := 0
+	var gotFact tools.MCPFact
+	ctx := tools.WithMCPFact(context.Background(), func(f tools.MCPFact) { gotFact = f })
+	ctx = tools.WithMCPBeforeDispatch(ctx, func() error {
+		hookCalls++
+		return errors.New("refused: pre-dispatch hook")
+	})
+	b, _ := json.Marshal(map[string]any{"action": "call", "server": "docs", "tool": "create_issue"})
+	r := p.Run(ctx, &tools.Env{Ask: func(context.Context, tools.Question) tools.Answer { return tools.Deny }}, b)
+	if !r.IsError || hookCalls != 0 || gotFact.Outcome != tools.EffectRefused {
+		t.Fatalf("denied call: hookCalls=%d fact=%+v res=%+v", hookCalls, gotFact, r)
+	}
+
+	// 2. User approves -> hook runs, returns error -> refused without calling p.m.Call.
+	r = p.Run(ctx, &tools.Env{Ask: func(context.Context, tools.Question) tools.Answer { return tools.AllowOnce }}, b)
+	if !r.IsError || hookCalls != 1 || gotFact.Outcome != tools.EffectRefused || !strings.Contains(r.Content, "pre-dispatch hook") {
+		t.Fatalf("hook error: hookCalls=%d fact=%+v res=%+v", hookCalls, gotFact, r)
+	}
+	// Server is still running (crashcall was never invoked).
+	if len(m.Running()) != 1 {
+		t.Fatalf("p.m.Call was dispatched despite hook refusal (running=%v)", m.Running())
+	}
+}

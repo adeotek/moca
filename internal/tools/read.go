@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/adeotek/moca/internal/codemode"
 	"github.com/adeotek/moca/internal/llm"
 )
 
@@ -74,31 +76,40 @@ func (readTool) Run(_ context.Context, env *Env, input json.RawMessage) Result {
 		return errorf("%s is %d bytes; too large to read in one call (limit %d MB) — use shell (head/tail) or search",
 			a.Path, fi.Size(), readMaxFileSize>>20)
 	}
-	f, err := os.Open(abs)
+	f, err := codemode.OpenRegularFile(abs)
 	if err != nil {
 		return errorf("%v", err)
 	}
 	defer f.Close()
+	dfi, err := f.Stat()
+	if err != nil {
+		return errorf("%v", err)
+	}
+	if !dfi.Mode().IsRegular() {
+		return errorf("%s is not a regular file (%s); not read", a.Path, dfi.Mode().Type())
+	}
+	if dfi.Size() > readMaxFileSize {
+		return errorf("%s is %d bytes; too large to read in one call (limit %d MB) — use shell (head/tail) or search",
+			a.Path, dfi.Size(), readMaxFileSize>>20)
+	}
 	head := make([]byte, 8192)
 	n, rerr := io.ReadFull(f, head)
 	if rerr != nil && rerr != io.ErrUnexpectedEOF && rerr != io.EOF {
 		return errorf("%v", rerr)
 	}
 	if bytes.IndexByte(head[:n], 0) >= 0 {
-		return errorf("%s is a binary file (%d bytes, %s); not shown", a.Path, fi.Size(), http.DetectContentType(head[:n]))
-	}
-	env.Reads.Record(abs)
-	if strings.HasSuffix(a.Path, "_test.go") {
-		env.TestSeen = true
-		env.FailingTest = ""
+		return errorf("%s is a binary file (%d bytes, %s); not shown", a.Path, dfi.Size(), http.DetectContentType(head[:n]))
 	}
 
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
 		return errorf("%v", err)
 	}
-	br := bufio.NewReaderSize(f, 64<<10)
+	h := sha256.New()
+	cw := &countingHash{h: h}
+	br := bufio.NewReaderSize(io.TeeReader(f, cw), 64<<10)
 	var sb strings.Builder
 	lineNo, last, total := 0, offset-1, 0
+	stoppedBytes := false
 	for {
 		line, more, rerr := readLine(br, readMaxLineLen)
 		if rerr != nil {
@@ -109,7 +120,7 @@ func (readTool) Run(_ context.Context, env *Env, input json.RawMessage) Result {
 		}
 		lineNo++
 		total = lineNo
-		if lineNo < offset || lineNo >= offset+limit {
+		if lineNo < offset || lineNo >= offset+limit || stoppedBytes {
 			continue
 		}
 		if more {
@@ -117,23 +128,48 @@ func (readTool) Run(_ context.Context, env *Env, input json.RawMessage) Result {
 		}
 		entry := fmt.Sprintf("%d|%s\n", lineNo, line)
 		if sb.Len()+len(entry) > readMaxBytes && lineNo > offset {
+			stoppedBytes = true
 			continue // keep scanning to report the real total
 		}
 		sb.WriteString(entry)
 		last = lineNo
 	}
+	recordRead := func() {
+		var sum [32]byte
+		copy(sum[:], h.Sum(nil))
+		if env.Reads != nil {
+			env.Reads.RecordStamp(abs, dfi.ModTime(), cw.n, sum)
+		}
+		if strings.HasSuffix(a.Path, "_test.go") {
+			env.TestSeen = true
+			env.FailingTest = ""
+		}
+	}
 	if total == 0 {
+		recordRead()
 		return Result{Content: "[empty file]", Summary: a.Path}
 	}
 	if offset > total {
 		return errorf("offset %d is past the end (%d lines)", offset, total)
 	}
+	recordRead()
 	footer := fmt.Sprintf("[lines %d-%d of %d]", offset, last, total)
 	if last < total {
 		footer = fmt.Sprintf("[lines %d-%d of %d — use offset=%d to continue, or search for what you need]", offset, last, total, last+1)
 	}
 	sb.WriteString(footer)
 	return Result{Content: sb.String(), Summary: fmt.Sprintf("%s %d-%d/%d", a.Path, offset, last, total)}
+}
+
+type countingHash struct {
+	h io.Writer
+	n int64
+}
+
+func (c *countingHash) Write(p []byte) (int, error) {
+	k, err := c.h.Write(p)
+	c.n += int64(k)
+	return k, err
 }
 
 // readLine reads one line (without its newline; a trailing \r is trimmed),

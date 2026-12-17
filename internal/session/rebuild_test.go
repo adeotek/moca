@@ -199,3 +199,20 @@ func TestMessagesKeepOpenToolTurnThinking(t *testing.T) {
 		t.Fatalf("the open tool turn must keep its leading thinking block: %+v", m[3].Content)
 	}
 }
+
+// L-18: ApplyTrim must clamp negative HeadBytes/TailBytes to 0 instead of
+// panicking or returning slices out of bounds.
+func TestApplyTrimClampsNegativeBounds(t *testing.T) {
+	got := ApplyTrim("hello world", Trim{HeadBytes: -5, TailBytes: -3, Notice: "[cut]"})
+	if got != "\n[cut]\n" {
+		t.Fatalf("ApplyTrim negative head+tail = %q, want %q", got, "\n[cut]\n")
+	}
+	got2 := ApplyTrim("hello world", Trim{HeadBytes: -5, TailBytes: 5, Notice: "[cut]"})
+	if got2 != "\n[cut]\nworld" {
+		t.Fatalf("ApplyTrim negative head = %q, want %q", got2, "\n[cut]\nworld")
+	}
+	got3 := ApplyTrim("hello world", Trim{HeadBytes: 5, TailBytes: -5, Notice: "[cut]"})
+	if got3 != "hello\n[cut]\n" {
+		t.Fatalf("ApplyTrim negative tail = %q, want %q", got3, "hello\n[cut]\n")
+	}
+}

@@ -214,3 +214,55 @@ func TestJailKeepsNotYetExistingReadOnlyRoot(t *testing.T) {
 		t.Fatal("writes under a read-only root must stay refused")
 	}
 }
+
+func TestJailDanglingRelativeSymlinkAcrossSymlinkedParent(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "work")
+	outsideDir := filepath.Join(base, "outside", "dir")
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(outsideDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideDir, filepath.Join(root, "sub")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../pwned", filepath.Join(outsideDir, "escape")); err != nil {
+		t.Fatal(err)
+	}
+	j, err := NewJail(root, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, write := range []bool{false, true} {
+		if got, err := j.Resolve("sub/escape", write); err == nil {
+			t.Fatalf("Resolve(sub/escape, write=%v) = %q, must be refused", write, got)
+		}
+	}
+}
+
+func TestWithinOSRootsAndCaseFolding(t *testing.T) {
+	cases := []struct {
+		goos, base, p string
+		want          bool
+	}{
+		{"linux", "/", "/foo", true},
+		{"linux", "/", "/", true},
+		{"linux", "/work", "/work2", false},
+		{"linux", "/Users/alice", "/USERS/alice", false},
+		{"darwin", "/Users/alice", "/USERS/alice", true},
+		{"darwin", "/Users/alice", "/USERS/alice/sub", true},
+		{"darwin", "/", "/foo", true},
+		{"windows", `C:\`, `C:\foo`, true},
+		{"windows", `C:\`, `c:\foo\bar`, true},
+		{"windows", `C:\`, `D:\foo`, false},
+		{"windows", `C:\Users\Alice`, `c:\users\alice\tmp`, true},
+		{"linux", "", "/foo", false},
+	}
+	for _, c := range cases {
+		if got := withinOS(c.base, c.p, c.goos); got != c.want {
+			t.Errorf("withinOS(%q, %q, %q) = %v, want %v", c.base, c.p, c.goos, got, c.want)
+		}
+	}
+}

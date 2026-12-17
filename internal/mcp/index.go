@@ -2,9 +2,11 @@ package mcp
 
 import (
 	"cmp"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -14,6 +16,7 @@ import (
 	"unicode"
 
 	"github.com/adeotek/moca/internal/config"
+	"github.com/adeotek/moca/internal/flock"
 )
 
 // IndexTool is one tool's discoverable facts, persisted so search works
@@ -56,16 +59,28 @@ func LoadIndex(path string) (*Index, error) {
 	return ix, nil
 }
 
-// Save writes the index atomically. Other moca processes share the file, so
-// it merges instead of overwriting: entries on disk for servers this process
-// did not index are kept, and the temp file is unique per writer (a fixed name
-// let two writers interleave on one inode).
+// Save writes the index atomically under both the intra-process mutex and a
+// cross-process flock. Other moca processes share the file, so it merges
+// instead of overwriting: entries on disk for servers this process did not
+// index are kept, and the temp file is unique per writer.
 func (ix *Index) Save() error {
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	dir := filepath.Dir(ix.path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	unlock, err := flock.Lock(ctx, ix.path+".lock")
+	if err != nil {
+		return fmt.Errorf("mcp index busy: %w", err)
+	}
+	defer unlock()
 	disk := &Index{Servers: map[string]IndexEntry{}}
 	if b, err := os.ReadFile(ix.path); err == nil && json.Unmarshal(b, disk) != nil {
 		disk.Servers = nil
 	}
-	ix.mu.Lock()
 	merged := map[string]IndexEntry{}
 	for k, e := range disk.Servers {
 		merged[k] = e
@@ -78,12 +93,7 @@ func (ix *Index) Save() error {
 	b, err := json.MarshalIndent(struct {
 		Servers map[string]IndexEntry `json:"servers"`
 	}{merged}, "", "  ")
-	ix.mu.Unlock()
 	if err != nil {
-		return err
-	}
-	dir := filepath.Dir(ix.path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
 	f, err := os.CreateTemp(dir, filepath.Base(ix.path)+".*.tmp") // 0600
@@ -91,6 +101,11 @@ func (ix *Index) Save() error {
 		return err
 	}
 	if _, err := f.Write(b); err != nil {
+		f.Close()
+		os.Remove(f.Name())
+		return err
+	}
+	if err := f.Sync(); err != nil {
 		f.Close()
 		os.Remove(f.Name())
 		return err

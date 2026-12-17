@@ -129,3 +129,88 @@ func TestUndoCreatedFileVersusEmptyPreimage(t *testing.T) {
 		t.Fatalf("undo of a created file must remove it: %v", err)
 	}
 }
+
+// M-26: external deletion of a 0-byte file must be treated as an external
+// change rather than matching rec.After == sha256("").
+func TestUndoRefusesDeletedZeroByteFile(t *testing.T) {
+	s, base := newSnap(t)
+	f := filepath.Join(base, "zero.txt")
+	if err := os.WriteFile(f, []byte("original"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Guard(f, func() error { return os.WriteFile(f, nil, 0o600) }); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(f); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Undo(); err == nil || !strings.Contains(err.Error(), "changed since") {
+		t.Fatalf("undo of externally deleted 0-byte file must be refused: %v", err)
+	}
+}
+
+// M-26: Undo must refuse when the target was externally replaced with a symlink
+// (never writing through a symlink).
+func TestUndoRefusesSymlinkReplacement(t *testing.T) {
+	s, base := newSnap(t)
+	f := filepath.Join(base, "f.txt")
+	outside := filepath.Join(base, "outside.txt")
+	if err := os.WriteFile(f, []byte("v1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(outside, []byte("v2"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Guard(f, func() error { return os.WriteFile(f, []byte("v2"), 0o600) }); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(f); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, f); err != nil {
+		t.Skip("symlinks unavailable:", err)
+	}
+	if _, err := s.Undo(); err == nil || !strings.Contains(err.Error(), "changed since") {
+		t.Fatalf("undo over symlink must be refused: %v", err)
+	}
+	if b, _ := os.ReadFile(outside); string(b) != "v2" {
+		t.Fatalf("symlink target was overwritten: %q", b)
+	}
+}
+
+// M-26: Guard must not push onto s.stack when s.w.Append fails, and Undo must
+// propagate s.w.Append errors instead of silently ignoring them.
+func TestSnapshotStackSynchronizedWithWriterAppend(t *testing.T) {
+	base := t.TempDir()
+	w, err := Create(filepath.Join(base, "s"), Header{}, "t")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := NewSnapshots(w, filepath.Join(base, "blobs"), nil)
+	f := filepath.Join(base, "f.txt")
+	if err := os.WriteFile(f, []byte("v1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Guard(f, func() error { return os.WriteFile(f, []byte("v2"), 0o600) }); err != nil {
+		t.Fatal(err)
+	}
+	// Close the writer so subsequent appends fail.
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Guard with a failing writer must fail and must not push onto s.stack.
+	g := filepath.Join(base, "g.txt")
+	if err := s.Guard(g, func() error { return os.WriteFile(g, []byte("x"), 0o600) }); err == nil {
+		t.Fatal("Guard must fail when writer append fails")
+	}
+	if len(s.stack) != 1 {
+		t.Fatalf("stack mutated despite failed Guard append: len=%d", len(s.stack))
+	}
+	// Undo with a failing writer must propagate the append error and keep stack intact.
+	if _, err := s.Undo(); err == nil {
+		t.Fatal("Undo must propagate writer append error")
+	}
+	if len(s.stack) != 1 {
+		t.Fatalf("stack popped despite failed Undo append: len=%d", len(s.stack))
+	}
+}

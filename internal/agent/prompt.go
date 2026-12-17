@@ -146,10 +146,10 @@ func BuildSystemPrompt(in PromptInput) string {
 		}
 		for _, s := range in.Skills {
 			if s.Auto {
-				fmt.Fprintf(&b, "- %s: %s (%s) (auto)\n", s.Name, oneLine(s.Description), s.Path)
+				fmt.Fprintf(&b, "- %s: %s (%s) (auto)\n", oneLine(s.Name), oneLine(s.Description), s.Path)
 				continue
 			}
-			fmt.Fprintf(&b, "- %s: %s (%s)\n", s.Name, oneLine(s.Description), s.Path)
+			fmt.Fprintf(&b, "- %s: %s (%s)\n", oneLine(s.Name), oneLine(s.Description), s.Path)
 		}
 		// Artifact-keyed, not switch-keyed: a session must know these lines are
 		// dated self-report from past agent sessions even when the feature is

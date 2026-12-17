@@ -35,7 +35,10 @@ const (
 	// v3: Load rejects a foreign version (it did not before), and
 	// fetchOpenAIModels reads the subscription shape — a v2 openai file may
 	// hold an empty list produced by the parser that could not read it.
-	modelsCacheVersion = 3
+	// v4: Auth added to modelsCacheFile so switching a provider between auth
+	// modes (e.g. openai api_key vs oauth on the same baseUrl) misses the
+	// cache instead of serving the wrong account shape for up to 24 h.
+	modelsCacheVersion = 4
 )
 
 // CachedModel is one provider model, normalized. An empty Protocol means "the
@@ -66,6 +69,7 @@ type modelsCacheFile struct {
 	Version   int           `json:"version"`
 	Provider  string        `json:"provider"`
 	BaseURL   string        `json:"baseUrl"`
+	Auth      string        `json:"auth,omitempty"`
 	FetchedAt time.Time     `json:"fetchedAt"`
 	Models    []CachedModel `json:"models"`
 }
@@ -94,19 +98,17 @@ func (c *ModelsCache) Dir() string {
 // fresh=false (the caller serves it while it refetches). An entry that stores
 // no models is still an entry — found is true — because "the provider lists
 // nothing" is an answer, and it must stay distinguishable from "we never
-// asked". A missing, corrupt, other-version, other-provider or other-baseURL
-// file is a miss: no models, found false, fresh false.
-func (c *ModelsCache) Load(providerName, baseURL string) (models []CachedModel, found, fresh bool) {
+// asked". A missing, corrupt, other-version, other-provider, other-baseURL or
+// other-auth file is a miss: no models, found false, fresh false.
+func (c *ModelsCache) Load(providerName, baseURL, auth string) (models []CachedModel, found, fresh bool) {
 	if c == nil || c.dir == "" {
 		return nil, false, false
 	}
 	f, err := readModelsCacheFile(c.file(providerName))
-	if err != nil || f.Version != modelsCacheVersion || f.Provider != providerName || f.BaseURL != baseURL {
-		// A file written by another schema is a miss, not a list: the rows in
-		// it were normalized by code that no longer exists. The version field
-		// was written but never read until v3 (the subscription-models fix),
-		// which is why the stale empty openai file could outlive the parser
-		// that produced it.
+	if err != nil || f.Version != modelsCacheVersion || f.Provider != providerName || f.BaseURL != baseURL || f.Auth != auth {
+		// A file written by another schema or auth mode is a miss, not a list:
+		// the rows in it were normalized by code or credentials that no longer
+		// match.
 		return nil, false, false
 	}
 	return f.Models, true, c.now().Sub(f.FetchedAt) < c.ttl
@@ -114,12 +116,12 @@ func (c *ModelsCache) Load(providerName, baseURL string) (models []CachedModel, 
 
 // Put replaces the provider's file. A failure to write is not fatal to a
 // discovery run — the models are already in memory — so callers log it.
-func (c *ModelsCache) Put(providerName, baseURL string, models []CachedModel) error {
+func (c *ModelsCache) Put(providerName, baseURL, auth string, models []CachedModel) error {
 	if c == nil || c.dir == "" {
 		return nil
 	}
 	return c.write(c.file(providerName), modelsCacheFile{Version: modelsCacheVersion,
-		Provider: providerName, BaseURL: baseURL, FetchedAt: c.now(), Models: models})
+		Provider: providerName, BaseURL: baseURL, Auth: auth, FetchedAt: c.now(), Models: models})
 }
 
 // Clear deletes every provider's file and reports what the readable ones

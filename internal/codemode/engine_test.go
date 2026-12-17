@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/tetratelabs/wazero"
+	"github.com/tetratelabs/wazero/api"
 )
 
 // TestReactorPin is the artifact pin the plan names: 990,613 bytes, the
@@ -279,5 +280,25 @@ func TestPackageIsALeaf(t *testing.T) {
 				t.Fatalf("%s imports %s — internal/codemode must stay a leaf", name, p)
 			}
 		}
+	}
+}
+
+type stubNullAllocFn struct{ api.Function }
+
+func (stubNullAllocFn) Call(context.Context, ...uint64) ([]uint64, error) {
+	return []uint64{0}, nil
+}
+
+// Regression test for L-8: a 0 (NULL) return from moca_alloc must report clean
+// `oom` instead of writing to linear address 0, and the prelude must guard null
+// returns from __alloc.
+func TestAllocNullReturnsOOM(t *testing.T) {
+	in := &instance{allocFn: stubNullAllocFn{}}
+	if ptr, cerr := in.alloc(context.Background(), 64); cerr == nil || cerr.Class != "oom" || ptr != 0 {
+		t.Fatalf("alloc(null) = (%d, %+v), want (0, Class:oom)", ptr, cerr)
+	}
+	src := PreludeSource()
+	if !strings.Contains(src, "if (!resPtr)") || !strings.Contains(src, "if (!reqPtr)") {
+		t.Fatal("rendered prelude is missing null-pointer guards on __alloc")
 	}
 }

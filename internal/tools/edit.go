@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"strings"
 
+	"github.com/adeotek/moca/internal/codemode"
 	"github.com/adeotek/moca/internal/llm"
 )
 
@@ -40,12 +42,39 @@ func (editTool) Run(ctx context.Context, env *Env, input json.RawMessage) Result
 	if bad != nil {
 		return *bad
 	}
-	orig, err := os.ReadFile(abs)
+	fi, err := os.Stat(abs)
 	if err != nil {
 		return errorf("%v (edit changes existing files; use write to create one)", err)
 	}
+	if !fi.Mode().IsRegular() {
+		return errorf("%s is not a regular file (%s)", a.Path, fi.Mode().Type())
+	}
+	if fi.Size() > readMaxFileSize {
+		return errorf("%s is %d bytes; too large to edit in one call (limit %d MB)", a.Path, fi.Size(), readMaxFileSize>>20)
+	}
 	if err := env.Reads.Check(abs); err != nil {
 		return errorf("%v", err)
+	}
+	f, err := codemode.OpenRegularFile(abs)
+	if err != nil {
+		return errorf("%v (edit changes existing files; use write to create one)", err)
+	}
+	dfi, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return errorf("%v", err)
+	}
+	if !dfi.Mode().IsRegular() {
+		f.Close()
+		return errorf("%s is not a regular file (%s)", a.Path, dfi.Mode().Type())
+	}
+	orig, err := io.ReadAll(io.LimitReader(f, readMaxFileSize+1))
+	f.Close()
+	if err != nil {
+		return errorf("%v", err)
+	}
+	if len(orig) > readMaxFileSize {
+		return errorf("%s is larger than %d MB; too large to edit in one call", a.Path, readMaxFileSize>>20)
 	}
 	if msg := investigationRefusal(env); msg != "" {
 		if _, inSkills := skillRel(env, abs); !inSkills {

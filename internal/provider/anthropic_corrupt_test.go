@@ -7,6 +7,7 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -41,6 +42,17 @@ func TestAnthropicCorruptStreamIsAnError(t *testing.T) {
 		t.Fatalf("want a corruption error for a negative index, got %v", err)
 	}
 
+	// L-16: duplicate content_block_start index must be refused instead of
+	// duplicating the block in order.
+	dup := "event: content_block_start\n" +
+		`data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}` + "\n\n" +
+		"event: content_block_start\n" +
+		`data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}` + "\n\n" +
+		"event: message_stop\n" + `data: {"type":"message_stop"}` + "\n\n"
+	if _, err := anthropicStream(t, dup); err == nil || !strings.Contains(err.Error(), "duplicate content block index") {
+		t.Fatalf("want a duplicate-index corruption error, got %v", err)
+	}
+
 	// Control: a well-formed tool_use still assembles.
 	ok := "event: content_block_start\n" +
 		`data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t1","name":"read"}}` + "\n\n" +
@@ -55,5 +67,37 @@ func TestAnthropicCorruptStreamIsAnError(t *testing.T) {
 	if len(res.Message.Content) != 1 || res.Message.Content[0].ToolCall == nil ||
 		string(res.Message.Content[0].ToolCall.Input) != `{"path":"x"}` {
 		t.Fatalf("assembled %s", fmt.Sprint(res.Message.Content))
+	}
+}
+
+// TestToolInputSanitizesNonObjectJSON (M-23): toolInput must coerce valid
+// non-object JSON values (null, arrays, strings, numbers, booleans) to `{}`
+// so Anthropic Messages never rejects a replayed turn with HTTP 400.
+func TestToolInputSanitizesNonObjectJSON(t *testing.T) {
+	for _, raw := range []string{"", "   ", "null", "[1,2]", `"foo"`, "123", "true", "{bad"} {
+		if got := string(toolInput(json.RawMessage(raw))); got != "{}" {
+			t.Errorf("toolInput(%q) = %q, want {}", raw, got)
+		}
+	}
+	if got := string(toolInput(json.RawMessage("  {\"a\":1}  "))); got != `{"a":1}` {
+		t.Fatalf("valid object with whitespace = %q, want {\"a\":1}", got)
+	}
+	a := &anthropicAdapter{m: Model{Provider: "anthropic", ID: "claude-x"}}
+	body := a.body(llm.Request{
+		Model: "claude-x",
+		Messages: []llm.Message{{
+			Role: llm.RoleAssistant,
+			Content: []llm.ContentBlock{
+				{Type: llm.BlockToolUse, ToolCall: &llm.ToolCall{ID: "t1", Name: "read", Input: json.RawMessage("null")}},
+				{Type: llm.BlockToolUse, ToolCall: &llm.ToolCall{ID: "t2", Name: "read", Input: json.RawMessage("[1,2]")}},
+			},
+		}},
+	})
+	raw, err := json.Marshal(body["messages"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(string(raw), `"input":{}`) != 2 {
+		t.Fatalf("non-object tool_use inputs were not coerced to {}: %s", raw)
 	}
 }

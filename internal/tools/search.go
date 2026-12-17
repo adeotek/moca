@@ -159,7 +159,7 @@ func (searchTool) Run(ctx context.Context, env *Env, input json.RawMessage) Resu
 				break
 			}
 			if len(line) > 300 {
-				line = line[:300] + "…"
+				line = runePrefix(line, 300) + "…"
 			}
 			hits = append(hits, fmt.Sprintf("%s:%d:%s", disp, n, line))
 		}

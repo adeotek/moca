@@ -170,6 +170,18 @@ var (
 		"--recurse-submodules": noArg, "--no-recurse-submodules": noArg, "--overlay": noArg,
 		"--no-overlay": noArg, "--pathspec-from-file": reqArg, "--pathspec-file-nul": noArg}}
 
+	installSpec = getoptSpec{flags: "bCcDdpsvZ", values: "gmoSt", long: map[string]argKind{
+		"--backup": optArg, "--compare": noArg, "--context": optArg, "--directory": noArg,
+		"--group": reqArg, "--mode": reqArg, "--no-target-directory": noArg, "--owner": reqArg,
+		"--preserve-timestamps": noArg, "--strip": noArg, "--strip-program": reqArg,
+		"--suffix": reqArg, "--target-directory": reqArg, "--verbose": noArg}}
+
+	// writeOpSpecs maps the file writers whose option grammar getopt models for
+	// shell.writeOperands (destination/source separation).
+	writeOpSpecs = map[string]getoptSpec{
+		"cp": cpSpec, "mv": mvSpec, "ln": lnSpec, "install": installSpec,
+	}
+
 	// specMutators: the mutators parsed with a real option spec. dest marks
 	// the commands whose -t/--target-directory is a destination.
 	specMutators = map[string]struct {

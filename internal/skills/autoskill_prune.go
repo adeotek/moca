@@ -41,6 +41,10 @@ func PruneAutoSkills(dir string, now time.Time, dryRun bool) (PrunedSkills, erro
 		}
 		dirName := e.Name()
 		p := filepath.Join(dir, dirName, "SKILL.md")
+		fi, err := os.Lstat(p)
+		if err != nil || fi.Mode()&fs.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+			continue
+		}
 		data, err := os.ReadFile(p)
 		if err != nil {
 			continue // no SKILL.md: not a skill

@@ -6,6 +6,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -548,5 +549,86 @@ func TestReviewCeilingLeavesThinkingRoom(t *testing.T) {
 		ThinkingLevelMap: map[llm.Effort]string{llm.EffortLow: "low"}}
 	if got := reviewCeiling(small, llm.EffortLow); got != 1024 {
 		t.Fatalf("ceiling past the model limit = %d, want 1024", got)
+	}
+}
+
+// H-21: reviewGoal appends the review prompt before TransformHistory so a
+// trailing RoleUser message (e.g. a concurrent `!` note or dropped cross-model
+// assistant block) merges instead of producing consecutive RoleUser messages.
+func TestGoalReviewMergesConsecutiveUserMessages(t *testing.T) {
+	s := newScript(t, textTurn("COMPLETE"))
+	a, _, _ := startTest(t, s, 40)
+	g, err := a.setGoal("objective")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.AddNote("trailing user note"); err != nil {
+		t.Fatal(err)
+	}
+	v, err := a.reviewGoal(context.Background(), g)
+	if err != nil || v != verdictComplete {
+		t.Fatalf("reviewGoal = %v, %v", v, err)
+	}
+	reviews := reviewBodies(s)
+	if len(reviews) != 1 {
+		t.Fatalf("review calls = %d", len(reviews))
+	}
+	msgs, _ := reviews[0]["messages"].([]any)
+	prevRole := ""
+	for i, raw := range msgs {
+		m, _ := raw.(map[string]any)
+		role, _ := m["role"].(string)
+		if role == "user" && prevRole == "user" {
+			t.Fatalf("consecutive user messages at %d in review request: %v", i, msgs)
+		}
+		prevRole = role
+	}
+}
+
+// H-22: cancelling ctx (Esc) while reviewGoal is streaming must propagate
+// context.Canceled (not nil) and pause the goal with a cancellation reason
+// (not "reviewer failed").
+func TestGoalCancelDuringReviewPropagatesCancelAndReason(t *testing.T) {
+	ready := make(chan struct{})
+	var once sync.Once
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, `{"data":[{"id":"m"}]}`)
+			return
+		}
+		b, _ := io.ReadAll(r.Body)
+		var m map[string]any
+		json.Unmarshal(b, &m)
+		w.Header().Set("Content-Type", "text/event-stream")
+		if strings.Contains(fmt.Sprint(m["messages"]), "coding session's evidence") {
+			once.Do(func() { close(ready) })
+			<-r.Context().Done()
+			return
+		}
+		io.WriteString(w, textTurn("round one"))
+	}))
+	defer srv.Close()
+	s := &scriptServer{srv: srv}
+	a, _, _ := startTest(t, s, 40)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := a.StartGoal(ctx, "objective")
+		errCh <- err
+	}()
+	<-ready
+	cancel()
+	err := <-errCh
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("StartGoal err = %v, want context.Canceled", err)
+	}
+	g, ok := a.Goal()
+	if !ok || g.Status != session.GoalPaused || !strings.Contains(g.Reason, "cancelled") {
+		t.Fatalf("goal = %+v, want paused with cancellation reason", g)
+	}
+	if strings.Contains(g.Reason, "reviewer failed") {
+		t.Fatalf("cancellation must not be misreported as reviewer failure: %+v", g)
 	}
 }

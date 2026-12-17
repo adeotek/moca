@@ -101,16 +101,22 @@ type setup struct {
 }
 
 // effectiveConfig is o.Config as a session over o runs it: the --model
-// override applied, and a local provider that model names opted in (`--model
-// ollama/x`, or /clear after a switch: naming one of its models is the
-// opt-in, no config entry needed).
-func effectiveConfig(o StartOptions) config.Config {
+// override applied, and any local provider named by the active or resumed
+// model opted in (`--model ollama/x`, /clear after a switch, or resuming an
+// ad-hoc local-model session: naming one of its models is the opt-in, no
+// config entry needed).
+func effectiveConfig(o StartOptions, extraModels ...string) config.Config {
 	cfg := o.Config
 	if o.Model != "" {
 		cfg.Model = o.Model
 	}
 	if pn, _, err := config.SplitModel(cfg.Model); err == nil {
 		cfg.UseProvider(pn)
+	}
+	for _, q := range extraModels {
+		if pn, _, err := config.SplitModel(q); err == nil {
+			cfg.UseProvider(pn)
+		}
 	}
 	return cfg
 }
@@ -120,7 +126,11 @@ func effectiveConfig(o StartOptions) config.Config {
 // discovery warnings and request retries sent to o.Emit. Start and Resume
 // call it unless o.Registry already holds its result.
 func OpenRegistry(o StartOptions) (*provider.Registry, error) {
-	cfg, emit := effectiveConfig(o), o.Emit
+	return openRegistry(o, "")
+}
+
+func openRegistry(o StartOptions, resumeModel string) (*provider.Registry, error) {
+	cfg, emit := effectiveConfig(o, resumeModel), o.Emit
 	reg, err := provider.NewRegistry(cfg, o.HTTP, func(n provider.RetryNotice) {
 		if emit != nil {
 			emit(Retry{n})
@@ -129,19 +139,25 @@ func OpenRegistry(o StartOptions) (*provider.Registry, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := discoverModels(reg, cfg, emit); err != nil {
+	active := cfg.Model
+	if o.Model == "" && resumeModel != "" {
+		active = resumeModel
+	}
+	if err := discoverModels(reg, cfg, emit, active); err != nil {
 		return nil, err
 	}
 	return reg, nil
 }
 
-func prepare(o StartOptions, jailRoot string, applyHygiene bool, spillDir string) (*setup, error) {
-	cfg, emit, reg := effectiveConfig(o), o.Emit, o.Registry
+func prepare(o StartOptions, jailRoot string, applyHygiene bool, spillDir, resumeModel string) (*setup, error) {
+	cfg, emit, reg := effectiveConfig(o, resumeModel), o.Emit, o.Registry
 	if reg == nil {
 		var err error
-		if reg, err = OpenRegistry(o); err != nil {
+		if reg, err = openRegistry(o, resumeModel); err != nil {
 			return nil, err
 		}
+	} else if o.Model == "" && resumeModel != "" {
+		reg.RevalidateMissing(context.Background(), resumeModel)
 	}
 	builtinDir, err := skills.ExtractBuiltins(config.DataDir())
 	if err != nil {
@@ -347,14 +363,17 @@ func autoSkillsNote(sk []skills.Skill) string {
 // rows), so only Verify can fail. Warnings concern the model in use only: a
 // window the provider did not publish is a guess, and one under the minimum an
 // agent can work in will truncate the prompt silently.
-func discoverModels(reg *provider.Registry, cfg config.Config, emit func(Event)) error {
+func discoverModels(reg *provider.Registry, cfg config.Config, emit func(Event), activeModel string) error {
+	if activeModel == "" {
+		activeModel = cfg.Model
+	}
 	// The cloud lists are read while Ollama answers: the two touch disjoint
 	// rows, and startup should wait for the slower one, not the sum.
 	cloud := make(chan struct{})
 	go func() { reg.DiscoverModels(context.Background()); close(cloud) }()
 	if _, ok := cfg.Providers["ollama"]; ok {
 		d, _ := reg.DiscoverOllama(context.Background())
-		if pn, id, err := config.SplitModel(cfg.Model); err == nil && pn == "ollama" && emit != nil {
+		if pn, id, err := config.SplitModel(activeModel); err == nil && pn == "ollama" && emit != nil {
 			if w, found := d.Windows[id]; found {
 				switch {
 				case w < config.MinContextWindow:
@@ -366,13 +385,13 @@ func discoverModels(reg *provider.Registry, cfg config.Config, emit func(Event))
 		}
 	}
 	<-cloud
-	// A configured model the fresh cache does not list may be newer than the
-	// cache: re-read that provider before Verify refuses it.
-	reg.RevalidateMissing(context.Background(), cfg.Model, cfg.ModelHard)
-	if pn, id, err := config.SplitModel(cfg.Model); err == nil && emit != nil {
+	// A configured or resumed model the fresh cache does not list may be newer
+	// than the cache: re-read that provider before Verify/Resolve refuses it.
+	reg.RevalidateMissing(context.Background(), cfg.Model, cfg.ModelHard, activeModel)
+	if pn, id, err := config.SplitModel(activeModel); err == nil && pn != "ollama" && emit != nil {
 		// The merged row, not the payload: a curated or declared window is a
 		// decision, so only a discovered row without one is flagged.
-		if mo, ok := reg.Lookup(cfg.Model); ok && mo.WindowAssumed {
+		if mo, ok := reg.Lookup(activeModel); ok && mo.WindowAssumed {
 			// The declaration must carry the protocol: it is applied when the
 			// registry is built, before discovery merges the row, and a new
 			// model on a built-in provider is refused without one.
@@ -520,7 +539,7 @@ func build(o StartOptions, st *setup, w *session.Writer, system, model string, e
 		// yet; its first Begin performs the same check before the first
 		// change (and refuses if it cannot).
 		if perr := session.ProbeJournalOwnership(w.Path()); perr != nil {
-			return nil, fmt.Errorf("codemode mode is on, so this session needs verified exclusive changeset-journal ownership: %w", perr)
+			return nil, &StartError{fmt.Errorf("codemode mode is on, so this session needs verified exclusive changeset-journal ownership: %w", perr)}
 		}
 	}
 	// The mode and plan never cross: plan rides only on default (a plan
@@ -680,7 +699,7 @@ func webSearchKey(cfg config.Config) (string, error) {
 }
 
 func Start(o StartOptions) (*Agent, error) {
-	st, err := prepare(o, o.Workdir, true, "")
+	st, err := prepare(o, o.Workdir, true, "", "")
 	if err != nil {
 		return nil, err
 	}
@@ -748,12 +767,12 @@ func Start(o StartOptions) (*Agent, error) {
 		// file, so there is nothing to remove.
 		_ = w.Close()
 		if !w.Created() {
-			return nil, &StartError{err}
+			return nil, err
 		}
 		if rmErr := os.Remove(w.Path()); rmErr != nil {
 			slog.Debug("failed start: session file remains", "path", w.Path(), "err", rmErr)
 		}
-		return nil, &StartError{err}
+		return nil, err
 	}
 	return a, nil
 }

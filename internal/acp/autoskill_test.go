@@ -255,3 +255,41 @@ func TestACPStartupNoteArrivesAsAnUpdate(t *testing.T) {
 		t.Fatalf("the startup note must reach the client: %v", c.allUpdates())
 	}
 }
+
+// M-38: a refused first prompt (/remember with feature off) must not emit a
+// session_info_update title with internal RememberRequest text, and must
+// advance messageId so the next turn does not reuse the refusal's messageId.
+func TestRefusedFirstPromptKeepsTitleAndAdvancesMessageID(t *testing.T) {
+	s := newScript(t, textTurn("real reply"))
+	c := startClient(t, testOptions(t, s))
+	sid := c.newSession(t.TempDir())
+
+	if stop, err := c.prompt(sid, "/remember use -count=1"); err != nil || stop != stopEndTurn {
+		t.Fatalf("refused /remember: stop=%q err=%+v", stop, err)
+	}
+	if info := c.updatesOf(updSessionInfo); len(info) != 0 {
+		t.Fatalf("refused first prompt must not emit session_info_update: %v", info)
+	}
+	refusalChunks := c.updatesOf(updAgentMessage)
+	if len(refusalChunks) == 0 {
+		t.Fatal("expected refusal agent_message_chunk")
+	}
+	refusalMsgID, _ := refusalChunks[0]["messageId"].(string)
+	if refusalMsgID == "" {
+		t.Fatalf("refusal chunk missing messageId: %v", refusalChunks[0])
+	}
+
+	// Real first prompt gets the title and a fresh messageId.
+	if stop, err := c.prompt(sid, "fix the parser"); err != nil || stop != stopEndTurn {
+		t.Fatalf("real prompt: stop=%q err=%+v", stop, err)
+	}
+	info := c.updatesOf(updSessionInfo)
+	if len(info) != 1 || info[0]["title"] != "fix the parser" {
+		t.Fatalf("session_info_update = %v, want title %q", info, "fix the parser")
+	}
+	allChunks := c.updatesOf(updAgentMessage)
+	lastMsgID, _ := allChunks[len(allChunks)-1]["messageId"].(string)
+	if lastMsgID == "" || lastMsgID == refusalMsgID {
+		t.Fatalf("next turn reused refusal messageId %q (all chunks: %v)", refusalMsgID, allChunks)
+	}
+}

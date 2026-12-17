@@ -15,7 +15,9 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
     $ast = [System.Management.Automation.Language.Parser]::ParseInput($src, [ref]$t, [ref]$e)
     $w = @()
     $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FileRedirectionAst] }, $true) | ForEach-Object {
-      $w += [ordered]@{ t = [string]$_.Location.Extent.Text; a = [bool]$_.Append }
+      $lit = ($_.Location -is [System.Management.Automation.Language.StringConstantExpressionAst])
+      $tgt = if ($lit) { [string]$_.Location.Value } else { [string]$_.Location.Extent.Text }
+      $w += [ordered]@{ t = $tgt; a = [bool]$_.Append; lit = $lit }
     }
     $dyn = @($ast.FindAll({ param($n)
       $n -is [System.Management.Automation.Language.ScriptBlockExpressionAst] -or
@@ -24,6 +26,23 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
       $n -is [System.Management.Automation.Language.VariableExpressionAst] -or
       $n -is [System.Management.Automation.Language.ExpandableStringExpressionAst] -or
       $n -is [System.Management.Automation.Language.InvokeMemberExpressionAst] }, $true))
+    $exec = @($ast.FindAll({ param($n)
+      $n -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -or
+      $n -is [System.Management.Automation.Language.TypeExpressionAst] -or
+      $n -is [System.Management.Automation.Language.ScriptBlockExpressionAst] -or
+      $n -is [System.Management.Automation.Language.SubExpressionAst] -or
+      $n -is [System.Management.Automation.Language.ArrayExpressionAst] -or
+      $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -or
+      $n -is [System.Management.Automation.Language.ForStatementAst] -or
+      $n -is [System.Management.Automation.Language.ForEachStatementAst] -or
+      $n -is [System.Management.Automation.Language.WhileStatementAst] -or
+      $n -is [System.Management.Automation.Language.DoWhileStatementAst] -or
+      $n -is [System.Management.Automation.Language.DoUntilStatementAst] -or
+      $n -is [System.Management.Automation.Language.SwitchStatementAst] -or
+      $n -is [System.Management.Automation.Language.TrapStatementAst] -or
+      $n -is [System.Management.Automation.Language.TryStatementAst] }, $true))
+    $asgn = @($ast.FindAll({ param($n)
+      $n -is [System.Management.Automation.Language.AssignmentStatementAst] }, $true))
     $cmds = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true) | ForEach-Object {
       $els = $_.CommandElements
       $k = $true
@@ -32,7 +51,19 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
         $el = $els[$i]
         $ty = $el.GetType().Name
         if ($ty -eq 'CommandParameterAst') {
-          if ($el.Argument) { $a += [ordered]@{ p = $el.ParameterName; v = [string]$el.Argument.Value } }
+          if ($el.Argument) {
+            $aty = $el.Argument.GetType().Name
+            if ($aty -eq 'StringConstantExpressionAst') {
+              $a += [ordered]@{ p = $el.ParameterName; v = $el.Argument.Value; q = ($el.Argument.StringConstantType -ne 'BareWord') }
+            }
+            elseif ($aty -eq 'ConstantExpressionAst') {
+              $a += [ordered]@{ p = $el.ParameterName; v = [string]$el.Argument.Value; n = $true }
+            }
+            else {
+              $k = $false
+              $a += [ordered]@{ p = $el.ParameterName; d = $aty }
+            }
+          }
           else { $a += [ordered]@{ p = $el.ParameterName; v = $null } }
         }
         elseif ($ty -eq 'StringConstantExpressionAst') {
@@ -54,11 +85,14 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
       $nm = $null
       if ($_.GetCommandName()) { $nm = [string]$_.GetCommandName() }
       elseif ($els.Count -gt 0) { $k = $false; $nm = [string]$els[0].Extent.Text }
-      [ordered]@{ n = $nm; k = $k; a = $a }
+      $op = ''
+      if ($_.InvocationOperator -eq 'Ampersand') { $op = '&' }
+      elseif ($_.InvocationOperator -eq 'Dot') { $op = '.' }
+      [ordered]@{ n = $nm; k = $k; a = $a; op = $op }
     })
-    $json = [ordered]@{ e = @($e | ForEach-Object { $_.Message }); dyn = ($dyn.Count -gt 0); w = $w; c = $cmds } | ConvertTo-Json -Depth 8 -Compress
+    $json = [ordered]@{ e = @($e | ForEach-Object { $_.Message }); dyn = ($dyn.Count -gt 0); x = ($exec.Count -gt 0); asgn = ($asgn.Count -gt 0); w = $w; c = $cmds } | ConvertTo-Json -Depth 8 -Compress
   } catch {
-    $json = [ordered]@{ e = @($_.Exception.Message); dyn = $true; w = @(); c = @() } | ConvertTo-Json -Depth 4 -Compress
+    $json = [ordered]@{ e = @($_.Exception.Message); dyn = $true; x = $true; asgn = $true; w = @(); c = @() } | ConvertTo-Json -Depth 4 -Compress
   }
   [Console]::Out.WriteLine($json)
   [Console]::Out.Flush()

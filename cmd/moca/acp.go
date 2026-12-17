@@ -17,7 +17,7 @@ import (
 	"github.com/adeotek/moca/internal/permissions"
 )
 
-const acpUsage = "usage: moca acp [--model <provider/model>] [--effort <level>] [--mode default|auto|yolo|plan] [--approve | --no-approve]"
+const acpUsage = "usage: moca acp [--model <provider/model>] [--effort <level>] [--mode ask|auto|yolo|plan] [--approve | --no-approve]"
 
 // runACP serves the Agent Client Protocol on stdin/stdout (`moca acp`):
 // editors launch it as a child process. stdout carries JSON-RPC only;
@@ -42,7 +42,7 @@ func runACP(ctx context.Context, o Options, cfg config.Config, cfgPath string, s
 		*mode = *o.Mode
 	}
 	if *mode != "" && !slices.Contains(cliModes, *mode) {
-		fmt.Fprintf(stderr, "moca: --mode must be one of %s, got %q\n", strings.Join(cliModes, ", "), *mode)
+		fmt.Fprintf(stderr, "moca: --mode must be one of %s, got %q\n", strings.Join(config.PermModes, ", "), *mode)
 		return exitUsage
 	}
 	if *effort != "" {

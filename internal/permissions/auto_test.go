@@ -793,4 +793,51 @@ func TestAutoRelativeGlobReads(t *testing.T) {
 			t.Errorf("%q: every=%v err=%v, want the rm ask", cmd, every, err)
 		}
 	}
+	// M-1: a symlinked static prefix pointing outside must not clear relGlob.
+	w := NewShell(nil, j, "linux").AutoView(j)
+	if _, _, unsure, err := w.Check(`cat escape/sec*`); err != nil || len(unsure) == 0 {
+		t.Errorf("cat escape/sec*: unsure=%v err=%v, want unsure", unsure, err)
+	}
+	// Control: a symlinked static prefix resolving inside stays cleared.
+	if need, every, unsure, err := w.Check(`cat inner/*.go`); err != nil || len(need)+len(every)+len(unsure) != 0 {
+		t.Errorf("cat inner/*.go: need=%v every=%v unsure=%v err=%v, want cleared", need, every, unsure, err)
+	}
+}
+
+func TestAutoReviewRegressions(t *testing.T) {
+	s, _ := newAutoShell(t)
+	cases := map[string]verdict{
+		// C-3: GNU sed #\ does not continue # comments across newlines.
+		"sed '#\\\ne id' go.mod": {every: []string{"sed"}},
+		// H-1: make !=, $(shell ...), makeCodeVars, and non-plain overrides in auto mode.
+		"make -n 'X!=id >&2'":             {every: []string{"make"}},
+		"make -n 'X:=$(shell id >&2)'":    {every: []string{"make"}},
+		"make test SHELL=/bin/sh":         {every: []string{"make"}},
+		"make test GNUMAKEFLAGS=fevil.mk": {every: []string{"make"}},
+		"make test GORUN=./evil.sh":       {unsure: []string{"make"}},
+		"make test VERSION=1.2.3":         {},
+		// H-3: BSD/macOS sed -i '' / -i .bak backup-extension shift.
+		"sed -i '' 'w /etc/pwned' localfile":       {every: []string{"sed"}},
+		"sed -i '' 'w .git/hooks/pre-commit' file": {every: []string{"sed"}},
+		"sed -i .bak 'w /etc/pwned' localfile":     {every: []string{"sed"}},
+		"sed -i '../bak' 's/a/b/' localfile":       {every: []string{"sed"}},
+		// H-4: go env --w / --u double-dash flags.
+		"go env --w GOFLAGS=-toolexec=evil": {every: []string{"go"}},
+		"go env --u GOFLAGS":                {every: []string{"go"}},
+		"go env GOPATH":                     {},
+		// H-6: bash for/select/arithm/ParamExp:= tainting.
+		"for PATH in /tmp/evil; do ls; done":    {unsure: []string{"ls"}},
+		"select PATH in /tmp/evil; do ls; done": {unsure: []string{"ls"}},
+		"(( x = 1 )); ls":                       {unsure: []string{"ls"}},
+		"echo ${PATH:=/tmp/evil}; ls":           {unsure: []string{"ls"}},
+		// M-3: wget cluster scanning past unknown flags and curl -:.
+		"wget -4O /etc/pwned https://example.com": {every: []string{"wget"}},
+		"wget -4e robots=off https://example.com": {every: []string{"wget"}},
+		"wget -4P /etc https://example.com":       {every: []string{"wget"}},
+		"curl https://a -: -d x https://b":        {every: []string{"curl"}},
+	}
+	for cmd, want := range cases {
+		need, every, unsure, err := s.Check(cmd)
+		assertVerdict(t, cmd, want, need, every, unsure, err)
+	}
 }

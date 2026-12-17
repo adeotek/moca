@@ -225,6 +225,10 @@ func (p *ProxyTool) Run(ctx context.Context, env *tools.Env, input json.RawMessa
 				}
 			}()
 		}
+		if err := tools.MCPBeforeDispatch(ctx); err != nil {
+			fact.Outcome = tools.EffectRefused
+			return errResult("%v", err)
+		}
 		res, _, err := p.m.Call(ctx, a.Server, a.Tool, a.Args)
 		if err != nil {
 			fact = mcpCallFact(err)

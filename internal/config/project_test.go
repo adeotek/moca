@@ -144,3 +144,51 @@ func TestLoadProjectMCP(t *testing.T) {
 		t.Fatalf("permissions block lost: %+v", p.Permissions)
 	}
 }
+
+func TestResolveAutoClassifier(t *testing.T) {
+	bptr := func(b bool) *bool { return &b }
+	cases := []struct {
+		name    string
+		user    *bool
+		project *ProjectConfig
+		want    bool
+	}{
+		{"defaults (both nil)", nil, nil, true},
+		{"user nil, project unset", nil, &ProjectConfig{}, true},
+		{"user nil, project true", nil, &ProjectConfig{Permissions: PermissionsConfig{Auto: AutoConfig{Classifier: bptr(true)}}}, true},
+		{"user nil, project false tightens", nil, &ProjectConfig{Permissions: PermissionsConfig{Auto: AutoConfig{Classifier: bptr(false)}}}, false},
+		{"user true, project false tightens", bptr(true), &ProjectConfig{Permissions: PermissionsConfig{Auto: AutoConfig{Classifier: bptr(false)}}}, false},
+		{"user true, project true", bptr(true), &ProjectConfig{Permissions: PermissionsConfig{Auto: AutoConfig{Classifier: bptr(true)}}}, true},
+		{"user false, project nil", bptr(false), nil, false},
+		{"user false, project true cannot re-enable", bptr(false), &ProjectConfig{Permissions: PermissionsConfig{Auto: AutoConfig{Classifier: bptr(true)}}}, false},
+		{"user false, project false", bptr(false), &ProjectConfig{Permissions: PermissionsConfig{Auto: AutoConfig{Classifier: bptr(false)}}}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := Default()
+			cfg.Permissions.Auto.Classifier = tc.user
+			cfg.Project = tc.project
+			if got := ResolveAutoClassifier(cfg); got != tc.want {
+				t.Fatalf("ResolveAutoClassifier = %v, want %v", got, tc.want)
+			}
+		})
+	}
+
+	// End-to-end with LoadProject: .moca/config.jsonc setting classifier: false.
+	wd := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(wd, ".moca"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ProjectConfigFile(wd), []byte(`{"permissions":{"auto":{"classifier":false}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p, err := LoadProject(wd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := Default()
+	cfg.Project = p
+	if ResolveAutoClassifier(cfg) {
+		t.Fatal("project permissions.auto.classifier: false must disable the classifier")
+	}
+}

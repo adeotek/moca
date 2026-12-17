@@ -103,9 +103,15 @@ func (a *Agent) runGoalLoop(ctx context.Context, prompt string, o RunOpts) (out 
 		// Re-read after the review: a pause/clear/replace meanwhile wins.
 		now, ok := a.Goal()
 		if !ok || now.Status != session.GoalActive || now.ID != g.ID {
+			if ctx.Err() != nil {
+				return out, ctx.Err()
+			}
 			return out, err
 		}
 		if rerr != nil {
+			if ctx.Err() != nil || errors.Is(rerr, context.Canceled) {
+				return out, a.pauseJoined(g.ID, "the run was cancelled — /goal resume continues from the current state", rerr)
+			}
 			reason := "the goal reviewer failed — /goal resume continues from the current state"
 			switch {
 			case errors.Is(rerr, errReviewOverflow):

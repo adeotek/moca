@@ -10,6 +10,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/adeotek/moca/internal/codemode"
 	"github.com/adeotek/moca/internal/llm"
 )
 
@@ -45,7 +46,7 @@ func (writeTool) Run(ctx context.Context, env *Env, input json.RawMessage) Resul
 		return *bad
 	}
 	prevLines, hasPrev := 0, false
-	if fi, err := os.Stat(abs); err == nil && !fi.IsDir() {
+	if fi, err := os.Stat(abs); err == nil && fi.Mode().IsRegular() {
 		if n, err := countFileLines(abs); err == nil {
 			prevLines, hasPrev = n, true
 		}
@@ -92,11 +93,18 @@ func (writeTool) Run(ctx context.Context, env *Env, input json.RawMessage) Resul
 // countFileLines counts a file's lines by streaming it (a previous version
 // loaded the whole file just for the count).
 func countFileLines(path string) (int, error) {
-	f, err := os.Open(path)
+	f, err := codemode.OpenRegularFile(path)
 	if err != nil {
 		return 0, err
 	}
 	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return 0, err
+	}
+	if !fi.Mode().IsRegular() {
+		return 0, fmt.Errorf("%s is not a regular file (%s)", path, fi.Mode().Type())
+	}
 	var n, size int
 	var last byte
 	buf := make([]byte, 64<<10)

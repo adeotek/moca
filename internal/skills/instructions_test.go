@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestLoadInstructions(t *testing.T) {
@@ -23,5 +24,23 @@ func TestLoadInstructions(t *testing.T) {
 	got, _ = LoadInstructions(global, work, true)
 	if !got[1].Truncated || !strings.HasSuffix(got[1].Content, "[… truncated at 32K chars]") || !strings.HasSuffix(got[1].Path, "AGENTS.md") {
 		t.Fatal("AGENTS.md wins over CLAUDE.md and is capped")
+	}
+}
+
+// L-17: LoadInstructions must truncate on a UTF-8 rune boundary, never
+// producing invalid UTF-8 when a multi-byte rune straddles instructionCap.
+func TestLoadInstructionsUTF8SafeTruncation(t *testing.T) {
+	global, work := t.TempDir(), t.TempDir()
+	// Place a 4-byte rune straddling byte 32_000 (31_999 ASCII bytes + "🎉" + extra).
+	content := strings.Repeat("a", instructionCap-1) + "🎉" + strings.Repeat("b", 100)
+	if err := os.WriteFile(filepath.Join(work, "AGENTS.md"), []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err := LoadInstructions(global, work, true)
+	if err != nil || len(got) != 1 || !got[0].Truncated {
+		t.Fatalf("got=%+v err=%v", got, err)
+	}
+	if !utf8.ValidString(got[0].Content) {
+		t.Fatal("truncated instruction contains invalid UTF-8")
 	}
 }

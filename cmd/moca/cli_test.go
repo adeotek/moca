@@ -83,7 +83,7 @@ func TestHelpListsSurface(t *testing.T) {
 		if code != 0 {
 			t.Fatalf("%s: exit %d stderr %q", arg, code, errb.String())
 		}
-		for _, want := range []string{"moca -p", "--model", "--effort", "--approve", "--mode", "--resume", "--continue",
+		for _, want := range []string{"moca -p", "--model", "--effort", "--approve", "--mode", "ask | auto | yolo | plan", "--resume", "--continue",
 			"moca login", "moca logout", "moca update", "moca acp", "moca mcp import", "moca mcp index", "moca --version", "MOCA_LOG"} {
 			if !strings.Contains(out.String(), want) {
 				t.Errorf("%s: usage missing %q", arg, want)
@@ -737,5 +737,107 @@ func TestResumeFromAnotherDirRefused(t *testing.T) {
 	}
 	if after, _ := session.ReadFile(sess); len(after) <= len(before) {
 		t.Fatalf("--resume last must continue this directory's session %s", id8)
+	}
+}
+
+// M-35: `moca -p ... --continue` and `moca -p ... --resume <id8>` must work
+// when the config file has no default `model` (the session brings its own).
+func TestOneShotResumeAndContinueWithoutConfiguredModel(t *testing.T) {
+	isolate(t)
+	t.Chdir(t.TempDir())
+	srv := fakeCompletions(t, 200, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+	defer srv.Close()
+	t.Setenv("MOCA_T_KEY", "k")
+	// Config with provider configured, but NO top-level "model".
+	cfg := writeCfg(t, `{"providers":{"loc":{"baseUrl":"`+srv.URL+`","protocol":"openai-completions","auth":"api_key","apiKey":"env:MOCA_T_KEY","models":{"m":{"contextWindow":32768}}}}}`)
+
+	var out, errb bytes.Buffer
+	if code := run(context.Background(), []string{"--config", cfg, "--model", "loc/m", "-p", "seed"}, nil, &out, &errb); code != 0 {
+		t.Fatalf("seed run: exit %d stderr %q", code, errb.String())
+	}
+	dir := filepath.Join(os.Getenv("XDG_DATA_HOME"), "moca", "sessions")
+	ents, _ := os.ReadDir(dir)
+	if len(ents) != 1 {
+		t.Fatalf("want 1 session, got %d", len(ents))
+	}
+	name := strings.TrimSuffix(ents[0].Name(), ".jsonl")
+	id8 := name[len(name)-8:]
+
+	for _, args := range [][]string{
+		{"--config", cfg, "--continue", "-p", "follow up 1"},
+		{"--config", cfg, "--resume", id8, "-p", "follow up 2"},
+	} {
+		out.Reset()
+		errb.Reset()
+		if code := run(context.Background(), args, nil, &out, &errb); code != 0 || out.String() != "ok\n" {
+			t.Fatalf("%v without default model: exit %d out %q stderr %q", args, code, out.String(), errb.String())
+		}
+	}
+}
+
+// L-19: `-p -` placed before `execute <plan.md>` must still read stdin even
+// though the second fs.Parse resets fs.actual.
+func TestParseArgsStdinBeforeExecute(t *testing.T) {
+	o, err := parseArgs([]string{"-p", "-", "execute", "docs/plans/x.md"}, strings.NewReader("extra notes\n"))
+	if err != nil {
+		t.Fatalf("parseArgs: %v", err)
+	}
+	if !o.OneShot || o.Execute != "docs/plans/x.md" || o.Prompt != "extra notes" {
+		t.Fatalf("got %+v", o)
+	}
+}
+
+// L-20: mcp import rejects unknown args, writes errors to stderr, does not
+// panic on nil stdin, and mcp index rejects extra args and exits 130 on cancel.
+func TestMCPImportAndIndexHardening(t *testing.T) {
+	isolate(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	os.WriteFile(filepath.Join(home, ".claude.json"),
+		[]byte(`{"mcpServers":{"s1":{"command":"npx","args":["-y","pkg"]}}}`), 0o600)
+	providers := `"providers":{"loc":{"baseUrl":"http://127.0.0.1:1","protocol":"openai-completions","auth":"api_key","apiKey":"env:MOCA_T_KEY"}}`
+	cfg := writeCfg(t, `{"model":"loc/m",`+providers+`}`)
+
+	// Extra/unknown args on import and index -> exit 2.
+	var out, errb bytes.Buffer
+	if code := run(context.Background(), []string{"--config", cfg, "mcp", "import", "--bogus"}, nil, &out, &errb); code != exitUsage {
+		t.Fatalf("mcp import --bogus: code %d stderr %q", code, errb.String())
+	}
+	out.Reset()
+	errb.Reset()
+	if code := run(context.Background(), []string{"--config", cfg, "mcp", "index", "extra"}, nil, &out, &errb); code != exitUsage {
+		t.Fatalf("mcp index extra: code %d stderr %q", code, errb.String())
+	}
+
+	// nil stdin on interactive import confirm -> aborts cleanly, no panic.
+	out.Reset()
+	errb.Reset()
+	if code := run(context.Background(), []string{"--config", cfg, "mcp", "import"}, nil, &out, &errb); code != exitOK || !strings.Contains(out.String(), "aborted") {
+		t.Fatalf("nil stdin confirm: code %d out %q err %q", code, out.String(), errb.String())
+	}
+
+	// Write failure during import goes to stderr, not stdout.
+	roDir := t.TempDir()
+	roCfg := filepath.Join(roDir, "config.jsonc")
+	os.WriteFile(roCfg, []byte(`{"model":"loc/m",`+providers+`}`), 0o400)
+	os.Chmod(roDir, 0o500)
+	t.Cleanup(func() { os.Chmod(roDir, 0o700) })
+	out.Reset()
+	errb.Reset()
+	if code := run(context.Background(), []string{"--config", roCfg, "mcp", "import", "--yes"}, nil, &out, &errb); code != exitRuntime {
+		t.Fatalf("unwritable config: code %d out %q err %q", code, out.String(), errb.String())
+	}
+	if !strings.Contains(errb.String(), "moca:") {
+		t.Fatalf("import write error must go to stderr, got stderr %q stdout %q", errb.String(), out.String())
+	}
+
+	// mcp index cancelled ctx -> exit 130.
+	idxCfg := writeCfg(t, `{"model":"loc/m",`+providers+`,"mcp":{"servers":{"s1":{"command":"echo"}}}}`)
+	cctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	out.Reset()
+	errb.Reset()
+	if code := run(cctx, []string{"--config", idxCfg, "mcp", "index"}, nil, &out, &errb); code != exitInterrupted {
+		t.Fatalf("cancelled mcp index: exit %d want %d (stderr %q)", code, exitInterrupted, errb.String())
 	}
 }

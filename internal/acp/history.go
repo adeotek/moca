@@ -1,6 +1,7 @@
 package acp
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"log/slog"
@@ -38,21 +39,21 @@ func (srv *Server) listSessions(params json.RawMessage) (any, error) {
 	return out, nil
 }
 
-func (srv *Server) loadSession(params json.RawMessage) (any, error) {
+func (srv *Server) loadSession(ctx context.Context, params json.RawMessage) (any, error) {
 	req, err := decode[LoadSessionRequest](params)
 	if err != nil {
 		return nil, err
 	}
-	return srv.reopen(req.SessionID, req.Cwd, true)
+	return srv.reopen(ctx, req.SessionID, req.Cwd, true)
 }
 
 // resumeSession is session/load without the history replay.
-func (srv *Server) resumeSession(params json.RawMessage) (any, error) {
+func (srv *Server) resumeSession(ctx context.Context, params json.RawMessage) (any, error) {
 	req, err := decode[ResumeSessionRequest](params)
 	if err != nil {
 		return nil, err
 	}
-	r, err := srv.reopen(req.SessionID, req.Cwd, false)
+	r, err := srv.reopen(ctx, req.SessionID, req.Cwd, false)
 	if err != nil {
 		return nil, err
 	}
@@ -61,7 +62,10 @@ func (srv *Server) resumeSession(params json.RawMessage) (any, error) {
 
 // reopen serves session/load (replay) and session/resume (no replay): an
 // open session is reused, a stored one resumed in its own workdir only.
-func (srv *Server) reopen(id, cwd string, replay bool) (LoadSessionResponse, error) {
+func (srv *Server) reopen(ctx context.Context, id, cwd string, replay bool) (LoadSessionResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return LoadSessionResponse{}, err
+	}
 	if !id8.MatchString(id) {
 		return LoadSessionResponse{}, invalidParams("sessionId must be a moca session id (8 hex chars), got %q", id)
 	}
@@ -70,6 +74,9 @@ func (srv *Server) reopen(id, cwd string, replay bool) (LoadSessionResponse, err
 			return LoadSessionResponse{}, invalidParams("session %s belongs to another directory (%s)", id, s.cwd)
 		}
 		r, err := s.idle(func() (any, error) {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			if replay {
 				s.replay()
 			}
@@ -92,21 +99,39 @@ func (srv *Server) reopen(id, cwd string, replay bool) (LoadSessionResponse, err
 	if !msession.InWorkdir(path, cwd) {
 		return LoadSessionResponse{}, invalidParams("session %s belongs to another directory (%s)", id, msession.WorkdirOf(path))
 	}
+	if err := ctx.Err(); err != nil {
+		return LoadSessionResponse{}, err
+	}
 	s := newSession(srv, cwd, trusted)
 	s.titled = true // a stored session already has its title
-	a, err := agent.Resume(srv.startOptions(cfg, s), path)
+	o := srv.startOptions(cfg, s)
+	var detach func()
+	o.HTTP, detach = bindInitHTTP(ctx, o.HTTP)
+	a, err := agent.Resume(o, path)
+	detach()
 	if err != nil {
+		if ctx.Err() != nil {
+			return LoadSessionResponse{}, ctx.Err()
+		}
 		return LoadSessionResponse{}, &RPCError{Code: codeInternal, Message: err.Error()}
+	}
+	if err := ctx.Err(); err != nil {
+		a.Close()
+		return LoadSessionResponse{}, err
 	}
 	s.attach(a)
 	s.reloadCommands()
-	srv.add(s)
+	// Finish replay and command advertisement before publishing s in srv so
+	// pipelined session/prompt or session/close requests cannot race with
+	// history replay or close s.agent mid-replay.
 	s.markReady() // the client named this id: updates may flow now
 	if replay {
 		s.replay()
 	}
 	s.sendCommands()
-	return LoadSessionResponse{Modes: s.modeState(), ConfigOptions: s.configOptions()}, nil
+	resp := LoadSessionResponse{Modes: s.modeState(), ConfigOptions: s.configOptions()}
+	srv.add(s)
+	return resp, nil
 }
 
 func (srv *Server) closeSession(params json.RawMessage) (any, error) {

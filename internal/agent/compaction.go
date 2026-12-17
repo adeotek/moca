@@ -313,62 +313,83 @@ func (a *Agent) prepareRequest(ctx context.Context, allowCompact bool) error {
 	return nil
 }
 
-// trimOversizedPrompt bounds the newest genuine user prompt: when it exceeds
-// min(Effective/4, 32K) estimated tokens, the full text is spilled and a Trim
-// record makes the request carry a head/tail window. The transcript and audit
-// view keep the original.
+// trimOversizedPrompt bounds oversized genuine user prompts in the live window:
+// when any untrimmed user message exceeds min(Effective/4, 32K) estimated
+// tokens, its full text is spilled and a Trim record makes the request carry a
+// head/tail window. The transcript and audit view keep the original.
 func (a *Agent) trimOversizedPrompt(b compact.Budget) error {
 	if a.opts.Env == nil {
 		return nil
 	}
+	budgetTokens := min(b.Effective/4, 32_000)
+	if budgetTokens < 1 {
+		return nil
+	}
+	type candidate struct {
+		id, text string
+	}
 	a.mu.Lock()
-	var id, text string
-	for i := len(a.entries) - 1; i >= 0; i-- {
+	start := 0
+	if c, idx := session.LatestCompaction(a.entries); c != nil {
+		start = idx
+		for i, e := range a.entries {
+			if e.ID == c.FirstKeptEntryID {
+				start = i
+				break
+			}
+		}
+	}
+	trims := session.Trims(a.entries)
+	var cands []candidate
+	for i := start; i < len(a.entries); i++ {
 		e := a.entries[i]
 		if e.Type != session.TypeMessage || e.Message == nil || e.Message.Role != llm.RoleUser {
 			continue
 		}
-		id = e.ID
+		if _, ok := trims[e.ID]; ok {
+			continue
+		}
+		var text strings.Builder
 		for _, c := range e.Message.Content {
 			if c.Type == llm.BlockText {
-				text += c.Text
+				text.WriteString(c.Text)
 			}
 		}
-		break
+		if s := text.String(); s != "" && compact.Tokens(len(s)) > budgetTokens {
+			cands = append(cands, candidate{id: e.ID, text: s})
+		}
 	}
-	trims := session.Trims(a.entries)
 	a.mu.Unlock()
-	if id == "" || text == "" {
-		return nil
-	}
-	if _, ok := trims[id]; ok {
-		return nil
-	}
-	budgetTokens := min(b.Effective/4, 32_000)
-	if budgetTokens < 1 || compact.Tokens(len(text)) <= budgetTokens {
-		return nil
-	}
-	note, err := tools.Spill(a.opts.Env, "trim", text)
-	if err != nil || note == "" {
-		return nil
-	}
-	path := spillPath(note)
-	if path == "" {
+	if len(cands) == 0 {
 		return nil
 	}
 	// 3 chars per token is the conservative direction for the trim window.
 	budgetBytes := budgetTokens * 3
 	head := budgetBytes * 6 / 10
 	tail := budgetBytes - head
-	if _, err := a.append(session.Entry{Type: session.TypeTrim, Trim: &session.Trim{
-		IDs: []string{id}, Path: path, HeadBytes: head, TailBytes: tail,
-		Notice: "[prompt trimmed to fit the context; full text saved to " + path + " — read it with offset/limit]",
-	}}); err != nil {
-		return err
+	trimmed := false
+	for _, c := range cands {
+		note, err := tools.Spill(a.opts.Env, "trim", c.text)
+		if err != nil || note == "" {
+			continue
+		}
+		path := spillPath(note)
+		if path == "" {
+			continue
+		}
+		if _, err := a.append(session.Entry{Type: session.TypeTrim, Trim: &session.Trim{
+			IDs: []string{c.id}, Path: path, HeadBytes: head, TailBytes: tail,
+			Notice: "[prompt trimmed to fit the context; full text saved to " + path + " — read it with offset/limit]",
+		}}); err != nil {
+			return err
+		}
+		trimmed = true
 	}
-	a.mu.Lock()
-	a.anchorValid = false
-	a.mu.Unlock()
+	if trimmed {
+		a.mu.Lock()
+		a.anchorValid = false
+		a.mu.Unlock()
+	}
 	return nil
 }
 
@@ -474,15 +495,29 @@ func (a *Agent) prepareOutput(est int, b compact.Budget) error {
 	return nil
 }
 
+// historyTokens estimates the mutable conversation history tokens (including
+// any prior compaction summary and request envelopes) using the same
+// chars-per-token ratio as contextTokensLocked.
+func (a *Agent) historyTokens() int {
+	a.mu.Lock()
+	cpt := a.charsPerToken
+	msgs := a.messagesLocked()
+	qual := a.model.Qualified()
+	a.mu.Unlock()
+	if cpt <= 0 {
+		cpt = 4
+	}
+	chars := 0
+	for _, m := range TransformHistory(msgs, qual) {
+		chars += compact.MessageChars(m)
+	}
+	return compact.TokensAt(chars, cpt)
+}
+
 // fixedOverhead estimates the part of the request that no history reduction can
 // remove: stored system blocks, tool schemas and request framing.
 func (a *Agent) fixedOverhead(est int) int {
-	live, _ := a.liveEntries()
-	n := 0
-	for _, e := range live {
-		n += compact.EntryTokens(e)
-	}
-	return max(0, est-n)
+	return max(0, est-a.historyTokens())
 }
 
 func (a *Agent) cannotFit(est int, b compact.Budget) error {
@@ -494,12 +529,7 @@ func (a *Agent) cannotFit(est int, b compact.Budget) error {
 // dominates the estimate: largestEntries then points at near-empty transcript
 // entries, which would misattribute the overage to the history.
 func (a *Agent) fixedOverheadNote(estimate int) string {
-	live, _ := a.liveEntries()
-	n := 0
-	for _, e := range live {
-		n += compact.EntryTokens(e)
-	}
-	if ovh := estimate - n; ovh > 0 && ovh >= estimate/4 {
+	if ovh := a.fixedOverhead(estimate); ovh > 0 && ovh >= estimate/4 {
 		return fmt.Sprintf("; fixed overhead (system prompt + tools) ≈ %dk tokens", ovh/1000)
 	}
 	return ""

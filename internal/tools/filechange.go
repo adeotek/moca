@@ -34,9 +34,15 @@ func writeTarget(ctx context.Context, env *Env, path string) (string, *Result) {
 		r := errorf("%v", err)
 		return "", &r
 	}
-	if fi, err := os.Stat(abs); err == nil && fi.IsDir() {
-		r := errorf("%s is a directory", path)
-		return "", &r
+	if fi, err := os.Stat(abs); err == nil {
+		if fi.IsDir() {
+			r := errorf("%s is a directory", path)
+			return "", &r
+		}
+		if !fi.Mode().IsRegular() {
+			r := errorf("%s is not a regular file (%s)", path, fi.Mode().Type())
+			return "", &r
+		}
 	}
 	return abs, nil
 }

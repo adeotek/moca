@@ -11,6 +11,7 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -35,6 +36,22 @@ type httpTransport struct {
 	proto   string
 }
 
+// mcpCheckRedirect refuses cross-origin and scheme-downgrade redirects so
+// custom auth headers (X-API-Key, etc.), Mcp-Session-Id, and JSON-RPC POST
+// bodies are never leaked to another host.
+func mcpCheckRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	if len(via) > 0 {
+		orig := via[0].URL
+		if !strings.EqualFold(req.URL.Scheme, orig.Scheme) || !strings.EqualFold(req.URL.Host, orig.Host) {
+			return fmt.Errorf("refusing redirect from %s://%s to %s://%s", orig.Scheme, orig.Host, req.URL.Scheme, req.URL.Host)
+		}
+	}
+	return nil
+}
+
 func startHTTP(name string, s config.MCPServer, hc *http.Client) (transport, error) {
 	h := map[string]string{}
 	for k, v := range s.Headers {
@@ -43,6 +60,13 @@ func startHTTP(name string, s config.MCPServer, hc *http.Client) (transport, err
 			return nil, fmt.Errorf("mcp server %s: %w", name, err)
 		}
 		h[k] = r
+	}
+	if hc == nil {
+		hc = &http.Client{Timeout: defaultHTTPTimeout, CheckRedirect: mcpCheckRedirect}
+	} else if hc.CheckRedirect == nil {
+		c := *hc
+		c.CheckRedirect = mcpCheckRedirect
+		hc = &c
 	}
 	host := ""
 	if u, err := url.Parse(s.URL); err == nil {
@@ -179,16 +203,26 @@ var closeTimeout = 3 * time.Second
 // Close ends the session (best-effort: the server may be gone).
 func (t *httpTransport) Close() error {
 	t.mu.Lock()
-	sid := t.session
+	sid, proto := t.session, t.proto
 	t.mu.Unlock()
 	if sid == "" {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), closeTimeout)
 	defer cancel()
-	req, _ := http.NewRequestWithContext(ctx, http.MethodDelete, t.url, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, t.url, nil)
+	if err != nil {
+		return nil
+	}
+	for k, v := range t.headers {
+		req.Header.Set(k, v)
+	}
 	req.Header.Set("Mcp-Session-Id", sid)
+	if proto != "" {
+		req.Header.Set("MCP-Protocol-Version", proto)
+	}
 	if resp, err := t.hc.Do(req); err == nil {
+		io.Copy(io.Discard, io.LimitReader(resp.Body, 4096)) //nolint:errcheck
 		resp.Body.Close()
 	}
 	return nil

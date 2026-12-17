@@ -1,8 +1,10 @@
 package mcp
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/adeotek/moca/internal/config"
@@ -61,5 +63,38 @@ func TestRank(t *testing.T) {
 	}
 	if hits := Rank("", entries, "context7", 10); len(hits) != 1 {
 		t.Fatal("empty query lists")
+	}
+}
+
+// M-37: concurrent Index.Save calls across independent Index instances must
+// serialize via flock and preserve every writer's entry.
+func TestIndexSaveConcurrentWritersPreserveAll(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "mcp-index.json")
+	const n = 8
+	var wg sync.WaitGroup
+	errs := make(chan error, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			ix, _ := LoadIndex(p)
+			name := fmt.Sprintf("srv-%d", i)
+			ix.Put(name, fmt.Sprintf("h-%d", i), []Tool{{Name: fmt.Sprintf("tool_%d", i)}})
+			if err := ix.Save(); err != nil {
+				errs <- err
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("Save error: %v", err)
+	}
+	got, _ := LoadIndex(p)
+	for i := 0; i < n; i++ {
+		name := fmt.Sprintf("srv-%d", i)
+		if _, ok := got.Valid(name, fmt.Sprintf("h-%d", i)); !ok {
+			t.Errorf("entry %s lost under concurrent Save", name)
+		}
 	}
 }

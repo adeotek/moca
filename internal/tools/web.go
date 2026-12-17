@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"strings"
@@ -47,10 +48,11 @@ const (
 	webUA             = "moca (+https://github.com/adeotek/moca)"
 )
 
-// Endpoints are vars so tests can substitute a local test server.
+// Endpoints and resolver are vars so tests can substitute local fakes.
 var (
-	webTavilyURL = "https://api.tavily.com/search"
-	webExaURL    = "https://api.exa.ai/search"
+	webTavilyURL   = "https://api.tavily.com/search"
+	webExaURL      = "https://api.exa.ai/search"
+	webLookupNetIP = net.DefaultResolver.LookupNetIP
 )
 
 func (webTool) Spec() llm.ToolSpec {
@@ -127,11 +129,12 @@ func webFetch(ctx context.Context, env *Env, rawURL, format string, timeout *int
 	// Private targets (loopback, LAN, link-local, cloud metadata) need the
 	// user's yes, asked every time and per host: a fetched page can steer the
 	// model there, and approving one host must not open the rest of the
-	// network to a redirect. The dialer admits only the addresses of approved
-	// hosts, so a public name that resolves to a private IP (DNS rebinding)
-	// cannot slip past the host check.
-	approved := map[string]bool{} // host names asked about
-	okIPs := map[string]bool{}    // addresses of approved hosts
+	// network to a redirect. The dialer admits only the addresses of the
+	// specific approved host being dialed, so a public name that resolves to a
+	// private IP (DNS rebinding) cannot slip past the host check even when
+	// another host with that same IP was approved earlier.
+	approved := map[string]bool{}             // normalized host names asked about
+	okIPs := map[string]map[netip.Addr]bool{} // normalized host -> approved addresses
 	// from is nil for the URL the fetch starts at; a redirect hop passes the
 	// URL that redirected. A hop always asks and is never offered "for this
 	// session" (a public page that redirects to localhost must not ride an
@@ -140,7 +143,12 @@ func webFetch(ctx context.Context, env *Env, rawURL, format string, timeout *int
 	// through `approved`.
 	askPrivate := func(target, from *url.URL) error {
 		host := target.Hostname()
-		if approved[host] || !webPrivateHost(host) {
+		norm := webNormHost(host)
+		if approved[norm] {
+			return nil
+		}
+		priv, addrs := webResolveHost(ctx, host)
+		if !priv {
 			return nil
 		}
 		q := Question{Kind: "web", Subject: "fetch " + host,
@@ -156,31 +164,43 @@ func webFetch(ctx context.Context, env *Env, rawURL, format string, timeout *int
 		if !ans.Allows() {
 			return fmt.Errorf("refused: %s is a private or local address and the user did not approve fetching it", host)
 		}
-		approved[host] = true
-		if ip := net.ParseIP(host); ip != nil {
-			okIPs[ip.String()] = true
-		} else if ips, err := net.LookupIP(host); err == nil {
-			for _, ip := range ips {
-				okIPs[ip.String()] = true
-			}
+		approved[norm] = true
+		m := make(map[netip.Addr]bool, len(addrs))
+		for _, a := range addrs {
+			m[a] = true
 		}
+		okIPs[norm] = m
 		return nil
 	}
 	if err := askPrivate(u, nil); err != nil {
 		return errorf("%v", err)
 	}
-	dialer := &net.Dialer{Timeout: 30 * time.Second, Control: func(_, address string, _ syscall.RawConn) error {
-		host, _, err := net.SplitHostPort(address)
-		if ip := net.ParseIP(host); err == nil && webPrivateIP(ip) && !okIPs[ip.String()] {
-			return fmt.Errorf("refused: %s resolves to a private or local address the user did not approve", host)
-		}
-		return nil
-	}}
+	// Clone DefaultTransport so TLSHandshakeTimeout / ExpectContinueTimeout are
+	// preserved, disable keep-alives, and close idle connections on return so a
+	// one-shot fetch never leaks sockets or goroutines.
 	// No proxy: an environment proxy would hide the real target from the
 	// dialer check, so the fetch connects directly.
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.Proxy = nil
+	tr.DisableKeepAlives = true
+	tr.DialContext = func(dctx context.Context, network, addr string) (net.Conn, error) {
+		dialHost, _, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, fmt.Errorf("refused: could not verify target address %q", addr)
+		}
+		allowed := okIPs[webNormHost(dialHost)]
+		d := &net.Dialer{
+			Timeout: 30 * time.Second,
+			Control: func(_, address string, _ syscall.RawConn) error {
+				return webCheckDialAddress(dialHost, address, allowed)
+			},
+		}
+		return d.DialContext(dctx, network, addr)
+	}
+	defer tr.CloseIdleConnections()
 	client := &http.Client{
 		Timeout:   time.Duration(secs) * time.Second,
-		Transport: &http.Transport{DialContext: dialer.DialContext, Proxy: nil},
+		Transport: tr,
 		CheckRedirect: func(r *http.Request, via []*http.Request) error {
 			if len(via) >= webRedirectMax {
 				return fmt.Errorf("stopped after %d redirects", webRedirectMax)
@@ -202,7 +222,7 @@ func webFetch(ctx context.Context, env *Env, rawURL, format string, timeout *int
 	if capped {
 		body = body[:webReadLimit]
 	}
-	slog.Debug("web fetch", "url", u, "status", resp.StatusCode, "type", resp.Header.Get("Content-Type"),
+	slog.Debug("web fetch", "url", u.Redacted(), "status", resp.StatusCode, "type", resp.Header.Get("Content-Type"),
 		"bytes", len(body), "duration", time.Since(t0).Round(time.Millisecond))
 	if resp.StatusCode >= 400 {
 		return errorf("http %d %s for %s\n%s", resp.StatusCode, http.StatusText(resp.StatusCode),
@@ -239,56 +259,92 @@ func webFetch(ctx context.Context, env *Env, rawURL, format string, timeout *int
 	return Result{Content: out, Summary: fmt.Sprintf("%s (%s, %s)", webDisplayURL(u), format, webSize(len(body)))}
 }
 
-// webPrivateHost reports whether a fetch target is a private or local
-// address: localhost names, loopback/private/link-local/CGNAT literals (see
-// webPrivateIP for the non-public ranges), or a name resolving to any such
-// address.
-func webPrivateHost(host string) bool {
-	h := strings.ToLower(strings.TrimSuffix(host, "."))
-	if h == "localhost" || strings.HasSuffix(h, ".localhost") {
-		return true
-	}
-	if ip := net.ParseIP(h); ip != nil {
-		return webPrivateIP(ip)
-	}
-	ips, err := net.LookupIP(h)
-	if err != nil {
-		return false // unresolvable: the fetch fails by itself, and the dialer re-checks
-	}
-	for _, ip := range ips {
-		if webPrivateIP(ip) {
-			return true
-		}
-	}
-	return false
+func webNormHost(host string) string {
+	return strings.ToLower(strings.TrimSuffix(host, "."))
 }
 
-// webPrivateIP reports whether ip is a target the fetch gate must ask about.
-// Go's IsPrivate covers RFC 1918 and RFC 4193 only, so the non-public ranges
-// that matter in practice are checked explicitly:
-//
-//   - 100.64.0.0/10 — RFC 6598 shared address space: CGNAT, Tailscale peers,
-//     and Alibaba Cloud's metadata service (100.100.100.200). A host running
-//     moca on a Tailscale network or in that cloud can otherwise be steered
-//     at its peers or its credentials with no prompt at all.
-//   - 192.0.0.0/24 — IETF protocol assignments (PCP/TURN anycast).
-//   - 198.18.0.0/15 — benchmarking (RFC 2544), never a routable peer.
-func webPrivateIP(ip net.IP) bool {
-	if ip == nil {
-		return false
+// webCheckDialAddress enforces the private-address gate on the concrete socket
+// address the dialer is about to connect to. Unparseable addresses fail closed.
+func webCheckDialAddress(dialHost, address string, allowed map[netip.Addr]bool) error {
+	ipStr, _, err := net.SplitHostPort(address)
+	if err != nil {
+		return fmt.Errorf("refused: could not verify target address %q", address)
 	}
-	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
-		ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsInterfaceLocalMulticast() {
+	a, err := netip.ParseAddr(ipStr)
+	if err != nil {
+		return fmt.Errorf("refused: could not verify target address %q", ipStr)
+	}
+	if webPrivateAddr(a) && !allowed[a.WithZone("").Unmap()] {
+		return fmt.Errorf("refused: %s resolves to a private or local address the user did not approve", dialHost)
+	}
+	return nil
+}
+
+// webResolveHost resolves host once under ctx and reports whether it targets a
+// private or local address, along with the normalized addresses resolved.
+func webResolveHost(ctx context.Context, host string) (bool, []netip.Addr) {
+	h := webNormHost(host)
+	if a, err := netip.ParseAddr(h); err == nil {
+		return webPrivateAddr(a), []netip.Addr{a.WithZone("").Unmap()}
+	}
+	isLocal := h == "localhost" || strings.HasSuffix(h, ".localhost")
+	ips, err := webLookupNetIP(ctx, "ip", h)
+	if err != nil {
+		return isLocal, nil // unresolvable: the fetch fails by itself, and the dialer re-checks
+	}
+	priv := isLocal
+	addrs := make([]netip.Addr, 0, len(ips))
+	for _, ip := range ips {
+		if webPrivateAddr(ip) {
+			priv = true
+		}
+		addrs = append(addrs, ip.WithZone("").Unmap())
+	}
+	return priv, addrs
+}
+
+// webPrivateHost reports whether a fetch target is a private or local
+// address: localhost names, loopback/private/link-local/CGNAT/special-use
+// literals (see webPrivateAddr), or a name resolving to any such address.
+func webPrivateHost(host string) bool {
+	priv, _ := webResolveHost(context.Background(), host)
+	return priv
+}
+
+var webNonPublicPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),      // RFC 1122 "this network"
+	netip.MustParsePrefix("100.64.0.0/10"),  // RFC 6598 CGNAT / Tailscale / Alibaba metadata
+	netip.MustParsePrefix("192.0.0.0/24"),   // IETF protocol assignments
+	netip.MustParsePrefix("198.18.0.0/15"),  // RFC 2544 benchmarking
+	netip.MustParsePrefix("240.0.0.0/4"),    // reserved + 255.255.255.255 limited broadcast
+	netip.MustParsePrefix("::/96"),          // deprecated IPv4-compatible IPv6
+	netip.MustParsePrefix("::ffff:0:0/96"),  // IPv4-mapped IPv6
+	netip.MustParsePrefix("64:ff9b::/96"),   // RFC 6052 well-known NAT64
+	netip.MustParsePrefix("64:ff9b:1::/48"), // RFC 8215 local-use NAT64
+	netip.MustParsePrefix("2002::/16"),      // RFC 3056 6to4
+	netip.MustParsePrefix("2001::/32"),      // RFC 4380 Teredo
+}
+
+// webPrivateAddr reports whether a is a non-public target the fetch gate must
+// ask about. Go's IsPrivate covers RFC 1918 and RFC 4193 only, so special-use,
+// NAT64, 6to4, Teredo, multicast, reserved, and IPv4-mapped ranges are checked
+// explicitly. Invalid addresses fail closed.
+func webPrivateAddr(a netip.Addr) bool {
+	if !a.IsValid() {
 		return true
 	}
-	// To4 folds ::ffff:a.b.c.d (the dialer's own check sees that form).
-	if ip4 := ip.To4(); ip4 != nil {
-		switch {
-		case ip4[0] == 100 && ip4[1]&0xc0 == 0x40: // 100.64.0.0/10
-			return true
-		case ip4[0] == 192 && ip4[1] == 0 && ip4[2] == 0: // 192.0.0.0/24
-			return true
-		case ip4[0] == 198 && (ip4[1] == 18 || ip4[1] == 19): // 198.18.0.0/15
+	a = a.WithZone("")
+	if a.Is4In6() {
+		return true
+	}
+	a = a.Unmap()
+	if a.IsLoopback() || a.IsPrivate() || a.IsLinkLocalUnicast() ||
+		a.IsLinkLocalMulticast() || a.IsInterfaceLocalMulticast() ||
+		a.IsMulticast() || a.IsUnspecified() {
+		return true
+	}
+	for _, p := range webNonPublicPrefixes {
+		if p.Contains(a) {
 			return true
 		}
 	}

@@ -137,7 +137,7 @@ func readCheck(ws []Word, from int, conf pathFunc) autoVerdict {
 		// cwd, and relGlob refuses every spelling that could leave it (`..`,
 		// a root, a drive, `~`, a variable). `grep x *.go` is as readable as
 		// `grep x go.mod`; `grep x ../*.go` is not.
-		if !a.Literal && !relGlob(a.Text) {
+		if !a.Literal && !relGlobOK(a.Text, conf) {
 			return autoUnsure
 		}
 		if a.Literal && !readOK(conf(a.Text, false)) {

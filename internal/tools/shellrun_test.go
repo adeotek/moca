@@ -218,3 +218,58 @@ func TestRunShellSetsidDescendantDoesNotBlock(t *testing.T) {
 		t.Fatalf("%+v", out)
 	}
 }
+
+// Regression test for H-17: on Windows, ShellEnv strips secret keys
+// case-insensitively.
+func TestShellEnvWindowsCaseInsensitiveStrip(t *testing.T) {
+	base := []string{"PATH=/bin", "opencode_api_key=sk-secret", "Pager=less", "HOME=/h"}
+	win := shellEnvFor("windows", base, []string{"OPENCODE_API_KEY"})
+	for _, e := range win {
+		if strings.HasPrefix(strings.ToLower(e), "opencode_api_key=") || e == "Pager=less" {
+			t.Fatalf("windows ShellEnv leaked %q in %v", e, win)
+		}
+	}
+	// On Unix, case sensitivity is preserved.
+	unix := shellEnvFor("linux", base, []string{"OPENCODE_API_KEY"})
+	if !slices.Contains(unix, "opencode_api_key=sk-secret") {
+		t.Fatalf("unix ShellEnv unexpectedly folded case: %v", unix)
+	}
+}
+
+// Regression tests for M-11: backgrounded descendants in the call's process
+// group are killed when RunShell returns on normal exit and on ErrWaitDelay.
+func TestRunShellNormalExitKillsBackgroundDescendant(t *testing.T) {
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "sleeper.pid")
+	out, err := RunShell(context.Background(), dir, os.Environ(),
+		"sleep 30 >/dev/null 2>&1 & echo $! > '"+pidFile+"'; echo done", 5*time.Second)
+	if err != nil {
+		t.Fatalf("RunShell: %v (%+v)", err, out)
+	}
+	if !strings.Contains(out.Output, "done") || out.ExitCode != 0 {
+		t.Fatalf("unexpected output: %+v", out)
+	}
+	pid := readSleeperPID(t, pidFile)
+	t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
+	if !waitSleeperGone(t, pid) {
+		t.Fatalf("background sleeper (pid %d) survived normal exit", pid)
+	}
+}
+
+func TestRunShellWaitDelayKillsBackgroundDescendant(t *testing.T) {
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "sleeper.pid")
+	out, err := RunShell(context.Background(), dir, os.Environ(),
+		"sleep 30 & echo $! > '"+pidFile+"'; echo done", 10*time.Second)
+	if err != nil {
+		t.Fatalf("RunShell: %v (%+v)", err, out)
+	}
+	if !strings.Contains(out.Output, "done") || out.ExitCode != 0 {
+		t.Fatalf("unexpected output: %+v", out)
+	}
+	pid := readSleeperPID(t, pidFile)
+	t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
+	if !waitSleeperGone(t, pid) {
+		t.Fatalf("background sleeper (pid %d) survived ErrWaitDelay", pid)
+	}
+}

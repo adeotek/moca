@@ -68,8 +68,9 @@ type psArg struct {
 // psWrite is a file redirection target: `>` and `>>` only. A stream merge (`2>&1`)
 // is not a write and does not appear here.
 type psWrite struct {
-	Target string `json:"t"`
-	Append bool   `json:"a"`
+	Target  string `json:"t"`
+	Append  bool   `json:"a"`
+	Literal *bool  `json:"lit,omitempty"` // true iff Location was a StringConstantExpressionAst
 }
 
 // psCmd is one parsed command. Static is the mapper's gate: false means at least one
@@ -79,12 +80,15 @@ type psCmd struct {
 	Name   string  `json:"n"`
 	Static bool    `json:"k"`
 	Args   []psArg `json:"a"`
+	Op     string  `json:"op,omitempty"` // "&" or "." when invoked via call/dot-source operator
 }
 
 // psPayload is the wrapper's reply.
 type psPayload struct {
 	Errors  []string  `json:"e"`
 	Dynamic bool      `json:"dyn"`
+	Exec    bool      `json:"x"`
+	Assign  bool      `json:"asgn"`
 	Writes  []psWrite `json:"w"`
 	Cmds    []psCmd   `json:"c"`
 }
@@ -93,7 +97,9 @@ type psPayload struct {
 type parsedScript struct {
 	Cmds    []psCmd
 	Writes  []psWrite
-	Dynamic bool // some scriptblock/subexpression/array/variable exists: ask once
+	Dynamic bool // some scriptblock/subexpression/array/variable/member-invoke exists
+	Exec    bool // non-CommandAst executable/control-flow node (InvokeMember, Type, loops, scriptblock, subexpr)
+	Assign  bool // AssignmentStatementAst present: taints subsequent commands
 }
 
 // psParseError is the wrapper answering "I read this and it is broken". It is
@@ -245,20 +251,39 @@ func (p *psSidecar) request(script string) ([]byte, error) {
 	}
 	ch := make(chan reply, 1)
 	go func() {
-		b, err := p.out.ReadBytes('\n')
+		b, err := readLineLimited(p.out, psMaxResponse)
 		ch <- reply{b, err}
 	}()
 	select {
 	case r := <-ch:
 		if r.err != nil {
+			if errors.Is(r.err, errPSTooLarge) {
+				return nil, errPSTooLarge
+			}
 			return nil, fmt.Errorf("powershell parse: read: %w", r.err)
-		}
-		if len(r.b) > psMaxResponse {
-			return nil, errPSTooLarge
 		}
 		return bytes.TrimSpace(r.b), nil
 	case <-time.After(psTimeout):
 		return nil, errPSTimeout
+	}
+}
+
+// readLineLimited reads one '\n'-terminated line from r without buffering more
+// than max bytes in memory.
+func readLineLimited(r *bufio.Reader, max int) ([]byte, error) {
+	var buf []byte
+	for {
+		frag, err := r.ReadSlice('\n')
+		if len(buf)+len(frag) > max {
+			return nil, errPSTooLarge
+		}
+		buf = append(buf, frag...)
+		if err == nil {
+			return buf, nil
+		}
+		if !errors.Is(err, bufio.ErrBufferFull) {
+			return nil, err
+		}
 	}
 }
 
@@ -394,7 +419,7 @@ func decodePS(raw []byte) (parsedScript, error) {
 	if len(pl.Errors) > 0 {
 		return parsedScript{}, psParseError{Msgs: pl.Errors}
 	}
-	return parsedScript{Cmds: pl.Cmds, Writes: pl.Writes, Dynamic: pl.Dynamic}, nil
+	return parsedScript{Cmds: pl.Cmds, Writes: pl.Writes, Dynamic: pl.Dynamic, Exec: pl.Exec, Assign: pl.Assign}, nil
 }
 
 // limitedBuf stops a runaway reply from being buffered in full.
@@ -405,9 +430,9 @@ type limitedBuf struct {
 }
 
 func (l *limitedBuf) Write(b []byte) (int, error) {
-	if l.buf.Len()+len(b) > l.max {
+	if l.over || l.buf.Len()+len(b) > l.max {
 		l.over = true
-		return 0, nil // swallow: the caller reports the failure once the child exits
+		return len(b), nil // satisfy io.Writer without buffering past max
 	}
 	return l.buf.Write(b)
 }

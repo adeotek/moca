@@ -26,19 +26,31 @@ func runMCP(ctx context.Context, o Options, cfg config.Config, cfgPath string, s
 	}
 	switch o.Sub[1] {
 	case "import":
-		return runMCPImport(o, cfg, cfgPath, stdin, stdout)
+		return runMCPImport(o, cfg, cfgPath, stdin, stdout, stderr)
 	case "index":
+		if len(o.Sub) > 2 {
+			fmt.Fprintln(stderr, "usage: moca mcp index")
+			return exitUsage
+		}
 		return runMCPIndex(ctx, cfg, stdout, stderr)
 	}
 	fmt.Fprintf(stderr, "moca: unknown mcp subcommand %q\n", o.Sub[1])
 	return exitUsage
 }
 
-func runMCPImport(o Options, cfg config.Config, cfgPath string, stdin io.Reader, stdout io.Writer) int {
-	yes := slices.Contains(o.Sub[2:], "--yes")
+func runMCPImport(o Options, cfg config.Config, cfgPath string, stdin io.Reader, stdout, stderr io.Writer) int {
+	yes := false
+	for _, a := range o.Sub[2:] {
+		if a == "--yes" {
+			yes = true
+		} else {
+			fmt.Fprintln(stderr, "usage: moca mcp import [--yes]")
+			return exitUsage
+		}
+	}
 	wd, err := os.Getwd()
 	if err != nil {
-		fmt.Fprintln(stdout, "moca:", err)
+		fmt.Fprintln(stderr, "moca:", err)
 		return exitRuntime
 	}
 	home, _ := os.UserHomeDir()
@@ -83,12 +95,12 @@ func runMCPImport(o Options, cfg config.Config, cfgPath string, stdin io.Reader,
 	for _, name := range names {
 		b, err := json.Marshal(adds[name])
 		if err != nil {
-			fmt.Fprintln(stdout, "moca:", err)
+			fmt.Fprintln(stderr, "moca:", err)
 			return exitRuntime
 		}
 		ok, err := config.SetObjectEntry(cfgPath, []string{"mcp", "servers"}, name, string(b))
 		if err != nil {
-			fmt.Fprintf(stdout, "moca: %s: %v\n", name, err)
+			fmt.Fprintf(stderr, "moca: %s: %v\n", name, err)
 			return exitRuntime
 		}
 		if ok {
@@ -107,6 +119,9 @@ func runMCPImport(o Options, cfg config.Config, cfgPath string, stdin io.Reader,
 }
 
 func confirm(stdin io.Reader, prompt string, stdout io.Writer) bool {
+	if stdin == nil {
+		return false
+	}
 	fmt.Fprint(stdout, prompt)
 	sc := bufio.NewScanner(stdin)
 	if !sc.Scan() {
@@ -135,7 +150,12 @@ func runMCPIndex(ctx context.Context, cfg config.Config, stdout, stderr io.Write
 			code = exitRuntime
 			continue
 		}
-		fmt.Fprintf(stdout, "%s: %d tools\n", name, counts[name])
+		if n, ok := counts[name]; ok {
+			fmt.Fprintf(stdout, "%s: %d tools\n", name, n)
+		}
+	}
+	if ctx.Err() != nil {
+		return exitInterrupted
 	}
 	return code
 }

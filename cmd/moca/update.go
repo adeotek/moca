@@ -60,7 +60,7 @@ func runUpdate(ctx context.Context, o Options, stdout, stderr io.Writer) int {
 	rel, err := cl.Latest(ctx)
 	if err != nil {
 		fmt.Fprintln(stderr, "moca:", err)
-		return exitRuntime
+		return exitFor(ctx, err)
 	}
 	latest, err := update.ParseVersion(rel.Tag)
 	if err != nil {
@@ -119,7 +119,7 @@ func runUpdate(ctx context.Context, o Options, stdout, stderr io.Writer) int {
 	verified, err := cl.Install(ctx, rel, asset, exe)
 	if err != nil {
 		fmt.Fprintf(stderr, "moca: update failed: %v\n", err)
-		return exitRuntime
+		return exitFor(ctx, err)
 	}
 	if !verified {
 		fmt.Fprintf(stderr, "moca: warning: release %s has no checksums.txt — package integrity was not verified\n", rel.Tag)

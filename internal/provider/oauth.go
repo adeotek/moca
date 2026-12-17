@@ -552,6 +552,8 @@ func jwksKey(ctx context.Context, hc *http.Client, jwksURL, kid string) (*rsa.Pu
 	var jwks struct {
 		Keys []struct {
 			Kty string `json:"kty"`
+			Use string `json:"use"`
+			Alg string `json:"alg"`
 			Kid string `json:"kid"`
 			N   string `json:"n"`
 			E   string `json:"e"`
@@ -564,19 +566,29 @@ func jwksKey(ctx context.Context, hc *http.Client, jwksURL, kid string) (*rsa.Pu
 		if k.Kty != "RSA" || (kid != "" && k.Kid != kid) {
 			continue
 		}
+		if k.Use != "" && k.Use != "sig" {
+			continue
+		}
+		if k.Alg != "" && k.Alg != "RS256" {
+			continue
+		}
 		nb, err := b64d(k.N)
-		if err != nil {
+		if err != nil || len(nb) == 0 {
 			continue
 		}
 		eb, err := b64d(k.E)
-		if err != nil {
+		if err != nil || len(eb) == 0 {
 			continue
 		}
 		e := new(big.Int).SetBytes(eb)
-		if e.Int64() <= 0 || e.Int64() > 1<<31 {
+		if !e.IsInt64() {
 			continue
 		}
-		return &rsa.PublicKey{N: new(big.Int).SetBytes(nb), E: int(e.Int64())}, nil
+		ev := e.Int64()
+		if ev < 2 || ev >= 1<<31 {
+			continue
+		}
+		return &rsa.PublicKey{N: new(big.Int).SetBytes(nb), E: int(ev)}, nil
 	}
 	return nil, fmt.Errorf("jwks: no RSA key matches kid %q", kid)
 }

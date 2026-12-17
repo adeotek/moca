@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"bytes"
 	"encoding/json"
 
 	"github.com/adeotek/moca/internal/llm"
@@ -25,11 +26,14 @@ func priorReasoningText(c llm.ContentBlock) string {
 	return priorReasoning + c.Text
 }
 
-// toolInput guards history replay: a nil or malformed Input would marshal as
-// `null` or fail json.Marshal outright, breaking every later turn.
+// toolInput guards history replay: a nil, malformed, or non-object Input
+// (such as `null`, `[1,2]`, or `"foo"`) would marshal as a non-dictionary or
+// fail json.Marshal outright, breaking every later turn (Anthropic Messages
+// rejects non-object tool_use.input with HTTP 400).
 func toolInput(raw json.RawMessage) json.RawMessage {
-	if len(raw) == 0 || !json.Valid(raw) {
+	t := bytes.TrimSpace(raw)
+	if len(t) == 0 || t[0] != '{' || !json.Valid(t) {
 		return json.RawMessage("{}")
 	}
-	return raw
+	return t
 }

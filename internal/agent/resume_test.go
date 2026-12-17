@@ -5,10 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/adeotek/moca/internal/config"
@@ -412,4 +416,80 @@ func TestResumeRestoresHardModeEffort(t *testing.T) {
 	if on, err := b.ToggleHard(); err != nil || on || b.Effort() != llm.EffortLow {
 		t.Fatalf("/hard off after resume: on=%v effort=%q err=%v", on, b.Effort(), err)
 	}
+}
+
+// M-15: Resume without --model must opt in the stored model's local provider
+// (e.g. ollama) on a config copy and revalidate a stored discovered model that
+// was not in the fresh cache.
+func TestResumeWithoutModelFlagDiscoversStoredModels(t *testing.T) {
+	t.Run("opts in stored local provider on config copy", func(t *testing.T) {
+		cfg, err := config.Parse([]byte(`{"model":"fake/m","providers":{"fake":{"baseUrl":"http://127.0.0.1:1","protocol":"openai-completions","auth":"api_key","apiKey":"env:MOCA_T_KEY","models":{"m":{"contextWindow":65536}}}}}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		eff := effectiveConfig(StartOptions{Config: cfg}, "ollama/llama3.1:8b")
+		if _, ok := eff.Providers["ollama"]; !ok {
+			t.Fatal("effectiveConfig must opt in stored ollama provider")
+		}
+		if _, ok := cfg.Providers["ollama"]; ok {
+			t.Fatal("effectiveConfig must not mutate caller's Config.Providers")
+		}
+		if eff.Model != "fake/m" {
+			t.Fatalf("effectiveConfig must keep configured default model, got %q", eff.Model)
+		}
+	})
+
+	t.Run("revalidates stored newly discovered cloud model", func(t *testing.T) {
+		var list atomic.Value
+		list.Store(`{"data":[{"id":"m1"},{"id":"m2"}]}`)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodGet {
+				w.Header().Set("Content-Type", "application/json")
+				io.WriteString(w, list.Load().(string))
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			io.WriteString(w, textTurn("ok"))
+		}))
+		t.Cleanup(srv.Close)
+		t.Setenv("XDG_DATA_HOME", t.TempDir())
+		t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+		t.Setenv("MOCA_T_KEY", "k")
+		cfg, err := config.Parse([]byte(fmt.Sprintf(`{"model":"gw/m1","providers":{"gw":{"baseUrl":%q,"protocol":"openai-completions","auth":"api_key","apiKey":"env:MOCA_T_KEY"}}}`, srv.URL)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		work := t.TempDir()
+		// Start session on gw/m2 (ad-hoc --model) and close it.
+		a, err := Start(StartOptions{Config: cfg, Workdir: work, Model: "gw/m2", HTTP: srv.Client(), Slug: "t"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := a.Session().Path()
+		a.Close()
+
+		// Simulate a fresh cache that only knows gw/m1 (e.g. another session
+		// populated the cache before gw/m2 existed), while the server now lists gw/m2.
+		list.Store(`{"data":[{"id":"m1"}]}`)
+		prime, err := Start(StartOptions{Config: cfg, Workdir: work, HTTP: srv.Client(), Slug: "prime"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := prime.ClearModelsCache(context.Background(), "gw"); err != nil {
+			t.Fatal(err)
+		}
+		prime.Close()
+
+		// Now the server lists gw/m2 again, while the on-disk cache is fresh
+		// with only gw/m1. Resuming without --model must revalidate gw/m2.
+		list.Store(`{"data":[{"id":"m1"},{"id":"m2"}]}`)
+		b, err := Resume(StartOptions{Config: cfg, Workdir: work, HTTP: srv.Client()}, path)
+		if err != nil {
+			t.Fatalf("Resume without --model must revalidate stored model gw/m2: %v", err)
+		}
+		defer b.Close()
+		if b.Model().Qualified() != "gw/m2" {
+			t.Fatalf("resumed model = %q, want gw/m2", b.Model().Qualified())
+		}
+	})
 }

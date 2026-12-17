@@ -24,7 +24,7 @@ func goVerdict(ws []Word, conf pathFunc) autoVerdict {
 	switch ws[1].Text {
 	case "build", "test", "vet", "fmt", "list", "version":
 	case "env":
-		if hasOpt(ws, 2, "wu") {
+		if hasOpt(ws, 2, "wu", "--w", "--u") {
 			return autoAsk // persistent go env writes
 		}
 	case "mod":

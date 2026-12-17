@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -30,6 +31,10 @@ func runSkills(args []string, stdout, stderr io.Writer) int {
 	}
 	switch action {
 	case "list":
+		if len(args) > 1 {
+			fmt.Fprintln(stderr, "moca: usage: moca skills [list]")
+			return exitUsage
+		}
 		return listSkills(stdout, stderr)
 	case "fork":
 		if len(args) != 2 {
@@ -45,6 +50,12 @@ func runSkills(args []string, stdout, stderr io.Writer) int {
 		dst, err := skills.Fork(builtinDir, dir, args[1])
 		if err != nil {
 			fmt.Fprintln(stderr, "moca: skills fork:", err)
+			var pe *os.PathError
+			var le *os.LinkError
+			var se *os.SyscallError
+			if errors.As(err, &pe) || errors.As(err, &le) || errors.As(err, &se) {
+				return exitRuntime
+			}
 			fmt.Fprintln(stderr, "moca: usage: moca skills fork <name>")
 			return exitUsage
 		}

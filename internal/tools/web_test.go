@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"strings"
 	"testing"
@@ -632,5 +633,69 @@ func TestWebFetchRedirectHopToSessionHostStillAsks(t *testing.T) {
 	}
 	if strings.Contains(asked[0].Detail, "redirected") {
 		t.Fatalf("a fetch's own host is not a redirect: %q", asked[0].Detail)
+	}
+}
+
+// Regression tests for H-18 & web.go:205: special-use IP ranges, fail-closed
+// dialer control, per-host approved IP isolation, and URL credential redaction.
+func TestWebPrivateHostSpecialRanges(t *testing.T) {
+	for _, host := range []string{
+		"64:ff9b::169.254.169.254",
+		"64:ff9b:1::1",
+		"0.1.2.3",
+		"::127.0.0.1",
+		"::ffff:127.0.0.1",
+		"::ffff:8.8.8.8",
+		"2002:7f00:0001::1",
+		"2001:0::1",
+		"240.0.0.1",
+		"255.255.255.255",
+		"224.0.0.1",
+		"ff02::1",
+	} {
+		if !webPrivateHost(host) {
+			t.Errorf("webPrivateHost(%q) = false, want true", host)
+		}
+	}
+}
+
+func TestWebCheckDialAddressFailClosedAndPerHost(t *testing.T) {
+	// Malformed or unparseable socket addresses must fail closed.
+	if err := webCheckDialAddress("example.com", "not-host-port", nil); err == nil {
+		t.Fatal("malformed address must fail closed")
+	}
+	if err := webCheckDialAddress("example.com", "notanip:80", nil); err == nil {
+		t.Fatal("unparseable IP must fail closed")
+	}
+	// Zoned link-local IPv6 must be refused unless approved for this host.
+	if err := webCheckDialAddress("fe80::1%eth0", "[fe80::1%eth0]:80", nil); err == nil {
+		t.Fatal("unapproved zoned IPv6 must fail closed")
+	}
+	// Approving 127.0.0.1 for local.example does not approve it for attacker.example.
+	okIPs := map[string]map[netip.Addr]bool{
+		"local.example": {netip.MustParseAddr("127.0.0.1"): true},
+	}
+	if err := webCheckDialAddress("local.example", "127.0.0.1:80", okIPs["local.example"]); err != nil {
+		t.Fatalf("approved host should pass: %v", err)
+	}
+	if err := webCheckDialAddress("attacker.example", "127.0.0.1:80", okIPs["attacker.example"]); err == nil {
+		t.Fatal("cross-host okIPs reuse must be refused")
+	}
+}
+
+func TestWebFetchLogRedactsCredentials(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		io.WriteString(w, "ok")
+	}))
+	defer srv.Close()
+	credURL := strings.Replace(srv.URL, "http://", "http://alice:supersecret@", 1) + "/page"
+	log := captureLog(t, slog.LevelDebug)
+	r := webTool{}.Run(context.Background(), &Env{Ask: AutoAllow}, json.RawMessage(`{"op":"fetch","url":"`+credURL+`"}`))
+	if r.IsError {
+		t.Fatalf("fetch failed: %s", r.Content)
+	}
+	if strings.Contains(log.String(), "supersecret") {
+		t.Fatalf("web fetch debug log leaked credentials:\n%s", log.String())
 	}
 }

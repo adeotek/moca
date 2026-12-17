@@ -18,6 +18,7 @@ package provider
 // Ollama keeps its native discovery (tags + show) in ollama.go.
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -26,6 +27,7 @@ import (
 	"log/slog"
 	"math"
 	"net/http"
+	"net/url"
 	"slices"
 	"sort"
 	"strconv"
@@ -79,6 +81,12 @@ func defaultProtocolFor(providerName string) string {
 	return "openai-completions"
 }
 
+// isJSONNull reports whether raw is absent or a JSON null literal.
+func isJSONNull(raw json.RawMessage) bool {
+	t := bytes.TrimSpace(raw)
+	return len(t) == 0 || bytes.Equal(t, []byte("null"))
+}
+
 // protocolFromAPI reads a gateway's advertised API surfaces and picks the wire
 // moca speaks for them, most-preferred first. The block describes what the
 // vendor's own SDKs use; the gateway usually serves several, so the order
@@ -86,11 +94,11 @@ func defaultProtocolFor(providerName string) string {
 // compatible gateways) answers "" and the provider default applies.
 func protocolFromAPI(api map[string]json.RawMessage) string {
 	switch {
-	case api["chat-completions"] != nil:
+	case !isJSONNull(api["chat-completions"]):
 		return "openai-completions"
-	case api["responses"] != nil:
+	case !isJSONNull(api["responses"]):
 		return "openai-responses"
-	case api["messages"] != nil:
+	case !isJSONNull(api["messages"]):
 		return "anthropic-messages"
 	}
 	return ""
@@ -280,7 +288,8 @@ func (r *Registry) discoverOne(ctx context.Context, name string, force bool) Pro
 	if !r.listedByDiscovery(name) {
 		return out
 	}
-	if cached, found, fresh := r.cache.Load(name, base); found {
+	auth := r.cfg.Providers[name].Auth
+	if cached, found, fresh := r.cache.Load(name, base, auth); found {
 		// A cached answer is the provider's list even when it holds no rows:
 		// an empty list is a fact, not a cache miss, so it marks the list
 		// read before the rebuild — otherwise rebuildProviderLocked would
@@ -302,7 +311,14 @@ func (r *Registry) discoverOne(ctx context.Context, name string, force bool) Pro
 	}
 	fctx, cancel := context.WithTimeout(ctx, modelFetchTimeout)
 	defer cancel()
-	got, err := fetch(fctx, r.hc, base, r.discoveryHeaders(fctx, name))
+	hdr, err := r.discoveryHeaders(fctx, name)
+	if err != nil {
+		slog.Debug("model discovery credential failed", "provider", name, "class", causeClass(err))
+		out.Err = err
+		r.setDiscoveryErr(name, err)
+		return out
+	}
+	got, err := fetch(fctx, r.hc, base, hdr)
 	if err != nil {
 		slog.Debug("model discovery failed", "provider", name, "url", base, "class", causeClass(err))
 		out.Err = err
@@ -313,7 +329,7 @@ func (r *Registry) discoverOne(ctx context.Context, name string, force bool) Pro
 	r.setDiscoveryErr(name, nil)
 	r.markListRead(name)
 	r.mergeDiscovered(name, got)
-	if err := r.cache.Put(name, base, got); err != nil {
+	if err := r.cache.Put(name, base, auth, got); err != nil {
 		// The rows are in memory; a read-only data dir must not cost a run.
 		slog.Debug("models cache write failed", "provider", name)
 	}
@@ -322,17 +338,18 @@ func (r *Registry) discoverOne(ctx context.Context, name string, force bool) Pro
 }
 
 // discoveryHeaders builds the auth (and attribution) headers a list call
-// needs. A provider with no usable credential simply gets none: public
-// endpoints answer anyway and the others return an error that the caller
-// treats as a failed fetch. The provider extras (OpenRouter attribution, the
-// go tier's session header) arrive in cred.Headers from credential(). ctx is
-// the fetch's bounded context: an OAuth credential may refresh here.
-func (r *Registry) discoveryHeaders(ctx context.Context, name string) http.Header {
+// needs. A credential or OAuth-refresh failure (ErrInvalidGrant, timeout) is
+// returned to the caller so discoverOne records it instead of issuing an
+// unauthenticated request that masks the error behind HTTP 401. The provider
+// extras (OpenRouter attribution, the go tier's session header) arrive in
+// cred.Headers from credential(). ctx is the fetch's bounded context: an
+// OAuth credential may refresh here.
+func (r *Registry) discoveryHeaders(ctx context.Context, name string) (http.Header, error) {
 	hdr := http.Header{}
 	hdr.Set("User-Agent", "moca/"+config.Version)
 	cred, err := r.credential(name)(ctx, llm.Request{})
 	if err != nil {
-		return hdr
+		return nil, err
 	}
 	if cred.Token != "" {
 		// The adapter's rule (anthropic.go): an API key travels as
@@ -351,7 +368,7 @@ func (r *Registry) discoveryHeaders(ctx context.Context, name string) http.Heade
 	for k, v := range cred.Headers {
 		hdr.Set(k, v)
 	}
-	return hdr
+	return hdr, nil
 }
 
 // markListRead records that a provider's list was read successfully — an
@@ -482,15 +499,16 @@ func (r *Registry) rebuildProviderLocked(name string) error {
 			}
 		}
 	}
-	// Declared models and overrides win over everything discovered. The
-	// override is re-applied on every rebuild, and it cannot be rejected
-	// here: the config is immutable and NewRegistry validated this same map
-	// before it returned, so a failure is a bug in that ordering rather than
-	// a user error.
+	// Declared models and overrides win over everything discovered. An
+	// override that only conflicts after discovery (e.g. temperature on an
+	// adaptive-thinking row absent from fallbackCatalog) is recorded so
+	// Verify() surfaces it while valid sibling overrides still apply.
 	if err := r.applyModelOverrides(name, r.cfg.Providers[name]); err != nil {
+		r.overrideErr[name] = err
 		slog.Warn("declared model override not applied", "provider", name, "err", err)
 		return err
 	}
+	delete(r.overrideErr, name)
 	return nil
 }
 
@@ -587,10 +605,10 @@ func fetchAnthropicModels(ctx context.Context, hc *http.Client, base string, hdr
 	}
 	var out []CachedModel
 	var pg page
-	url := strings.TrimRight(base, "/") + "/v1/models?limit=1000"
+	endpoint := strings.TrimRight(base, "/") + "/v1/models?limit=1000"
 	for range modelsMaxPages {
 		pg = page{}
-		if err := getJSON(ctx, hc, url, hdr, &pg); err != nil {
+		if err := getJSON(ctx, hc, endpoint, hdr, &pg); err != nil {
 			return out, err
 		}
 		for _, m := range pg.Data {
@@ -623,7 +641,7 @@ func fetchAnthropicModels(ctx context.Context, hc *http.Client, base string, hdr
 		if !pg.HasMore || pg.LastID == "" {
 			break
 		}
-		url = strings.TrimRight(base, "/") + "/v1/models?limit=1000&after_id=" + pg.LastID
+		endpoint = strings.TrimRight(base, "/") + "/v1/models?limit=1000&after_id=" + url.QueryEscape(pg.LastID)
 	}
 	// All pages spent but the vendor says there are more: say so, so an
 	// incomplete list is never mistaken for the full one (a model
@@ -634,10 +652,14 @@ func fetchAnthropicModels(ctx context.Context, hc *http.Client, base string, hdr
 	return out, nil
 }
 
-// capabilitySupported reads one capability entry: `{"supported": false}` is
-// an advertised NO (sending that level is a 400), so only an explicit false
-// excludes it; an entry with no flag counts by its presence.
+// capabilitySupported reads one capability entry: `{"supported": false}` or
+// JSON `null` is an advertised NO (sending that level is a 400), so an
+// explicit false or null excludes it; a non-null entry with no flag counts by
+// its presence.
 func capabilitySupported(raw json.RawMessage) bool {
+	if isJSONNull(raw) {
+		return false
+	}
 	var v struct {
 		Supported *bool `json:"supported"`
 	}
@@ -772,10 +794,10 @@ func fetchOpenAICompatibleModels(ctx context.Context, hc *http.Client, base stri
 			slog.Debug("model row skipped", "provider", base, "err", causeClass(err))
 			continue
 		}
-		// Decode one subtree at a time: an unreadable field is logged and
-		// skipped, and the row keeps everything else it published.
+		// Decode one subtree at a time: an unreadable or null field is skipped,
+		// and the row keeps everything else it published.
 		field := func(name string, raw json.RawMessage, v any) bool {
-			if len(raw) == 0 {
+			if isJSONNull(raw) {
 				return false
 			}
 			if err := json.Unmarshal(raw, v); err != nil {
@@ -854,20 +876,34 @@ func fetchOpenAICompatibleModels(ctx context.Context, hc *http.Client, base stri
 // moca's CostConfig holds one rate per kind and a run never asks for a long
 // TTL, so the cheapest tier — the short-TTL rate — is the one a run pays.
 func priceValue(raw json.RawMessage) *float64 {
-	if len(raw) == 0 {
+	if isJSONNull(raw) {
 		return nil
 	}
 	var f float64
 	if json.Unmarshal(raw, &f) == nil {
+		if f < 0 || math.IsNaN(f) || math.IsInf(f, 0) {
+			return nil
+		}
 		return &f
 	}
-	var tiers map[string]float64
+	var tiers map[string]json.RawMessage
 	if json.Unmarshal(raw, &tiers) == nil && len(tiers) > 0 {
 		best := math.Inf(1)
-		for _, v := range tiers {
+		found := false
+		for _, tr := range tiers {
+			if isJSONNull(tr) {
+				continue
+			}
+			var v float64
+			if json.Unmarshal(tr, &v) != nil || v < 0 || math.IsNaN(v) || math.IsInf(v, 0) {
+				continue
+			}
 			best = min(best, v)
+			found = true
 		}
-		return &best
+		if found {
+			return &best
+		}
 	}
 	return nil
 }
@@ -950,15 +986,19 @@ func perMillion(s string) float64 {
 		return 0
 	}
 	f, err := strconv.ParseFloat(s, 64)
-	if err != nil || f <= 0 {
+	if err != nil || f <= 0 || math.IsNaN(f) || math.IsInf(f, 0) {
 		return 0
 	}
-	return f * 1e6
+	out := f * 1e6
+	if math.IsInf(out, 0) {
+		return 0
+	}
+	return out
 }
 
 // getJSON sends one GET and decodes the bounded JSON answer.
-func getJSON(ctx context.Context, hc *http.Client, url string, hdr http.Header, out any) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+func getJSON(ctx context.Context, hc *http.Client, rawURL string, hdr http.Header, out any) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return err
 	}

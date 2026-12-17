@@ -597,7 +597,7 @@ func (c *Config) applyDefaults() {
 		}
 		c.Providers[name] = p
 	}
-	for _, q := range []string{c.Model, c.ModelHard} {
+	for _, q := range []string{c.Model, c.ModelHard, c.Context.SummaryModel} {
 		if p, _, err := SplitModel(q); err == nil {
 			c.UseProvider(p)
 		}
@@ -785,7 +785,7 @@ func (c Config) Validate() error {
 			// resolves from the credential store (a key saved with /login or
 			// `moca login <provider>`), which also wins over the env value
 			// when both exist.
-			if p.APIKey != "" && !strings.HasPrefix(p.APIKey, envPrefix) {
+			if p.APIKey != "" && !isValidEnvRef(p.APIKey) {
 				return fmt.Errorf("providers.%s.apiKey must be an env: reference (e.g. \"env:MY_KEY\"), never a literal (omit it to rely on the key stored by /login)", name)
 			}
 		case "oauth":
@@ -881,7 +881,7 @@ func (c Config) Validate() error {
 	default:
 		return fmt.Errorf("web.search.provider %q unknown (want tavily|exa)", c.Web.Search.Provider)
 	}
-	if k := c.Web.Search.APIKey; k != "" && !strings.HasPrefix(k, envPrefix) {
+	if k := c.Web.Search.APIKey; k != "" && !isValidEnvRef(k) {
 		return fmt.Errorf("web.search.apiKey must be an env: reference (e.g. \"env:TAVILY_API_KEY\"), never a literal")
 	}
 	if c.Web.Search.Provider == "exa" && c.Web.Search.APIKey == "" {

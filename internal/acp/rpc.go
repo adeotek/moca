@@ -25,7 +25,6 @@ const (
 	codeMethodNotFound   = -32601
 	codeInvalidParams    = -32602
 	codeInternal         = -32603
-	codeAuthRequired     = -32000 // ACP: authentication required
 	codeResourceNotFound = -32002 // ACP: e.g. an unknown sessionId
 	codeRequestCancelled = -32800 // ACP: answered after $/cancel_request
 )

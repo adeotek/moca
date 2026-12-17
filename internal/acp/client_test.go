@@ -194,6 +194,30 @@ func (c *testClient) call(method string, params any) (json.RawMessage, *RPCError
 	}
 }
 
+type asyncResp struct {
+	res json.RawMessage
+	err *RPCError
+}
+
+// callAsync sends a request and returns its numeric id and a channel for the response.
+func (c *testClient) callAsync(method string, params any) (int64, <-chan asyncResp) {
+	c.mu.Lock()
+	c.next++
+	num := int64(c.next)
+	id := strconv.FormatInt(num, 10)
+	ch := make(chan wireMsg, 1)
+	c.waiting[id] = ch
+	c.mu.Unlock()
+	p, _ := json.Marshal(params)
+	c.write(wireMsg{JSONRPC: "2.0", ID: json.RawMessage(id), Method: method, Params: p})
+	out := make(chan asyncResp, 1)
+	go func() {
+		m := <-ch
+		out <- asyncResp{res: m.Result, err: m.Error}
+	}()
+	return num, out
+}
+
 func (c *testClient) notify(method string, params any) {
 	p, _ := json.Marshal(params)
 	c.write(wireMsg{JSONRPC: "2.0", Method: method, Params: p})

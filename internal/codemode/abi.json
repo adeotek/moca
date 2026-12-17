@@ -130,7 +130,7 @@
           "doc": "list matching files only"
         }
       ],
-      "returns": "{hits:[{path,line,text}],total,complete,reasons}",
+      "returns": "{hits:[{path,line,text}],total,shown,complete,reasons}",
       "example": "const s = await tools.search({pattern: 'func Test', glob: '*_test.go'}); return s.hits.length"
     },
     "tools.ls": {

@@ -285,10 +285,14 @@ func (a *Agent) setModel(q string, e llm.Effort) error {
 	return nil
 }
 
-func (a *Agent) Model() provider.Model        { return a.model }
-func (a *Agent) Effort() llm.Effort           { return a.effort }
-func (a *Agent) Totals() (llm.Usage, float64) { return a.usage, a.cost }
-func (a *Agent) Session() *session.Writer     { return a.opts.Session }
+func (a *Agent) Model() provider.Model { return a.model }
+func (a *Agent) Effort() llm.Effort    { return a.effort }
+func (a *Agent) Totals() (llm.Usage, float64) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.usage, a.cost
+}
+func (a *Agent) Session() *session.Writer { return a.opts.Session }
 
 // Skills returns the session's discoverable skills (the TUI picker and
 // /help list them; the system prompt's own listing is frozen at start).
@@ -536,6 +540,15 @@ func (a *Agent) turn(ctx context.Context, choice llm.ToolChoice) (llm.Response, 
 			a.lastOverflow = fmt.Errorf("response hit the length limit with the context full (%d input tokens)",
 				resp.Usage.Input+resp.Usage.CacheRead+resp.Usage.CacheWrite)
 		}
+		if err == nil && resp.Usage != (llm.Usage{}) {
+			u := resp.Usage
+			cost := a.model.CostOf(u)
+			a.mu.Lock()
+			a.usage, a.cost = a.usage.Add(u), a.cost+cost
+			a.mu.Unlock()
+			_, _ = a.append(session.Entry{Type: session.TypeError, Model: a.model.Qualified(), Usage: &u, Cost: cost,
+				Error: &session.ErrorInfo{Message: a.lastOverflow.Error()}})
+		}
 		a.emit(StreamReset{})
 		return resp, nil, nil, errOverflow
 	}
@@ -662,31 +675,15 @@ func (a *Agent) abort(reason string) {
 	a.mu.Lock()
 	entries := append([]session.Entry(nil), a.entries...)
 	a.mu.Unlock()
-	if a.codemode {
-		// Occurrence-aware: a provider may reuse a call id on a later turn, so
-		// the fix is paired with the exact use it answers, never with the
-		// first entry that happens to carry the id.
-		for _, p := range session.RepairPairs(entries, reason) {
-			e, err := a.appendEntry(p.Result, true)
-			if err != nil || e.ToolResult == nil {
-				continue
-			}
-			a.emit(ToolEnd{Call: p.Use.ToolUse.Call, Result: tools.Result{Content: e.ToolResult.Content, IsError: e.ToolResult.IsError}})
-		}
-		return
-	}
-	for _, fix := range session.Repair(entries, reason) {
-		if _, err := a.append(fix); err != nil || fix.ToolResult == nil {
+	// Occurrence-aware: a provider may reuse a call id on a later turn, so
+	// the fix is paired with the exact use it answers, never with the
+	// first entry that happens to carry the id.
+	for _, p := range session.RepairPairs(entries, reason) {
+		e, err := a.appendEntry(p.Result, a.codemode)
+		if err != nil || e.ToolResult == nil {
 			continue
 		}
-		call := llm.ToolCall{ID: fix.ToolResult.CallID}
-		for _, e := range entries {
-			if e.Type == session.TypeToolUse && e.ToolUse != nil && e.ToolUse.Call.ID == call.ID {
-				call = e.ToolUse.Call
-				break
-			}
-		}
-		a.emit(ToolEnd{Call: call, Result: tools.Result{Content: fix.ToolResult.Content, IsError: fix.ToolResult.IsError}})
+		a.emit(ToolEnd{Call: p.Use.ToolUse.Call, Result: tools.Result{Content: e.ToolResult.Content, IsError: e.ToolResult.IsError}})
 	}
 }
 
@@ -804,7 +801,7 @@ func (a *Agent) run(ctx context.Context, prompt string, o RunOpts) (Outcome, err
 	// A truncated-turn rescue never outlives its run, whichever way the run
 	// ends: the step-limit wrap-up can be the rescued turn, and a failed
 	// nudge or turn returns before the loop clears it.
-	defer func() { a.rescueEffort, a.rescueMaxTokens = "", 0 }()
+	defer func() { a.rescueEffort, a.rescueMaxTokens, a.preflightMaxTokens = "", 0, 0 }()
 	nudged, verifyNudged, reserved, execNudged, emptyNudged, progressNudged, actionNudged := false, false, false, false, false, false, false
 	truncRescues := 0
 	recordNudged := false
@@ -834,8 +831,8 @@ func (a *Agent) run(ctx context.Context, prompt string, o RunOpts) (Outcome, err
 			}
 		}
 		resp, calls, uses, err := a.turnWithRecovery(ctx, llm.ToolChoiceAuto)
-		// The rescue overrides are for one turn only.
-		a.rescueEffort, a.rescueMaxTokens = "", 0
+		// The rescue and preflight overrides are for one turn only.
+		a.rescueEffort, a.rescueMaxTokens, a.preflightMaxTokens = "", 0, 0
 		if err != nil {
 			return Outcome{}, err
 		}

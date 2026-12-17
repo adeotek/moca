@@ -168,3 +168,86 @@ func TestEditTrailingBlankPastEOFNoPanic(t *testing.T) {
 		t.Fatalf("result:\n%s", b)
 	}
 }
+
+// Regression tests for H-14: exact EOF edits and fuzzy empty-file edits must
+// never panic in formatDiff after mutating disk.
+func TestEditExactEOFNoPanic(t *testing.T) {
+	cases := []struct {
+		name string
+		old  string
+		new  string
+		want string
+	}{
+		{"append blank line", "b\n", "b\n\n", "a\nb\n\n"},
+		{"append line without trailing nl", "b\n", "b\nc", "a\nb\nc"},
+		{"delete final line", "b\n", "", "a\n"},
+		{"strip final newline", "b\n", "b", "a\nb"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env, root := testEnv(t)
+			p := filepath.Join(root, "eof.txt")
+			os.WriteFile(p, []byte("a\nb\n"), 0o644)
+			run(t, readTool{}, env, map[string]any{"path": "eof.txt"})
+			r := run(t, editTool{}, env, map[string]any{"path": "eof.txt", "old_string": tc.old, "new_string": tc.new})
+			if r.IsError {
+				t.Fatalf("edit failed: %s", r.Content)
+			}
+			got, _ := os.ReadFile(p)
+			if string(got) != tc.want {
+				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestEditFuzzyEmptyFileNoPanic(t *testing.T) {
+	env, root := testEnv(t)
+	p := filepath.Join(root, "empty.txt")
+	os.WriteFile(p, nil, 0o644)
+	run(t, readTool{}, env, map[string]any{"path": "empty.txt"})
+	r := run(t, editTool{}, env, map[string]any{"path": "empty.txt", "old_string": "  ", "new_string": "hello"})
+	if !r.IsError || !strings.Contains(r.Content, "not found") {
+		t.Fatalf("expected not-found error on empty file, got %+v", r)
+	}
+	if b, _ := os.ReadFile(p); len(b) != 0 {
+		t.Fatalf("empty file must stay untouched, got %q", b)
+	}
+}
+
+func TestFormatDiffClampsPastEOF(t *testing.T) {
+	// Even a malformed hunk referencing past len(orig) must never panic.
+	d := formatDiff("f", []string{"a", "b"}, []string{"a", "b", "c"}, []hunk{
+		{Line: 2, Old: []string{"b", "", "extra"}, New: []string{"b", "c"}},
+	})
+	if !strings.Contains(d, "--- f\n+++ f\n") {
+		t.Fatalf("unexpected diff: %q", d)
+	}
+}
+
+// Regression test for L-5: replace_all with multiple matches on one line (or
+// overlapping line spans) must emit a single merged hunk with accurate counts.
+func TestEditReplaceAllSameLineMergesHunk(t *testing.T) {
+	env, root := testEnv(t)
+	p := filepath.Join(root, "multi.txt")
+	os.WriteFile(p, []byte("foo bar foo\nbaz\n"), 0o644)
+	run(t, readTool{}, env, map[string]any{"path": "multi.txt"})
+	r := run(t, editTool{}, env, map[string]any{
+		"path": "multi.txt", "old_string": "foo", "new_string": "qux", "replace_all": true,
+	})
+	if r.IsError {
+		t.Fatalf("edit failed: %s", r.Content)
+	}
+	if r.Summary != "multi.txt [+1 −1]" {
+		t.Fatalf("summary = %q, want [+1 −1]", r.Summary)
+	}
+	if strings.Count(r.Detail, "@@") != 2 { // one hunk header = two @@ delimiters
+		t.Fatalf("expected 1 merged hunk, got diff:\n%s", r.Detail)
+	}
+	if !strings.Contains(r.Detail, "-foo bar foo\n+qux bar qux\n") {
+		t.Fatalf("unexpected diff:\n%s", r.Detail)
+	}
+	if !strings.Contains(r.Content, "changed lines 1-1;") {
+		t.Fatalf("unexpected range in content:\n%s", r.Content)
+	}
+}

@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -273,5 +274,58 @@ func TestJournalRemedyNeverInvitesARetry(t *testing.T) {
 	}
 	if strings.Contains(lower, "and retry") {
 		t.Fatalf("the remedy invites a retry it cannot grant: %q", JournalRemedy)
+	}
+}
+
+// Regression test for H-19: a batch that ends in batchUnknown (outcome_unknown)
+// with 0 landed targets must NOT call Journal.Abort, so unreconciled evidence
+// is never discarded on the next mutating call.
+func TestStageBatchUnknownDoesNotAbortJournal(t *testing.T) {
+	env, root, _, _ := batchEnv(t)
+	p := journalProbe(t, root)
+	env.Journal = p
+	lane := newStageLane(env, "stage")
+	t0 := &stagedTarget{path: filepath.Join(root, "a.txt"), display: "a.txt", absent: true, post: []byte("alpha\n")}
+	t1 := &stagedTarget{path: filepath.Join(root, "b.txt"), display: "b.txt", absent: true, post: []byte("beta\n")}
+	lane.targets = []*stagedTarget{t0, t1}
+	lane.batch = lane.newBatch()
+	lane.batch.Targets[0].Status = rowUnknown
+	lane.batch.Targets[1].Status = rowNotStarted
+
+	cerr := lane.stop("host", "a.txt failed to commit")
+	if cerr == nil || cerr.Class != batchUnknown {
+		t.Fatalf("stop = %+v, want outcome_unknown", cerr)
+	}
+	for _, c := range p.calls {
+		if c == "abort" {
+			t.Fatalf("Journal.Abort must not be called on batchUnknown: calls=%v", p.calls)
+		}
+	}
+}
+
+// Regression test for M-12: if commitCreate leaves a 0-byte file on disk (e.g.
+// O_CREATE|O_EXCL succeeded and f.Write failed), classifyAfterError must report
+// rowUnknown rather than rowNotStarted. Only fs.ErrNotExist or O_EXCL ErrExist
+// proves nothing was created.
+func TestStageClassifyAfterErrorCreateZeroByteIsUnknown(t *testing.T) {
+	env, root := testEnv(t)
+	lane := newStageLane(env, "stage")
+	p := filepath.Join(root, "new.txt")
+	tgt := &stagedTarget{path: p, display: "new.txt", absent: true, post: []byte("hello\n")}
+
+	// Missing file -> not_started.
+	if got := lane.classifyAfterError(tgt, errors.New("mkdir failed")); got != rowNotStarted {
+		t.Fatalf("missing file = %q, want %q", got, rowNotStarted)
+	}
+	// Create 0-byte file on disk (partial/failed write after O_CREATE|O_EXCL).
+	if err := os.WriteFile(p, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := lane.classifyAfterError(tgt, errors.New("write: no space left")); got != rowUnknown {
+		t.Fatalf("0-byte leftover file = %q, want %q", got, rowUnknown)
+	}
+	// If O_EXCL itself failed with fs.ErrExist, our create never touched disk -> not_started.
+	if got := lane.classifyAfterError(tgt, fmt.Errorf("open: %w", fs.ErrExist)); got != rowNotStarted {
+		t.Fatalf("O_EXCL ErrExist = %q, want %q", got, rowNotStarted)
 	}
 }

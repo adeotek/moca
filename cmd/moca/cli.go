@@ -33,7 +33,7 @@ usage:
     --effort <level>           override effort for this session (off|minimal|low|medium|high|xhigh|max)
     --config <path>            config file (dev/test)
     --continue                 latest session in this workdir
-    --mode <m>                 permission mode for this run: default | auto | yolo | plan
+    --mode <m>                 permission mode for this run: ask | auto | yolo | plan
                                (plan = the plan scope: write an implementation plan to docs/plans/; write/edit reach nothing else)
     --model <provider/model>   override config `+"`"+`model`+"`"+` for this session
     --resume <id8|last>        resume a session of this directory (last = its newest)
@@ -127,7 +127,7 @@ func parseArgs(args []string, stdin io.Reader) (Options, error) {
 	fs.StringVar(&o.Effort, "effort", "", "effort level")
 	approve := fs.Bool("approve", false, "trust project resources for this run")
 	noApprove := fs.Bool("no-approve", false, "skip project resources for this run")
-	mode := fs.String("mode", "", "permission mode for this run: default | auto | yolo | plan")
+	mode := fs.String("mode", "", "permission mode for this run: ask | auto | yolo | plan")
 	fs.StringVar(&o.Resume, "resume", "", "resume session id8 | last")
 	fs.BoolVar(&o.Continue, "continue", false, "resume latest session in this workdir")
 	fs.BoolVar(&o.Version, "version", false, "print version")
@@ -138,6 +138,14 @@ func parseArgs(args []string, stdin io.Reader) (Options, error) {
 		}
 		return o, usageError{err}
 	}
+	visitP := func() {
+		fs.Visit(func(f *flag.Flag) {
+			if f.Name == "p" {
+				o.OneShot = true
+			}
+		})
+	}
+	visitP()
 	// `execute <plan.md>`: the plan is positional; flags may follow it.
 	if a := fs.Args(); len(a) > 0 && a[0] == "execute" {
 		if len(a) < 2 || strings.HasPrefix(a[1], "-") {
@@ -153,12 +161,8 @@ func parseArgs(args []string, stdin io.Reader) (Options, error) {
 		if len(fs.Args()) > 0 {
 			return o, usageError{fmt.Errorf("unexpected argument %q", fs.Args()[0])}
 		}
+		visitP()
 	}
-	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "p" {
-			o.OneShot = true
-		}
-	})
 	if *approve && *noApprove {
 		return o, usageError{errors.New("--approve and --no-approve are mutually exclusive")}
 	}

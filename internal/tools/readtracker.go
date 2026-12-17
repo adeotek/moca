@@ -6,9 +6,10 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"os"
 	"sync"
 	"time"
+
+	"github.com/adeotek/moca/internal/codemode"
 )
 
 type stamp struct {
@@ -28,7 +29,7 @@ type ReadTracker struct {
 func NewReadTracker() *ReadTracker { return &ReadTracker{m: map[string]stamp{}} }
 
 func stampOf(abs string) (stamp, error) {
-	f, err := os.Open(abs)
+	f, err := codemode.OpenRegularFile(abs)
 	if err != nil {
 		return stamp{}, err
 	}
@@ -36,6 +37,9 @@ func stampOf(abs string) (stamp, error) {
 	fi, err := f.Stat()
 	if err != nil {
 		return stamp{}, err
+	}
+	if !fi.Mode().IsRegular() {
+		return stamp{}, fmt.Errorf("%s is not a regular file (%s)", abs, fi.Mode().Type())
 	}
 	h := sha256.New()
 	if _, err := io.Copy(h, f); err != nil {

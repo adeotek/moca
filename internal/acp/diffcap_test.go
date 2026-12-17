@@ -42,3 +42,49 @@ func TestEditUpdateCapsBothDiffSides(t *testing.T) {
 		t.Fatalf("small content must pass through: %+v", su.Content)
 	}
 }
+
+// M-34: startUpdate must bound RawInput to outputCap so oversized write/edit
+// calls do not emit megabyte JSON-RPC frames live or on session/load replay.
+func TestStartUpdateCapsOversizedRawInput(t *testing.T) {
+	big := strings.Repeat("x", 100<<10)
+	writeCall := llm.ToolCall{ID: "1", Name: "write", Input: []byte(`{"path":"big.txt","content":"` + big + `"}`)}
+	u := startUpdate("1", "/w", writeCall)
+	b, err := json.Marshal(u)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(b) > 32<<10 {
+		t.Fatalf("marshalled startUpdate is %d bytes; RawInput must be bounded", len(b))
+	}
+	if !strings.Contains(string(u.RawInput), "more bytes not shown") {
+		t.Fatalf("truncated RawInput should carry truncation marker: %s", u.RawInput)
+	}
+	if !strings.Contains(string(u.RawInput), `"path":"big.txt"`) {
+		t.Fatalf("small fields like path must survive truncation: %s", u.RawInput)
+	}
+	conform(t, "SessionNotification", SessionNotification{SessionID: "abcd1234", Update: u})
+
+	// Pathological multi-key object exceeding 2*outputCap even after string capping
+	// must be omitted rather than emitted unbounded.
+	many := map[string]string{}
+	for i := 0; i < 500; i++ {
+		many[strings.Repeat("k", 20)+string(rune('A'+i%26))+strings.Repeat("0", i%10)+string(rune('a'+(i/26)%26))] = strings.Repeat("v", 100)
+	}
+	rawMany, _ := json.Marshal(many)
+	u2 := startUpdate("2", "/w", llm.ToolCall{ID: "2", Name: "mcp", Input: rawMany})
+	b2, err := json.Marshal(u2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(b2) > 32<<10 {
+		t.Fatalf("multi-key startUpdate is %d bytes", len(b2))
+	}
+	conform(t, "SessionNotification", SessionNotification{SessionID: "abcd1234", Update: u2})
+
+	// Control: small inputs pass through verbatim.
+	small := llm.ToolCall{ID: "3", Name: "write", Input: []byte(`{"path":"s.txt","content":"hello"}`)}
+	su := startUpdate("3", "/w", small)
+	if string(su.RawInput) != string(small.Input) {
+		t.Fatalf("small RawInput altered: %s", su.RawInput)
+	}
+}

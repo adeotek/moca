@@ -394,3 +394,23 @@ func TestEmptyTurnIsRetriedOnce(t *testing.T) {
 		t.Fatal("a second empty end must warn")
 	}
 }
+
+// L-11 (1): the truncation-rescue warning must report the raised rescue ceiling
+// rather than reading a stale preflightMaxTokens cap left over from the
+// previous turn.
+func TestTruncationRescueWarningIgnoresStalePreflightCap(t *testing.T) {
+	s := newScript(t, truncatedTurn(""), textTurn("done"))
+	// 32768 window, maxOutputTokens 65536 -> configured base is reserve (16384),
+	// first rescue doubles to 32768.
+	a, _, evs := startTestWith(t, s, `"model":"fake/m2"`, `"m2":{"contextWindow":32768,"maxOutputTokens":65536}`)
+	// Seed an anchor at 30000 (fixed-overhead exception) so turn 1's preflight
+	// sets preflightMaxTokens = 2768; turn 1 returns StopLength with low usage
+	// (10/5) so it takes the truncation-rescue branch.
+	seedAnchor(a, 30000)
+	if _, err := a.Run(context.Background(), "go"); err != nil {
+		t.Fatal(err)
+	}
+	if !hasWarning(evs, "retry 1 of 3 at 32768 output tokens") {
+		t.Fatalf("rescue warning must report raised 32768 ceiling, not stale 2768 preflight cap: %+v", *evs)
+	}
+}

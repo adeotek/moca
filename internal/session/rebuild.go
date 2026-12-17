@@ -70,11 +70,13 @@ func Trims(entries []Entry) map[string]Trim {
 // ApplyTrim replaces s with the head and tail named by t plus its notice.
 // Byte cuts are snapped to rune boundaries. The transcript keeps the original.
 func ApplyTrim(s string, t Trim) string {
-	if len(s) <= t.HeadBytes+t.TailBytes {
+	headBytes := max(0, t.HeadBytes)
+	tailBytes := max(0, t.TailBytes)
+	if len(s) <= headBytes+tailBytes {
 		return s
 	}
-	head := trimPrefix(s, t.HeadBytes)
-	tail := trimSuffix(s, t.TailBytes)
+	head := trimPrefix(s, headBytes)
+	tail := trimSuffix(s, tailBytes)
 	notice := t.Notice
 	if notice == "" {
 		notice = "[trimmed to fit the context]"
@@ -83,6 +85,9 @@ func ApplyTrim(s string, t Trim) string {
 }
 
 func trimPrefix(s string, n int) string {
+	if n <= 0 {
+		return ""
+	}
 	if n >= len(s) {
 		return s
 	}
@@ -93,6 +98,9 @@ func trimPrefix(s string, n int) string {
 }
 
 func trimSuffix(s string, n int) string {
+	if n <= 0 {
+		return ""
+	}
 	if n >= len(s) {
 		return s
 	}

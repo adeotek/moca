@@ -282,7 +282,7 @@ func (shellTool) run(ctx context.Context, env *Env, input json.RawMessage, befor
 	}
 	short := a.Command
 	if len(short) > 60 {
-		short = short[:57] + "..."
+		short = runePrefix(short, 57) + "..."
 	}
 	if verifies(a.Command) {
 		env.Unverified = ""

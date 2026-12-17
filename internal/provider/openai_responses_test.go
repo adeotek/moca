@@ -322,3 +322,63 @@ func TestResponsesTemperature(t *testing.T) {
 		t.Fatalf("temperature = %v (has=%v), want 0", got, has)
 	}
 }
+
+// TestResponsesInStreamErrorsAndContentFilter (M-24 & L-14): `event: error`
+// classifies overflow/retryable errors consistently, `response.incomplete`
+// with `content_filter` maps to StopRefusal, and Usage.Input never goes
+// negative when cached_tokens exceeds input_tokens.
+func TestResponsesInStreamErrorsAndContentFilter(t *testing.T) {
+	errCases := []struct {
+		name     string
+		sse      string
+		overflow bool
+		retry    bool
+		wantCode int
+	}{
+		{"error-overflow", "event: error\ndata: {\"type\":\"error\",\"code\":\"context_length_exceeded\",\"message\":\"too long\"}\n\n", true, false, 0},
+		{"error-rate-limit", "event: error\ndata: {\"type\":\"error\",\"code\":\"rate_limit_exceeded\",\"message\":\"slow down\"}\n\n", false, true, 429},
+		{"error-nested-server", "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"server_error\",\"message\":\"boom\"}}\n\n", false, true, 500},
+		{"error-non-retryable", "event: error\ndata: {\"type\":\"error\",\"code\":\"invalid_request_error\",\"message\":\"bad\"}\n\n", false, false, 0},
+	}
+	for _, tc := range errCases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := sseServer(t, 200, tc.sse, nil, nil)
+			defer srv.Close()
+			a := newOpenAIResponses(Model{ID: "m", ThinkingMode: "none"}, srv.URL, keyCred("K"), srv.Client())
+			_, err := a.Stream(context.Background(), llm.Request{Model: "m", MaxTokens: 16}, func(llm.Event) {})
+			if err == nil {
+				t.Fatal("want error")
+			}
+			if errors.Is(err, ErrContextOverflow) != tc.overflow {
+				t.Fatalf("overflow=%v, want %v (err=%v)", errors.Is(err, ErrContextOverflow), tc.overflow, err)
+			}
+			if retryable(err) != tc.retry {
+				t.Fatalf("retryable=%v, want %v (err=%v)", retryable(err), tc.retry, err)
+			}
+			if tc.wantCode != 0 {
+				var he *HTTPError
+				if !errors.As(err, &he) || he.Status != tc.wantCode {
+					t.Fatalf("status=%v, want HTTP %d", err, tc.wantCode)
+				}
+			}
+		})
+	}
+
+	// content_filter -> StopRefusal, and cached_tokens > input_tokens clamps to 0.
+	srv := sseServer(t, 200, `event: response.incomplete
+data: {"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"content_filter"},"usage":{"input_tokens":5,"output_tokens":2,"input_tokens_details":{"cached_tokens":25}}}}
+
+`, nil, nil)
+	defer srv.Close()
+	a := newOpenAIResponses(Model{ID: "m", ThinkingMode: "none"}, srv.URL, keyCred("K"), srv.Client())
+	resp, err := a.Stream(context.Background(), llm.Request{Model: "m", MaxTokens: 16}, func(llm.Event) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Stop != llm.StopRefusal {
+		t.Fatalf("stop = %s, want refusal", resp.Stop)
+	}
+	if resp.Usage != (llm.Usage{Input: 0, CacheRead: 25, Output: 2}) {
+		t.Fatalf("usage = %+v, want Input clamped to 0", resp.Usage)
+	}
+}

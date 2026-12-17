@@ -224,7 +224,7 @@ func TestOllamaDefaultContextWindow(t *testing.T) {
 		t.Fatalf("declared window wins over the default: %+v", m)
 	}
 	// A declared-only model nothing else sized gets the default too.
-	if m, _, err := r.Resolve("ollama/declared:3b"); err != nil || m.ContextWindow != 32768 {
+	if m, _, err := r.Resolve("ollama/declared:3b"); err != nil || m.ContextWindow != 32768 || m.WindowAssumed {
 		t.Fatalf("declared-only: %+v %v", m, err)
 	}
 	// No model is a guess any more: the default is a decision.
@@ -233,6 +233,32 @@ func TestOllamaDefaultContextWindow(t *testing.T) {
 	}
 	if d.Windows["plain:7b"] != 32768 || d.Windows["capped:7b"] != 4096 {
 		t.Fatalf("windows: %v", d.Windows)
+	}
+}
+
+// TestOllamaWindowAssumed (L-13): without num_ctx, contextWindow, or
+// defaultContextWindow, both discovered and declared-only Ollama rows carry
+// WindowAssumed=true; providing any of those clears it.
+func TestOllamaWindowAssumed(t *testing.T) {
+	f := newFakeOllama(t)
+	f.tags = []string{"bare:7b", "sized:7b"}
+	f.show["bare:7b"] = ollamaShow{Capabilities: []string{"completion", "tools"}}
+	f.show["sized:7b"] = ollamaShow{Capabilities: []string{"completion", "tools"}, Parameters: "num_ctx 32768"}
+	r := ollamaRegistry(t, f.URL, `,"models":{"declared-bare:3b":{},"declared-sized:3b":{"contextWindow":65536}}`)
+	if _, err := r.DiscoverOllama(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if m, _, err := r.Resolve("ollama/bare:7b"); err != nil || !m.WindowAssumed || m.ContextWindow != ollamaAssumedWindow {
+		t.Fatalf("discovered model without num_ctx must set WindowAssumed: %+v %v", m, err)
+	}
+	if m, _, err := r.Resolve("ollama/sized:7b"); err != nil || m.WindowAssumed || m.ContextWindow != 32768 {
+		t.Fatalf("discovered model with num_ctx must clear WindowAssumed: %+v %v", m, err)
+	}
+	if m, _, err := r.Resolve("ollama/declared-bare:3b"); err != nil || !m.WindowAssumed || m.ContextWindow != ollamaAssumedWindow {
+		t.Fatalf("declared-only local model without window must set WindowAssumed: %+v %v", m, err)
+	}
+	if m, _, err := r.Resolve("ollama/declared-sized:3b"); err != nil || m.WindowAssumed || m.ContextWindow != 65536 {
+		t.Fatalf("declared-only local model with contextWindow must clear WindowAssumed: %+v %v", m, err)
 	}
 }
 

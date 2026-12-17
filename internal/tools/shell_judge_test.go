@@ -28,7 +28,7 @@ func TestShellJudgeStep(t *testing.T) {
 				return Deny // stop at the first ask
 			}
 			env.Judge = c.judge
-			r := run(t, shellTool{}, env, map[string]any{"command": "npm install left-pad"})
+			r := run(t, shellTool{}, env, map[string]any{"command": "echo ok"})
 			// The uncertain command goes through the ladder: the judge
 			// allow short-circuits it, an ask (or a nil judge) lands in it.
 			if c.allow != !r.IsError {

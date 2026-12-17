@@ -185,9 +185,49 @@ func writeEdited(path string, src, out []byte, mode os.FileMode) error {
 		return err
 	}
 	if err := os.Chmod(tmp, mode); err != nil { // WriteFile's mode is masked by umask
+		os.Remove(tmp)
 		return err
 	}
-	return os.Rename(tmp, path)
+	if err := os.Rename(tmp, path); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+// writeCreated atomically creates a missing config file under flock.Lock.
+// It returns created=false, nil when another process created path before this
+// call acquired the lock, so the caller can re-read and merge instead of
+// clobbering the concurrent write.
+func writeCreated(path string, out []byte) (bool, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return false, err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	unlock, err := flock.Lock(ctx, path+".lock")
+	if err != nil {
+		return false, fmt.Errorf("%s is busy: %w", path, err)
+	}
+	defer unlock()
+	if _, err := os.Stat(path); err == nil {
+		return false, nil
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return false, err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, out, 0o600); err != nil {
+		return false, err
+	}
+	if err := os.Chmod(tmp, 0o600); err != nil {
+		os.Remove(tmp)
+		return false, err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		os.Remove(tmp)
+		return false, err
+	}
+	return true, nil
 }
 
 func nestedEntry(keys []string, raw string) string {
@@ -289,11 +329,17 @@ func AppendStrings(path string, keyPath, values, init []string) error {
 	path, mode := prepEdit(path)
 	src, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
-		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-			return err
-		}
 		all := slices.Concat(init, values)
-		return os.WriteFile(path, []byte("{\n  "+nested(keyPath, uniqueStrings(all))+"\n}\n"), 0o600)
+		out := []byte("{\n  " + nested(keyPath, uniqueStrings(all)) + "\n}\n")
+		created, werr := writeCreated(path, out)
+		if werr != nil {
+			return werr
+		}
+		if created {
+			return nil
+		}
+		path, mode = prepEdit(path)
+		src, err = os.ReadFile(path)
 	}
 	if err != nil {
 		return err
@@ -310,7 +356,7 @@ func AppendStrings(path string, keyPath, values, init []string) error {
 	var out []byte
 	if depth == len(keyPath) {
 		var cur []string
-		if err := json.Unmarshal(std[sp.start:sp.end], &cur); err != nil {
+		if std[sp.start] != '[' || json.Unmarshal(std[sp.start:sp.end], &cur) != nil {
 			return fmt.Errorf("%s: %s is not a string array", path, strings.Join(keyPath, "."))
 		}
 		var fresh []string
@@ -347,10 +393,11 @@ func AppendStrings(path string, keyPath, values, init []string) error {
 		case len(cur) == 0:
 			out = concat(src[:closeAt], []byte(joined), src[closeAt:])
 		case gapComma >= 0:
-			// trailing comma: insert after the last element, drop the old comma,
-			// keep whatever else follows it (whitespace, comments) up to ']'.
+			// trailing comma: replace the comma in place so comments between
+			// the last element and the trailing comma (src[last+1:commaAt])
+			// and everything after it (src[commaAt+1:]) stay intact.
 			commaAt := last + 1 + gapComma
-			out = concat(src[:last+1], []byte(sep+joined), src[commaAt+1:])
+			out = concat(src[:commaAt], []byte(sep+joined), src[commaAt+1:])
 		default:
 			out = concat(src[:last+1], []byte(sep+joined), src[last+1:])
 		}
@@ -435,7 +482,7 @@ func SetString(path string, keyPath []string, key, value string) (bool, error) {
 			// broken config and must be refused, not silently replaced into
 			// a parseable one. (vs is relative to the object slice.)
 			var cur string
-			if err := json.Unmarshal(std[sp.start+vs.start:sp.start+vs.end], &cur); err != nil {
+			if std[sp.start+vs.start] != '"' || json.Unmarshal(std[sp.start+vs.start:sp.start+vs.end], &cur) != nil {
 				return false, fmt.Errorf("%s: %s.%s is not a string; fix the config first", p, strings.Join(keyPath, "."), key)
 			}
 			out := concat(src[:sp.start+vs.start], q, src[sp.start+vs.end:])
@@ -456,11 +503,17 @@ func SetObjectEntry(path string, keyPath []string, key string, rawJSON string) (
 	path, mode := prepEdit(path)
 	src, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
-		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-			return false, err
-		}
 		entry := nestedEntry(slices.Concat(keyPath, []string{key}), rawJSON)
-		return true, os.WriteFile(path, []byte("{\n  "+entry+"\n}\n"), 0o600)
+		out := []byte("{\n  " + entry + "\n}\n")
+		created, werr := writeCreated(path, out)
+		if werr != nil {
+			return false, werr
+		}
+		if created {
+			return true, nil
+		}
+		path, mode = prepEdit(path)
+		src, err = os.ReadFile(path)
 	}
 	if err != nil {
 		return false, err

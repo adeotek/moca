@@ -179,7 +179,7 @@ func curlVerdict(ws []Word, conf pathFunc) autoVerdict {
 					return c.next()
 				}
 				switch {
-				case strings.IndexByte("dFTK", ch) >= 0:
+				case strings.IndexByte("dFTK:", ch) >= 0:
 					return autoAsk
 				case ch == 'X':
 					if !getVerb(val()) {
@@ -308,6 +308,7 @@ func wgetVerdict(ws []Word, conf pathFunc) autoVerdict {
 					continue
 				default:
 					v = v.and(autoUnsure) // -o/-a logs, -i, -r, -x, … and unknown letters
+					continue
 				}
 				break
 			}

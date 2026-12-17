@@ -59,6 +59,11 @@ func TestHelperProcess(t *testing.T) {
 			if mode == "noisy" {
 				out.Encode(map[string]any{"jsonrpc": "2.0", "id": 999, "method": "ping"}) // server→client request
 			}
+			if mode == "burstping" {
+				for i := 0; i < 20; i++ {
+					out.Encode(map[string]any{"jsonrpc": "2.0", "id": 1000 + i, "method": "ping"})
+				}
+			}
 		case "tools/list":
 			var p struct {
 				Cursor string `json:"cursor"`
@@ -81,6 +86,10 @@ func TestHelperProcess(t *testing.T) {
 		case "tools/call":
 			if mode == "crashcall" {
 				os.Exit(5)
+			}
+			if mode == "oversize" {
+				fmt.Println(strings.Repeat("x", 4096))
+				continue
 			}
 			if mode == "hangcall" {
 				continue
@@ -212,5 +221,85 @@ func TestStdioWriteEPIPE(t *testing.T) {
 	}
 	if !errors.Is(err, errTransportDead) {
 		t.Fatalf("the exit error must wrap errTransportDead: %v", err)
+	}
+}
+
+// H-29: an oversized stdout line (bufio.ErrTooLong) must fail pending and
+// subsequent calls immediately and kill the child rather than hanging until
+// CallTimeout.
+func TestStdioOversizedStdoutLineFailsPromptly(t *testing.T) {
+	old := maxStdioLine
+	maxStdioLine = 1024
+	defer func() { maxStdioLine = old }()
+
+	tr, err := startStdio(context.Background(), "fake", fakeServer("oversize"), os.Environ())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tr.Close()
+	if err := initialize(context.Background(), tr); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	start := time.Now()
+	_, err = tr.Call(ctx, "tools/call", map[string]any{"name": "read_doc"})
+	if err == nil || !errors.Is(err, errTransportDead) || !errors.Is(err, bufio.ErrTooLong) {
+		t.Fatalf("oversized line: want errTransportDead + bufio.ErrTooLong, got %v", err)
+	}
+	if time.Since(start) > 3*time.Second {
+		t.Fatalf("oversized line took too long: %v", time.Since(start))
+	}
+	// Subsequent calls fail immediately as errNotSent + errTransportDead.
+	_, err = tr.Call(ctx, "tools/call", map[string]any{"name": "read_doc"})
+	if !errors.Is(err, errNotSent) || !errors.Is(err, errTransportDead) {
+		t.Fatalf("subsequent call after ErrTooLong: got %v", err)
+	}
+}
+
+// M-32: a failed stdin write when the child stays alive must not hang until
+// CallTimeout — it bounds the wait with exitGrace and returns errNotSent +
+// errTransportDead (EffectNotStarted).
+func TestStdioWriteFailureOnLiveChildIsBoundedAndNotSent(t *testing.T) {
+	tr, err := startStdio(context.Background(), "fake", fakeServer("hangcall"), os.Environ())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tr.Close()
+	st := tr.(*stdioTransport)
+	// Close stdin without killing the child: child stays blocked or exits;
+	// replace stdin with a closed pipe so write fails immediately while the
+	// subprocess itself keeps running.
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pr.Close()
+	pw.Close()
+	origStdin := st.stdin
+	st.stdin = pw
+	defer origStdin.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	start := time.Now()
+	_, err = tr.Call(ctx, "tools/call", map[string]any{"name": "read_doc"})
+	if time.Since(start) > 3*time.Second {
+		t.Fatalf("write error hung: %v", time.Since(start))
+	}
+	if !errors.Is(err, errNotSent) || !errors.Is(err, errTransportDead) {
+		t.Fatalf("want errNotSent + errTransportDead, got %v", err)
+	}
+	if fact := mcpCallFact(err); fact.Outcome != "not_started" {
+		t.Fatalf("fact = %+v, want not_started", fact)
+	}
+}
+
+// L-20: server→client requests (ping) are answered asynchronously off readLoop.
+func TestStdioBurstServerPingsDoNotDeadlock(t *testing.T) {
+	c := dial(t, fakeServer("burstping"))
+	tools, err := c.listTools(context.Background())
+	if err != nil || len(tools) != 2 {
+		t.Fatalf("burstping listTools: %v %v", tools, err)
 	}
 }

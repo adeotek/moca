@@ -435,3 +435,57 @@ func TestIndexSaveMergesConcurrentWriters(t *testing.T) {
 		t.Fatalf("temp files left behind: %v", left)
 	}
 }
+
+// M-31: a stale idle-timer callback that fired before a re-arm must not close
+// the server when it acquires st.mu after timerGen advanced.
+func TestIdleTimerStaleCallbackIgnored(t *testing.T) {
+	ix, _ := LoadIndex(filepath.Join(t.TempDir(), "ix.json"))
+	m := NewManager(map[string]config.MCPServer{"s": {Command: "noop"}}, 10*time.Millisecond, ix, Options{})
+	defer m.Close()
+
+	st := m.servers["s"]
+	st.mu.Lock()
+	st.cl = &client{t: &recTransport{}, name: "s"}
+	m.armTimer("s", st) // T1 armed with gen=1
+	// Hold st.mu past m.idle so T1 fires and blocks on st.mu.Lock().
+	time.Sleep(40 * time.Millisecond)
+	// Re-arm with a long idle (gen=2) before releasing st.mu.
+	m.idle = time.Hour
+	m.armTimer("s", st)
+	st.mu.Unlock()
+
+	// Give T1's goroutine time to acquire st.mu and observe timerGen != 1.
+	time.Sleep(40 * time.Millisecond)
+	st.mu.Lock()
+	alive := st.cl != nil
+	st.mu.Unlock()
+	if !alive {
+		t.Fatal("stale idle timer callback closed the active server")
+	}
+}
+
+// L-20: pre-cancelled contexts in ensure/IndexAll must not spawn subprocesses.
+func TestPreCancelledContextDoesNotSpawn(t *testing.T) {
+	skipWindows(t)
+	s, starts := crashingServer(t, "")
+	ix, _ := LoadIndex(filepath.Join(t.TempDir(), "ix.json"))
+	m := NewManager(map[string]config.MCPServer{"docs": s}, time.Minute, ix, Options{BaseEnv: os.Environ()})
+	defer m.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	if _, _, err := m.Call(ctx, "docs", "read_doc", nil); err == nil {
+		t.Fatal("Call with cancelled ctx must fail")
+	}
+	if _, err := m.Describe(ctx, "docs", "read_doc"); err == nil {
+		t.Fatal("Describe with cancelled ctx must fail")
+	}
+	_, errs := m.IndexAll(ctx)
+	if errs["docs"] == nil {
+		t.Fatal("IndexAll with cancelled ctx must report error")
+	}
+	if got := starts(); got != 0 {
+		t.Fatalf("pre-cancelled context spawned %d subprocess(es), want 0", got)
+	}
+}

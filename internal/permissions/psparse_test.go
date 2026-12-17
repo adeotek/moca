@@ -1,7 +1,10 @@
 package permissions
 
 import (
+	"bufio"
 	"encoding/json"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -201,11 +204,25 @@ func TestWindowsParseErrors(t *testing.T) {
 // TestWindowsParseResponseCap: a reply that exceeds the cap is refused, not buffered.
 func TestWindowsParseResponseCap(t *testing.T) {
 	l := &limitedBuf{max: 32}
-	if _, err := l.Write([]byte(strings.Repeat("x", 33))); err != nil {
-		t.Fatalf("write: %v", err)
+	n, err := io.Copy(l, strings.NewReader(strings.Repeat("x", 100)))
+	if err != nil || n != 100 {
+		t.Fatalf("io.Copy into limitedBuf: n=%d err=%v, want n=100 err=nil", n, err)
 	}
 	if !l.over {
 		t.Error("over = false, want true for a reply over the cap")
+	}
+	if l.buf.Len() > l.max {
+		t.Errorf("buffered %d bytes, want <= %d", l.buf.Len(), l.max)
+	}
+	// readLineLimited rejects an oversized line without buffering past max.
+	r := bufio.NewReaderSize(strings.NewReader(strings.Repeat("a", 128)+"\n"), 16)
+	if _, err := readLineLimited(r, 64); !errors.Is(err, errPSTooLarge) {
+		t.Fatalf("readLineLimited(128, max=64): err=%v, want errPSTooLarge", err)
+	}
+	r2 := bufio.NewReaderSize(strings.NewReader("{\"ok\":true}\n"), 16)
+	got, err := readLineLimited(r2, 64)
+	if err != nil || string(got) != "{\"ok\":true}\n" {
+		t.Fatalf("readLineLimited(small): got=%q err=%v", got, err)
 	}
 	if _, err := decodePS([]byte(`{"e":[],"dyn":false,"w":[],"c":[]}`)); err != nil {
 		t.Errorf("empty script: %v, want no error", err)

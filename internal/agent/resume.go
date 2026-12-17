@@ -103,7 +103,11 @@ func Resume(o StartOptions, path string) (*Agent, error) {
 		}
 		effort = e
 	}
-	st, err := prepare(o, h.Workdir, false, h.SpillDir)
+	resumeModel := ""
+	if o.Model == "" {
+		resumeModel = stored
+	}
+	st, err := prepare(o, h.Workdir, false, h.SpillDir, resumeModel)
 	if err != nil {
 		var se *StartError
 		if errors.As(err, &se) {
@@ -148,7 +152,7 @@ func Resume(o StartOptions, path string) (*Agent, error) {
 	if mode == config.CodemodeOn {
 		if perr := session.ProbeJournalOwnership(path); perr != nil {
 			w.Close()
-			return nil, fmt.Errorf("%s: codemode mode is on, so resume needs verified exclusive changeset-journal ownership: %w", filepath.Base(path), perr)
+			return nil, &StartError{fmt.Errorf("%s: codemode mode is on, so resume needs verified exclusive changeset-journal ownership: %w", filepath.Base(path), perr)}
 		}
 	}
 	// Journal reconciliation runs before generic Repair in every mode, under

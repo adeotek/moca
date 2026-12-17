@@ -147,6 +147,148 @@ func relGlob(s string) bool {
 	return true
 }
 
+// relGlobOK reports whether s is a relative wildcard pattern whose static
+// directory prefix before the first glob component resolves inside the
+// confinement for reading. A symlinked prefix pointing outside (e.g.
+// `/work/sub -> /etc` with `cat sub/passw?`) fails closed.
+func relGlobOK(s string, conf pathFunc) bool {
+	if !relGlob(s) {
+		return false
+	}
+	trimmed := strings.Trim(s, `"'`)
+	comps := strings.FieldsFunc(trimmed, func(r rune) bool { return r == '/' || r == '\\' })
+	var static []string
+	for _, c := range comps {
+		if strings.ContainsAny(c, "*?[") {
+			break
+		}
+		static = append(static, c)
+	}
+	prefix := "."
+	if len(static) > 0 {
+		prefix = strings.Join(static, "/")
+	}
+	return readOK(conf(prefix, false))
+}
+
+func makeVerdict(ws []Word, conf pathFunc) autoVerdict {
+	v := autoAllow
+	afterDash := false
+	for i := 1; i < len(ws); i++ {
+		w := ws[i]
+		t := w.Text
+		if !w.Literal {
+			v = v.and(autoUnsure)
+			continue
+		}
+		switch {
+		case !afterDash && t == "--":
+			afterDash = true
+			continue
+		case !afterDash && strings.HasPrefix(t, "--"):
+			name, val, eq := strings.Cut(t, "=")
+			switch {
+			case longIs(name, "--file") || longIs(name, "--makefile"):
+				var f Word
+				if eq {
+					f = Word{Text: val, Literal: true}
+				} else if i+1 < len(ws) {
+					i++
+					f = ws[i]
+				}
+				if !f.Literal || f.Text == "-" {
+					return autoAsk
+				}
+				if !readOK(conf(f.Text, false)) {
+					v = v.and(autoUnsure)
+				}
+			case longIs(name, "--eval"):
+				v = v.and(autoUnsure)
+				if !eq && i+1 < len(ws) {
+					i++
+				}
+			case longIs(name, "--directory"):
+				var d Word
+				if eq {
+					d = Word{Text: val, Literal: true}
+				} else if i+1 < len(ws) {
+					i++
+					d = ws[i]
+				}
+				if !d.Literal || d.Text == "" || !readOK(conf(d.Text, false)) {
+					v = v.and(autoUnsure)
+				}
+			case longIn(name, makeArgLong):
+				if !eq && i+1 < len(ws) {
+					i++
+					if !ws[i].Literal || !readOK(conf(ws[i].Text, false)) {
+						v = v.and(autoUnsure)
+					}
+				}
+			}
+		case !afterDash && strings.HasPrefix(t, "-") && len(t) > 1:
+			cluster := t[1:]
+			for k := 0; k < len(cluster); k++ {
+				c, rest := cluster[k], cluster[k+1:]
+				switch c {
+				case 'f':
+					var f Word
+					if rest != "" {
+						f = Word{Text: rest, Literal: true}
+					} else if i+1 < len(ws) {
+						i++
+						f = ws[i]
+					}
+					if !f.Literal || f.Text == "-" {
+						return autoAsk
+					}
+					if !readOK(conf(f.Text, false)) {
+						v = v.and(autoUnsure)
+					}
+					k = len(cluster)
+				case 'E':
+					v = v.and(autoUnsure)
+					if rest == "" && i+1 < len(ws) {
+						i++
+					}
+					k = len(cluster)
+				case 'C':
+					var d Word
+					if rest != "" {
+						d = Word{Text: rest, Literal: true}
+					} else if i+1 < len(ws) {
+						i++
+						d = ws[i]
+					}
+					if !d.Literal || d.Text == "" || !readOK(conf(d.Text, false)) {
+						v = v.and(autoUnsure)
+					}
+					k = len(cluster)
+				case 'I', 'o', 'W':
+					if rest == "" && i+1 < len(ws) {
+						i++
+						if !ws[i].Literal || !readOK(conf(ws[i].Text, false)) {
+							v = v.and(autoUnsure)
+						}
+					}
+					k = len(cluster)
+				}
+			}
+		case strings.Contains(t, "="):
+			name, val, _ := strings.Cut(t, "=")
+			op := name
+			name = strings.TrimSpace(strings.TrimRight(strings.TrimSpace(name), ":+?!"))
+			if strings.Contains(op, "!") || makeCodeVars[name] || strings.Contains(val, "$(") || strings.Contains(val, "${") {
+				return autoAsk
+			}
+			if !plainMakeValue(val, false) {
+				v = v.and(autoUnsure)
+			}
+		}
+	}
+	return v.and(readCheck(ws, 1, conf))
+}
+
 func toolVerdict(ws []Word, lower string, conf pathFunc) autoVerdict {
 	switch {
 	case isInterpreter(lower):
@@ -174,15 +316,7 @@ func toolVerdict(ws []Word, lower string, conf pathFunc) autoVerdict {
 	case "go":
 		return goVerdict(ws, conf)
 	case "make":
-		for _, f := range optValues(ws, 1, "f", []string{"--file", "--makefile"}) {
-			if !f.Literal || f.Text == "-" {
-				return autoAsk // a makefile read from stdin is code from a pipe
-			}
-		}
-		if hasOpt(ws, 1, "E", "--eval") {
-			return autoUnsure
-		}
-		return readCheck(ws, 1, conf)
+		return makeVerdict(ws, conf)
 	case "pytest", "py.test":
 		return buildWithWrites(ws, 1, conf, "", []string{"--basetemp", "--junitxml", "--junit-xml", "--result-log", "--report-log"})
 	case "cargo":

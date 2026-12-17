@@ -105,12 +105,50 @@ func startUpdate(id, cwd string, call llm.ToolCall) ToolCall {
 	u := ToolCall{SessionUpdate: updToolCall, ToolCallID: id, Name: call.Name, Title: toolTitle(call.Name, in, ok),
 		Kind: toolKind(call.Name), Status: statusInProgress}
 	if ok {
-		u.RawInput = call.Input
+		u.RawInput = capRawInput(call.Input, outputCap)
 		if in.Path != "" && call.Name != "web" && call.Name != "mcp" {
 			u.Locations = []ToolCallLocation{{Path: absPath(cwd, in.Path)}}
 		}
 	}
 	return u
+}
+
+// capRawInput bounds rawInput JSON so a large write/edit call cannot emit an
+// oversized JSON-RPC frame (F-7). Inputs within limit pass through unchanged;
+// larger JSON objects have their string fields capped at limit, and anything
+// that still exceeds 2*limit+512 is omitted.
+func capRawInput(raw json.RawMessage, limit int) json.RawMessage {
+	if len(raw) <= limit {
+		return raw
+	}
+	var obj map[string]any
+	if json.Unmarshal(raw, &obj) != nil {
+		return nil
+	}
+	capJSONValue(obj, limit)
+	b, err := json.Marshal(obj)
+	if err != nil || len(b) > 2*limit+512 {
+		return nil
+	}
+	return b
+}
+
+func capJSONValue(v any, limit int) any {
+	switch x := v.(type) {
+	case string:
+		return capHead(x, limit)
+	case map[string]any:
+		for k, val := range x {
+			x[k] = capJSONValue(val, limit)
+		}
+		return x
+	case []any:
+		for i, val := range x {
+			x[i] = capJSONValue(val, limit)
+		}
+		return x
+	}
+	return v
 }
 
 // endUpdate reports a finished call: a diff for write/edit, the summary for

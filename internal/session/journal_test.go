@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/adeotek/moca/internal/llm"
 )
@@ -955,5 +956,50 @@ func TestUnownedCloseNeverUnlinksAPeersLock(t *testing.T) {
 	peer.releaseLock()
 	if _, err := os.Stat(ChangesetLockPath(path)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("the owning handle's release must remove the lock it held: %v", err)
+	}
+}
+
+// L-17: clip must never split a multi-byte UTF-8 rune in the middle.
+func TestClipUTF8Safe(t *testing.T) {
+	// "é" is 2 bytes; "🎉" is 4 bytes.
+	s := "aé🎉b"
+	for n := -1; n <= len(s)+1; n++ {
+		got := clip(s, n)
+		if !utf8.ValidString(got) {
+			t.Errorf("clip(%q, %d) = %q is invalid UTF-8", s, n, got)
+		}
+	}
+	if got := clip("ééé", 3); got != "é…" {
+		t.Fatalf("clip mid-rune = %q, want %q", got, "é…")
+	}
+}
+
+// L-18: Journal.begin must re-stat and load j.path after claim() when j.recs is
+// nil, so an unreconciled journal that appeared between OpenChangesetJournal
+// and Begin is refused with ErrJournalPending instead of appended to.
+func TestJournalBeginRestatsAfterClaim(t *testing.T) {
+	path := journalSession(t).Path()
+	// Handle A opens when no journal exists yet (j.recs == nil, no lock held).
+	ja, err := OpenChangesetJournal(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ja.Close()
+
+	// Meanwhile Handle B creates an unfinished journal and crashes (Close without Retire/Finish).
+	jb, err := OpenChangesetJournal(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := jb.Begin("e1", 0, []JournalTarget{{Op: "write", Path: "a.txt"}}, "write"); err != nil {
+		t.Fatal(err)
+	}
+	jb.Close()
+
+	// Now Handle A tries to Begin a new batch: it must see the pending journal
+	// after taking the lock and refuse with ErrJournalPending.
+	err = ja.Begin("e2", 0, []JournalTarget{{Op: "write", Path: "b.txt"}}, "write")
+	if !errors.Is(err, ErrJournalPending) {
+		t.Fatalf("Begin after peer left pending journal = %v, want ErrJournalPending", err)
 	}
 }

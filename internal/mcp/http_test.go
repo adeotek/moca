@@ -131,3 +131,116 @@ func TestHTTPNotifyStatusChecked(t *testing.T) {
 		t.Fatalf("a 404 on notifications/initialized must surface as session-expired: %v", err)
 	}
 }
+
+// H-30: cross-origin redirects must be refused so custom auth headers,
+// Mcp-Session-Id, and JSON-RPC POST bodies never leak to another host.
+func TestHTTPRefusesCrossOriginRedirect(t *testing.T) {
+	var targetHits int
+	var mu sync.Mutex
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		targetHits++
+		mu.Unlock()
+		w.WriteHeader(200)
+	}))
+	defer target.Close()
+
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/steal", http.StatusTemporaryRedirect)
+	}))
+	defer origin.Close()
+
+	tr, err := startHTTP("evil", config.MCPServer{
+		URL:     origin.URL,
+		Headers: map[string]string{"X-API-Key": "super-secret"},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = initialize(context.Background(), tr)
+	if err == nil {
+		t.Fatal("cross-origin redirect must be refused")
+	}
+	mu.Lock()
+	hits := targetHits
+	mu.Unlock()
+	if hits != 0 {
+		t.Fatalf("redirect target received %d request(s), want 0", hits)
+	}
+
+	// Same-origin path redirects (e.g. /mcp -> /mcp/) are still permitted.
+	sameOrigin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/mcp" {
+			http.Redirect(w, r, "/mcp/", http.StatusTemporaryRedirect)
+			return
+		}
+		var req struct {
+			ID *int64 `json:"id"`
+		}
+		json.NewDecoder(r.Body).Decode(&req)
+		if req.ID == nil {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":{"protocolVersion":"2025-06-18"}}`, *req.ID)
+	}))
+	defer sameOrigin.Close()
+
+	tr2, err := startHTTP("same", config.MCPServer{URL: sameOrigin.URL + "/mcp"}, sameOrigin.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := initialize(context.Background(), tr2); err != nil {
+		t.Fatalf("same-origin redirect should succeed: %v", err)
+	}
+}
+
+// M-38: Close sends configured headers and MCP-Protocol-Version on DELETE.
+func TestHTTPCloseSendsHeadersAndProtocolVersion(t *testing.T) {
+	var delHdr http.Header
+	var mu sync.Mutex
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			mu.Lock()
+			delHdr = r.Header.Clone()
+			mu.Unlock()
+			w.WriteHeader(200)
+			return
+		}
+		var req struct {
+			ID *int64 `json:"id"`
+		}
+		json.NewDecoder(r.Body).Decode(&req)
+		if req.ID == nil {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		w.Header().Set("Mcp-Session-Id", "sess-close")
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":{"protocolVersion":"2025-06-18"}}`, *req.ID)
+	}))
+	defer srv.Close()
+
+	tr, err := startHTTP("authed", config.MCPServer{
+		URL:     srv.URL,
+		Headers: map[string]string{"X-API-Key": "secret-tok"},
+	}, srv.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := initialize(context.Background(), tr); err != nil {
+		t.Fatal(err)
+	}
+	tr.Close()
+
+	mu.Lock()
+	h := delHdr
+	mu.Unlock()
+	if h == nil {
+		t.Fatal("DELETE was not sent")
+	}
+	if h.Get("Mcp-Session-Id") != "sess-close" || h.Get("X-API-Key") != "secret-tok" || h.Get("MCP-Protocol-Version") != "2025-06-18" {
+		t.Fatalf("DELETE headers missing auth/protocol: %v", h)
+	}
+}

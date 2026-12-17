@@ -348,3 +348,36 @@ func TestUpdateSeedSkillsMirrorsTheEmbeddedBundle(t *testing.T) {
 		t.Fatalf("deleted reference was not restored: %v", err)
 	}
 }
+
+// L-17: UpdateSeedSkills must check symlinks on nested subdirectories (such as
+// references/) and target files, not just the top-level skill directory, so it
+// never writes through a nested symlink.
+func TestUpdateSeedSkillsSkipsNestedSymlink(t *testing.T) {
+	dir := t.TempDir()
+	outside := t.TempDir()
+	skillDir := filepath.Join(dir, "rtk")
+	if err := os.MkdirAll(skillDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("v1 skill\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(skillDir, "references")); err != nil {
+		t.Skip("symlinks unavailable:", err)
+	}
+
+	ups, err := updateSeedSkills(updateFSFixture(), dir, false)
+	if err != nil || len(ups) != 1 {
+		t.Fatalf("ups=%+v err=%v", ups, err)
+	}
+	if ups[0].Skipped != "symlink" || len(ups[0].Changed) != 0 {
+		t.Fatalf("expected nested symlink skill to be skipped untouched, got %+v", ups[0])
+	}
+	if ents, _ := os.ReadDir(outside); len(ents) != 0 {
+		t.Fatalf("wrote through nested symlink into outside dir: %v", ents)
+	}
+	// Pre-check skips the whole skill before touching SKILL.md either.
+	if got := readFile(t, filepath.Join(skillDir, "SKILL.md")); got != "v1 skill\n" {
+		t.Fatalf("SKILL.md modified despite nested symlink: %q", got)
+	}
+}

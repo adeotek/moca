@@ -45,11 +45,12 @@ type Options struct {
 // state is one configured server's lifecycle: nothing runs until the first
 // describe/call (or an index-missing search); the idle timer stops it.
 type state struct {
-	mu    sync.Mutex
-	cfg   config.MCPServer
-	cl    *client
-	tools []Tool
-	timer *time.Timer
+	mu       sync.Mutex
+	cfg      config.MCPServer
+	cl       *client
+	tools    []Tool
+	timer    *time.Timer
+	timerGen uint64
 	// failErr/failedAt remember the last failed start (set only when the
 	// caller's own context was still live) for search's backoff.
 	failErr  error
@@ -78,7 +79,7 @@ type Manager struct {
 
 func NewManager(servers map[string]config.MCPServer, idle time.Duration, ix *Index, o Options) *Manager {
 	if o.HTTP == nil {
-		o.HTTP = &http.Client{Timeout: defaultHTTPTimeout}
+		o.HTTP = &http.Client{Timeout: defaultHTTPTimeout, CheckRedirect: mcpCheckRedirect}
 	}
 	if o.HandshakeTimeout <= 0 {
 		o.HandshakeTimeout = defaultHandshakeTimeout
@@ -139,6 +140,9 @@ func (m *Manager) ensure(ctx context.Context, name string, st *state) error {
 	}
 	if m.closed.Load() {
 		return errors.New("mcp manager is closed")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	hctx, cancel := context.WithTimeout(ctx, m.o.HandshakeTimeout)
 	defer cancel()
@@ -245,9 +249,14 @@ func (m *Manager) armTimer(name string, st *state) {
 	if st.timer != nil {
 		st.timer.Stop()
 	}
+	st.timerGen++
+	gen := st.timerGen
 	st.timer = time.AfterFunc(m.idle, func() {
 		st.mu.Lock()
 		defer st.mu.Unlock()
+		if st.timerGen != gen {
+			return
+		}
 		if st.busy == 0 && st.cl != nil {
 			slog.Info("mcp server idle stop", "server", name)
 			st.cl.t.Close()
@@ -373,6 +382,7 @@ func (m *Manager) Call(ctx context.Context, server, tool string, args json.RawMe
 			return CallResult{}, Tool{}, &notStartedError{err: &unknownToolError{server: server, tool: tool}}
 		}
 		st.busy++
+		st.timerGen++
 		if st.timer != nil {
 			st.timer.Stop()
 		}
@@ -430,6 +440,10 @@ func (m *Manager) Call(ctx context.Context, server, tool string, args json.RawMe
 func (m *Manager) IndexAll(ctx context.Context) (map[string]int, map[string]error) {
 	counts, errs := map[string]int{}, map[string]error{}
 	for _, n := range m.Servers() {
+		if err := ctx.Err(); err != nil {
+			errs[n] = err
+			break
+		}
 		st := m.servers[n]
 		st.mu.Lock()
 		err := m.ensure(ctx, n, st)
@@ -439,6 +453,9 @@ func (m *Manager) IndexAll(ctx context.Context) (map[string]int, map[string]erro
 		st.mu.Unlock()
 		if err != nil {
 			errs[n] = err
+			if ctx.Err() != nil {
+				break
+			}
 		}
 	}
 	return counts, errs
@@ -448,6 +465,7 @@ func (m *Manager) Close() {
 	m.closed.Store(true)
 	for _, st := range m.servers {
 		st.mu.Lock()
+		st.timerGen++
 		if st.timer != nil {
 			st.timer.Stop()
 		}

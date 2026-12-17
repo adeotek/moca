@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/adeotek/moca/internal/llm"
@@ -142,7 +143,9 @@ type completionsChunk struct {
 		} `json:"prompt_tokens_details"`
 	} `json:"usage"`
 	Error *struct {
-		Message string `json:"message"`
+		Message string          `json:"message"`
+		Type    string          `json:"type"`
+		Code    json.RawMessage `json:"code"`
 	} `json:"error"`
 }
 
@@ -184,13 +187,17 @@ func (a *completionsAdapter) Stream(ctx context.Context, req llm.Request, emit f
 			return fmt.Errorf("openai-completions: bad chunk: %w", err)
 		}
 		if ch.Error != nil {
-			return fmt.Errorf("openai-completions: %s", ch.Error.Message)
+			return openaiStreamError("openai-completions", ch.Error.Code, ch.Error.Type, ch.Error.Message)
 		}
 		if u := ch.Usage; u != nil {
-			out.Usage = llm.Usage{Input: u.Prompt - u.Details.Cached, CacheRead: u.Details.Cached, Output: u.Completion}
+			out.Usage = llm.Usage{Input: max(0, u.Prompt-u.Details.Cached), CacheRead: u.Details.Cached, Output: u.Completion}
 		}
 		for _, c := range ch.Choices {
-			if r := c.Delta.ReasoningContent + c.Delta.Reasoning; r != "" {
+			r := c.Delta.ReasoningContent
+			if r == "" {
+				r = c.Delta.Reasoning
+			}
+			if r != "" {
 				thinking.WriteString(r)
 				emit(llm.Event{Type: llm.EventThinking, Text: r})
 			}
@@ -271,4 +278,55 @@ func openaiOverflow(err error) error {
 		return fmt.Errorf("%w: %s", ErrContextOverflow, he.Body)
 	}
 	return err
+}
+
+// parseErrorCode decodes an SSE error object's `code` field, which OpenAI
+// emits as a string ("context_length_exceeded", "rate_limit_exceeded") and
+// OpenRouter/gateways emit as an HTTP status integer (429, 500, 502).
+func parseErrorCode(raw json.RawMessage) (str string, status int) {
+	if len(raw) == 0 {
+		return "", 0
+	}
+	var n int
+	if json.Unmarshal(raw, &n) == nil {
+		return strconv.Itoa(n), n
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		if n, err := strconv.Atoi(s); err == nil {
+			return s, n
+		}
+		return s, 0
+	}
+	return "", 0
+}
+
+// openaiStreamError classifies an in-stream SSE error object consistently
+// across completions and responses: context overflow becomes ErrContextOverflow
+// (triggering compaction), rate-limit and server errors become retryable
+// *HTTPError, and everything else stays a non-retryable error.
+func openaiStreamError(proto string, codeRaw json.RawMessage, errType, msg string) error {
+	code, status := parseErrorCode(codeRaw)
+	if code == "context_length_exceeded" ||
+		strings.Contains(msg, "context_length_exceeded") ||
+		strings.Contains(msg, "maximum context length") {
+		return fmt.Errorf("%w: %s", ErrContextOverflow, msg)
+	}
+	if status == http.StatusRequestTimeout || status == http.StatusTooManyRequests || status >= 500 {
+		return &HTTPError{Status: status, Body: msg}
+	}
+	switch {
+	case code == "rate_limit_exceeded" || errType == "rate_limit_exceeded" ||
+		code == "rate_limit_error" || errType == "rate_limit_error":
+		return &HTTPError{Status: http.StatusTooManyRequests, Body: msg}
+	case code == "server_error" || errType == "server_error" ||
+		code == "overloaded_error" || errType == "overloaded_error" ||
+		code == "internal_error" || errType == "internal_error" ||
+		code == "service_unavailable":
+		return &HTTPError{Status: http.StatusInternalServerError, Body: msg}
+	}
+	if code != "" {
+		return fmt.Errorf("%s: %s: %s", proto, code, msg)
+	}
+	return fmt.Errorf("%s: %s", proto, msg)
 }

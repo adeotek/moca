@@ -288,6 +288,12 @@ type displayMCP struct {
 }
 
 func (d *displayMCP) Run(ctx context.Context, _ *Env, _ json.RawMessage) Result {
+	if d.fact.Outcome != EffectNotStarted && d.fact.Outcome != EffectRefused {
+		if err := MCPBeforeDispatch(ctx); err != nil {
+			ReportMCPFact(ctx, MCPFact{Outcome: EffectRefused})
+			return Result{Content: "refused: " + err.Error(), IsError: true}
+		}
+	}
 	ReportMCPFact(ctx, d.fact)
 	return Result{Content: d.content}
 }

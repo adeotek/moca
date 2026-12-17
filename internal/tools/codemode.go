@@ -826,27 +826,15 @@ func (l *liveLane) mcpCall(ctx context.Context, raw json.RawMessage) (json.RawMe
 				Outcome: l.rows[idx].Outcome, Cause: l.rows[idx].Cause, Elapsed: time.Since(began)})
 		}()
 	}
-	if err := l.beginJournal("MCP call"); err != nil {
-		l.rows[idx].Outcome, l.rows[idx].Cause = effectRefused, "journal"
-		return nil, &codemode.CallError{Class: "refused", Message: err.Error()}
-	}
-	if err := l.env.Journal.EffectIntent(JournalEffect{Seq: id.Seq, Op: "mcp"}); err != nil {
-		l.rows[idx].Outcome, l.rows[idx].Cause = effectRefused, "journal"
-		return nil, &codemode.CallError{Class: "refused", Message: fmt.Sprintf(
-			"the crash journal could not record this MCP call's intent (%v); it was not made", err)}
-	}
-	l.intentSeqs[id.Seq] = true
 	input, err := json.Marshal(map[string]any{"action": "call", "server": a.Server, "tool": a.Tool, "args": a.Args})
 	if err != nil {
 		l.rows[idx].Outcome = effectNotStarted
 		return nil, &codemode.CallError{Class: "invalid_args", Message: "tools.mcp.call: " + err.Error()}
 	}
-	// The last admission before the request leaves: a message queued while
-	// the intent was being written stops the call, and its row says refused
-	// rather than not_started — the call was admitted and then stopped (§4.2).
+	// The admission check before entering the proxy: a message queued before
+	// dispatch stops the call without touching the journal (§4.2).
 	if cause := Interrupted(ctx, l.env); cause != "" {
 		l.rows[idx].Outcome, l.rows[idx].Cause = effectRefused, effectCause(cause)
-		l.recordOutcome(id, "mcp", effectRefused, effectCause(cause))
 		return nil, &codemode.CallError{Class: "cancelled", Message: stoppedText(cause) + "; the MCP call was not made"}
 	}
 	// The proxy's own approval question is the last consent point: a message
@@ -854,7 +842,7 @@ func (l *liveLane) mcpCall(ctx context.Context, raw json.RawMessage) (json.RawMe
 	// call is refused before it reaches the server (§4.2) — the same
 	// after-the-answer rule the shell's question gets.
 	env := *l.env
-	// The live lane journals this effect itself around the proxy call: the
+	// The live lane journals this effect itself via WithMCPBeforeDispatch: the
 	// proxy must not journal a second time inside it (P6b's direct path).
 	env.Journal, env.JournalRequired = nil, false
 	invalidated := ""
@@ -868,10 +856,48 @@ func (l *liveLane) mcpCall(ctx context.Context, raw json.RawMessage) (json.RawMe
 			return a
 		}
 	}
+	// The pre-dispatch barrier runs inside the proxy after validation,
+	// server startup, and user approval, immediately before tools/call leaves
+	// the process — so a crash during an approval prompt or a denied/invalid
+	// call leaves no orphan EffectIntent in the crash journal (L-7).
+	var barrier bool
+	var barrierCause string
+	var barrierErr error
+	beforeDispatch := func() error {
+		if cause := Interrupted(ctx, l.env); cause != "" {
+			barrier, barrierCause = true, cause
+			barrierErr = fmt.Errorf("%s; the MCP call was not made", stoppedText(cause))
+			l.rows[idx].Outcome, l.rows[idx].Cause = effectRefused, effectCause(cause)
+			return barrierErr
+		}
+		if err := l.beginJournal("MCP call"); err != nil {
+			barrier = true
+			barrierErr = err
+			l.rows[idx].Outcome, l.rows[idx].Cause = effectRefused, "journal"
+			return err
+		}
+		if err := l.env.Journal.EffectIntent(JournalEffect{Seq: id.Seq, Op: "mcp"}); err != nil {
+			barrier = true
+			barrierErr = fmt.Errorf("the crash journal could not record this MCP call's intent (%v); it was not made", err)
+			l.rows[idx].Outcome, l.rows[idx].Cause = effectRefused, "journal"
+			return barrierErr
+		}
+		l.intentSeqs[id.Seq] = true
+		return nil
+	}
 	// The proxy reports the host fact the model-facing text cannot carry:
 	// whether the invocation reached the server at all.
 	var fact MCPFact
-	res := env.MCP.Run(WithMCPFact(ctx, func(f MCPFact) { fact = f }), &env, input)
+	callCtx := WithMCPFact(ctx, func(f MCPFact) { fact = f })
+	callCtx = WithMCPBeforeDispatch(callCtx, beforeDispatch)
+	res := env.MCP.Run(callCtx, &env, input)
+	if barrier {
+		class := "refused"
+		if barrierCause != "" {
+			class = "cancelled"
+		}
+		return nil, &codemode.CallError{Class: class, Message: barrierErr.Error()}
+	}
 	outcome, cause := settleMCP(ctx, fact)
 	if invalidated != "" && (outcome == effectRefused || outcome == effectNotStarted) {
 		b := invalidated

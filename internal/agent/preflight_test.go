@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 
@@ -122,5 +123,75 @@ func TestDeterministicCompactionReducesAndPersists(t *testing.T) {
 	c, _ := session.LatestCompaction(entries)
 	if c == nil || !strings.Contains(c.Summary, "deterministic compaction fallback") {
 		t.Fatalf("no deterministic compaction entry: %+v", c)
+	}
+}
+
+// H-24: fixedOverhead must account for prior compaction summaries and the
+// calibrated charsPerToken ratio, so mutable dense history cannot trip the
+// fixed-overhead escape hatch and bypass the 80% hard ceiling.
+func TestFixedOverheadIncludesCompactionSummaryAndCalibratedRatio(t *testing.T) {
+	const model100K = `"m":{"contextWindow":100000,"maxOutputTokens":4096}`
+	a, _, _ := startTestWith(t, newScript(t), "", model100K)
+	// Calibrate to dense 1 char/token (e.g. CJK/JSON) and plant a 30K-byte
+	// prior summary plus a 60K-byte live assistant message (~90K history tokens,
+	// ~10K real fixed overhead, well below the 80K ceiling).
+	a.mu.Lock()
+	a.charsPerToken = 1.0
+	a.mu.Unlock()
+	kept, err := a.append(session.Entry{Type: session.TypeMessage, Message: &llm.Message{
+		Role:    llm.RoleAssistant,
+		Content: []llm.ContentBlock{{Type: llm.BlockText, Text: strings.Repeat("a", 60_000)}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.append(session.Entry{Type: session.TypeCompaction, Compaction: &session.Compaction{
+		Summary:          strings.Repeat("s", 30_000),
+		FirstKeptEntryID: kept.ID,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	est := a.ContextTokens()
+	b := a.Budget() // ceiling = 80_000
+	if est <= b.Ceiling() {
+		t.Fatalf("setup: estimate %d must exceed ceiling %d", est, b.Ceiling())
+	}
+	if ovh := a.fixedOverhead(est); ovh >= b.Ceiling() {
+		t.Fatalf("fixedOverhead(%d) = %d must stay below ceiling %d (history+summary are mutable)", est, ovh, b.Ceiling())
+	}
+	err = a.prepareRequest(context.Background(), false)
+	if !errors.Is(err, errContextCannotFit) {
+		t.Fatalf("mutable dense history + summary must not bypass 80%% ceiling; got err=%v", err)
+	}
+}
+
+// M-18: trimOversizedPrompt must scan all untrimmed RoleUser messages in the
+// live window, not break after checking only the newest one (otherwise an
+// earlier oversized `!` note or steering paste stays untrimmed and fails).
+func TestTrimOversizedPromptTrimsEarlierNote(t *testing.T) {
+	s := newScript(t, textTurn("ok"))
+	a, _, _ := startTestWith(t, s, "", minWindowModel)
+	full := strings.Repeat("z", 100_000)
+	if err := a.AddNote(full); err != nil {
+		t.Fatal(err)
+	}
+	out, err := a.Run(context.Background(), "short follow-up")
+	if err != nil || out.Text != "ok" {
+		t.Fatalf("earlier oversized note must be trimmed, not fail: %v %q", err, out.Text)
+	}
+	body, _ := json.Marshal(s.bodies[0]["messages"])
+	if strings.Count(string(body), "z") >= 100_000 || !strings.Contains(string(body), "prompt trimmed") {
+		t.Fatal("request must carry the trimmed earlier note and its notice")
+	}
+	var audit string
+	for _, m := range a.History() {
+		if m.Role == llm.RoleUser {
+			for _, c := range m.Content {
+				audit += c.Text
+			}
+		}
+	}
+	if !strings.Contains(audit, full) {
+		t.Fatal("audit view must keep the original earlier note")
 	}
 }
