@@ -14,7 +14,7 @@ moca is a coding agent for the terminal, inspired by Claude Code, OpenCode and P
 - **MCP without prompt bloat** — one lazy ~200-token proxy tool; servers start on first use and their tool lists never enter your prompt.
 - **Skills from other tools, unchanged** — `SKILL.md` skills written for pi, Claude Code or OpenCode load as-is, and every skill you add is invokable from the TUI as `/name` (agent-recorded `auto` notes are listed but never commands).
 - **Web search + fetch built in** — keyless by default, no extra tool or API key needed.
-- **Permission modes** — `default` / `auto` / `plan` / `yolo`, per run or per project.
+- **Permission modes** — `ask` / `auto` / `plan` / `yolo`, per run or per project.
 - **Editor support** — `moca acp` speaks the Agent Client Protocol, so Zed, VS Code and Paseo can drive it.
 
 **46 s median agent-run** on Terminal-Bench 2.0, the fastest of the four agents measured · **10/12** on that 12-task subset at moca's best, **8/12** at the newest run — the number moves, and every run is in [BENCHMARKS.md](docs/BENCHMARKS.md) with the losses named.
@@ -207,7 +207,7 @@ Pick per run with `moca --mode ask|auto|yolo|plan` (`default` is still accepted 
 
 // <project>/.moca/config.jsonc — applies only when the workdir is trusted
 // (moca asks once on first open). Holds a permissions object (the startup mode
-// included — default|auto|plan, winning over the user's) and an mcp block —
+// included — ask|auto|plan, winning over the user's) and an mcp block —
 // never colors (tui is user-only), never yolo, a "*" allow rule, a "*" MCP
 // approval or auto.model: a cloned repository cannot start permission-free
 // sessions, blanket-allow commands or servers, or pick what model bills its

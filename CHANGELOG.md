@@ -48,7 +48,10 @@ The full-repository review in `docs/reviews/2026-12-17-core-review.md` (all 95 f
 the 17 non-TUI core packages) is closed with regression tests: permission and shell hardening on
 Unix and Windows, the changeset journal and stage lane, elision and compaction, provider
 discovery and error classification, secret and log redaction, config/session/skills/update
-fixes, and the ACP, MCP and CLI edges. Follow-up reviews of the same branch closed the defects
+fixes, and the ACP, MCP and CLI edges (`--mode`'s usage and `moca acp --mode` now read
+`ask | auto | yolo | plan` — the legacy `default` stays accepted — and `moca execute <plan.md> -p …`
+no longer drops the plan or the stdin prompt; `moca login` and `mcp import` cancel on SIGINT and
+report read errors). Follow-up reviews of the same branch closed the defects
 it still had: the embedded QuickJS reactor was rebuilt with its C OOM/null-pointer guards
 (990,808 bytes; new pin and digest), ACP `$/cancel_request` binds the production HTTP client and
 a cancelled `session/load` fails with `-32800` instead of succeeding, MCP refuses to dispatch a

@@ -517,8 +517,10 @@ func rescueLevel(e llm.Effort, m provider.Model) llm.Effort {
 
 // turn streams one model response and persists it. It returns the response
 // and the persisted tool calls. A context overflow (or a length stop with the
-// input within reserve of the window) becomes errOverflow and nothing is
-// persisted: Run compacts once and repeats the turn (§6).
+// input within reserve of the window) becomes errOverflow: Run compacts once
+// and repeats the turn (§6). The response itself is not persisted; the usage
+// it consumed is booked and recorded as a TypeError receipt, so a resumed
+// session's totals still include it.
 func (a *Agent) turn(ctx context.Context, choice llm.ToolChoice) (llm.Response, []llm.ToolCall, []session.Entry, error) {
 	req := a.request(choice)
 	reqChars := compact.RequestChars(req.System+req.SystemTail, req.Tools, req.Messages)
