@@ -145,8 +145,8 @@ func renderMarkdown(t Theme, st *mdState, s string, width int, dark bool) string
 		}
 		if hrRe.MatchString(l) {
 			n := 24
-			if width > 4 {
-				n = min(width-4, 48)
+			if width > 0 {
+				n = min(48, max(1, width-4))
 			}
 			band(resp, []string{sgrDimOn + strings.Repeat("─", n) + sgrBoldOff})
 			continue

@@ -70,8 +70,8 @@ func renderCard(title, body string, width int, border, titleSt lipgloss.Style) s
 	} else {
 		t := clampCells(Sanitize(title), max(1, w-6))
 		tw := ansi.StringWidth(t)
-		fill := max(0, w-5-tw) // ╭─ (2) + title + " " (1) + fill + ╮ (1) = w - 1? Let's be exact:
-		// "╭─ " (3) + tw + " " (1) + fill + "╮" (1) = 5 + tw + fill == w => fill = w - 5 - tw
+		// "╭─ " (3) + title (tw) + " " (1) + fill + "╮" (1) = w ⇒ fill = w - 5 - tw.
+		fill := max(0, w-5-tw)
 		top = border.Render("╭─ ") + titleSt.Render(t) + border.Render(" "+strings.Repeat("─", fill)+"╮")
 	}
 	bot := border.Render("╰" + strings.Repeat("─", w-2) + "╯")

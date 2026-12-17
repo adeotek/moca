@@ -989,12 +989,15 @@ func newHelpOverlay(km keyMaps, w, h int, accent string) *helpModel {
 
 // newCommandHelpOverlay builds the /help overlay: commands, prompts, skills
 // and the same key bindings catalog on the alt screen, so closing it leaves
-// nothing in the scrollback.
-func newCommandHelpOverlay(prompts []skills.Prompt, sk []skills.Skill, km keyMaps, w, h int, accent string) *helpModel {
+// nothing in the scrollback. cmdStyle paints the command column (the theme's
+// helpCmd blue, v0.7.11); the pager keeps the style off while a search
+// highlight is drawn (see pagerModel.styledContent).
+func newCommandHelpOverlay(prompts []skills.Prompt, sk []skills.Skill, km keyMaps, w, h int, accent string, cmdStyle func(string) string) *helpModel {
 	body := helpText(prompts, sk, km)
+	styled := helpTextAt(prompts, sk, km, cmdStyle, 0)
 	vp := newBodyView(w, h, accent)
-	vp.SetContent(body)
-	return &helpModel{pagerModel{vp: vp, title: "Help", body: body, pendingHint: helpPendingHint}}
+	vp.SetContent(styled)
+	return &helpModel{pagerModel{vp: vp, title: "Help", body: body, styledContent: styled, pendingHint: helpPendingHint}}
 }
 
 // toggleHelp opens or closes the key list. Opening costs nothing behind it:
@@ -1179,7 +1182,8 @@ func (m *model) runCommand(c Parsed) tea.Cmd {
 	case "logout":
 		return m.runLogout(c.Args)
 	case "help":
-		m.help = newCommandHelpOverlay(m.opts.Prompts, m.allSkills(), m.keyMaps(), max(20, m.width), max(6, m.height), m.th.colors(m.darkBG).Accent)
+		cmdStyle := func(s string) string { return m.th.helpCmdStyle(m.darkBG).Render(s) }
+		m.help = newCommandHelpOverlay(m.opts.Prompts, m.allSkills(), m.keyMaps(), max(20, m.width), max(6, m.height), m.th.colors(m.darkBG).Accent, cmdStyle)
 		return nil
 	case "exit":
 		return m.quit()
@@ -2025,12 +2029,12 @@ func (m *model) View() tea.View {
 }
 
 // panelBlock is the panel above the input — the login wizard, the picker, the
-// approval prompt, the activity row or the dropdown — separator included, or
-// "" when none is up. View renders it after the live region and passes the
-// rows it may draw in all, so an approval's command detail (the only flexible
-// part of a panel) gives way before the rows the frame has already promised
-// the live region and the draft. budget < 0 means the height is not known yet
-// (before the first WindowSizeMsg): the panel keeps its natural rows.
+// approval prompt, the activity row or the dropdown — or "" when none is up.
+// View renders it after the live region and passes the rows it may draw in
+// all, so an approval's command detail (the only flexible part of a panel)
+// gives way before the rows the frame has already promised the live region
+// and the draft. budget < 0 means the height is not known yet (before the
+// first WindowSizeMsg): the panel keeps its natural rows.
 func (m *model) panelBlock(budget int) string {
 	switch {
 	case m.login != nil:
@@ -2216,15 +2220,6 @@ func badgeText(mode agent.PermMode, plan bool) string {
 // between it and the status bar — in the welcome badge's accent orange (§3.5).
 func (m *model) rule() string {
 	return m.th.ruleStyle(m.darkBG).Render(strings.Repeat("─", max(20, m.width))) + "\n"
-}
-
-// panelSeparator is the grey full-width line that opens every panel above the
-// input — the `/`-dropdown, the approval prompt, the picker and the login
-// wizard: the View draws it for whichever panel is up, so it separates the
-// scrollback from the panel and is on screen exactly while the panel is (the
-// accent input rules sit below it).
-func (m *model) panelSeparator() string {
-	return m.th.separatorStyle(m.darkBG).Render(strings.Repeat("─", max(20, m.width))) + "\n"
 }
 
 func firstLineOf(s string) string { l, _, _ := strings.Cut(s, "\n"); return l }

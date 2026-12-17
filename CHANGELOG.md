@@ -21,7 +21,9 @@ semantic badge color identity:
   the picker.
 - **`/help` as an alt-screen overlay** (`internal/tui/app.go`): `/help` now opens in the same
   searchable, scrollable alt-screen overlay as `ctrl+/` (showing commands, prompts, skills, and the
-  key bindings catalog) and leaves nothing in the scrollback once closed.
+  key bindings catalog — the command column keeps the theme's `helpCmd` blue, and an applied
+  search switches the viewport to the plain listing so match highlights stay aligned) and leaves
+  nothing in the scrollback once closed.
 - **`/exit (quit)` label & alias matching** (`internal/tui/commands.go`, `internal/tui/dropdown.go`):
   `/exit` is labelled `/exit (quit)` in `/help` and `exit (quit)` in the `/` command picker; typing
   `/q`, `/qu`, or `/quit` surfaces it in the picker, `enter` submits exact aliases directly, and

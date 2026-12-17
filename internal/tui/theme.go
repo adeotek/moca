@@ -193,8 +193,8 @@ func (t Theme) ruleStyle(dark bool) lipgloss.Style {
 	return lipgloss.NewStyle().Foreground(lipgloss.Color(t.colors(dark).Accent))
 }
 
-// separatorStyle is the grey of decorative separator lines — the picker's own
-// opening rule; statusSep is the palette's separator role (the status bar's
+// separatorStyle is the grey of decorative separator lines — the panel cards'
+// borders; statusSep is the palette's separator role (the status bar's
 // ` · ` links share it).
 func (t Theme) separatorStyle(dark bool) lipgloss.Style {
 	return lipgloss.NewStyle().Foreground(lipgloss.Color(t.colors(dark).StatusSep))

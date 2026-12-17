@@ -162,11 +162,11 @@ func HelpText(prompts []skills.Prompt, sk []skills.Skill) string {
 	return helpText(prompts, sk, defaultKeyMaps())
 }
 
-// StyledHelpText is HelpText with the command column wrapped by cmd — `/help`'s
-// own print (v0.7.11: `helpCmd` blue, descriptions at the terminal's default
-// foreground). The column is measured and padded on the PLAIN text, so the
-// styled output strips back to exactly HelpText and the descriptions stay
-// aligned.
+// StyledHelpText is HelpText with the command column wrapped by cmd — the
+// /help overlay's command column (v0.7.11: `helpCmd` blue, descriptions at
+// the terminal's default foreground). The column is measured and padded on
+// the PLAIN text, so the styled output strips back to exactly HelpText and
+// the descriptions stay aligned.
 func StyledHelpText(prompts []skills.Prompt, sk []skills.Skill, cmd func(string) string) string {
 	return styledHelpText(prompts, sk, defaultKeyMaps(), cmd)
 }

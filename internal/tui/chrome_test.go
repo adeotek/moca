@@ -140,6 +140,15 @@ func TestMarkdownHorizontalRule(t *testing.T) {
 	if !strings.Contains(lines[1], "────────") {
 		t.Fatalf("horizontal rule not rendered: %q", lines[1])
 	}
+	// The rule never outgrows a narrow width (width ≤ 0 means no wrap and no
+	// fill, the only case that keeps the fixed 24 cells).
+	for _, w := range []int{4, 6, 20} {
+		var st mdState
+		rule := ansi.Strip(renderMarkdown(th, &st, "---", w, true))
+		if got := ansi.StringWidth(rule); got > w {
+			t.Errorf("width %d: rule spans %d cells: %q", w, got, rule)
+		}
+	}
 }
 
 func TestExitLabelAndQuitAliasesInDropdownAndHelp(t *testing.T) {

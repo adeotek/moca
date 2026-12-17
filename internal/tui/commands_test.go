@@ -431,7 +431,9 @@ func TestHelpWrapsRowsAtTheWidth(t *testing.T) {
 }
 
 // The /help command opens on the alt screen like Ctrl+/ and leaves nothing in
-// the scrollback once closed.
+// the scrollback once closed. Its command column keeps the theme's helpCmd
+// blue (v0.7.11), and a search swaps the plain body in so the viewport's match
+// highlighter addresses escape-free content, then restores it when cleared.
 func TestHelpCommandOpensOverlay(t *testing.T) {
 	m := newAgentModel(t)
 	cmd := tuiCmd(t, m, "/help")
@@ -444,11 +446,43 @@ func TestHelpCommandOpensOverlay(t *testing.T) {
 	if m.help.title != "Help" {
 		t.Fatalf("overlay title = %q, want %q", m.help.title, "Help")
 	}
-	if want := helpText(m.opts.Prompts, m.allSkills(), m.keyMaps()); m.help.body != want {
+	want := helpText(m.opts.Prompts, m.allSkills(), m.keyMaps())
+	if m.help.body != want {
 		t.Fatalf("/help overlay body mismatch:\n%q\n---\n%q", m.help.body, want)
+	}
+	// The viewport opens with the colored listing: the command column
+	// carries the helpCmd style and the output strips back to the plain body.
+	token := m.th.helpCmdStyle(m.darkBG).Render("/model")
+	styled := m.help.vp.GetContent()
+	if !strings.Contains(styled, token) {
+		t.Fatalf("/help command column lost the helpCmd color: %q", styled)
+	}
+	if ansi.Strip(styled) != want {
+		t.Fatalf("styled /help must strip back to the plain listing:\n%q\n---\n%q", ansi.Strip(styled), want)
 	}
 	if !m.View().AltScreen {
 		t.Fatal("/help overlay must render on the alt screen")
+	}
+	if v := m.View().Content; !strings.Contains(v, token) {
+		t.Fatal("the rendered /help overlay does not draw the helpCmd color")
+	}
+	// A search moves the viewport to the escape-free body: the highlighter
+	// misplaces ranges over ANSI (parseMatches indexes raw bytes against
+	// stripped graphemes), so matches only render correctly there.
+	m.Update(key("/"))
+	m.Update(key("model"))
+	m.Update(key("enter"))
+	if m.help == nil || m.help.hits == 0 {
+		t.Fatalf("search must find matches in the /help overlay: %+v", m.help)
+	}
+	if got := m.help.vp.GetContent(); got != want {
+		t.Fatalf("an applied search must show the plain body:\n%q", got)
+	}
+	// A new query cancelled with esc clears the search and restores the color.
+	m.Update(key("/"))
+	m.Update(key("esc"))
+	if m.help == nil || m.help.vp.GetContent() != styled {
+		t.Fatalf("clearing the search must restore the styled /help listing")
 	}
 	m.Update(key("q"))
 	if m.help != nil {
