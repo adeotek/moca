@@ -87,6 +87,15 @@ func TestStartUpdateCapsOversizedRawInput(t *testing.T) {
 	if string(su.RawInput) != string(small.Input) {
 		t.Fatalf("small RawInput altered: %s", su.RawInput)
 	}
+
+	// Large edit with HTML/code characters (<, >, &) must keep truncated RawInput
+	// rather than dropping it due to \u003c escaping expansion.
+	htmlChunk := strings.Repeat("if a < b && c > d { return }\n", 500)
+	editRaw, _ := json.Marshal(map[string]any{"path": "code.go", "old_string": htmlChunk, "new_string": htmlChunk + "// edit"})
+	eu := startUpdate("4", "/w", llm.ToolCall{ID: "4", Name: "edit", Input: editRaw})
+	if len(eu.RawInput) == 0 || !strings.Contains(string(eu.RawInput), `"path":"code.go"`) {
+		t.Fatalf("large edit with HTML chars dropped RawInput: %s", eu.RawInput)
+	}
 }
 
 // A huge meta string (path/pattern/url) must not reach Title, Locations or a

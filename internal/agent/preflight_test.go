@@ -226,4 +226,30 @@ func TestTrimOversizedPromptUsesCalibratedRatio(t *testing.T) {
 	if got, maxBytes := trims[0].HeadBytes+trims[0].TailBytes, min(a.Budget().Effective/4, 32_000); got > maxBytes || got == 0 {
 		t.Fatalf("retained window = %d bytes, want in (0, %d] at 1 char/token", got, maxBytes)
 	}
+
+	// Already-sent user messages (before an assistant reply) must NOT be
+	// retroactively trimmed on normal preflight after charsPerToken calibrates
+	// downward (preserving HistoryBound prefix binding and prompt cache).
+	a2, _, _ := startTestWith(t, newScript(t), "", `"m":{"contextWindow":1000000,"maxOutputTokens":4096}`)
+	if _, err := a2.append(session.Entry{Type: session.TypeMessage, Message: &llm.Message{
+		Role: llm.RoleUser, Content: []llm.ContentBlock{{Type: llm.BlockText, Text: strings.Repeat("x", 110_000)}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a2.append(session.Entry{Type: session.TypeMessage, Message: &llm.Message{
+		Role: llm.RoleAssistant, Content: []llm.ContentBlock{{Type: llm.BlockText, Text: "answered"}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	a2.mu.Lock()
+	a2.charsPerToken = 2.0
+	a2.mu.Unlock()
+	if err := a2.trimOversizedPrompt(a2.Budget()); err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range a2.entries {
+		if e.Type == session.TypeTrim {
+			t.Fatalf("normal preflight retroactively trimmed already-sent user message: %+v", e.Trim)
+		}
+	}
 }

@@ -111,10 +111,11 @@ func (srv *Server) reopen(ctx context.Context, id, cwd string, replay bool) (Loa
 	s := newSession(srv, cwd, trusted)
 	s.titled = true // a stored session already has its title
 	o := srv.startOptions(cfg, s)
+	o.InitCtx = ctx
 	var detach func()
 	o.HTTP, detach = bindInitHTTP(ctx, o.HTTP)
+	defer detach()
 	a, err := agent.Resume(o, path)
-	detach()
 	if err != nil {
 		if ctx.Err() != nil {
 			return LoadSessionResponse{}, ctx.Err()
@@ -126,7 +127,14 @@ func (srv *Server) reopen(ctx context.Context, id, cwd string, replay bool) (Loa
 		return LoadSessionResponse{}, err
 	}
 	s.attach(a)
+	discard := func(err error) (LoadSessionResponse, error) {
+		s.shutdown()
+		return LoadSessionResponse{}, err
+	}
 	s.reloadCommands()
+	if err := ctx.Err(); err != nil {
+		return discard(err)
+	}
 	// Finish replay and command advertisement before publishing s in srv so
 	// pipelined session/prompt or session/close requests cannot race with
 	// history replay or close s.agent mid-replay.
@@ -134,13 +142,6 @@ func (srv *Server) reopen(ctx context.Context, id, cwd string, replay bool) (Loa
 	// A $/cancel_request that lands while replay or the command list is being
 	// written must fail the load (-32800), not finish and answer success. The
 	// session was not published yet, so close its agent and leave it out.
-	discard := func(err error) (LoadSessionResponse, error) {
-		s.shutdown()
-		return LoadSessionResponse{}, err
-	}
-	if err := ctx.Err(); err != nil {
-		return discard(err)
-	}
 	if replay {
 		s.replay(ctx)
 	}
@@ -223,6 +224,7 @@ func (s *session) replay(ctx context.Context) {
 // tool calls with their results; the compaction summary as a compaction
 // (client extension) or as one summarized-note chunk.
 func (s *session) replayMessages(ctx context.Context, msgs []llm.Message, nudges map[string]string) {
+	defer s.nextMessage()
 	results := map[string]llm.ToolResult{}
 	for _, m := range msgs {
 		for _, b := range m.Content {

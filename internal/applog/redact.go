@@ -1,8 +1,10 @@
 package applog
 
 import (
+	"fmt"
 	"log/slog"
 	"net/url"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -41,18 +43,46 @@ func replaceAttr(groups []string, a slog.Attr) slog.Attr {
 		}
 		return a
 	case slog.KindAny:
-		switch v := a.Value.Any().(type) {
+		val := a.Value.Any()
+		if isTypedNil(val) {
+			return slog.String(a.Key, "<nil>")
+		}
+		switch v := val.(type) {
 		case *url.URL:
 			if v != nil {
-				return slog.String(a.Key, safeURL(v))
+				return slog.String(a.Key, scrubText(safeURL(v)))
 			}
 		case url.URL:
-			return slog.String(a.Key, safeURL(&v))
+			return slog.String(a.Key, scrubText(safeURL(&v)))
 		case error:
 			return slog.String(a.Key, cutString(scrubText(v.Error()), errMax))
+		case fmt.Stringer:
+			s := v.String()
+			if cleaned := scrubText(s); cleaned != s {
+				return slog.String(a.Key, cleaned)
+			}
+		case []byte:
+			s := string(v)
+			if cleaned := scrubText(s); cleaned != s {
+				return slog.String(a.Key, cleaned)
+			}
 		}
 	}
 	return a
+}
+
+// isTypedNil reports whether an interface value holds a nil pointer/slice/map/func/chan,
+// preventing panics when calling Error() or String() on a typed-nil value.
+func isTypedNil(v any) bool {
+	if v == nil {
+		return false
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Pointer, reflect.Interface, reflect.Slice, reflect.Map, reflect.Func, reflect.Chan:
+		return rv.IsNil()
+	}
+	return false
 }
 
 // isSecretKey matches whole segments of the key and its groups, so
@@ -131,16 +161,25 @@ func scrubText(s string) string {
 
 // scrubRawURL is the fail-closed scrub for a URL the parser refused: keep
 // scheme://host and a queryless/fragmentless path, but drop any userinfo and
-// everything from the first '?' or '#'.
+// everything from the first '?' or '#'. If credentials may contain '?', '#',
+// or '/' (an '@' appears after any of them) or the authority contains a
+// non-port ':', fail closed to scheme://[redacted].
 func scrubRawURL(raw string) string {
-	if i := strings.IndexAny(raw, "?#"); i >= 0 {
-		raw = raw[:i]
-	}
 	i := strings.Index(raw, "://")
 	if i < 0 {
 		return "[redacted:url]"
 	}
 	scheme, rest := raw[:i], raw[i+3:]
+	// Check for '@' before cutting at '?', '#', or '/': credentials like
+	// user:pa#ss@host or user:p/w@host would otherwise lose '@' and leak.
+	if at := strings.LastIndexByte(rest, '@'); at >= 0 {
+		if pre := rest[:at]; strings.ContainsAny(pre, "?#/") {
+			return scheme + "://[redacted]"
+		}
+	}
+	if q := strings.IndexAny(rest, "?#"); q >= 0 {
+		rest = rest[:q]
+	}
 	end := strings.IndexByte(rest, '/')
 	if end < 0 {
 		end = len(rest)
@@ -148,6 +187,16 @@ func scrubRawURL(raw string) string {
 	authority, path := rest[:end], rest[end:]
 	if at := strings.LastIndexByte(authority, '@'); at >= 0 {
 		authority = authority[at+1:]
+	}
+	// If authority still looks like user:password (contains ':' outside [ipv6]
+	// where the suffix is not an ASCII digit port), fail closed.
+	if !strings.HasPrefix(authority, "[") {
+		if colon := strings.IndexByte(authority, ':'); colon >= 0 {
+			port := authority[colon+1:]
+			if port == "" || strings.Trim(port, "0123456789") != "" {
+				return scheme + "://[redacted]"
+			}
+		}
 	}
 	if authority == "" {
 		authority = "[redacted]"

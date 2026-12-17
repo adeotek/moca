@@ -289,13 +289,29 @@ func (stubNullAllocFn) Call(context.Context, ...uint64) ([]uint64, error) {
 	return []uint64{0}, nil
 }
 
+type stubNullAllocMod struct{ api.Module }
+
+func (stubNullAllocMod) Memory() api.Memory { return nil }
+
+func (stubNullAllocMod) ExportedFunction(name string) api.Function {
+	switch name {
+	case "qjs_run", "moca_alloc", "moca_free", "qjs_init", "qjs_destroy":
+		return stubNullAllocFn{}
+	}
+	return nil
+}
+
 // Regression test for L-8: a 0 (NULL) return from moca_alloc must report clean
-// `oom` instead of writing to linear address 0, and the prelude must guard null
-// returns from __alloc.
+// `oom` instead of writing to linear address 0 (both in instance.alloc and
+// instance.init), and the prelude must guard null returns from __alloc.
 func TestAllocNullReturnsOOM(t *testing.T) {
 	in := &instance{allocFn: stubNullAllocFn{}}
 	if ptr, cerr := in.alloc(context.Background(), 64); cerr == nil || cerr.Class != "oom" || ptr != 0 {
 		t.Fatalf("alloc(null) = (%d, %+v), want (0, Class:oom)", ptr, cerr)
+	}
+	in2 := &instance{mod: stubNullAllocMod{}, allocFn: stubNullAllocFn{}}
+	if cerr := in2.init(context.Background()); cerr == nil || cerr.Class != "oom" {
+		t.Fatalf("init(null alloc) = %+v, want Class:oom", cerr)
 	}
 	src := PreludeSource()
 	if !strings.Contains(src, "if (!resPtr)") || !strings.Contains(src, "if (!reqPtr)") {

@@ -269,9 +269,12 @@ func TestScrubTextUnparseableURLsLeakNothing(t *testing.T) {
 		leaks    []string
 	}{
 		{`GET http://[::1]:8080/v1?token=querysecret`, `http://[::1]:8080/v1`, []string{"querysecret"}},
-		{`see (https://host/path(a)?token=querysecret)`, `https://host/`, []string{"querysecret"}},
+		{`see (https://host/path(a)?token=querysecret)`, `https://host/path%28a%29`, []string{"querysecret"}},
 		{`bad https://user:pass123@host/a%zz?token=querysecret#fragsecret`, `https://host/a%zz`, []string{"user", "pass123", "querysecret", "fragsecret"}},
 		{`bad https://literaluserinfo@host/x%zz`, `https://host/x%zz`, []string{"literaluserinfo"}},
+		{`bad https://alice:pa#ss@api.example.com/v1`, `https://[redacted]`, []string{"alice", "pa#ss", "pa"}},
+		{`bad https://alice:pa?ss@api.example.com/v1`, `https://[redacted]`, []string{"alice", "pa?ss"}},
+		{`bad https://alice:p/w@api.example.com/v1`, `https://[redacted]`, []string{"alice", "p/w"}},
 	}
 	for _, c := range cases {
 		got := scrubText(c.in)
@@ -286,5 +289,21 @@ func TestScrubTextUnparseableURLsLeakNothing(t *testing.T) {
 	}
 	if got := scrubText(`see (https://host/path(a)?token=querysecret)`); !strings.HasSuffix(got, ")") {
 		t.Errorf("parenthesised URL must keep its closing paren: %q", got)
+	}
+	// Typed-nil error must not panic in replaceAttr; *url.URL path secrets and
+	// []byte values must be scrubbed.
+	var nilURLErr *url.Error
+	gotNil := replaceAttr(nil, slog.Any("err", nilURLErr))
+	if gotNil.Value.String() != "<nil>" {
+		t.Errorf("typed-nil error attr = %v, want <nil>", gotNil)
+	}
+	webhookURL, _ := url.Parse("https://hooks.slack.com/services/T11111111/B22222222/secretSecretToken123")
+	gotURL := replaceAttr(nil, slog.Any("endpoint", webhookURL)).Value.String()
+	if strings.Contains(gotURL, "secretSecretToken123") {
+		t.Errorf("*url.URL path secret leaked: %q", gotURL)
+	}
+	gotBytes := replaceAttr(nil, slog.Any("body", []byte("hdr: sk-ant-api03-verysecret1234"))).Value.String()
+	if strings.Contains(gotBytes, "verysecret1234") {
+		t.Errorf("[]byte secret leaked: %q", gotBytes)
 	}
 }

@@ -180,14 +180,14 @@ func resolveDeep(p string) (string, error) {
 			if rerr != nil {
 				return "", rerr
 			}
-			if !filepath.IsAbs(target) {
-				dir, derr := filepath.EvalSymlinks(filepath.Dir(cur))
-				if derr != nil {
-					return "", derr
-				}
-				target = filepath.Join(dir, target)
+			nextCur, extraTail, derr := walkSymlinkTarget(cur, target)
+			if derr != nil {
+				return "", derr
 			}
-			cur = filepath.Clean(target)
+			if len(extraTail) > 0 {
+				tail = append(extraTail, tail...)
+			}
+			cur = nextCur
 			continue
 		case lerr != nil && !errors.Is(lerr, fs.ErrNotExist):
 			return "", lerr
@@ -231,11 +231,78 @@ func withinOS(base, p, goos string) bool {
 	if p == base {
 		return true
 	}
-	sep := string(filepath.Separator)
+	const sep = "/"
 	if strings.HasSuffix(base, sep) {
 		return strings.HasPrefix(p, base)
 	}
 	return strings.HasPrefix(p, base+sep)
+}
+
+// walkSymlinkTarget resolves a symlink target component-by-component so that
+// a `symlink/..` inside a dangling symlink target is never lexically collapsed
+// before the kernel would follow `symlink`. If an intermediate component is
+// itself a dangling symlink, it returns that symlink as nextCur along with the
+// unwalked remaining components so the outer loop continues with its hop budget.
+func walkSymlinkTarget(linkPath, target string) (nextCur string, rem []string, err error) {
+	var base string
+	var rest string
+	if filepath.IsAbs(target) {
+		vol := filepath.VolumeName(target)
+		base = vol + string(filepath.Separator)
+		rest = strings.TrimLeft(target[len(vol):], `/\`)
+	} else {
+		base, err = filepath.EvalSymlinks(filepath.Dir(linkPath))
+		if err != nil {
+			return "", nil, err
+		}
+		rest = target
+	}
+	parts := strings.FieldsFunc(rest, func(r rune) bool {
+		return r == '/' || (runtime.GOOS == "windows" && r == '\\')
+	})
+	cur := base
+	for i, comp := range parts {
+		switch comp {
+		case "", ".":
+			continue
+		case "..":
+			cur = filepath.Dir(cur)
+		default:
+			next := filepath.Join(cur, comp)
+			if r, e := filepath.EvalSymlinks(next); e == nil {
+				cur = r
+				continue
+			} else if !errors.Is(e, fs.ErrNotExist) {
+				return "", nil, e
+			}
+			if fi, le := os.Lstat(next); le == nil && fi.Mode()&os.ModeSymlink != 0 {
+				return next, parts[i+1:], nil
+			} else if le != nil && !errors.Is(le, fs.ErrNotExist) {
+				return "", nil, le
+			}
+			cur = next
+		}
+	}
+	return cur, nil, nil
+}
+
+// isWindowsRelativeEscape reports Windows drive-root-relative (`\x`, `/x`)
+// and drive-relative (`D:x`) paths that filepath.IsAbs reports false for on
+// Windows, preventing filepath.Join(root, path) from silently anchoring them
+// inside the workdir.
+func isWindowsRelativeEscape(p string) bool {
+	if p == "" {
+		return false
+	}
+	if strings.HasPrefix(p, "/") || strings.HasPrefix(p, `\`) {
+		return true
+	}
+	if len(p) >= 2 && ((p[0] >= 'a' && p[0] <= 'z') || (p[0] >= 'A' && p[0] <= 'Z')) && p[1] == ':' {
+		if len(p) == 2 || (p[2] != '/' && p[2] != '\\') {
+			return true
+		}
+	}
+	return false
 }
 
 // ReadRoots names every canonical path this jail admits for reading: the
@@ -288,6 +355,9 @@ func (j *Jail) resolve(path string) (string, error) {
 		path = filepath.Join(home, strings.TrimPrefix(path, "~"))
 	}
 	if !filepath.IsAbs(path) {
+		if runtime.GOOS == "windows" && isWindowsRelativeEscape(path) {
+			return "", fmt.Errorf("%s: drive-relative or root-relative path is not resolved inside the workdir", path)
+		}
 		path = filepath.Join(j.root, path)
 	}
 	return resolveDeep(filepath.Clean(path))

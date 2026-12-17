@@ -312,7 +312,7 @@ func openaiStreamError(proto string, codeRaw json.RawMessage, errType, msg strin
 		strings.Contains(msg, "maximum context length") {
 		return fmt.Errorf("%w: %s", ErrContextOverflow, msg)
 	}
-	if status == http.StatusRequestTimeout || status == http.StatusTooManyRequests || status >= 500 {
+	if status == http.StatusRequestTimeout || status == http.StatusTooManyRequests || (status >= 500 && status <= 599) {
 		return &HTTPError{Status: status, Body: msg}
 	}
 	switch {

@@ -1,7 +1,6 @@
 package config
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -143,9 +142,11 @@ func concat(parts ...[]byte) []byte { return slices.Concat(parts...) }
 // prepEdit resolves the edit target: a config managed by a dotfile tool is a
 // symlink, so the target is edited (the link survives and the managed copy is
 // the one that changes); an existing file's mode is kept. A dangling symlink
-// still resolves to its (not yet created) target, so creating a managed config
-// writes through the link instead of replacing it with a regular file.
-func prepEdit(path string) (string, os.FileMode) {
+// still resolves to its (not yet created) target (resolving its parent
+// directory first so relative targets like `../shared/config.jsonc` under a
+// symlinked parent dir land in the physical location), so creating a managed
+// config writes through the link instead of replacing it with a regular file.
+func prepEdit(path string) (string, os.FileMode, error) {
 	if real, err := filepath.EvalSymlinks(path); err == nil {
 		path = real
 	} else if errors.Is(err, fs.ErrNotExist) {
@@ -157,10 +158,14 @@ func prepEdit(path string) (string, os.FileMode) {
 			}
 			target, rerr := os.Readlink(cur)
 			if rerr != nil {
-				break
+				return "", 0, rerr
 			}
 			if !filepath.IsAbs(target) {
-				target = filepath.Join(filepath.Dir(cur), target)
+				dir := filepath.Dir(cur)
+				if realDir, derr := filepath.EvalSymlinks(dir); derr == nil {
+					dir = realDir
+				}
+				target = filepath.Join(dir, target)
 			}
 			cur = filepath.Clean(target)
 			if resolved, rerr := filepath.EvalSymlinks(cur); rerr == nil {
@@ -170,86 +175,103 @@ func prepEdit(path string) (string, os.FileMode) {
 				break
 			}
 		}
+		if fi, lerr := os.Lstat(cur); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+			return "", 0, fmt.Errorf("%s: too many levels of symbolic links", path)
+		}
 		path = cur
 	}
 	mode := os.FileMode(0o600)
 	if fi, err := os.Stat(path); err == nil {
 		mode = fi.Mode().Perm()
 	}
-	return path, mode
+	return path, mode, nil
 }
 
-// writeEdited replaces the file atomically after a .bak copy of src.
-//
-// Two moca processes can edit the same config (a TUI saving a permanent
-// approval while a `-p` run edits the same file), and the transform was
-// computed against `src` — writing `out` over a file another process changed
-// since loses that process's edit silently (the trust store's T-2 class). The
-// write is serialised on the file's lock and refuses a base that is no longer
-// what is on disk; the caller re-reads and re-applies, which is visible.
-func writeEdited(path string, src, out []byte, mode os.FileMode) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	unlock, err := flock.Lock(ctx, path+".lock")
+// writeFileAtomic writes out to a sibling temp file, fsyncs, sets mode, and
+// atomically renames over path, always removing the temp file on error.
+func writeFileAtomic(path string, out []byte, mode os.FileMode) error {
+	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*.tmp")
 	if err != nil {
-		return fmt.Errorf("%s is busy: %w", path, err)
+		return err
 	}
-	defer unlock()
-	if cur, err := os.ReadFile(path); err == nil {
-		if !bytes.Equal(cur, src) {
-			return fmt.Errorf("%s changed on disk since it was read; re-read it and retry", path)
+	tmp := f.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmp)
 		}
-	} else if !errors.Is(err, fs.ErrNotExist) {
+	}()
+	if _, err := f.Write(out); err != nil {
+		_ = f.Close()
 		return err
 	}
-	if err := os.WriteFile(path+".bak", src, 0o600); err != nil {
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, out, mode); err != nil {
+	if err := f.Close(); err != nil {
 		return err
 	}
-	if err := os.Chmod(tmp, mode); err != nil { // WriteFile's mode is masked by umask
-		os.Remove(tmp)
+	if err := os.Chmod(tmp, mode); err != nil { // CreateTemp uses 0600; keep original mode
 		return err
 	}
 	if err := os.Rename(tmp, path); err != nil {
-		os.Remove(tmp)
 		return err
 	}
+	cleanup = false
 	return nil
 }
 
-// writeCreated atomically creates a missing config file under flock.Lock.
-// It returns created=false, nil when another process created path before this
-// call acquired the lock, so the caller can re-read and merge instead of
-// clobbering the concurrent write.
-func writeCreated(path string, out []byte) (bool, error) {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+// editUnderLock serialises the entire create-or-modify transaction on
+// path+".lock" so two moca processes editing or creating the same config file
+// never race across a lock-release gap.
+func editUnderLock(
+	path string,
+	create func() ([]byte, error),
+	transform func(p string, src []byte) (out []byte, changed bool, err error),
+) (bool, error) {
+	p, _, err := prepEdit(path)
+	if err != nil {
+		return false, err
+	}
+	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
 		return false, err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	unlock, err := flock.Lock(ctx, path+".lock")
+	unlock, err := flock.Lock(ctx, p+".lock")
 	if err != nil {
-		return false, fmt.Errorf("%s is busy: %w", path, err)
+		return false, fmt.Errorf("%s is busy: %w", p, err)
 	}
 	defer unlock()
-	if _, err := os.Stat(path); err == nil {
-		return false, nil
-	} else if !errors.Is(err, fs.ErrNotExist) {
+
+	// Re-resolve after acquiring the lock in case a peer just created the target.
+	p, mode, err := prepEdit(path)
+	if err != nil {
 		return false, err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, out, 0o600); err != nil {
+	src, err := os.ReadFile(p)
+	if errors.Is(err, fs.ErrNotExist) {
+		out, cerr := create()
+		if cerr != nil {
+			return false, cerr
+		}
+		if err := writeFileAtomic(p, out, 0o600); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	if err != nil {
 		return false, err
 	}
-	if err := os.Chmod(tmp, 0o600); err != nil {
-		os.Remove(tmp)
+	out, changed, err := transform(p, src)
+	if err != nil || !changed {
 		return false, err
 	}
-	if err := os.Rename(tmp, path); err != nil {
-		os.Remove(tmp)
+	if err := os.WriteFile(p+".bak", src, 0o600); err != nil {
+		return false, err
+	}
+	if err := writeFileAtomic(p, out, mode); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -351,92 +373,75 @@ func AppendStrings(path string, keyPath, values, init []string) error {
 	if len(values) == 0 {
 		return nil
 	}
-	path, mode := prepEdit(path)
-	src, err := os.ReadFile(path)
-	if errors.Is(err, fs.ErrNotExist) {
-		all := slices.Concat(init, values)
-		out := []byte("{\n  " + nested(keyPath, uniqueStrings(all)) + "\n}\n")
-		created, werr := writeCreated(path, out)
-		if werr != nil {
-			return werr
-		}
-		if created {
-			return nil
-		}
-		path, mode = prepEdit(path)
-		src, err = os.ReadFile(path)
-	}
-	if err != nil {
-		return err
-	}
-	std, err := Standardize(src)
-	if err != nil {
-		return err
-	}
-	sc := &scanner{b: std}
-	sp, depth, err := sc.value(keyPath)
-	if err != nil {
-		return fmt.Errorf("%s: %w", path, err)
-	}
-	var out []byte
-	if depth == len(keyPath) {
-		var cur []string
-		if std[sp.start] != '[' || json.Unmarshal(std[sp.start:sp.end], &cur) != nil {
-			return fmt.Errorf("%s: %s is not a string array", path, strings.Join(keyPath, "."))
-		}
-		var fresh []string
-		for _, v := range values {
-			if !slices.Contains(cur, v) {
-				fresh = append(fresh, v)
+	_, err := editUnderLock(path,
+		func() ([]byte, error) {
+			all := slices.Concat(init, values)
+			return []byte("{\n  " + nested(keyPath, uniqueStrings(all)) + "\n}\n"), nil
+		},
+		func(p string, src []byte) ([]byte, bool, error) {
+			std, err := Standardize(src)
+			if err != nil {
+				return nil, false, err
 			}
-		}
-		if len(fresh) == 0 {
-			return nil
-		}
-		quoted := make([]string, len(fresh))
-		for i, v := range fresh {
-			q, _ := json.Marshal(v)
-			quoted[i] = string(q)
-		}
-		joined := strings.Join(quoted, ", ")
-		closeAt := sp.end - 1 // index of ']'
-		last := closeAt - 1   // last non-space before ']' (comments are spaces in std)
-		for last > sp.start && strings.IndexByte(" \t\r\n", std[last]) >= 0 {
-			last--
-		}
-		// A trailing comma sits in the RAW gap between the last element and ']'.
-		// Standardize blanked it to a space in std, so it is invisible there — and
-		// `last` skips whitespace, so it never points at it either way. Look for the
-		// comma in src (byte indexes match: Standardize preserves length), skipping
-		// comments: a ',' inside `// a, b` is the user's text, not a trailing comma.
-		gapComma := rawComma(src[last+1 : closeAt])
-		sep := ""
-		if len(cur) > 0 {
-			sep = ", "
-		}
-		switch {
-		case len(cur) == 0:
-			out = concat(src[:closeAt], []byte(joined), src[closeAt:])
-		case gapComma >= 0:
-			// trailing comma: replace the comma in place so comments between
-			// the last element and the trailing comma (src[last+1:commaAt])
-			// and everything after it (src[commaAt+1:]) stay intact.
-			commaAt := last + 1 + gapComma
-			out = concat(src[:commaAt], []byte(sep+joined), src[commaAt+1:])
-		default:
-			out = concat(src[:last+1], []byte(sep+joined), src[last+1:])
-		}
-	} else {
-		if std[sp.start] != '{' {
-			return fmt.Errorf("%s: %s is not an object", path, strings.Join(keyPath[:depth], "."))
-		}
-		ins := "\n  " + nested(keyPath[depth:], uniqueStrings(slices.Concat(init, values)))
-		if strings.TrimSpace(string(std[sp.start+1:sp.end-1])) != "" {
-			ins += ","
-		}
-		out = concat(src[:sp.start+1], []byte(ins), src[sp.start+1:])
-	}
-	return writeEdited(path, src, out, mode)
+			sc := &scanner{b: std}
+			sp, depth, err := sc.value(keyPath)
+			if err != nil {
+				return nil, false, fmt.Errorf("%s: %w", p, err)
+			}
+			var out []byte
+			if depth == len(keyPath) {
+				var cur []string
+				if std[sp.start] != '[' || json.Unmarshal(std[sp.start:sp.end], &cur) != nil {
+					return nil, false, fmt.Errorf("%s: %s is not a string array", p, strings.Join(keyPath, "."))
+				}
+				var fresh []string
+				for _, v := range values {
+					if !slices.Contains(cur, v) {
+						fresh = append(fresh, v)
+					}
+				}
+				if len(fresh) == 0 {
+					return nil, false, nil
+				}
+				quoted := make([]string, len(fresh))
+				for i, v := range fresh {
+					q, _ := json.Marshal(v)
+					quoted[i] = string(q)
+				}
+				joined := strings.Join(quoted, ", ")
+				closeAt := sp.end - 1 // index of ']'
+				last := closeAt - 1   // last non-space before ']' (comments are spaces in std)
+				for last > sp.start && strings.IndexByte(" \t\r\n", std[last]) >= 0 {
+					last--
+				}
+				gapComma := rawComma(src[last+1 : closeAt])
+				sep := ""
+				if len(cur) > 0 {
+					sep = ", "
+				}
+				switch {
+				case len(cur) == 0:
+					out = concat(src[:closeAt], []byte(joined), src[closeAt:])
+				case gapComma >= 0:
+					commaAt := last + 1 + gapComma
+					out = concat(src[:commaAt], []byte(sep+joined), src[commaAt+1:])
+				default:
+					out = concat(src[:last+1], []byte(sep+joined), src[last+1:])
+				}
+			} else {
+				if std[sp.start] != '{' {
+					return nil, false, fmt.Errorf("%s: %s is not an object", p, strings.Join(keyPath[:depth], "."))
+				}
+				ins := "\n  " + nested(keyPath[depth:], uniqueStrings(slices.Concat(init, values)))
+				if strings.TrimSpace(string(std[sp.start+1:sp.end-1])) != "" {
+					ins += ","
+				}
+				out = concat(src[:sp.start+1], []byte(ins), src[sp.start+1:])
+			}
+			return out, true, nil
+		},
+	)
+	return err
 }
 
 // objectValueSpan returns the byte range of key's value inside obj (a
@@ -479,42 +484,58 @@ func objectValueSpan(obj []byte, key string) (span, bool) {
 }
 
 // SetString sets key to a string value at keyPath, replacing an existing
-// value in place (SetObjectEntry only inserts). Missing keys or paths fall
-// back to SetObjectEntry. Same .bak copy, atomic write, symlink/mode and
-// comment-preservation behaviour as AppendString.
+// value in place (SetObjectEntry only inserts). Missing keys, objects, or
+// files are created under the same lock transaction so a concurrent file
+// creation never drops the update. Same .bak copy, atomic write, symlink/mode
+// and comment-preservation behaviour as AppendString.
 func SetString(path string, keyPath []string, key, value string) (bool, error) {
 	q, _ := json.Marshal(value)
-	p, mode := prepEdit(path)
-	src, err := os.ReadFile(p)
-	if errors.Is(err, fs.ErrNotExist) {
-		return SetObjectEntry(path, keyPath, key, string(q))
-	}
-	if err != nil {
-		return false, err
-	}
-	std, err := Standardize(src)
-	if err != nil {
-		return false, err
-	}
-	sc := &scanner{b: std}
-	sp, depth, err := sc.value(keyPath)
-	if err != nil {
-		return false, fmt.Errorf("%s: %w", p, err)
-	}
-	if depth == len(keyPath) && std[sp.start] == '{' {
-		if vs, ok := objectValueSpan(std[sp.start:sp.end], key); ok {
-			// The contract is a string value: a non-string prior value is a
-			// broken config and must be refused, not silently replaced into
-			// a parseable one. (vs is relative to the object slice.)
-			var cur string
-			if std[sp.start+vs.start] != '"' || json.Unmarshal(std[sp.start+vs.start:sp.start+vs.end], &cur) != nil {
-				return false, fmt.Errorf("%s: %s.%s is not a string; fix the config first", p, strings.Join(keyPath, "."), key)
+	rawJSON := string(q)
+	return editUnderLock(path,
+		func() ([]byte, error) {
+			entry := nestedEntry(slices.Concat(keyPath, []string{key}), rawJSON)
+			return []byte("{\n  " + entry + "\n}\n"), nil
+		},
+		func(p string, src []byte) ([]byte, bool, error) {
+			std, err := Standardize(src)
+			if err != nil {
+				return nil, false, err
 			}
-			out := concat(src[:sp.start+vs.start], q, src[sp.start+vs.end:])
-			return true, writeEdited(p, src, out, mode)
-		}
-	}
-	return SetObjectEntry(path, keyPath, key, string(q))
+			sc := &scanner{b: std}
+			sp, depth, err := sc.value(keyPath)
+			if err != nil {
+				return nil, false, fmt.Errorf("%s: %w", p, err)
+			}
+			if std[sp.start] != '{' {
+				at := keyPath
+				if depth < len(keyPath) {
+					at = keyPath[:depth]
+				}
+				return nil, false, fmt.Errorf("%s: %s is not an object", p, strings.Join(at, "."))
+			}
+			if depth == len(keyPath) {
+				if vs, ok := objectValueSpan(std[sp.start:sp.end], key); ok {
+					var cur string
+					if std[sp.start+vs.start] != '"' || json.Unmarshal(std[sp.start+vs.start:sp.start+vs.end], &cur) != nil {
+						return nil, false, fmt.Errorf("%s: %s.%s is not a string; fix the config first", p, strings.Join(keyPath, "."), key)
+					}
+					return concat(src[:sp.start+vs.start], q, src[sp.start+vs.end:]), true, nil
+				}
+				kq, _ := json.Marshal(key)
+				val := rawJSON
+				if strings.TrimSpace(string(std[sp.start+1:sp.end-1])) != "" {
+					val += ","
+				}
+				ins := "\n  " + string(kq) + ": " + val
+				return concat(src[:sp.start+1], []byte(ins), src[sp.start+1:]), true, nil
+			}
+			ins := "\n  " + nestedEntry(slices.Concat(keyPath[depth:], []string{key}), rawJSON)
+			if strings.TrimSpace(string(std[sp.start+1:sp.end-1])) != "" {
+				ins += ","
+			}
+			return concat(src[:sp.start+1], []byte(ins), src[sp.start+1:]), true, nil
+		},
+	)
 }
 
 // SetObjectEntry inserts "key": rawJSON into the object at keyPath, creating
@@ -525,59 +546,45 @@ func SetObjectEntry(path string, keyPath []string, key string, rawJSON string) (
 	if !json.Valid([]byte(rawJSON)) {
 		return false, fmt.Errorf("%s: value for %q is not valid JSON", path, key)
 	}
-	path, mode := prepEdit(path)
-	src, err := os.ReadFile(path)
-	if errors.Is(err, fs.ErrNotExist) {
-		entry := nestedEntry(slices.Concat(keyPath, []string{key}), rawJSON)
-		out := []byte("{\n  " + entry + "\n}\n")
-		created, werr := writeCreated(path, out)
-		if werr != nil {
-			return false, werr
-		}
-		if created {
-			return true, nil
-		}
-		path, mode = prepEdit(path)
-		src, err = os.ReadFile(path)
-	}
-	if err != nil {
-		return false, err
-	}
-	std, err := Standardize(src)
-	if err != nil {
-		return false, err
-	}
-	sc := &scanner{b: std}
-	sp, depth, err := sc.value(keyPath)
-	if err != nil {
-		return false, fmt.Errorf("%s: %w", path, err)
-	}
-	if std[sp.start] != '{' {
-		at := keyPath
-		if depth < len(keyPath) {
-			at = keyPath[:depth]
-		}
-		return false, fmt.Errorf("%s: %s is not an object", path, strings.Join(at, "."))
-	}
-	var out []byte
-	if depth == len(keyPath) {
-		if objectHasKey(std[sp.start:sp.end], key) {
-			return false, nil
-		}
-		// Insert right after the object's '{', comma-separated unless empty.
-		q, _ := json.Marshal(key)
-		val := rawJSON
-		if strings.TrimSpace(string(std[sp.start+1:sp.end-1])) != "" {
-			val += ","
-		}
-		ins := "\n  " + string(q) + ": " + val
-		out = concat(src[:sp.start+1], []byte(ins), src[sp.start+1:])
-	} else {
-		ins := "\n  " + nestedEntry(slices.Concat(keyPath[depth:], []string{key}), rawJSON)
-		if strings.TrimSpace(string(std[sp.start+1:sp.end-1])) != "" {
-			ins += ","
-		}
-		out = concat(src[:sp.start+1], []byte(ins), src[sp.start+1:])
-	}
-	return true, writeEdited(path, src, out, mode)
+	return editUnderLock(path,
+		func() ([]byte, error) {
+			entry := nestedEntry(slices.Concat(keyPath, []string{key}), rawJSON)
+			return []byte("{\n  " + entry + "\n}\n"), nil
+		},
+		func(p string, src []byte) ([]byte, bool, error) {
+			std, err := Standardize(src)
+			if err != nil {
+				return nil, false, err
+			}
+			sc := &scanner{b: std}
+			sp, depth, err := sc.value(keyPath)
+			if err != nil {
+				return nil, false, fmt.Errorf("%s: %w", p, err)
+			}
+			if std[sp.start] != '{' {
+				at := keyPath
+				if depth < len(keyPath) {
+					at = keyPath[:depth]
+				}
+				return nil, false, fmt.Errorf("%s: %s is not an object", p, strings.Join(at, "."))
+			}
+			if depth == len(keyPath) {
+				if objectHasKey(std[sp.start:sp.end], key) {
+					return nil, false, nil
+				}
+				q, _ := json.Marshal(key)
+				val := rawJSON
+				if strings.TrimSpace(string(std[sp.start+1:sp.end-1])) != "" {
+					val += ","
+				}
+				ins := "\n  " + string(q) + ": " + val
+				return concat(src[:sp.start+1], []byte(ins), src[sp.start+1:]), true, nil
+			}
+			ins := "\n  " + nestedEntry(slices.Concat(keyPath[depth:], []string{key}), rawJSON)
+			if strings.TrimSpace(string(std[sp.start+1:sp.end-1])) != "" {
+				ins += ","
+			}
+			return concat(src[:sp.start+1], []byte(ins), src[sp.start+1:]), true, nil
+		},
+	)
 }

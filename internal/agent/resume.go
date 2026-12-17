@@ -133,6 +133,10 @@ func Resume(o StartOptions, path string) (*Agent, error) {
 		}
 	}
 
+	if o.InitCtx != nil && o.InitCtx.Err() != nil {
+		return nil, o.InitCtx.Err()
+	}
+
 	w, entries, err := session.Open(path)
 	if err != nil {
 		if errors.Is(err, session.ErrInUse) {

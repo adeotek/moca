@@ -58,11 +58,12 @@ var (
 // psArg is one command element, as the wrapper emits it: a parameter (with a value
 // only for `-Param:value`), a plain value, or an element whose value is unknowable.
 type psArg struct {
-	Param   string  `json:"p"` // parameter name without the leading `-`
-	Value   *string `json:"v"` // value, for a parameter and for a bare word
-	Quoted  bool    `json:"q"` // not a bareword: the user quoted it
-	Numeric bool    `json:"n"` // a numeric constant
-	Dynamic string  `json:"d"` // the AST node kind whose value cannot be known
+	Param   string  `json:"p"`             // parameter name without the leading `-`
+	Value   *string `json:"v"`             // value, for a parameter and for a bare word
+	Quoted  bool    `json:"q"`             // not a bareword: the user quoted it
+	Numeric bool    `json:"n"`             // a numeric constant
+	Dynamic string  `json:"d"`             // the AST node kind whose value cannot be known
+	Arr     []psArg `json:"arr,omitempty"` // constant elements of an ArrayLiteralAst
 }
 
 // psWrite is a file redirection target: `>` and `>>` only. A stream merge (`2>&1`)
@@ -264,6 +265,12 @@ func (p *psSidecar) request(script string) ([]byte, error) {
 		}
 		return bytes.TrimSpace(r.b), nil
 	case <-time.After(psTimeout):
+		// Kill the wedged child and join the reader goroutine before returning
+		// so stop()'s cmd.Wait() never races with a live StdoutPipe read.
+		if p.cmd != nil && p.cmd.Process != nil {
+			_ = p.cmd.Process.Kill()
+		}
+		<-ch
 		return nil, errPSTimeout
 	}
 }

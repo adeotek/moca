@@ -417,7 +417,7 @@ func TestAutoWindowsParsedScript(t *testing.T) {
 // TestAutoWindowsParsedQuiet: the shapes this layer exists for are cleared, not guessed.
 func TestAutoWindowsParsedQuiet(t *testing.T) {
 	for _, ps := range []parsedScript{
-		{Cmds: []psCmd{psC("Get-ChildItem", psP("Path"), psVal("*"), psPV("Filter", "*.go"))}},
+		{Cmds: []psCmd{psC("Get-ChildItem", psP("Path"), psVal("*.go"), psPV("Filter", "*.go"))}},
 		{Cmds: []psCmd{psC("Copy-Item", psPV("Path", "a.txt"), psPV("Destination", `C:\Windows\System32`))}}, // destination outside: still an ask, see below
 		{Cmds: []psCmd{psC("Select-String", psPV("Path", "go.mod"), psPV("Pattern", "x"))}},
 	} {
@@ -821,5 +821,66 @@ func TestWindowsArrayFlatteningAndRedirectRegressions(t *testing.T) {
 	auto.winParse = fakeNull
 	if need, every, unsure, err := auto.Check("Get-ChildItem > $null"); err != nil || len(need)+len(every)+len(unsure) != 0 {
 		t.Fatalf("> $null: need=%v every=%v unsure=%v err=%v, want cleared", need, every, unsure, err)
+	}
+
+	// Parsed wildcards must not auto-allow Remove-Item * or bypass globsWithinRoot.
+	psRmStar := parsedScript{Cmds: []psCmd{psC("Remove-Item", psP("Recurse"), psP("Force"), psVal("*"))}}
+	_, fakeRmStar := fakeParse(psRmStar)
+	auto.winParse = fakeRmStar
+	if _, every, _, err := auto.Check("Remove-Item -Recurse -Force *"); err != nil || len(every) == 0 {
+		t.Fatalf("parsed Remove-Item * must ask: every=%v err=%v", every, err)
+	}
+	psGlobLink := parsedScript{Cmds: []psCmd{psC("Get-Content", psVal(`*\secret`))}}
+	_, fakeGlobLink := fakeParse(psGlobLink)
+	auto.winParse = fakeGlobLink
+	if _, _, unsure, err := auto.Check(`Get-Content *\secret`); err != nil || len(unsure) == 0 {
+		t.Fatalf("parsed Get-Content *\\secret must be unsure: unsure=%v err=%v", unsure, err)
+	}
+	// Structured ArrayLiteralAst binds every element to -Path, catching bare symlinks.
+	psArrLink := parsedScript{Cmds: []psCmd{psC("Set-Content", psP("Path"), psArg{Arr: []psArg{psVal("safe.txt"), psVal("escape")}}, psP("Value"), psVal("evil"))}}
+	_, fakeArrLink := fakeParse(psArrLink)
+	auto.winParse = fakeArrLink
+	if _, every, _, err := auto.Check("Set-Content -Path safe.txt,escape -Value evil"); err != nil || len(every) == 0 {
+		t.Fatalf("array -Path with symlink element must ask: every=%v err=%v", every, err)
+	}
+	// winCommentFree: bare CR terminates # comments; mid-word quotes fail closed.
+	if got := winCommentFree("# x\rformat-volume -DriveLetter C"); !strings.Contains(got, "format-volume") {
+		t.Fatalf("CR-separated command after # comment was stripped: %q", got)
+	}
+	if got := winCommentFree("echo a' '<#'; format-volume -DriveLetter C; echo '#>' a'"); !strings.Contains(got, "format-volume") {
+		t.Fatalf("mid-word quote inverted comment state: %q", got)
+	}
+	// New-Item HardLink/SymbolicLink/Junction must ask.
+	auto2 := winAuto(t)
+	for _, cmd := range []string{
+		`New-Item -ItemType HardLink -Path leaked.txt -Value C:\secret`,
+		`New-Item -Type SymbolicLink -Path link.txt -Target C:\secret`,
+		`New-Item -ItemType Junction -Path junc -Value C:\secret`,
+	} {
+		if _, every, _, err := auto2.Check(cmd); err != nil || len(every) == 0 {
+			t.Errorf("%q must ask: every=%v err=%v", cmd, every, err)
+		}
+	}
+	// Colon-attached params and Remove-Item must not bypass Windows plan/skill guards.
+	if _, _, _, err := plan.Check(`echo pwned | tee -FilePath:out.txt`); err == nil {
+		t.Fatal("colon-attached tee -FilePath:out.txt must be refused in plan mode")
+	}
+	if _, _, _, err := plan.Check(`echo hi | Tee-Object -Encoding utf8 -FilePath docs\plans\p.md`); err != nil {
+		t.Fatalf("Tee-Object -Encoding utf8 to docs\\plans\\p.md must pass: %v", err)
+	}
+	if _, _, _, err := plan.Check(`echo hi > '$null'`); err == nil {
+		t.Fatal("quoted '$null' redirect is a literal filename and must be refused in plan mode")
+	}
+	if _, _, _, err := plan.Check(`echo hi > \outside.txt`); err == nil {
+		t.Fatal("drive-root redirect \\outside.txt must be refused in plan mode")
+	}
+	if _, _, _, err := plan.Check(`echo hi > D:outside.txt`); err == nil {
+		t.Fatal("drive-relative redirect D:outside.txt must be refused in plan mode")
+	}
+	if _, _, _, err := ask.Check(`Set-Content -Path:.moca\skills\x\SKILL.md hi`); err == nil {
+		t.Fatal("colon-attached -Path: into .moca/skills must be refused by skill guard")
+	}
+	if _, _, _, err := ask.Check(`Remove-Item .moca\skills\x\SKILL.md`); err == nil {
+		t.Fatal("Remove-Item on .moca/skills must be refused by skill guard")
 	}
 }

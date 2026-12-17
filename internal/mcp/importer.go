@@ -98,8 +98,16 @@ func ParseSource(src Source, cwd string) (map[string]config.MCPServer, []string,
 			case (s.Enabled != nil && !*s.Enabled) || (s.Disabled != nil && *s.Disabled):
 				notes = append(notes, fmt.Sprintf("skipped %s (%s): disabled", n, src.Tool))
 			case s.URL != "":
+				if strings.TrimSpace(s.URL) == "" {
+					notes = append(notes, fmt.Sprintf("skipped %s (%s): empty url", n, src.Tool))
+					continue
+				}
 				out[n] = config.MCPServer{URL: s.URL, Headers: s.Headers, Description: s.Description}
 			case s.Command != "":
+				if strings.TrimSpace(s.Command) == "" {
+					notes = append(notes, fmt.Sprintf("skipped %s (%s): empty command", n, src.Tool))
+					continue
+				}
 				out[n] = config.MCPServer{Command: s.Command, Args: s.Args, Env: s.Env, Description: s.Description}
 			}
 		}
@@ -235,7 +243,7 @@ func RewriteSecrets(server string, s config.MCPServer) (config.MCPServer, []EnvV
 			switch {
 			case strings.HasPrefix(v, "env:"):
 				out[k] = v
-			case secret.Key(k) || secret.Value(v) || secret.Embedded(v):
+			case secret.Key(k) || secret.Value(v) || hasLiteralSecret(v):
 				name := envName(server, k)
 				out[k] = "env:" + name
 				vars = append(vars, EnvVar{Name: name, Server: server, Field: field, Key: k})

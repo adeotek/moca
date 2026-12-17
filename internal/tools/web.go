@@ -133,21 +133,27 @@ func webFetch(ctx context.Context, env *Env, rawURL, format string, timeout *int
 	// specific approved host being dialed, so a public name that resolves to a
 	// private IP (DNS rebinding) cannot slip past the host check even when
 	// another host with that same IP was approved earlier.
-	approved := map[string]bool{}             // normalized host names asked about
+	approved := map[string]bool{}             // approved origins (scheme://host:port)
 	okIPs := map[string]map[netip.Addr]bool{} // normalized host -> approved addresses
 	// from is nil for the URL the fetch starts at; a redirect hop passes the
 	// URL that redirected. A hop always asks and is never offered "for this
-	// session" (a public page that redirects to localhost must not ride an
-	// earlier approval), and its question names both ends — the target alone
-	// would hide which page steered the fetch there. Same-host hops skip
-	// through `approved`.
+	// session" (a public page that redirects to localhost — or a cross-port
+	// pivot on localhost — must not ride an earlier approval), and its question
+	// names both ends. Only same-origin redirects (same scheme, host, and
+	// effective port) skip through `approved`.
+	originOf := func(x *url.URL) string {
+		return strings.ToLower(x.Scheme) + "://" + webNormHost(x.Hostname()) + ":" + webEffectivePort(x)
+	}
 	askPrivate := func(target, from *url.URL) error {
 		host := target.Hostname()
 		norm := webNormHost(host)
-		if approved[norm] {
+		origin := originOf(target)
+		if approved[origin] && (from == nil || originOf(from) == origin) {
 			return nil
 		}
-		priv, addrs := webResolveHost(ctx, host)
+		rctx, rcancel := context.WithTimeout(ctx, time.Duration(secs)*time.Second)
+		priv, addrs := webResolveHost(rctx, host)
+		rcancel()
 		if !priv {
 			return nil
 		}
@@ -164,12 +170,15 @@ func webFetch(ctx context.Context, env *Env, rawURL, format string, timeout *int
 		if !ans.Allows() {
 			return fmt.Errorf("refused: %s is a private or local address and the user did not approve fetching it", host)
 		}
-		approved[norm] = true
-		m := make(map[netip.Addr]bool, len(addrs))
+		approved[origin] = true
+		m := okIPs[norm]
+		if m == nil {
+			m = make(map[netip.Addr]bool, len(addrs))
+			okIPs[norm] = m
+		}
 		for _, a := range addrs {
 			m[a] = true
 		}
-		okIPs[norm] = m
 		return nil
 	}
 	if err := askPrivate(u, nil); err != nil {
@@ -180,7 +189,15 @@ func webFetch(ctx context.Context, env *Env, rawURL, format string, timeout *int
 	// one-shot fetch never leaks sockets or goroutines.
 	// No proxy: an environment proxy would hide the real target from the
 	// dialer check, so the fetch connects directly.
-	tr := http.DefaultTransport.(*http.Transport).Clone()
+	var tr *http.Transport
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
+		tr = dt.Clone()
+	} else {
+		tr = &http.Transport{
+			TLSHandshakeTimeout:   10 * time.Second,
+			ExpectContinueTimeout: time.Second,
+		}
+	}
 	tr.Proxy = nil
 	tr.DisableKeepAlives = true
 	tr.DialContext = func(dctx context.Context, network, addr string) (net.Conn, error) {
@@ -312,17 +329,28 @@ func webPrivateHost(host string) bool {
 }
 
 var webNonPublicPrefixes = []netip.Prefix{
-	netip.MustParsePrefix("0.0.0.0/8"),      // RFC 1122 "this network"
-	netip.MustParsePrefix("100.64.0.0/10"),  // RFC 6598 CGNAT / Tailscale / Alibaba metadata
-	netip.MustParsePrefix("192.0.0.0/24"),   // IETF protocol assignments
-	netip.MustParsePrefix("198.18.0.0/15"),  // RFC 2544 benchmarking
-	netip.MustParsePrefix("240.0.0.0/4"),    // reserved + 255.255.255.255 limited broadcast
-	netip.MustParsePrefix("::/96"),          // deprecated IPv4-compatible IPv6
-	netip.MustParsePrefix("::ffff:0:0/96"),  // IPv4-mapped IPv6
-	netip.MustParsePrefix("64:ff9b::/96"),   // RFC 6052 well-known NAT64
-	netip.MustParsePrefix("64:ff9b:1::/48"), // RFC 8215 local-use NAT64
-	netip.MustParsePrefix("2002::/16"),      // RFC 3056 6to4
-	netip.MustParsePrefix("2001::/32"),      // RFC 4380 Teredo
+	netip.MustParsePrefix("0.0.0.0/8"),       // RFC 1122 "this network"
+	netip.MustParsePrefix("100.64.0.0/10"),   // RFC 6598 CGNAT / Tailscale / Alibaba metadata
+	netip.MustParsePrefix("192.0.0.0/24"),    // IETF protocol assignments
+	netip.MustParsePrefix("198.18.0.0/15"),   // RFC 2544 benchmarking
+	netip.MustParsePrefix("240.0.0.0/4"),     // reserved + 255.255.255.255 limited broadcast
+	netip.MustParsePrefix("::/96"),           // deprecated IPv4-compatible IPv6
+	netip.MustParsePrefix("::ffff:0:0:0/96"), // RFC 2765 SIIT IPv4-translated IPv6
+	netip.MustParsePrefix("64:ff9b::/96"),    // RFC 6052 well-known NAT64
+	netip.MustParsePrefix("64:ff9b:1::/48"),  // RFC 8215 local-use NAT64
+	netip.MustParsePrefix("2002::/16"),       // RFC 3056 6to4
+	netip.MustParsePrefix("2001::/32"),       // RFC 4380 Teredo
+	netip.MustParsePrefix("fec0::/10"),       // RFC 3879 deprecated site-local IPv6
+}
+
+func webEffectivePort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	if strings.EqualFold(u.Scheme, "https") {
+		return "443"
+	}
+	return "80"
 }
 
 // webPrivateAddr reports whether a is a non-public target the fetch gate must

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"path/filepath"
-	"strings"
 
 	"github.com/adeotek/moca/internal/compact"
 	"github.com/adeotek/moca/internal/session"
@@ -28,12 +27,6 @@ const elideMinTokens = 8000
 type agedCand struct {
 	id, content string
 	tokens      int
-}
-
-// isElidedContent reports whether a tool result's content is already an
-// elision or spill-prune stub and must not be re-elided or re-spilled.
-func isElidedContent(s string) bool {
-	return s == session.ElidedStub || strings.HasPrefix(s, "[pruned:")
 }
 
 // agedResults returns older completed results beyond the protected suffix:
@@ -87,7 +80,7 @@ func agedResults(live []compact.Entry, keepRecent int) ([]agedCand, int) {
 			latest[path] = true
 			isLatest = true
 		}
-		if isElidedContent(e.Result.Content) {
+		if e.Elided {
 			continue
 		}
 		tokens += compact.EntryTokens(e)
@@ -137,7 +130,7 @@ func staleResults(live []compact.Entry) ([]string, int) {
 	var ids []string
 	saved := 0
 	for i, r := range order {
-		if isElidedContent(r.e.Result.Content) {
+		if r.e.Elided {
 			continue
 		}
 		for _, later := range order[i+1:] {
@@ -261,8 +254,7 @@ func (a *Agent) pruneProtected() error {
 	stubs := map[string]string{}
 	saved := 0
 	for _, e := range live {
-		if e.Kind != compact.KindToolResult || e.Result == nil || e.Result.IsError ||
-			isElidedContent(e.Result.Content) {
+		if e.Kind != compact.KindToolResult || e.Result == nil || e.Result.IsError || e.Elided {
 			continue
 		}
 		note, err := tools.Spill(a.opts.Env, "prune", e.Result.Content)

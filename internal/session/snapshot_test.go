@@ -217,4 +217,40 @@ func TestSnapshotStackSynchronizedWithWriterAppend(t *testing.T) {
 	if got, _ := os.ReadFile(f); string(got) != "v2" {
 		t.Fatalf("failed Undo append modified the file: %q, want post-moca image v2", got)
 	}
+
+	// Reusing an existing content-addressed blob must refresh its mtime so
+	// Prune does not delete a freshly-snapshotted preimage.
+	base2 := t.TempDir()
+	blobs2 := filepath.Join(base2, "blobs")
+	w2, err := Create(filepath.Join(base2, "s"), Header{}, "t")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w2.Close()
+	s2 := NewSnapshots(w2, blobs2, nil)
+	f2 := filepath.Join(base2, "empty.txt")
+	if err := os.WriteFile(f2, []byte("same-preimage"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s2.Guard(f2, func() error { return os.WriteFile(f2, []byte("changed1"), 0o600) }); err != nil {
+		t.Fatal(err)
+	}
+	// Age the stored blob beyond retentionDays=1.
+	blobPath := filepath.Join(blobs2, sum([]byte("same-preimage")))
+	old := time.Now().Add(-72 * time.Hour)
+	if err := os.Chtimes(blobPath, old, old); err != nil {
+		t.Fatal(err)
+	}
+	// Snapshot a second file with identical content, then run Prune(1 day).
+	f3 := filepath.Join(base2, "empty2.txt")
+	if err := os.WriteFile(f3, []byte("same-preimage"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s2.Guard(f3, func() error { return os.WriteFile(f3, []byte("changed2"), 0o600) }); err != nil {
+		t.Fatal(err)
+	}
+	_ = Prune(blobs2, 1)
+	if _, err := s2.Undo(); err != nil {
+		t.Fatalf("Undo failed after Prune — writeBlob did not refresh blob mtime: %v", err)
+	}
 }

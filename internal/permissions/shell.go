@@ -264,6 +264,9 @@ func (s *Shell) classify(ws []Word, v *verdictAcc, st cmdState) error {
 			if verdict == autoAllow && !s.globsWithinRoot(ws) {
 				verdict = autoUnsure
 			}
+			if verdict == autoAllow && lower == "make" && !s.makeFilesWithinWorkdir(tws, st.cwdUnknown) {
+				verdict = autoUnsure
+			}
 			// rm runs without a prompt only on literal paths the table
 			// placed inside the workdir or a temp root; anything it cannot
 			// place (a glob, a variable, a cd before it) asks every time
@@ -390,7 +393,7 @@ func wordGlob(w *syntax.Word) (string, bool) {
 	for _, p := range w.Parts {
 		switch x := p.(type) {
 		case *syntax.Lit:
-			if !literalSafe(x.Value, false) {
+			if !literalSafe(x.Value, false) || strings.Contains(x.Value, "[^") {
 				return "", false
 			}
 			sb.WriteString(x.Value)
@@ -650,6 +653,9 @@ func (s *Shell) checkTargetText(t string, cwdUnknown bool) error {
 	}
 	if t == "/dev/null" || t == "/dev/stdout" || t == "/dev/stderr" {
 		return nil
+	}
+	if s.goos == "windows" && isWindowsRelativeEscape(t) {
+		return fmt.Errorf("redirect target %q: drive-relative or root-relative path refused", t)
 	}
 	if strings.HasPrefix(t, "~") && t != "~" && !strings.HasPrefix(t, "~/") {
 		return fmt.Errorf("redirect target %q: ~user, ~+ and ~- are not resolved; write the path out", t)

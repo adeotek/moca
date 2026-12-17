@@ -39,10 +39,10 @@ func (e *EnvError) Error() string {
 	return fmt.Sprintf("environment variable %s is not set (referenced as %q)", e.Name, e.Ref)
 }
 
-// isValidEnvRef reports whether s is a non-empty "env:VAR" reference.
+// isValidEnvRef reports whether s is a well-formed "env:VAR" reference.
 func isValidEnvRef(s string) bool {
 	name, ok := strings.CutPrefix(s, envPrefix)
-	return ok && strings.TrimSpace(name) != ""
+	return ok && validEnvName(name)
 }
 
 // EnvRefs lists every variable named by an env: reference anywhere in the
@@ -51,7 +51,11 @@ func isValidEnvRef(s string) bool {
 func EnvRefs(c Config) []string {
 	var out []string
 	add := func(s string) {
-		if name, ok := strings.CutPrefix(s, envPrefix); ok && name != "" && !slices.Contains(out, name) {
+		if !isValidEnvRef(s) {
+			return
+		}
+		name := strings.TrimPrefix(s, envPrefix)
+		if !slices.Contains(out, name) {
 			out = append(out, name)
 		}
 	}

@@ -282,7 +282,7 @@ func TestDeletePendingWindow(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		u, err := Lock(context.Background(), p)
+		u, err := Lock(t.Context(), p)
 		if err == nil {
 			u()
 		}

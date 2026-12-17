@@ -72,7 +72,7 @@ func Trims(entries []Entry) map[string]Trim {
 func ApplyTrim(s string, t Trim) string {
 	headBytes := max(0, t.HeadBytes)
 	tailBytes := max(0, t.TailBytes)
-	if len(s) <= headBytes+tailBytes {
+	if headBytes >= len(s) || tailBytes >= len(s) || len(s)-headBytes <= tailBytes {
 		return s
 	}
 	head := trimPrefix(s, headBytes)
@@ -369,10 +369,9 @@ func AnsweredUses(entries []Entry) map[string]bool {
 	return out
 }
 
-// RepairPairs is Repair for on mode: one synthetic result per genuinely
-// unanswered occurrence, paired with the use it answers so the caller reports
-// the right call even when provider call ids repeat across turns. Off keeps
-// Repair's historic bare-CallID behaviour.
+// RepairPairs emits one synthetic result per genuinely unanswered occurrence,
+// paired with the use it answers so the caller reports the right call even
+// when provider call ids repeat across turns.
 func RepairPairs(entries []Entry, reason string) []RepairPair {
 	var out []RepairPair
 	for _, u := range Unanswered(entries) {

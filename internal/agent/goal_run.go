@@ -110,7 +110,11 @@ func (a *Agent) runGoalLoop(ctx context.Context, prompt string, o RunOpts) (out 
 		}
 		if rerr != nil {
 			if ctx.Err() != nil || errors.Is(rerr, context.Canceled) {
-				return out, a.pauseJoined(g.ID, "the run was cancelled — /goal resume continues from the current state", rerr)
+				perr := rerr
+				if ctx.Err() != nil && !errors.Is(rerr, ctx.Err()) {
+					perr = ctx.Err()
+				}
+				return out, a.pauseJoined(g.ID, "the run was cancelled — /goal resume continues from the current state", perr)
 			}
 			reason := "the goal reviewer failed — /goal resume continues from the current state"
 			switch {

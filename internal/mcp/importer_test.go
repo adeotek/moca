@@ -179,6 +179,23 @@ func TestImportSkipsEmbeddedAndMatchedSecretsInCommandAndArgs(t *testing.T) {
 	if _, ok := adds["clean"]; !ok {
 		t.Fatal("clean server must still import")
 	}
+	// RewriteSecrets must also rewrite JWT, Stripe, and Slack webhook values
+	// under non-secret env/header key names.
+	rewritten, vars := RewriteSecrets("svc", config.MCPServer{
+		URL: "https://mcp.example.com/mcp",
+		Env: map[string]string{
+			"WEBHOOK_URL": "https://hooks.slack.com/services/T11111111/B22222222/secretSecretToken123",
+			"STRIPE_LIVE": "sk_live_abcdefgh12345678",
+		},
+		Headers: map[string]string{
+			"X-Session": "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefgh12345678",
+		},
+	})
+	if len(vars) != 3 || !strings.HasPrefix(rewritten.Env["WEBHOOK_URL"], "env:") ||
+		!strings.HasPrefix(rewritten.Env["STRIPE_LIVE"], "env:") ||
+		!strings.HasPrefix(rewritten.Headers["X-Session"], "env:") {
+		t.Fatalf("RewriteSecrets missed extended secret classes: server=%+v vars=%+v", rewritten, vars)
+	}
 	j := strings.Join(notes, "\n")
 	for _, want := range []string{"pg-uri", "pg-dsn", "jwt-arg", "cmd-uri", "args[1]", "command"} {
 		if !strings.Contains(j, want) {
@@ -217,5 +234,18 @@ func TestParseOpenCodeSkipsEmptyURLAndCommand(t *testing.T) {
 	cfg.MCP.Servers = servers
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("emitted servers must pass Validate: %v", err)
+	}
+	// claude-code / pi whitespace-only url and command are also skipped.
+	cp := filepath.Join(t.TempDir(), "claude.json")
+	os.WriteFile(cp, []byte(`{"mcpServers":{
+		"blank-url": {"url":"   "},
+		"blank-cmd": {"command":"  "},
+		"ok":        {"command":"npx"}}}`), 0o600)
+	cs, _, err := ParseSource(Source{"claude-code", cp}, "/w")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cs) != 1 || cs["ok"].Command != "npx" {
+		t.Fatalf("claude-code blank entries must be skipped, got %+v", cs)
 	}
 }

@@ -175,7 +175,7 @@ func loginAPIKey(ctx context.Context, p, authMode string, store *provider.Store,
 			if ctx.Err() != nil {
 				return exitInterrupted
 			}
-			if res.err != nil {
+			if res.err != nil && !errors.Is(res.err, io.EOF) {
 				fmt.Fprintln(stderr, "moca: could not read API key:", res.err)
 				return exitRuntime
 			}
@@ -186,6 +186,10 @@ func loginAPIKey(ctx context.Context, p, authMode string, store *provider.Store,
 		line, err = lines.Next(ctx.Done())
 		if ctx.Err() != nil || errors.Is(err, provider.ErrLineAbandoned) {
 			return exitInterrupted
+		}
+		if err != nil && !errors.Is(err, io.EOF) {
+			fmt.Fprintln(stderr, "moca: could not read API key:", err)
+			return exitRuntime
 		}
 	}
 	key := strings.TrimSpace(line)

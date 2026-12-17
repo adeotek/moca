@@ -126,7 +126,7 @@ func (readTool) Run(_ context.Context, env *Env, input json.RawMessage) Result {
 	}
 	h := sha256.New()
 	cw := &countingHash{h: h}
-	br := bufio.NewReaderSize(io.TeeReader(f, cw), 64<<10)
+	br := bufio.NewReaderSize(io.TeeReader(io.LimitReader(f, readMaxFileSize+1), cw), 64<<10)
 	var sb strings.Builder
 	lineNo, last, total := 0, offset-1, 0
 	stoppedBytes := false
@@ -137,6 +137,9 @@ func (readTool) Run(_ context.Context, env *Env, input json.RawMessage) Result {
 				return errorf("%v", rerr)
 			}
 			break
+		}
+		if cw.n > readMaxFileSize {
+			return errorf("%s exceeds %d MB while reading — use shell (head/tail) or search", a.Path, readMaxFileSize>>20)
 		}
 		lineNo++
 		total = lineNo
@@ -154,11 +157,16 @@ func (readTool) Run(_ context.Context, env *Env, input json.RawMessage) Result {
 		sb.WriteString(entry)
 		last = lineNo
 	}
+	if cw.n > readMaxFileSize {
+		return errorf("%s exceeds %d MB while reading — use shell (head/tail) or search", a.Path, readMaxFileSize>>20)
+	}
 	recordRead := func() {
 		var sum [32]byte
 		copy(sum[:], h.Sum(nil))
 		if env.Reads != nil {
-			env.Reads.RecordStamp(abs, dfi.ModTime(), cw.n, sum)
+			if after, serr := f.Stat(); serr == nil && os.SameFile(dfi, after) && after.Size() == cw.n {
+				env.Reads.RecordStamp(abs, after.ModTime(), cw.n, sum)
+			}
 		}
 		if strings.HasSuffix(a.Path, "_test.go") {
 			env.TestSeen = true

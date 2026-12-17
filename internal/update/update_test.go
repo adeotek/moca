@@ -460,6 +460,37 @@ func TestExtractBinaryCapsUncompressedTarGz(t *testing.T) {
 	if _, err := ExtractBinary(buf.Bytes(), "moca-v9.9.9-linux-amd64.tar.gz"); err == nil || !strings.Contains(err.Error(), "uncompressed limit") {
 		t.Fatalf("decompression bomb: err = %v, want uncompressed limit error", err)
 	}
+
+	// Exact maxArchiveUncompressed+1 landing on the moca entry itself must also fail.
+	var exactBuf bytes.Buffer
+	gz2 := gzip.NewWriter(&exactBuf)
+	tw2 := tar.NewWriter(gz2)
+	// Tar header is 512 bytes; write a moca entry whose end crosses maxArchiveUncompressed.
+	payload := make([]byte, maxArchiveUncompressed-512+1)
+	if err := tw2.WriteHeader(&tar.Header{Name: "moca", Mode: 0o755, Size: int64(len(payload))}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tw2.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	_ = tw2.Close()
+	_ = gz2.Close()
+	if _, err := ExtractBinary(exactBuf.Bytes(), "moca-v9.9.9-linux-amd64.tar.gz"); err == nil || !strings.Contains(err.Error(), "uncompressed limit") {
+		t.Fatalf("exact boundary moca entry: err = %v, want uncompressed limit error", err)
+	}
+
+	// 0-byte extracted binary must be rejected.
+	var emptyBuf bytes.Buffer
+	gz3 := gzip.NewWriter(&emptyBuf)
+	tw3 := tar.NewWriter(gz3)
+	if err := tw3.WriteHeader(&tar.Header{Name: "moca", Mode: 0o755, Size: 0}); err != nil {
+		t.Fatal(err)
+	}
+	_ = tw3.Close()
+	_ = gz3.Close()
+	if _, err := ExtractBinary(emptyBuf.Bytes(), "moca-v9.9.9-linux-amd64.tar.gz"); err == nil || !strings.Contains(err.Error(), "empty") {
+		t.Fatalf("empty moca binary: err = %v, want empty error", err)
+	}
 }
 
 // L-18: semver prerelease numeric identifiers are strictly unsigned ASCII

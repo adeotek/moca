@@ -380,4 +380,55 @@ func TestUpdateSeedSkillsSkipsNestedSymlink(t *testing.T) {
 	if got := readFile(t, filepath.Join(skillDir, "SKILL.md")); got != "v1 skill\n" {
 		t.Fatalf("SKILL.md modified despite nested symlink: %q", got)
 	}
+
+	// File-where-directory-expected, directory-where-file-expected, and symlinked
+	// target file conflicts all refuse before modifying any sibling file.
+	for _, tc := range []struct {
+		name        string
+		wantSkipped bool
+		setup       func(sd string)
+		verify      func(t *testing.T, sd string)
+	}{
+		{"file-at-references", true, func(sd string) {
+			os.WriteFile(filepath.Join(sd, "SKILL.md"), []byte("v1 skill\n"), 0o644)
+			os.WriteFile(filepath.Join(sd, "references"), []byte("not-a-dir"), 0o644)
+		}, func(t *testing.T, sd string) {
+			if got := readFile(t, filepath.Join(sd, "SKILL.md")); got != "v1 skill\n" {
+				t.Fatalf("SKILL.md modified despite file-at-references: %q", got)
+			}
+		}},
+		{"dir-at-skillmd", false, func(sd string) {
+			os.MkdirAll(filepath.Join(sd, "SKILL.md"), 0o755)
+			os.MkdirAll(filepath.Join(sd, "references"), 0o755)
+			os.WriteFile(filepath.Join(sd, "references", "guide.md"), []byte("keep\n"), 0o644)
+		}, func(t *testing.T, sd string) {
+			if got := readFile(t, filepath.Join(sd, "references", "guide.md")); got != "keep\n" {
+				t.Fatalf("guide.md modified despite dir-at-skillmd: %q", got)
+			}
+		}},
+		{"symlink-at-skillmd", true, func(sd string) {
+			os.Symlink(filepath.Join(outside, "target.md"), filepath.Join(sd, "SKILL.md"))
+		}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := t.TempDir()
+			sd := filepath.Join(d, "rtk")
+			os.MkdirAll(sd, 0o755)
+			tc.setup(sd)
+			ups, err := updateSeedSkills(updateFSFixture(), d, false)
+			if len(ups) != 1 || len(ups[0].Changed) != 0 {
+				t.Fatalf("expected zero changes, got ups=%+v err=%v", ups, err)
+			}
+			if tc.wantSkipped {
+				if err != nil || ups[0].Skipped == "" {
+					t.Fatalf("expected symlink skip, got ups=%+v err=%v", ups, err)
+				}
+			} else if err == nil {
+				t.Fatalf("expected conflict error, got ups=%+v", ups)
+			}
+			if tc.verify != nil {
+				tc.verify(t, sd)
+			}
+		})
+	}
 }

@@ -443,8 +443,25 @@ func (l *Local) search(ctx context.Context, raw json.RawMessage) (json.RawMessag
 			skippedLarge++
 			return nil
 		}
-		data, rerr := os.ReadFile(p)
-		if rerr != nil || bytes.IndexByte(data[:min(len(data), 8192)], 0) >= 0 {
+		f, oerr := openReadFile(p)
+		if oerr != nil {
+			return nil
+		}
+		dfi, serr := f.Stat()
+		if serr != nil || !dfi.Mode().IsRegular() {
+			_ = f.Close()
+			return nil
+		}
+		data, rerr := io.ReadAll(io.LimitReader(f, searchMaxFileSize+1))
+		_ = f.Close()
+		if rerr != nil {
+			return nil
+		}
+		if len(data) > searchMaxFileSize {
+			skippedLarge++
+			return nil
+		}
+		if bytes.IndexByte(data[:min(len(data), 8192)], 0) >= 0 {
 			return nil
 		}
 		sc := bufio.NewScanner(bytes.NewReader(data))

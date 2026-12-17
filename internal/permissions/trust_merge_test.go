@@ -138,7 +138,18 @@ func TestTrustStoreSetRefreshesInMemoryMapAndCleansTempOnFailure(t *testing.T) {
 	if v, known := b.Lookup(d1); !known || v {
 		t.Fatalf("b.Lookup(d1) = (%v, %v), want (false, true)", v, known)
 	}
-	// Rename failure (target path is a directory) must not leave a temp file behind.
+	// Null JSON root must be rejected cleanly (not panic on map write).
+	nullPath := filepath.Join(dir, "null.json")
+	if err := os.WriteFile(nullPath, []byte("null"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadTrust(nullPath); err == nil {
+		t.Fatal("LoadTrust must reject null JSON root")
+	}
+	if err := (&TrustStore{path: nullPath, m: map[string]bool{}}).Set(d1, true); err == nil {
+		t.Fatal("Set must reject null JSON root without panicking")
+	}
+	// Non-existent file whose directory target prevents rename: verify no .tmp leak.
 	badPath := filepath.Join(dir, "asdir")
 	if err := os.Mkdir(badPath, 0o700); err != nil {
 		t.Fatal(err)

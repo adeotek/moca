@@ -1,6 +1,7 @@
 package acp
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"path/filepath"
@@ -138,8 +139,14 @@ func capRawInput(raw json.RawMessage, limit int) json.RawMessage {
 		return nil
 	}
 	capJSONValue(obj, limit)
-	b, err := json.Marshal(obj)
-	if err != nil || len(b) > 2*limit+512 {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(obj); err != nil {
+		return nil
+	}
+	b := bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
+	if len(b) > 3*limit+512 {
 		return nil
 	}
 	return b

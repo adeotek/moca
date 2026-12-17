@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io/fs"
-	"os"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -139,8 +138,15 @@ func (searchTool) Run(ctx context.Context, env *Env, input json.RawMessage) Resu
 			skippedLarge++
 			return nil
 		}
-		data, err := os.ReadFile(p)
-		if err != nil || bytes.IndexByte(data[:min(len(data), 8192)], 0) >= 0 {
+		data, err := readRegularPrefix(p, searchMaxFileSize)
+		if err != nil {
+			return nil
+		}
+		if len(data) > searchMaxFileSize {
+			skippedLarge++
+			return nil
+		}
+		if bytes.IndexByte(data[:min(len(data), 8192)], 0) >= 0 {
 			return nil
 		}
 		sc := bufio.NewScanner(bytes.NewReader(data))

@@ -19,6 +19,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -331,7 +332,7 @@ func ExtractBinary(archive []byte, name string) ([]byte, error) {
 			return nil, fmt.Errorf("%s: %w", name, err)
 		}
 		for _, f := range zr.File {
-			if filepath.Base(f.Name) != "moca.exe" || !f.Mode().IsRegular() {
+			if archiveBase(f.Name) != "moca.exe" || !f.Mode().IsRegular() {
 				continue
 			}
 			rc, err := f.Open()
@@ -364,14 +365,14 @@ func ExtractBinary(archive []byte, name string) ([]byte, error) {
 				}
 				return nil, fmt.Errorf("%s: %w", name, err)
 			}
-			if filepath.Base(hdr.Name) != "moca" || hdr.Typeflag != tar.TypeReg {
+			if archiveBase(hdr.Name) != "moca" || hdr.Typeflag != tar.TypeReg {
 				continue
 			}
 			b, err := readBinary(tr, name)
+			if lr.N == 0 {
+				return nil, fmt.Errorf("%s: archive exceeds uncompressed limit", name)
+			}
 			if err != nil {
-				if lr.N == 0 {
-					return nil, fmt.Errorf("%s: archive exceeds uncompressed limit", name)
-				}
 				return nil, err
 			}
 			return b, nil
@@ -381,13 +382,20 @@ func ExtractBinary(archive []byte, name string) ([]byte, error) {
 	return nil, fmt.Errorf("%s: unsupported package format", name)
 }
 
-// readBinary reads an extracted binary, refusing one past maxPackage rather
-// than installing a truncated file (the checksum covers the archive, not the
-// extracted bytes).
+func archiveBase(name string) string {
+	return path.Base(strings.ReplaceAll(name, `\`, "/"))
+}
+
+// readBinary reads an extracted binary, refusing an empty file or one past
+// maxPackage rather than installing a truncated file (the checksum covers the
+// archive, not the extracted bytes).
 func readBinary(r io.Reader, name string) ([]byte, error) {
 	b, err := io.ReadAll(io.LimitReader(r, maxPackage+1))
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", name, err)
+	}
+	if len(b) == 0 {
+		return nil, fmt.Errorf("%s: extracted binary is empty", name)
 	}
 	if len(b) > maxPackage {
 		return nil, fmt.Errorf("%s: binary exceeds %d MiB", name, maxPackage>>20)

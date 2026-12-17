@@ -19,6 +19,7 @@ type Entry struct {
 	Msg    *llm.Message
 	Call   *llm.ToolCall
 	Result *llm.ToolResult
+	Elided bool // true when a TypeElision entry replaced Result.Content
 }
 
 func EntryTokens(e Entry) int {

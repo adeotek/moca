@@ -45,11 +45,23 @@ func mcpCheckRedirect(req *http.Request, via []*http.Request) error {
 	}
 	if len(via) > 0 {
 		orig := via[0].URL
-		if !strings.EqualFold(req.URL.Scheme, orig.Scheme) || !strings.EqualFold(req.URL.Host, orig.Host) {
+		if !strings.EqualFold(req.URL.Scheme, orig.Scheme) ||
+			!strings.EqualFold(req.URL.Hostname(), orig.Hostname()) ||
+			mcpEffectivePort(req.URL) != mcpEffectivePort(orig) {
 			return fmt.Errorf("refusing redirect from %s://%s to %s://%s", orig.Scheme, orig.Host, req.URL.Scheme, req.URL.Host)
 		}
 	}
 	return nil
+}
+
+func mcpEffectivePort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	if strings.EqualFold(u.Scheme, "https") {
+		return "443"
+	}
+	return "80"
 }
 
 func startHTTP(name string, s config.MCPServer, hc *http.Client) (transport, error) {

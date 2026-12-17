@@ -270,3 +270,40 @@ func TestWithinOSRootsAndCaseFolding(t *testing.T) {
 		t.Error("withinFoldCase must fold path separators/case like the $HOME exclusion")
 	}
 }
+
+func TestResolveDeepSymlinkDotDotTargetAndWindowsRelativeEscapes(t *testing.T) {
+	// Dangling symlink whose target traverses a symlinked subdir and then `..`
+	// must resolve `sub2` before applying `..` (never lexically collapsing to root).
+	root := t.TempDir()
+	outside := t.TempDir()
+	outsideSub := filepath.Join(outside, "sub")
+	if err := os.MkdirAll(outsideSub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideSub, filepath.Join(root, "sub2")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("sub2/../pwned", filepath.Join(root, "escape")); err != nil {
+		t.Fatal(err)
+	}
+	j, err := NewJail(root, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, write := range []bool{false, true} {
+		if got, err := j.Resolve("escape", write); err == nil {
+			t.Fatalf("Resolve(escape, write=%v) = %q, must be refused", write, got)
+		}
+	}
+	// Windows drive-root-relative and drive-relative escapes.
+	for _, bad := range []string{`\outside.txt`, `/outside.txt`, `D:outside.txt`, `D:`} {
+		if !isWindowsRelativeEscape(bad) {
+			t.Errorf("isWindowsRelativeEscape(%q) = false, want true", bad)
+		}
+	}
+	for _, ok := range []string{`sub\file.txt`, `sub/file.txt`, `C:\work\a.txt`, `C:/work/a.txt`} {
+		if isWindowsRelativeEscape(ok) {
+			t.Errorf("isWindowsRelativeEscape(%q) = true, want false", ok)
+		}
+	}
+}

@@ -835,10 +835,35 @@ func TestAutoReviewRegressions(t *testing.T) {
 		"wget -4e robots=off https://example.com": {every: []string{"wget"}},
 		"wget -4P /etc https://example.com":       {every: []string{"wget"}},
 		"curl https://a -: -d x https://b":        {every: []string{"curl"}},
+		// make clustered -I, --include-dir=, and /tmp Makefiles.
+		"make -kI/etc test":            {unsure: []string{"make"}},
+		"make --include-dir=/etc test": {unsure: []string{"make"}},
+		"make -f /tmp/evil.mk test":    {unsure: []string{"make"}},
+		"make -C /tmp test":            {unsure: []string{"make"}},
+		// sed bracket expressions / r command must not hide trailing e/w or --in-pl=.
+		"sed '/[a]/e id' go.mod":          {every: []string{"sed"}},
+		"sed 's/[a]/b/e' go.mod":          {every: []string{"sed"}},
+		"sed 'r /dev/null; e id' go.mod":  {every: []string{"sed"}},
+		"sed '--in-pl=../bak' 's/a/b/' f": {every: []string{"sed"}},
 	}
 	for cmd, want := range cases {
 		need, every, unsure, err := s.Check(cmd)
 		assertVerdict(t, cmd, want, need, every, unsure, err)
+	}
+	// Skill guard: sed bracket/r/abbreviated --exp= must still surface write targets.
+	root, _, _ := setup(t)
+	j, _ := NewJail(root, nil, nil)
+	sk := NewShell(RulesFromAllow([]string{"sed"}), j, "linux")
+	sk.SetSkillDir(filepath.Join(root, ".moca", "skills"))
+	for _, cmd := range []string{
+		"sed '/[a]/w .moca/skills/moca-x/SKILL.md' go.mod",
+		"sed 's/[a]/b/w .moca/skills/moca-x/SKILL.md' go.mod",
+		"sed 'r /dev/null; w .moca/skills/moca-x/SKILL.md' go.mod",
+		"sed --exp='w .moca/skills/moca-x/SKILL.md' go.mod",
+	} {
+		if _, _, _, err := sk.Check(cmd); err == nil {
+			t.Errorf("%q must be refused by skill guard", cmd)
+		}
 	}
 }
 
@@ -857,10 +882,15 @@ func TestAutoGlobSymlinkMatchesStayUnsafe(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := NewShell(nil, j, "linux").AutoView(j)
-	for _, cmd := range []string{`cat esc?pe/secret`, `cat */secret`, `cat escape/secre?`, `cat escap?`} {
+	for _, cmd := range []string{`cat esc?pe/secret`, `cat */secret`, `cat escape/secre?`, `cat escap?`, `cat [^x]scape/secret`} {
 		if _, _, unsure, err := s.Check(cmd); err != nil || len(unsure) == 0 {
 			t.Errorf("%q: unsure=%v err=%v, want unsure (glob matches an outside symlink)", cmd, unsure, err)
 		}
+	}
+	// Case-folding glob expansion on macOS/Windows must catch ESC?PE/secret.
+	sw := NewShell(nil, j, "darwin").AutoView(j)
+	if _, _, unsure, err := sw.Check(`cat ESC?PE/secret`); err != nil || len(unsure) == 0 {
+		t.Errorf("darwin cat ESC?PE/secret: unsure=%v err=%v, want unsure", unsure, err)
 	}
 	if need, every, unsure, err := s.Check(`cat *.go`); err != nil || len(need)+len(every)+len(unsure) != 0 {
 		t.Errorf("cat *.go: need=%v every=%v unsure=%v err=%v, want cleared", need, every, unsure, err)

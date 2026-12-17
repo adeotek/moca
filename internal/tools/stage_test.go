@@ -2018,25 +2018,36 @@ func TestStageSingleAskWriteRevalidatesAfterApproval(t *testing.T) {
 	}
 }
 
-// Regression test for L-6: lookup, overlayRead, and revalidate use samePath.
+// Regression test for L-6: lookup, overlayRead, withinRoot, and revalidate use samePath.
 func TestStageLookupAndOverlayUseSamePath(t *testing.T) {
-	env, _ := testEnv(t)
+	old := caseInsensitiveFS
+	caseInsensitiveFS = true
+	t.Cleanup(func() { caseInsensitiveFS = old })
+
+	env, root := testEnv(t)
 	lane := newStageLane(env, "stage")
 	if _, cerr := lane.stageWrite(laneArgs(t, map[string]any{"path": "Note.txt", "content": "v1\n"})); cerr != nil {
 		t.Fatalf("stage 1: %v", cerr)
 	}
 	// On case-insensitive filesystems (macOS/Windows), a case variant must
 	// deduplicate into the same target and hit overlayRead.
-	if caseInsensitiveFS {
-		if _, cerr := lane.stageWrite(laneArgs(t, map[string]any{"path": "note.txt", "content": "v2\n"})); cerr != nil {
-			t.Fatalf("stage 2: %v", cerr)
-		}
-		if len(lane.targets) != 1 {
-			t.Fatalf("targets = %d, want 1 deduplicated target", len(lane.targets))
-		}
-		rec, ok, cerr := lane.overlayRead(laneArgs(t, map[string]any{"path": "NOTE.TXT"}))
-		if !ok || cerr != nil || !strings.Contains(string(rec), "v2") {
-			t.Fatalf("overlayRead = ok:%v cerr:%v rec:%s", ok, cerr, rec)
-		}
+	if _, cerr := lane.stageWrite(laneArgs(t, map[string]any{"path": "note.txt", "content": "v2\n"})); cerr != nil {
+		t.Fatalf("stage 2: %v", cerr)
+	}
+	if len(lane.targets) != 1 {
+		t.Fatalf("targets = %d, want 1 deduplicated target", len(lane.targets))
+	}
+	rec, ok, cerr := lane.overlayRead(laneArgs(t, map[string]any{"path": "NOTE.TXT"}))
+	if !ok || cerr != nil || !strings.Contains(string(rec), "v2") {
+		t.Fatalf("overlayRead = ok:%v cerr:%v rec:%s", ok, cerr, rec)
+	}
+	// withinRoot must accept case-folded root prefixes too.
+	if !lane.withinRoot(filepath.Join(strings.ToUpper(root), "Note.txt")) {
+		t.Fatalf("withinRoot must match case-variant root on case-insensitive FS")
+	}
+	// revalidate must accept a target whose canonical path matches case-insensitively.
+	lane.targets[0].path = filepath.Join(strings.ToUpper(root), "Note.txt")
+	if err := lane.revalidate(lane.targets[0]); err != nil {
+		t.Fatalf("revalidate rejected case-variant path on case-insensitive FS: %v", err)
 	}
 }

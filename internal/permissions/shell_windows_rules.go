@@ -57,6 +57,13 @@ func winCommentFree(command string) string {
 			return command // here-string
 		}
 		if c == '\'' || c == '"' {
+			if i > 0 {
+				switch command[i-1] {
+				case ' ', '\t', '\r', '\n', ';', '|', '&', '(', '{', ',', '=', ':':
+				default:
+					return command // mid-word quote is literal in PS arg mode: fail closed
+				}
+			}
 			quote = c
 			lineStart = false
 			b.WriteByte(c)
@@ -79,10 +86,13 @@ func winCommentFree(command string) string {
 			continue
 		}
 		if lineStart && c == '#' {
-			for i < n && command[i] != '\n' {
+			for i < n && command[i] != '\n' && command[i] != '\r' {
 				i++
 			}
 			if i < n {
+				if command[i] == '\r' && i+1 < n && command[i+1] == '\n' {
+					i++
+				}
 				b.WriteByte('\n')
 			}
 			lineStart = true
@@ -186,6 +196,9 @@ func winPathCheck(inner pathFunc) pathFunc {
 		if p == "" || strings.HasPrefix(p, `\`) || strings.HasPrefix(p, "/") || strings.ContainsAny(p, ":~") {
 			return pathOut
 		}
+		if write && strings.ContainsAny(p, "*?[]") {
+			return pathOut
+		}
 		for _, c := range strings.FieldsFunc(p, func(r rune) bool { return r == '/' || r == '\\' }) {
 			if c == "." || c == ".." || (c == "..." && !write) { // `./...`: Go's package pattern, read only
 				continue
@@ -213,6 +226,9 @@ var winSkillWriters = map[string]bool{
 	"set-content": true, "add-content": true, "out-file": true, "new-item": true,
 	"set-item": true, "si": true, "sc": true, "copy-item": true, "move-item": true,
 	"rename-item": true, "tee-object": true,
+	"remove-item": true, "rm": true, "ri": true, "del": true, "erase": true,
+	"rd": true, "rmdir": true, "clear-content": true, "clc": true,
+	"clear-item": true, "cli": true,
 }
 
 func (s *Shell) checkWinSkillArgs(ws []Word) error {
@@ -222,12 +238,31 @@ func (s *Shell) checkWinSkillArgs(ws []Word) error {
 	if !winSkillWriters[winCanon(ws[0].Text)] {
 		return nil
 	}
+	checkVal := func(val string) error {
+		if val == "" {
+			return nil
+		}
+		norm := strings.ReplaceAll(strings.Trim(val, `"'`), `\`, "/")
+		if winSkillPath(val) || s.skillTarget(norm) {
+			return errSkillWrite
+		}
+		return nil
+	}
 	for _, w := range ws[1:] {
-		if !w.Literal || strings.HasPrefix(strings.Trim(w.Text, `"'`), "-") {
+		if !w.Literal {
 			continue
 		}
-		if winSkillPath(w.Text) {
-			return errSkillWrite
+		trimmed := strings.Trim(w.Text, `"'`)
+		if strings.HasPrefix(trimmed, "-") {
+			if _, attached, ok := strings.Cut(trimmed, ":"); ok {
+				if err := checkVal(attached); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+		if err := checkVal(w.Text); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -350,10 +385,10 @@ func psPlainRedirectTarget(t string) bool {
 }
 
 // psNullTarget reports PowerShell's null sink: `> $null` discards output and
-// writes no file (the /dev/null of PowerShell).
+// writes no file (the /dev/null of PowerShell). Quoted `'$null'` is a literal
+// filename in PowerShell and is NOT a null sink.
 func psNullTarget(t string) bool {
-	t = strings.TrimSpace(strings.Trim(t, `"'`))
-	return strings.EqualFold(t, "$null")
+	return strings.EqualFold(strings.TrimSpace(t), "$null")
 }
 
 // winFields splits a PowerShell segment on unquoted whitespace, preserving a
@@ -416,14 +451,39 @@ func (s *Shell) checkTeePlan(ws []Word, cwdUnknown bool) error {
 	if s.planDir == "" || len(ws) == 0 || winCanon(strings.Trim(ws[0].Text, `"'`)) != "tee-object" {
 		return nil
 	}
+	teeParams := winCmdlets["tee-object"].params
+	skipNext := false
 	for _, w := range ws[1:] {
-		if w.Literal && strings.HasPrefix(strings.Trim(w.Text, `"'`), "-") {
+		if skipNext {
+			skipNext = false
+			if w.Literal {
+				continue
+			}
+			return fmt.Errorf("non-literal tee target refused")
+		}
+		trimmed := strings.Trim(w.Text, `"'`)
+		if w.Literal && strings.HasPrefix(trimmed, "-") && trimmed != "-" && trimmed != "--" {
+			name, attached, has := winParamName(trimmed)
+			_, p, known := winResolveParam(name, teeParams)
+			if has {
+				if known && (p == pSwitch || p == pValue) {
+					continue
+				}
+				norm := strings.ReplaceAll(strings.Trim(attached, `"'`), `\`, "/")
+				if err := s.checkTargetText(norm, cwdUnknown); err != nil {
+					return err
+				}
+				continue
+			}
+			if known && p == pValue {
+				skipNext = true
+			}
 			continue
 		}
 		if !w.Literal {
 			return fmt.Errorf("non-literal tee target refused")
 		}
-		norm := strings.ReplaceAll(strings.Trim(w.Text, `"'`), `\`, "/")
+		norm := strings.ReplaceAll(trimmed, `\`, "/")
 		if err := s.checkTargetText(norm, cwdUnknown); err != nil {
 			return err
 		}
@@ -619,7 +679,7 @@ func (s *Shell) checkParsed(ps parsedScript) ([]string, []string, []string, erro
 	// (checkTargetText: the jail, `..`, a cd, and the plan zone) because the
 	// analyser can see them at all only since the parse.
 	for _, w := range ps.Writes {
-		if psNullTarget(w.Target) {
+		if (w.Literal == nil || !*w.Literal) && psNullTarget(w.Target) {
 			continue // `> $null` discards output, like /dev/null
 		}
 		if (w.Literal != nil && !*w.Literal) || (w.Literal == nil && !psPlainRedirectTarget(w.Target)) {
@@ -649,27 +709,62 @@ func (s *Shell) checkParsed(ps parsedScript) ([]string, []string, []string, erro
 
 // psWords turns a parsed command into the word slice the table takes: the name, then
 // each parameter and its value (or the value alone), with an unknowable element left
-// non-literal. A quoted value is literal — the parse knows it is a string.
+// non-literal. PowerShell expands wildcards (`*?[]`) on -Path even when quoted, so
+// values containing wildcard characters stay non-literal (preserving Text for
+// relGlobOK/globsWithinRoot) unless bound to -LiteralPath/-lp. Constant arrays
+// following a parameter repeat the parameter before each element so every element
+// inherits the parameter's exact operand role.
 func psWords(c psCmd) []Word {
 	name := winName(c.Name)
 	ws := make([]Word, 0, len(c.Args)+1)
 	ws = append(ws, Word{Text: name, Literal: psPlainName(name)})
+	wordFor := func(val string, literalPath bool) Word {
+		lit := literalPath || !strings.ContainsAny(val, "*?[]")
+		return Word{Text: val, Literal: lit}
+	}
+	isLitParam := func(p string) bool {
+		return strings.EqualFold(p, "literalpath") || strings.EqualFold(p, "lp")
+	}
+	prevParam := ""
 	for _, a := range c.Args {
 		if a.Param != "" {
-			ws = append(ws, Word{Text: "-" + strings.ToLower(a.Param), Literal: true})
+			lp := isLitParam(a.Param)
+			pword := "-" + strings.ToLower(a.Param)
+			ws = append(ws, Word{Text: pword, Literal: true})
 			if a.Dynamic != "" {
 				ws = append(ws, Word{Text: "", Literal: false})
+				prevParam = ""
 			} else if a.Value != nil {
-				ws = append(ws, Word{Text: *a.Value, Literal: true})
+				ws = append(ws, wordFor(*a.Value, lp))
+				prevParam = ""
+			} else {
+				prevParam = pword
 			}
 			continue
 		}
+		if len(a.Arr) > 0 {
+			lp := prevParam != "" && isLitParam(strings.TrimPrefix(prevParam, "-"))
+			for idx, el := range a.Arr {
+				if idx > 0 && prevParam != "" {
+					ws = append(ws, Word{Text: prevParam, Literal: true})
+				}
+				if el.Value != nil {
+					ws = append(ws, wordFor(*el.Value, lp))
+				} else {
+					ws = append(ws, Word{Text: "", Literal: false})
+				}
+			}
+			prevParam = ""
+			continue
+		}
+		lp := prevParam != "" && isLitParam(strings.TrimPrefix(prevParam, "-"))
+		prevParam = ""
 		if a.Dynamic != "" {
 			ws = append(ws, Word{Text: "", Literal: false})
 			continue
 		}
 		if a.Value != nil {
-			ws = append(ws, Word{Text: *a.Value, Literal: true})
+			ws = append(ws, wordFor(*a.Value, lp))
 			continue
 		}
 		ws = append(ws, Word{Text: "", Literal: false})

@@ -315,6 +315,8 @@ func TestCompletionsInStreamErrorsClassified(t *testing.T) {
 		{"server-error-type", `data: {"error":{"type":"server_error","message":"upstream oops"}}`, false, true, 500},
 		{"rate-limit-type", `data: {"error":{"code":"rate_limit_exceeded","message":"slow down"}}`, false, true, 429},
 		{"bad-request", `data: {"error":{"code":"invalid_request_error","message":"bad param"}}`, false, false, 0},
+		{"vendor-code-1210", `data: {"error":{"code":1210,"message":"invalid parameter"}}`, false, false, 0},
+		{"vendor-code-40001", `data: {"error":{"code":"40001","message":"quota config error"}}`, false, false, 0},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

@@ -303,11 +303,11 @@ func (t *stdioTransport) Call(ctx context.Context, method string, params any) (j
 		if dead != nil {
 			return nil, fmt.Errorf("%w: %w", errNotSent, dead)
 		}
+		werr := fmt.Errorf("%w: server %s stdin write failed: %w", errTransportDead, t.name, err)
+		t.fail(werr)
 		if ctx.Err() != nil {
 			return nil, fmt.Errorf("%w: %w", errNotSent, ctx.Err())
 		}
-		werr := fmt.Errorf("%w: server %s stdin write failed: %w", errTransportDead, t.name, err)
-		t.fail(werr)
 		return nil, fmt.Errorf("%w: %w", errNotSent, werr)
 	}
 	select {

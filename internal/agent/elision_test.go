@@ -428,14 +428,27 @@ func TestAgedResultsTracksLatestPathAcrossSuffixAndReusedCallIDs(t *testing.T) {
 	if got["r2"] {
 		t.Fatalf("latest read of b.go (r2) must stay protected; got=%v", got)
 	}
-	// Already-pruned stub must be skipped by staleResults as well.
+	// Already-pruned stub (marked Elided out-of-band) must be skipped by
+	// staleResults, while genuine non-elided output starting with "[pruned:"
+	// remains eligible for elision.
+	elidedRes := res("r1", "c1", "[pruned: saved to /tmp/p.txt — read it]")
+	elidedRes.Elided = true
 	prunedLive := []compact.Entry{
 		use("u1", "c1", "read", `{"path":"a.go"}`),
-		res("r1", "c1", "[pruned: saved to /tmp/p.txt — read it]"),
+		elidedRes,
 		use("u2", "c2", "read", `{"path":"a.go"}`),
 		res("r2", "c2", strings.Repeat("z", 4000)),
 	}
 	if ids, _ := staleResults(prunedLive); len(ids) != 0 {
 		t.Fatalf("staleResults must skip already-pruned stubs, got %v", ids)
+	}
+	literalPrunedLive := []compact.Entry{
+		use("u1", "c1", "read", `{"path":"a.go"}`),
+		res("r1", "c1", "[pruned: literal log line from file]"),
+		use("u2", "c2", "read", `{"path":"a.go"}`),
+		res("r2", "c2", strings.Repeat("z", 4000)),
+	}
+	if ids, _ := staleResults(literalPrunedLive); len(ids) != 1 || ids[0] != "r1" {
+		t.Fatalf("staleResults must still elide genuine tool output starting with [pruned:, got %v", ids)
 	}
 }

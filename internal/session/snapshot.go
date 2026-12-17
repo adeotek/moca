@@ -82,15 +82,21 @@ func writeAtomicFile(path string, data []byte, mode fs.FileMode) error {
 }
 
 // writeBlob stores a content-addressed blob atomically if not already present,
-// so concurrent writers never truncate a blob another reader is reading.
+// so concurrent writers never truncate a blob another reader is reading. When
+// an identical blob already exists, its timestamps are refreshed so Prune's
+// retention window does not evict a preimage a new session just snapshotted.
 func writeBlob(path string, data []byte) error {
 	if _, err := os.Stat(path); err == nil {
+		now := time.Now()
+		_ = os.Chtimes(path, now, now)
 		return nil
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
 	if err := writeAtomicFile(path, data, 0o600); err != nil {
 		if _, serr := os.Stat(path); serr == nil {
+			now := time.Now()
+			_ = os.Chtimes(path, now, now)
 			return nil // another writer landed the identical content-addressed blob
 		}
 		return err

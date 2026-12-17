@@ -704,24 +704,34 @@ func TestConfigL18Fixes(t *testing.T) {
 		}
 	}
 
-	// 2. Validate rejects empty "env:" (and whitespace-only "env: ") on apiKey fields.
+	// 2. Validate rejects empty, whitespace-padded, or malformed env: refs on apiKey fields.
 	for _, bad := range []string{
 		`{"providers":{"openai":{"apiKey":"env:"}}}`,
 		`{"providers":{"openai":{"apiKey":"env:   "}}}`,
+		`{"providers":{"openai":{"apiKey":"env: MY_KEY "}}}`,
+		`{"providers":{"openai":{"apiKey":"env:FOO=BAR"}}}`,
 		`{"web":{"search":{"apiKey":"env:"}}}`,
 		`{"web":{"search":{"apiKey":"env: "}}}`,
 	} {
 		if _, err := Parse([]byte(bad)); err == nil {
-			t.Errorf("Parse(%s) succeeded, want error for empty env: ref", bad)
+			t.Errorf("Parse(%s) succeeded, want error for invalid env: ref", bad)
 		}
 	}
 
-	// 3. applyDefaults opts in local provider referenced by context.summaryModel.
+	// 3. applyDefaults opts in local provider referenced by context.summaryModel
+	// and permissions.auto.model.
 	parsed, err := Parse([]byte(`{"context":{"summaryModel":"ollama/qwen3:8b"}}`))
 	if err != nil {
 		t.Fatalf("summaryModel referencing local provider ollama must opt in automatically: %v", err)
 	}
 	if _, ok := parsed.Providers["ollama"]; !ok {
 		t.Fatalf("ollama provider not opted in by context.summaryModel: %+v", parsed.Providers)
+	}
+	parsedAuto, err := Parse([]byte(`{"permissions":{"auto":{"model":"ollama/qwen3:8b"}}}`))
+	if err != nil {
+		t.Fatalf("permissions.auto.model referencing local provider ollama must opt in automatically: %v", err)
+	}
+	if _, ok := parsedAuto.Providers["ollama"]; !ok {
+		t.Fatalf("ollama provider not opted in by permissions.auto.model: %+v", parsedAuto.Providers)
 	}
 }

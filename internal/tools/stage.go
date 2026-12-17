@@ -149,9 +149,44 @@ func (s *stageLane) refuse(class, format string, args ...any) *codemode.CallErro
 	return s.latch(&codemode.CallError{Class: class, Message: fmt.Sprintf(format, args...)})
 }
 
+func relWithin(base, abs string) (string, bool) {
+	if base == "" || abs == "" {
+		return "", false
+	}
+	check := func(b, p string) (string, bool) {
+		b = filepath.Clean(b)
+		p = filepath.Clean(p)
+		if rel, err := filepath.Rel(b, p); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return rel, true
+		}
+		if caseInsensitiveFS {
+			lb, lp := strings.ToLower(b), strings.ToLower(p)
+			if lp == lb {
+				return ".", true
+			}
+			sep := string(filepath.Separator)
+			if strings.HasSuffix(lb, sep) {
+				if strings.HasPrefix(lp, lb) {
+					return p[len(b):], true
+				}
+			} else if strings.HasPrefix(lp, lb+sep) {
+				return p[len(b)+len(sep):], true
+			}
+		}
+		return "", false
+	}
+	if rel, ok := check(base, abs); ok {
+		return rel, true
+	}
+	if realBase, err := filepath.EvalSymlinks(base); err == nil && realBase != base {
+		return check(realBase, abs)
+	}
+	return "", false
+}
+
 func (s *stageLane) withinRoot(abs string) bool {
-	rel, err := filepath.Rel(s.env.Root, abs)
-	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+	_, ok := relWithin(s.env.Root, abs)
+	return ok
 }
 
 // resolve maps a guest path to its canonical target under the write policy
@@ -170,6 +205,11 @@ func (s *stageLane) resolve(guestPath string) (abs string, outside, needAsk bool
 		return "", false, false, s.refuse("refused", "this session has no file policy; file staging is unavailable")
 	}
 	raw := guestPath
+	if raw == "~" || strings.HasPrefix(raw, "~/") {
+		if home, herr := os.UserHomeDir(); herr == nil {
+			raw = filepath.Join(home, strings.TrimPrefix(raw, "~"))
+		}
+	}
 	if !filepath.IsAbs(raw) {
 		raw = filepath.Join(s.env.Root, raw)
 	}
@@ -826,8 +866,8 @@ func (s *stageLane) checkParentsFor(abs string, allowOutside bool) error {
 			if r == "" {
 				continue
 			}
-			rel, err := filepath.Rel(r, abs)
-			if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			rel, ok := relWithin(r, abs)
+			if !ok || rel == "." {
 				continue
 			}
 			if len(r) > len(best) {
@@ -839,7 +879,8 @@ func (s *stageLane) checkParentsFor(abs string, allowOutside bool) error {
 		}
 	}
 	// No matching declared root (e.g. yolo mode or a minimal PathChecker):
-	// verify the deepest existing parent directory is an ordinary directory.
+	// verify the deepest existing parent directory is an ordinary directory
+	// and has no symbolic link in its ancestor chain.
 	cur := filepath.Dir(abs)
 	for {
 		fi, err := os.Lstat(cur)
@@ -860,13 +901,16 @@ func (s *stageLane) checkParentsFor(abs string, allowOutside bool) error {
 		if !fi.IsDir() {
 			return fmt.Errorf("parent %s is not a directory", filepath.Base(cur))
 		}
+		if real, rerr := filepath.EvalSymlinks(cur); rerr == nil && !samePath(real, cur) {
+			return fmt.Errorf("parent %s traverses a symbolic link", filepath.Base(cur))
+		}
 		return nil
 	}
 }
 
 func checkParentsWithin(base, abs string) error {
-	rel, err := filepath.Rel(base, abs)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+	rel, ok := relWithin(base, abs)
+	if !ok {
 		return errors.New("is outside the workdir")
 	}
 	dir := filepath.Dir(rel)
@@ -874,6 +918,11 @@ func checkParentsWithin(base, abs string) error {
 		return nil
 	}
 	cur := base
+	if realBase, err := filepath.EvalSymlinks(base); err == nil && realBase != base {
+		if _, ok := relWithin(realBase, abs); ok {
+			cur = realBase
+		}
+	}
 	for _, part := range strings.Split(dir, string(filepath.Separator)) {
 		cur = filepath.Join(cur, part)
 		fi, err := os.Lstat(cur)
@@ -1324,6 +1373,29 @@ func (s *stageLane) applySingle(ctx context.Context) (*stageOutcome, *codemode.C
 	t := s.targets[0]
 	s.singleStatus = rowNotStarted
 	abs := t.path
+	if !t.needAsk && s.env.Plan && !planAllows(s.env, abs) {
+		s.env.internalRefusal = true
+		return nil, &codemode.CallError{Class: "refused", Message: planWriteRefusal}
+	}
+	// Preflight checks run BEFORE any interactive consent prompt so a steered,
+	// cancelled, uninvestigated, stale, or unjournalable write asks nobody.
+	if cause := Interrupted(ctx, s.env); cause != "" {
+		return nil, &codemode.CallError{Class: "cancelled", Message: stageCause(cause) + " before the staged target could be applied; nothing was written"}
+	}
+	if t.op == "edit" {
+		if msg := investigationRefusal(s.env); msg != "" {
+			s.env.internalRefusal = true
+			return nil, &codemode.CallError{Class: "refused", Message: msg}
+		}
+	}
+	if err := s.revalidate(t); err != nil {
+		return nil, &codemode.CallError{Class: "changed",
+			Message: fmt.Sprintf("%s was not applied (%v); nothing was written", t.display, err)}
+	}
+	if s.env.Journal == nil && s.env.JournalRequired {
+		return nil, &codemode.CallError{Class: "refused",
+			Message: fmt.Sprintf("the crash journal is unavailable before applying %s; nothing was written (%s)", t.display, JournalRemedy)}
+	}
 	if t.needAsk {
 		var err error
 		abs, err = askOutsideWrite(ctx, s.env, t.display, fmt.Errorf(
@@ -1335,32 +1407,15 @@ func (s *stageLane) applySingle(ctx context.Context) (*stageOutcome, *codemode.C
 			return nil, &codemode.CallError{Class: "changed",
 				Message: fmt.Sprintf("%s was not applied (resolves to a different file now); nothing was written", t.display)}
 		}
-	} else if s.env.Plan && !planAllows(s.env, abs) {
-		s.env.internalRefusal = true
-		return nil, &codemode.CallError{Class: "refused", Message: planWriteRefusal}
 	}
-	// A staged edit is still an edit: the direct edit tool refuses while a
-	// failing test was never investigated, and "stage one file per program"
-	// must not be the way around it.
-	if t.op == "edit" {
-		if msg := investigationRefusal(s.env); msg != "" {
-			s.env.internalRefusal = true
-			return nil, &codemode.CallError{Class: "refused", Message: msg}
-		}
+	// Re-check barrier and revalidate after any consent wait: a target
+	// changed while the prompt was open must not be overwritten.
+	if cause := Interrupted(ctx, s.env); cause != "" {
+		return nil, &codemode.CallError{Class: "cancelled", Message: stageCause(cause) + " before the staged target could be applied; nothing was written"}
 	}
-	// The captured identity/absence, the parents and the read guard again, as
-	// the batch does before its question and at its effect boundary: a target
-	// another process deleted, replaced or edited after staging (including an
-	// ask-write target changed while the prompt was open) must not be
-	// resurrected or overwritten.
 	if err := s.revalidate(t); err != nil {
 		return nil, &codemode.CallError{Class: "changed",
 			Message: fmt.Sprintf("%s was not applied (%v); nothing was written", t.display, err)}
-	}
-	// The barrier is checked before the effect: a program that was cancelled
-	// or steered away must not land its target on the way out (§4.2).
-	if cause := Interrupted(ctx, s.env); cause != "" {
-		return nil, &codemode.CallError{Class: "cancelled", Message: stageCause(cause) + " before the staged target could be applied; nothing was written"}
 	}
 	w, err := prepareWrite(s.env, abs, t.post)
 	if err != nil {
@@ -1382,6 +1437,9 @@ func (s *stageLane) applySingle(ctx context.Context) (*stageOutcome, *codemode.C
 		return nil, cerr
 	}
 	if cerr := s.intentJournal(t); cerr != nil {
+		if s.env.Journal != nil {
+			_ = s.env.Journal.Abort("intent failed")
+		}
 		return nil, cerr
 	}
 	if t.absent {

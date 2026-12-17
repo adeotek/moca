@@ -403,19 +403,35 @@ func TestWebFetchPrivateAddressNeedsApproval(t *testing.T) {
 }
 
 func TestWebFetchRedirectToPrivateAddressNeedsApproval(t *testing.T) {
-	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	// Same-origin redirect (same scheme, host, and port) asks once.
+	sameOrigin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/start" {
+			http.Redirect(w, r, "/final", http.StatusFound)
+			return
+		}
 		w.Write([]byte("internal"))
 	}))
-	defer target.Close()
-	// Both hops are private: the first is approved, the redirect must not
-	// be asked again.
-	hop := httptest.NewServer(http.RedirectHandler(target.URL, http.StatusFound))
-	defer hop.Close()
+	defer sameOrigin.Close()
 	n := 0
 	allow := func(context.Context, Question) Answer { n++; return AllowOnce }
-	r := webTool{}.Run(context.Background(), &Env{Ask: allow}, json.RawMessage(`{"op":"fetch","url":"`+hop.URL+`/"}`))
+	r := webTool{}.Run(context.Background(), &Env{Ask: allow}, json.RawMessage(`{"op":"fetch","url":"`+sameOrigin.URL+`/start"}`))
 	if r.IsError || r.Content != "internal" || n != 1 {
-		t.Errorf("redirect: asked %d times, got %+v", n, r)
+		t.Errorf("same-origin redirect: asked %d times, got %+v", n, r)
+	}
+
+	// Cross-port redirect on localhost pivots to a different local service and
+	// must ask again with NoSession=true.
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Write([]byte("other-service"))
+	}))
+	defer target.Close()
+	hop := httptest.NewServer(http.RedirectHandler(target.URL, http.StatusFound))
+	defer hop.Close()
+	var asked []Question
+	askCross := func(_ context.Context, q Question) Answer { asked = append(asked, q); return AllowOnce }
+	r2 := webTool{}.Run(context.Background(), &Env{Ask: askCross}, json.RawMessage(`{"op":"fetch","url":"`+hop.URL+`/"}`))
+	if r2.IsError || r2.Content != "other-service" || len(asked) != 2 || !asked[1].NoSession {
+		t.Errorf("cross-port redirect: asked=%+v got=%+v", asked, r2)
 	}
 }
 
@@ -652,6 +668,8 @@ func TestWebPrivateHostSpecialRanges(t *testing.T) {
 		"255.255.255.255",
 		"224.0.0.1",
 		"ff02::1",
+		"fec0::1",
+		"::ffff:0:127.0.0.1",
 	} {
 		if !webPrivateHost(host) {
 			t.Errorf("webPrivateHost(%q) = false, want true", host)

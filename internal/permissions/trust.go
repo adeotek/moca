@@ -22,7 +22,7 @@ type TrustStore struct {
 
 func LoadTrust(path string) (*TrustStore, error) {
 	t := &TrustStore{path: path, m: map[string]bool{}}
-	if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
+	if _, err := os.Stat(filepath.Dir(path)); errors.Is(err, fs.ErrNotExist) {
 		return t, nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -41,6 +41,9 @@ func LoadTrust(path string) (*TrustStore, error) {
 	}
 	if err := json.Unmarshal(b, &t.m); err != nil {
 		return nil, err
+	}
+	if t.m == nil {
+		return nil, fmt.Errorf("trust store %s is malformed: null root", path)
 	}
 	return t, nil
 }
@@ -87,6 +90,9 @@ func (t *TrustStore) Set(dir string, trusted bool) error {
 	if b, err := os.ReadFile(t.path); err == nil {
 		if err := json.Unmarshal(b, &cur); err != nil {
 			return fmt.Errorf("trust store %s is malformed: %w", t.path, err)
+		}
+		if cur == nil {
+			return fmt.Errorf("trust store %s is malformed: null root", t.path)
 		}
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return err

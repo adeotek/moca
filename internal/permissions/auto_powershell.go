@@ -116,33 +116,33 @@ var winCmdlets = map[string]winSpec{
 	// Reads. Every one of these may read outside the confinement — that lands
 	// in the unsure tier (readOK, as on Unix), never in an allow.
 	"get-childitem": {kind: winKindRead, pos: posReadAll, params: wp(map[string]winParam{
-		"path": pPath, "literalpath": pPath,
+		"path": pPath, "literalpath": pPath, "lp": pPath,
 		"filter": pValue, "include": pValue, "exclude": pValue, "depth": pValue, "attributes": pValue,
 		"recurse": pSwitch, "name": pSwitch, "file": pSwitch, "directory": pSwitch,
 		"hidden": pSwitch, "readonly": pSwitch, "system": pSwitch, "followsymlink": pSwitch,
 	})},
 	"get-item": {kind: winKindRead, pos: posReadAll, params: wp(map[string]winParam{
-		"path": pPath, "literalpath": pPath, "stream": pValue,
+		"path": pPath, "literalpath": pPath, "lp": pPath, "stream": pValue,
 	})},
 	"get-content": {kind: winKindRead, pos: posReadAll, params: wp(map[string]winParam{
-		"path": pPath, "literalpath": pPath,
+		"path": pPath, "literalpath": pPath, "lp": pPath,
 		"readcount": pValue, "totalcount": pValue, "tail": pValue, "head": pValue,
 		"delimiter": pValue, "encoding": pValue, "stream": pValue,
 		"raw": pSwitch, "wait": pSwitch, "asbytestream": pSwitch,
 	})},
 	"select-string": {kind: winKindRead, pos: posPatternThenPaths, params: wp(map[string]winParam{
-		"pattern": pValue, "path": pPath, "literalpath": pPath,
+		"pattern": pValue, "path": pPath, "literalpath": pPath, "lp": pPath,
 		"include": pValue, "exclude": pValue, "context": pValue, "encoding": pValue,
 		"simplematch": pSwitch, "casesensitive": pSwitch, "notmatch": pSwitch,
 		"quiet": pSwitch, "list": pSwitch, "allmatches": pSwitch, "raw": pSwitch,
 	})},
 	"test-path": {kind: winKindRead, pos: posReadAll, params: wp(map[string]winParam{
-		"path": pPath, "literalpath": pPath,
+		"path": pPath, "literalpath": pPath, "lp": pPath,
 		"type": pValue, "filter": pValue, "isvalid": pValue, "pathtype": pValue,
 		"olderthan": pValue, "newerthan": pValue,
 	})},
 	"resolve-path": {kind: winKindRead, pos: posReadAll, params: wp(map[string]winParam{
-		"path": pPath, "literalpath": pPath, "relative": pValue, "relativebasepath": pValue,
+		"path": pPath, "literalpath": pPath, "lp": pPath, "relative": pValue, "relativebasepath": pValue,
 	})},
 
 	// Object-and-pipeline cmdlets: positional words are property names or
@@ -246,7 +246,7 @@ var winCmdlets = map[string]winSpec{
 	// (Unix guardNone) and asks for the ones that write into a file (the Unix
 	// tee/set-content shape, writeTargets allowRoot=false).
 	"new-item": {kind: winKindConfined, guard: guardNone, pos: posFirstWrite, params: wp(map[string]winParam{
-		"path": pDst, "name": pDst, "itemtype": pValue, "value": pValue,
+		"path": pDst, "name": pDst, "itemtype": pValue, "type": pValue, "value": pValue, "target": pValue,
 	})},
 	"copy-item": {kind: winKindConfined, guard: guardNone, pos: posSrcsDst, params: wp(map[string]winParam{
 		"path": pPath, "literalpath": pPath, "lp": pPath, "destination": pDst,
@@ -406,10 +406,14 @@ func winResolveParam(name string, params map[string]winParam) (string, winParam,
 func winOperands(args []Word, spec winSpec) ([]winOp, bool, autoVerdict) {
 	var ops []winOp
 	v := autoAllow
-	hasPattern, hasDst, recursive := false, false, false
+	hasPattern, hasDst, recursive, afterDash := false, false, false, false
 	for i := 0; i < len(args); i++ {
 		a := args[i]
-		if strings.HasPrefix(a.Text, "-") && a.Text != "-" && a.Text != "--" {
+		if !afterDash && a.Literal && a.Text == "--" {
+			afterDash = true
+			continue
+		}
+		if !afterDash && strings.HasPrefix(a.Text, "-") && a.Text != "-" {
 			name, _, has := winParamName(a.Text)
 			full, p, known := winResolveParam(name, spec.params)
 			if !known {
@@ -591,6 +595,9 @@ func winNewNameOperand(w Word, conf pathFunc) autoVerdict {
 // any move onto the workdir root is the classifier's call — a tree merged into
 // the root may carry a .git (the Unix `cp -r evil/. .` / `mv evil .` rule).
 func winConfinedVerdict(name string, args []Word, spec winSpec, conf pathFunc) autoVerdict {
+	if name == "new-item" && winNewItemLinks(args, spec.params) {
+		return autoAsk
+	}
 	ops, recursive, v := winOperands(args, spec)
 	mergeRoot := name == "move-item" || (name == "copy-item" && (recursive || winRecursive(args)))
 	for _, op := range ops {
@@ -617,8 +624,9 @@ func winConfinedVerdict(name string, args []Word, spec winSpec, conf pathFunc) a
 			if !op.w.Literal {
 				continue // a dynamic array is the parameter's own value; a dynamic value is data
 			}
-			if !winPathLike(op.w.Text) && conf(".", true) != pathOut {
-				continue // plain content value
+			t := strings.Trim(op.w.Text, `"'`)
+			if !winPathLike(op.w.Text) && conf(".", true) != pathOut && (strings.ContainsRune(t, ':') || conf(t, true) == pathOK) {
+				continue // plain content value (not a bare symlink/outside/.git path)
 			}
 			v = v.and(winOperand(op.w, conf, true, spec.guard == guardAll))
 		default: // opRead
@@ -626,6 +634,46 @@ func winConfinedVerdict(name string, args []Word, spec winSpec, conf pathFunc) a
 		}
 	}
 	return v
+}
+
+// winNewItemLinks reports whether a New-Item call requests a filesystem link
+// (HardLink, SymbolicLink, Junction) or an unknowable -ItemType/-Type: creating
+// a link with -Value/-Target pointing outside the workdir escapes the jail.
+func winNewItemLinks(args []Word, params map[string]winParam) bool {
+	isLinkType := func(val string) bool {
+		switch strings.ToLower(strings.Trim(val, `"'`)) {
+		case "hardlink", "symboliclink", "junction":
+			return true
+		}
+		return false
+	}
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a.Literal && a.Text == "--" {
+			break
+		}
+		if !strings.HasPrefix(a.Text, "-") || a.Text == "-" {
+			continue
+		}
+		pname, attached, has := winParamName(a.Text)
+		full, _, known := winResolveParam(pname, params)
+		if !known || (full != "itemtype" && full != "type") {
+			continue
+		}
+		if has {
+			if !a.Literal || isLinkType(attached) {
+				return true
+			}
+			continue
+		}
+		if i+1 < len(args) {
+			i++
+			if !args[i].Literal || isLinkType(args[i].Text) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // winRecursive reports a recursive cmdlet invocation (-Recurse / -r).

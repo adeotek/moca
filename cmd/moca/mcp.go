@@ -1,9 +1,9 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -15,6 +15,7 @@ import (
 
 	"github.com/adeotek/moca/internal/config"
 	"github.com/adeotek/moca/internal/mcp"
+	"github.com/adeotek/moca/internal/provider"
 )
 
 // runMCP dispatches `moca mcp import [--yes]` and `moca mcp index`. Neither
@@ -26,7 +27,7 @@ func runMCP(ctx context.Context, o Options, cfg config.Config, cfgPath string, s
 	}
 	switch o.Sub[1] {
 	case "import":
-		return runMCPImport(o, cfg, cfgPath, stdin, stdout, stderr)
+		return runMCPImport(ctx, o, cfg, cfgPath, stdin, stdout, stderr)
 	case "index":
 		if len(o.Sub) > 2 {
 			fmt.Fprintln(stderr, "usage: moca mcp index")
@@ -38,7 +39,7 @@ func runMCP(ctx context.Context, o Options, cfg config.Config, cfgPath string, s
 	return exitUsage
 }
 
-func runMCPImport(o Options, cfg config.Config, cfgPath string, stdin io.Reader, stdout, stderr io.Writer) int {
+func runMCPImport(ctx context.Context, o Options, cfg config.Config, cfgPath string, stdin io.Reader, stdout, stderr io.Writer) int {
 	yes := false
 	for _, a := range o.Sub[2:] {
 		if a == "--yes" {
@@ -87,9 +88,15 @@ func runMCPImport(o Options, cfg config.Config, cfgPath string, stdin io.Reader,
 	if len(names) == 0 {
 		return exitOK
 	}
-	if !yes && !confirm(stdin, fmt.Sprintf("write %d server(s) to %s? [y/N] ", len(names), cfgPath), stdout) {
-		fmt.Fprintln(stdout, "aborted")
-		return exitOK
+	if !yes {
+		ok, cancelled := confirm(ctx, stdin, fmt.Sprintf("write %d server(s) to %s? [y/N] ", len(names), cfgPath), stdout)
+		if cancelled {
+			return exitInterrupted
+		}
+		if !ok {
+			fmt.Fprintln(stdout, "aborted")
+			return exitOK
+		}
 	}
 	added, kept := 0, 0
 	for _, name := range names {
@@ -118,20 +125,23 @@ func runMCPImport(o Options, cfg config.Config, cfgPath string, stdin io.Reader,
 	return exitOK
 }
 
-func confirm(stdin io.Reader, prompt string, stdout io.Writer) bool {
+func confirm(ctx context.Context, stdin io.Reader, prompt string, stdout io.Writer) (ok, cancelled bool) {
+	if ctx.Err() != nil {
+		return false, true
+	}
 	if stdin == nil {
-		return false
+		return false, false
 	}
 	fmt.Fprint(stdout, prompt)
-	sc := bufio.NewScanner(stdin)
-	if !sc.Scan() {
-		return false
+	line, err := provider.NewLineReader(stdin).Next(ctx.Done())
+	if ctx.Err() != nil || errors.Is(err, provider.ErrLineAbandoned) {
+		return false, true
 	}
-	switch strings.ToLower(strings.TrimSpace(sc.Text())) {
+	switch strings.ToLower(strings.TrimSpace(line)) {
 	case "y", "yes":
-		return true
+		return true, false
 	}
-	return false
+	return false, false
 }
 
 func runMCPIndex(ctx context.Context, cfg config.Config, stdout, stderr io.Writer) int {

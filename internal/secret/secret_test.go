@@ -1,6 +1,9 @@
 package secret
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestTokenish(t *testing.T) {
 	yes := []string{
@@ -241,6 +244,12 @@ func TestRedactSpansFullPEMAndPGPBlocks(t *testing.T) {
 	if n != 2 || got != "[redacted:private key]\nkeep\n[redacted:private key]" {
 		t.Fatalf("RedactSpans(two PEMs) = %q, %d", got, n)
 	}
+	// Truncated PEM block without END footer still redacts its base64 body.
+	trunc := "before\n-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nMIIEpAIBAAKCAQEA1234567890\nabcdefghijklmnopqrstuvwxyz==\nplain trailing sentence"
+	got, n = RedactSpans(trunc)
+	if n != 1 || strings.Contains(got, "MIIEpAIBAAKCAQEA") || strings.Contains(got, "abcdefghijklmnopqrstuvwxyz") || !strings.Contains(got, "plain trailing sentence") {
+		t.Fatalf("RedactSpans(truncated PEM) = %q, %d", got, n)
+	}
 }
 
 func TestRedactSpansMergesPartialOverlaps(t *testing.T) {
@@ -298,6 +307,33 @@ func TestCaseInsensitiveSchemesAndExtendedPrefixes(t *testing.T) {
 	for _, prose := range []string{"basic validation runs here", "bearer authentication-free mode"} {
 		if class, ok := Match(prose); ok {
 			t.Errorf("Match(%q) = %q, want no match (prose)", prose, class)
+		}
+	}
+	// Word-internal "bearer"/"basic" must never swallow a following prefixed token.
+	for _, s := range []string{
+		"nonbasic ghp_abcdefgh1234",
+		"cupbearer AKIA1234567890AB",
+		"authBearer sk-ant-api03-verysecret1234",
+	} {
+		if _, ok := Match(s); !ok {
+			t.Errorf("Match(%q) = false, want true", s)
+		}
+		if got, n := RedactSpans(s); n == 0 || got == s {
+			t.Errorf("RedactSpans(%q) = %q, %d; want redaction", s, got, n)
+		}
+	}
+	// Digitless uppercase/underscore/dotted Bearer/Basic credentials must not be treated as prose.
+	for _, s := range []string{
+		"Bearer MY_SECRET_API_KEY",
+		"Basic ABCDEFGHIJKLMNOP",
+		"Bearer secret_api_token",
+		"Bearer abcdefgh.ijklmnop",
+	} {
+		if _, ok := Match(s); !ok {
+			t.Errorf("Match(%q) = false, want true", s)
+		}
+		if got, n := RedactSpans(s); n != 1 || got != "[redacted:credential token]" {
+			t.Errorf("RedactSpans(%q) = %q, %d; want redacted", s, got, n)
 		}
 	}
 }

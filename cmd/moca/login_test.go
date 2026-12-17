@@ -250,6 +250,27 @@ func TestLogoutRevokeIsBounded(t *testing.T) {
 	}
 }
 
+type signalReader struct {
+	r       io.Reader
+	started chan struct{}
+	once    sync.Once
+}
+
+func (s *signalReader) Read(p []byte) (int, error) {
+	s.once.Do(func() { close(s.started) })
+	return s.r.Read(p)
+}
+
+type errPartialReader struct {
+	partial string
+	err     error
+}
+
+func (e errPartialReader) Read(p []byte) (int, error) {
+	n := copy(p, e.partial)
+	return n, e.err
+}
+
 // M-36: cancelling ctx during API-key input exits 130 promptly without
 // waiting for Enter/EOF.
 func TestLoginAPIKeyCancelExits130(t *testing.T) {
@@ -257,13 +278,14 @@ func TestLoginAPIKeyCancelExits130(t *testing.T) {
 	cfg := writeCfg(t, `{}`)
 	pr, pw := io.Pipe()
 	defer pw.Close()
+	sr := &signalReader{r: pr, started: make(chan struct{})}
 	ctx, cancel := context.WithCancel(context.Background())
 	var out, errb lockedBuf
 	codeCh := make(chan int, 1)
 	go func() {
-		codeCh <- run(ctx, []string{"--config", cfg, "login", "anthropic"}, pr, &out, &errb)
+		codeCh <- run(ctx, []string{"--config", cfg, "login", "anthropic"}, sr, &out, &errb)
 	}()
-	time.Sleep(20 * time.Millisecond)
+	<-sr.started
 	cancel()
 	select {
 	case c := <-codeCh:
@@ -272,6 +294,17 @@ func TestLoginAPIKeyCancelExits130(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("loginAPIKey ignored ctx cancellation")
+	}
+
+	// Non-TTY non-EOF read error with partial bytes must exit runtime error
+	// and never store the truncated key.
+	var out2, errb2 lockedBuf
+	er := errPartialReader{partial: "sk-trunc", err: io.ErrUnexpectedEOF}
+	if code := run(context.Background(), []string{"--config", cfg, "login", "anthropic"}, er, &out2, &errb2); code != exitRuntime {
+		t.Fatalf("non-TTY read error: exit %d, want %d (stderr %q)", code, exitRuntime, errb2.String())
+	}
+	if _, ok, _ := provider.NewDefaultStore().GetAPIKey("anthropic"); ok {
+		t.Fatal("non-TTY read error must not store truncated key")
 	}
 }
 
@@ -348,6 +381,13 @@ func TestLoginAPIKeyTTYSuppressesEchoAndRestoresOnCancel(t *testing.T) {
 	<-doneRead
 	if !restored {
 		t.Fatal("terminal state was not restored on cancellation")
+	}
+
+	// 3. TTY io.EOF with empty input is a usage error ("no API key given"), not runtime.
+	readSecretLine = func(uintptr) ([]byte, error) { return nil, io.EOF }
+	var outEOF, errbEOF lockedBuf
+	if code := run(context.Background(), []string{"--config", cfg, "login", "opencode-go"}, tmp, &outEOF, &errbEOF); code != exitUsage || !strings.Contains(errbEOF.String(), "no API key given") {
+		t.Fatalf("TTY EOF: exit %d stderr %q, want exitUsage", code, errbEOF.String())
 	}
 }
 

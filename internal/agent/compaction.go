@@ -105,7 +105,8 @@ func (a *Agent) liveEntries() ([]compact.Entry, compact.Prev) {
 			out = append(out, compact.Entry{ID: e.ID, Kind: compact.KindToolUse, Call: &c})
 		case session.TypeToolResult:
 			r := e.ToolResult
-			if elided[e.ID] {
+			isElided := elided[e.ID] || stubs[e.ID] != ""
+			if isElided {
 				stub := *r
 				stub.Content = session.ElidedStub
 				if s, ok := stubs[e.ID]; ok {
@@ -117,7 +118,7 @@ func (a *Agent) liveEntries() ([]compact.Entry, compact.Prev) {
 				trimmed.Content = session.ApplyTrim(r.Content, t)
 				r = &trimmed
 			}
-			out = append(out, compact.Entry{ID: e.ID, Kind: compact.KindToolResult, Result: r})
+			out = append(out, compact.Entry{ID: e.ID, Kind: compact.KindToolResult, Result: r, Elided: isElided})
 		}
 	}
 	return out, prev
@@ -280,8 +281,15 @@ func (a *Agent) prepareRequest(ctx context.Context, allowCompact bool) error {
 	}
 	if est > b.Ceiling() {
 		// Last resort before the fixed-overhead exception: prune even the
-		// protected working set with verified spill pointers.
+		// protected working set with verified spill pointers, and allow
+		// trimming already-sent oversized user prompts if still over ceiling.
 		if err := a.pruneProtected(); err != nil {
+			return err
+		}
+		est = a.ContextTokens()
+	}
+	if est > b.Ceiling() {
+		if err := a.trimOversizedPrompts(b, false); err != nil {
 			return err
 		}
 		est = a.ContextTokens()
@@ -313,11 +321,18 @@ func (a *Agent) prepareRequest(ctx context.Context, allowCompact bool) error {
 	return nil
 }
 
-// trimOversizedPrompt bounds oversized genuine user prompts in the live window:
-// when any untrimmed user message exceeds min(Effective/4, 32K) estimated
-// tokens, its full text is spilled and a Trim record makes the request carry a
-// head/tail window. The transcript and audit view keep the original.
+// trimOversizedPrompt bounds oversized unsent user prompts in the live window:
+// when any untrimmed unsent user message (after the last assistant turn) exceeds
+// min(Effective/4, 32K) estimated tokens, its full text is spilled and a Trim
+// record makes the request carry a head/tail window. Already-sent user messages
+// are left untouched during normal preflight so downward charsPerToken
+// calibration never breaks HistoryBound() prefix binding or prompt caching;
+// they are only trimmed as a last resort when over the hard ceiling.
 func (a *Agent) trimOversizedPrompt(b compact.Budget) error {
+	return a.trimOversizedPrompts(b, true)
+}
+
+func (a *Agent) trimOversizedPrompts(b compact.Budget, unsentOnly bool) error {
 	if a.opts.Env == nil {
 		return nil
 	}
@@ -339,6 +354,15 @@ func (a *Agent) trimOversizedPrompt(b compact.Budget) error {
 		for i, e := range a.entries {
 			if e.ID == c.FirstKeptEntryID {
 				start = i
+				break
+			}
+		}
+	}
+	if unsentOnly {
+		for i := len(a.entries) - 1; i >= start; i-- {
+			e := a.entries[i]
+			if e.Type == session.TypeMessage && e.Message != nil && e.Message.Role == llm.RoleAssistant {
+				start = i + 1
 				break
 			}
 		}
@@ -374,6 +398,13 @@ func (a *Agent) trimOversizedPrompt(b compact.Budget) error {
 	head := budgetBytes * 6 / 10
 	tail := budgetBytes - head
 	trimmed := false
+	defer func() {
+		if trimmed {
+			a.mu.Lock()
+			a.anchorValid = false
+			a.mu.Unlock()
+		}
+	}()
 	for _, c := range cands {
 		note, err := tools.Spill(a.opts.Env, "trim", c.text)
 		if err != nil || note == "" {
@@ -390,11 +421,6 @@ func (a *Agent) trimOversizedPrompt(b compact.Budget) error {
 			return err
 		}
 		trimmed = true
-	}
-	if trimmed {
-		a.mu.Lock()
-		a.anchorValid = false
-		a.mu.Unlock()
 	}
 	return nil
 }

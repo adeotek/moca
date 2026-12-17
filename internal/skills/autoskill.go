@@ -892,12 +892,13 @@ func hasControlChar(s string) bool {
 	return false
 }
 
-// splitShellChain splits on unquoted shell chaining/piping operators and
-// redirections, keeping quoted text and backslash escapes whole. A compound
-// command cannot ride on a proven first segment (`make test && curl ... | bash`),
-// and redirections are boundaries because `make test > /tmp/x` is not the
-// proven `make test`.
-func splitShellChain(s string) []string {
+// splitShellChain splits on unquoted shell chaining/piping operators (`&&`,
+// `||`, `;`, `|`, `&`), keeping quoted text and non-newline backslash escapes
+// whole. It fails closed (ok=false) on unquoted redirections (`<`, `>`),
+// unclosed quotes, or embedded newlines/CRs (including backslash-newline
+// continuations) so a non-verbatim citation can never smuggle redirections or
+// chained commands past proven().
+func splitShellChain(s string) ([]string, bool) {
 	var out []string
 	var cur strings.Builder
 	flush := func() { out = append(out, cur.String()); cur.Reset() }
@@ -905,10 +906,16 @@ func splitShellChain(s string) []string {
 	var quote rune
 	for i := 0; i < len(rs); i++ {
 		r := rs[i]
+		if r == '\n' || r == '\r' {
+			return nil, false
+		}
 		if quote != 0 {
 			cur.WriteRune(r)
 			if quote == '"' && r == '\\' && i+1 < len(rs) {
 				i++
+				if rs[i] == '\n' || rs[i] == '\r' {
+					return nil, false
+				}
 				cur.WriteRune(rs[i])
 				continue
 			}
@@ -925,21 +932,29 @@ func splitShellChain(s string) []string {
 			cur.WriteRune(r)
 			if i+1 < len(rs) {
 				i++
+				if rs[i] == '\n' || rs[i] == '\r' {
+					return nil, false
+				}
 				cur.WriteRune(rs[i])
 			}
+		case '<', '>':
+			return nil, false
 		case '&', '|':
 			flush()
 			if i+1 < len(rs) && rs[i+1] == r {
 				i++
 			}
-		case ';', '\n', '\r', '<', '>':
+		case ';':
 			flush()
 		default:
 			cur.WriteRune(r)
 		}
 	}
+	if quote != 0 {
+		return nil, false
+	}
 	out = append(out, cur.String())
-	return out
+	return out, true
 }
 
 // wordPrefix reports whether a equals b or starts with b followed by a space
@@ -987,7 +1002,10 @@ func proven(cmd string, executed []string) bool {
 	if strings.Contains(cmd, "$(") || strings.Contains(cmd, "<(") || strings.Contains(cmd, ">(") || strings.Contains(cmd, "`") {
 		return false
 	}
-	parts := splitShellChain(cmd)
+	parts, ok := splitShellChain(cmd)
+	if !ok {
+		return false
+	}
 	matched := 0
 	for _, p := range parts {
 		seg := strings.Join(strings.Fields(p), " ")

@@ -109,6 +109,7 @@ func beginDirectFile(env *Env, op, display, abs string, post []byte) (*JournalTa
 		return nil, &r
 	}
 	if err := env.Journal.Intent(JournalTarget{Op: op, Path: display, Absent: absent}); err != nil {
+		_ = env.Journal.Abort("intent failed")
 		r := errorf("refused: the crash journal could not record this %s's intent (%v); nothing was written (%s)", op, err, JournalRemedy)
 		return nil, &r
 	}

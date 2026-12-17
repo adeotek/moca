@@ -16,10 +16,11 @@ cancelled `tools/call`, the OpenAI quirk window for `gpt-6-luna` is the measured
 4× overstated 1.05M), JSON-null error codes no longer become code `0`, config edits follow a
 dangling symlink instead of replacing it, the log scrubs unparseable URLs, seed updates refuse
 a file-vs-directory conflict before writing anything, `/undo` rolls back a failed writer append,
-skill command provenance treats redirections as boundaries and keeps quoted operators, and the
-Windows PowerShell glob, flattened-array, plan-zone, non-literal redirect, `$null` and sed
-short-option-cluster guard gaps are closed. SPECS §4/§7/§15 (`2368 tests`) and README updated;
-the self-knowledge mirrors are byte-identical.
+skill command provenance fails closed on redirections, unclosed quotes and newlines while
+keeping quoted operators, and the Windows/PowerShell, `sed`, `make`, secret/applog redaction,
+config locking, agent preflight/elision, snapshot retention, `web`/`search`/`stageLane` and
+CLI/MCP/ACP guard gaps are closed. SPECS §4/§7/§15 (`2375 tests`) and README updated; the
+self-knowledge mirrors are byte-identical.
 
 ## v0.9.2 (2026-12-15)
 

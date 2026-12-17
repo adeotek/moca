@@ -651,6 +651,10 @@ func (l *liveLane) shell(ctx context.Context, raw json.RawMessage) (json.RawMess
 			return err
 		}
 		if err := l.env.Journal.EffectIntent(JournalEffect{Seq: id.Seq, Op: "shell"}); err != nil {
+			if len(l.intentSeqs) == 0 && l.env.Journal != nil {
+				_ = l.env.Journal.Abort("intent failed")
+				l.journalBegun = false
+			}
 			barrier = true
 			l.rows[idx].Outcome, l.rows[idx].Cause = effectRefused, "journal"
 			return fmt.Errorf("the crash journal could not record this command's intent (%v); the command was not run", err)
@@ -877,6 +881,10 @@ func (l *liveLane) mcpCall(ctx context.Context, raw json.RawMessage) (json.RawMe
 			return err
 		}
 		if err := l.env.Journal.EffectIntent(JournalEffect{Seq: id.Seq, Op: "mcp"}); err != nil {
+			if len(l.intentSeqs) == 0 && l.env.Journal != nil {
+				_ = l.env.Journal.Abort("intent failed")
+				l.journalBegun = false
+			}
 			barrier = true
 			barrierErr = fmt.Errorf("the crash journal could not record this MCP call's intent (%v); it was not made", err)
 			l.rows[idx].Outcome, l.rows[idx].Cause = effectRefused, "journal"

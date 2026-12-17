@@ -40,7 +40,12 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
       $n -is [System.Management.Automation.Language.DoUntilStatementAst] -or
       $n -is [System.Management.Automation.Language.SwitchStatementAst] -or
       $n -is [System.Management.Automation.Language.TrapStatementAst] -or
-      $n -is [System.Management.Automation.Language.TryStatementAst] }, $true))
+      $n -is [System.Management.Automation.Language.TryStatementAst] -or
+      $n -is [System.Management.Automation.Language.UsingStatementAst] -or
+      $n -is [System.Management.Automation.Language.TypeDefinitionAst] -or
+      $n -is [System.Management.Automation.Language.ConvertExpressionAst] -or
+      $n -is [System.Management.Automation.Language.DynamicKeywordStatementAst] -or
+      $n -is [System.Management.Automation.Language.DataStatementAst] }, $true))
     $asgn = @($ast.FindAll({ param($n)
       $n -is [System.Management.Automation.Language.AssignmentStatementAst] }, $true))
     $cmds = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true) | ForEach-Object {
@@ -74,11 +79,13 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
         }
         elseif ($ty -eq 'ArrayLiteralAst') {
           $ok = $true
+          $items = @()
           foreach ($c in $el.Elements) {
-            if ($c.GetType().Name -eq 'StringConstantExpressionAst') { $a += [ordered]@{ v = $c.Value; q = ($c.StringConstantType -ne 'BareWord') } }
+            if ($c.GetType().Name -eq 'StringConstantExpressionAst') { $items += [ordered]@{ v = $c.Value; q = ($c.StringConstantType -ne 'BareWord') } }
             else { $ok = $false }
           }
-          if (-not $ok) { $k = $false; $a += [ordered]@{ d = $ty } }
+          if ($ok) { $a += [ordered]@{ arr = $items } }
+          else { $k = $false; $a += [ordered]@{ d = $ty } }
         }
         else { $k = $false; $a += [ordered]@{ d = $ty } }
       }

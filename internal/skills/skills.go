@@ -66,6 +66,10 @@ func Discover(dirs []Dir) ([]Skill, []error) {
 				errs = append(errs, fmt.Errorf("%s: %w", p, err))
 				continue
 			}
+			if hasControlChar(e.Name()) {
+				errs = append(errs, fmt.Errorf("%s: skill directory name contains control characters; skill skipped", p))
+				continue
+			}
 			rawName := fm["name"]
 			if hasControlChar(rawName) {
 				errs = append(errs, fmt.Errorf("%s: skill name contains control characters; skill skipped", p))

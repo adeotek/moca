@@ -454,4 +454,69 @@ func TestCreateMissingConfigHonoursLockAndMerges(t *testing.T) {
 			t.Fatalf("expected both servers after create race, got %+v", c.MCP.Servers)
 		}
 	})
+
+	t.Run("SetString", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), "c.jsonc")
+		unlock, err := flock.Lock(context.Background(), p+".lock")
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() {
+			_, err := SetString(p, []string{"providers", "openai"}, "auth", "oauth")
+			done <- err
+		}()
+		time.Sleep(40 * time.Millisecond)
+		// Peer creates the file with auth="api_key" while lock is held; SetString
+		// must update it to "oauth" instead of leaving "api_key" untouched.
+		if err := os.WriteFile(p, []byte("{\n  \"providers\": { \"openai\": { \"auth\": \"api_key\" } }\n}\n"), 0o600); err != nil {
+			unlock()
+			t.Fatal(err)
+		}
+		unlock()
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		b, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c, err := Parse(b)
+		if err != nil {
+			t.Fatalf("merged config invalid: %v\n%s", err, b)
+		}
+		if c.Providers["openai"].Auth != "oauth" {
+			t.Fatalf("SetString lost update on create race: auth = %q, want oauth", c.Providers["openai"].Auth)
+		}
+	})
+
+	t.Run("DanglingRelativeSymlinkInSymlinkedParent", func(t *testing.T) {
+		base := t.TempDir()
+		physParent := filepath.Join(base, "dotfiles", "moca")
+		sharedDir := filepath.Join(base, "dotfiles", "shared")
+		if err := os.MkdirAll(physParent, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(sharedDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		linkDir := filepath.Join(base, "config", "moca")
+		if err := os.MkdirAll(filepath.Dir(linkDir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(physParent, linkDir); err != nil {
+			t.Fatal(err)
+		}
+		dangling := filepath.Join(linkDir, "config.jsonc")
+		if err := os.Symlink(filepath.Join("..", "shared", "config.jsonc"), dangling); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := SetString(dangling, []string{"providers", "openai"}, "auth", "oauth"); err != nil {
+			t.Fatalf("SetString through dangling relative symlink: %v", err)
+		}
+		wantTarget := filepath.Join(sharedDir, "config.jsonc")
+		if _, err := os.Stat(wantTarget); err != nil {
+			t.Fatalf("expected physical target %s to be created: %v", wantTarget, err)
+		}
+	})
 }

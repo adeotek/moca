@@ -281,8 +281,10 @@ func TestStdioWriteFailureOnLiveChildIsBoundedAndNotSent(t *testing.T) {
 	}
 	pr.Close()
 	pw.Close()
+	st.wmu.Lock()
 	origStdin := st.stdin
 	st.stdin = pw
+	st.wmu.Unlock()
 	defer origStdin.Close()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

@@ -151,7 +151,7 @@ func tryOpenLock(path string) (f *os.File, pending bool, err error) {
 			return f, false, nil
 		}
 		if errors.Is(err, syscall.ERROR_ACCESS_DENIED) {
-			if st2, ok2 := queryPathNTStatus(path); ok2 && st2 == statusDeletePending {
+			if st2, ok2 := queryPathNTStatus(path); ok2 && (st2 == statusDeletePending || st2 == statusObjectNameNotFound) {
 				return nil, true, nil
 			}
 		}

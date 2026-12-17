@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -817,18 +818,32 @@ func TestMCPImportAndIndexHardening(t *testing.T) {
 	}
 
 	// Write failure during import goes to stderr, not stdout.
-	roDir := t.TempDir()
-	roCfg := filepath.Join(roDir, "config.jsonc")
-	os.WriteFile(roCfg, []byte(`{"model":"loc/m",`+providers+`}`), 0o400)
-	os.Chmod(roDir, 0o500)
-	t.Cleanup(func() { os.Chmod(roDir, 0o700) })
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+		roDir := t.TempDir()
+		roCfg := filepath.Join(roDir, "config.jsonc")
+		os.WriteFile(roCfg, []byte(`{"model":"loc/m",`+providers+`}`), 0o400)
+		os.Chmod(roDir, 0o500)
+		t.Cleanup(func() {
+			os.Chmod(roDir, 0o700)
+			os.Chmod(roCfg, 0o600)
+		})
+		out.Reset()
+		errb.Reset()
+		if code := run(context.Background(), []string{"--config", roCfg, "mcp", "import", "--yes"}, nil, &out, &errb); code != exitRuntime {
+			t.Fatalf("unwritable config: code %d out %q err %q", code, out.String(), errb.String())
+		}
+		if !strings.Contains(errb.String(), "moca:") {
+			t.Fatalf("import write error must go to stderr, got stderr %q stdout %q", errb.String(), out.String())
+		}
+	}
+
+	// mcp import cancelled ctx at confirmation prompt -> exit 130.
+	impCtx, impCancel := context.WithCancel(context.Background())
+	impCancel()
 	out.Reset()
 	errb.Reset()
-	if code := run(context.Background(), []string{"--config", roCfg, "mcp", "import", "--yes"}, nil, &out, &errb); code != exitRuntime {
-		t.Fatalf("unwritable config: code %d out %q err %q", code, out.String(), errb.String())
-	}
-	if !strings.Contains(errb.String(), "moca:") {
-		t.Fatalf("import write error must go to stderr, got stderr %q stdout %q", errb.String(), out.String())
+	if code := run(impCtx, []string{"--config", cfg, "mcp", "import"}, strings.NewReader(""), &out, &errb); code != exitInterrupted {
+		t.Fatalf("cancelled mcp import: exit %d want %d (out %q err %q)", code, exitInterrupted, out.String(), errb.String())
 	}
 
 	// mcp index cancelled ctx -> exit 130.

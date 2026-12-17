@@ -14,20 +14,26 @@ var (
 	// carries a credential.
 	secretKey = regexp.MustCompile(`(?i)key|token|secret|password|auth`)
 	// secretValue anchors a whole value that is a credential.
-	secretValue = regexp.MustCompile(`^(?:(?i:Bearer|Basic) \S+|(?:sk-|gh[pousr]_|github_pat_|glpat-|xox[abprs]-|AKIA|ASIA)\S+)`)
+	secretValue = regexp.MustCompile(`^(?:(?i:Bearer|Basic)[ \t]+\S+|(?:sk-|gh[pousr]_|github_pat_|glpat-|xox[abprs]-|AKIA|ASIA)\S+)`)
 	// userinfo matches URL credentials like https://user:token@host/mcp.
 	userinfo = regexp.MustCompile(`://[^/@\s:]+:[^/@\s]+@`)
 	// passwordKV matches key=value connection-string secrets ("password=…").
 	passwordKV = regexp.MustCompile(`(?i)\b(?:password|passwd|pwd)\s*=\s*\S+`)
+	// prefixToken and schemeToken split tokenish so a word ending in
+	// "bearer"/"basic" (e.g. "nonbasic ghp_...") can never swallow a following
+	// prefixed token and get discarded by wordStart.
+	prefixToken = regexp.MustCompile(`(?:sk-|gh[pousr]_|github_pat_|glpat-|xox[abprs]-|AKIA|ASIA)[A-Za-z0-9_-]{8,}`)
+	schemeToken = regexp.MustCompile(`(?i)\b(?:Bearer|Basic)[ \t]+\S{8,}`)
 	// tokenish matches credential-shaped tokens anywhere in a value, with a
 	// length floor so benign strings ("sk-1") do not trip it: the same
 	// prefixes as secretValue plus scheme-style header values.
-	tokenish = regexp.MustCompile(`(?:(?:sk-|gh[pousr]_|github_pat_|glpat-|xox[abprs]-|AKIA|ASIA)[A-Za-z0-9_-]{8,}|(?i:Bearer|Basic)\s+\S{8,})`)
+	tokenish = regexp.MustCompile(`(?:(?:sk-|gh[pousr]_|github_pat_|glpat-|xox[abprs]-|AKIA|ASIA)[A-Za-z0-9_-]{8,}|(?i)\b(?:Bearer|Basic)[ \t]+\S{8,})`)
 )
 
 // Match's skill-only patterns: shapes the importer never needed to know.
 var (
-	pemKey   = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:.*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----)?`)
+	pemKey   = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----`)
+	pemEndRe = regexp.MustCompile(`-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----`)
 	jwtRe    = regexp.MustCompile(`eyJ[A-Za-z0-9_-]{6,}\.eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}`)
 	stripeRe = regexp.MustCompile(`(?:sk|rk)_live_[A-Za-z0-9]{8,}`)
 	googleRe = regexp.MustCompile(`AIza[A-Za-z0-9_-]{20,}`)
@@ -92,7 +98,7 @@ func Match(s string) (class string, ok bool) {
 			if c.re == userinfo && onlyVarRefFor(nil, userinfoSecret(m)) {
 				continue // scheme://user:${PASS}@host names the variable, not the secret
 			}
-			if c.re == tokenish && schemeProse(m) {
+			if c.re == schemeToken && schemeProse(m) {
 				continue // "Basic validation …" is prose, not a scheme credential
 			}
 			return c.name, true
@@ -132,10 +138,14 @@ func RedactSpans(text string) (string, int) {
 			if c.re == userinfo && onlyVarRefFor(nil, userinfoSecret(m)) {
 				continue
 			}
-			if c.re == tokenish && schemeProse(m) {
+			if c.re == schemeToken && schemeProse(m) {
 				continue
 			}
-			spans = append(spans, span{loc[0], loc[1], c.name})
+			end := loc[1]
+			if c.re == pemKey {
+				end = extendPEMSpan(text, loc[0], end)
+			}
+			spans = append(spans, span{loc[0], end, c.name})
 		}
 	}
 	if len(spans) == 0 {
@@ -177,7 +187,8 @@ var matchClasses = []struct {
 	wordStart bool // the match must not continue a word (prefix-shaped tokens)
 }{
 	{"URL credentials", userinfo, false},
-	{"credential token", tokenish, true},
+	{"credential token", prefixToken, true},
+	{"credential token", schemeToken, false},
 	{"password", passwordKV, false},
 	{"private key", pemKey, false},
 	{"JWT", jwtRe, true},
@@ -199,27 +210,114 @@ func userinfoSecret(m string) string {
 
 // schemeProse reports a Bearer/Basic match whose value is an ordinary word
 // ("Basic validation", "Bearer authentication-free"): a real scheme credential
-// is base64 or a random token — it carries a digit, a +/= character, or mixed
-// case past its first letter. A prefix token after the scheme ("Bearer
-// sk-…") is never prose: the scheme match consumed it (FindAll matches do
-// not overlap), so this is its only check.
+// is base64 or a random token — it carries a digit, non-word/non-hyphen symbol
+// (+, /, =, _, ., :, etc.), mixed case past its first letter, or all-uppercase
+// key characters. A prefix token after the scheme ("Bearer sk-…") is never prose.
 func schemeProse(m string) bool {
 	f := strings.Fields(m)
-	if len(f) != 2 || (!strings.EqualFold(f[0], "Bearer") && !strings.EqualFold(f[0], "Basic")) || tokenish.MatchString(f[1]) {
+	if len(f) != 2 || (!strings.EqualFold(f[0], "Bearer") && !strings.EqualFold(f[0], "Basic")) || prefixToken.MatchString(f[1]) {
 		return false
 	}
-	upper, lower := false, false
-	for i, c := range f[1] {
+	tok := strings.TrimRight(f[1], ".,;:!?)")
+	if tok == "" {
+		return true
+	}
+	upper, lower, allUpper := false, false, true
+	for i, c := range tok {
 		switch {
-		case c >= '0' && c <= '9', c == '+', c == '/', c == '=':
-			return false
 		case c >= 'A' && c <= 'Z':
 			upper = upper || i > 0
 		case c >= 'a' && c <= 'z':
 			lower = true
+			allUpper = false
+		case c == '-':
+			allUpper = false
+		default:
+			// Digits, +/=, underscores, dots, colons, etc.: credential, not prose.
+			return false
 		}
 	}
+	if allUpper {
+		return false // all-uppercase token (e.g. Bearer ABCDEFGHIJKLMNOP)
+	}
 	return !(upper && lower)
+}
+
+// extendPEMSpan extends a matched -----BEGIN ... PRIVATE KEY----- header
+// through its matching -----END ...----- footer when present before any next
+// BEGIN header, or — for truncated/unclosed PEM/PGP blocks — through all
+// subsequent armor header and base64 body lines so key material never leaks.
+func extendPEMSpan(s string, _, hdrEnd int) int {
+	rest := s[hdrEnd:]
+	nextBegin := len(rest)
+	if loc := pemKey.FindStringIndex(rest); loc != nil {
+		nextBegin = loc[0]
+	}
+	if loc := pemEndRe.FindStringIndex(rest[:nextBegin]); loc != nil {
+		return hdrEnd + loc[1]
+	}
+	// Truncated block without END footer: consume subsequent armor header lines
+	// and base64-shaped lines (supporting both real newlines and literal "\n").
+	pos := hdrEnd
+	for pos < len(s) {
+		var sepLen int
+		switch {
+		case strings.HasPrefix(s[pos:], "\r\n"):
+			sepLen = 2
+		case s[pos] == '\n':
+			sepLen = 1
+		case strings.HasPrefix(s[pos:], `\n`):
+			sepLen = 2
+		default:
+			return pos
+		}
+		lineStart := pos + sepLen
+		lineEnd := lineStart
+		for lineEnd < len(s) {
+			if s[lineEnd] == '\n' || s[lineEnd] == '\r' || strings.HasPrefix(s[lineEnd:], `\n`) {
+				break
+			}
+			lineEnd++
+		}
+		line := strings.TrimSpace(s[lineStart:lineEnd])
+		if line == "" {
+			// Blank line (e.g. PGP armor separator) — only consume if another
+			// PEM/base64 line follows.
+			pos = lineEnd
+			continue
+		}
+		if isPEMBodyLine(line) {
+			pos = lineEnd
+			continue
+		}
+		break
+	}
+	return pos
+}
+
+func isPEMBodyLine(line string) bool {
+	if strings.HasPrefix(line, "-----BEGIN ") {
+		return false
+	}
+	// PEM/PGP armor headers like "Proc-Type: 4,ENCRYPTED", "Version: GnuPG".
+	for _, hdr := range []string{"Proc-Type:", "DEK-Info:", "Version:", "Comment:", "Hash:", "Charset:"} {
+		if strings.HasPrefix(line, hdr) {
+			return true
+		}
+	}
+	// Base64 / PGP armor body line: no whitespace, only base64 chars (or PGP checksum `=...`).
+	if len(line) < 4 {
+		return false
+	}
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		ok := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+			c == '+' || c == '/' || c == '=' || c == '.' || c == '-'
+		if !ok {
+			return false
+		}
+	}
+	return true
 }
 
 // wordChar is an ASCII letter or digit: what a token prefix must not follow.
@@ -235,7 +333,7 @@ func wordChar(b byte) bool {
 func onlyVarRefFor(re *regexp.Regexp, m string) bool {
 	s := strings.TrimSpace(m)
 	s = strings.Trim(s, "\"'`")
-	if re == tokenish {
+	if re == schemeToken || re == tokenish {
 		if f := strings.Fields(s); len(f) == 2 && (strings.EqualFold(f[0], "bearer") || strings.EqualFold(f[0], "basic")) {
 			s = f[1]
 		}

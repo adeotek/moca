@@ -1164,6 +1164,27 @@ func TestOpenAISubscriptionQuirkPreservesWindowAndEfforts(t *testing.T) {
 		t.Fatalf("gap-fill cost/maxOutput should still fill gaps: %+v", luna)
 	}
 
+	// Non-vacuous window preservation: a server-advertised context_window that
+	// differs from a FillGaps quirk's default (gpt-6-astra's quirk window is
+	// 1_050_000) must not be overwritten.
+	diffSrv := jsonServer(t, nil, func(*http.Request) (int, string) {
+		return 200, `{"models":[{"slug":"gpt-6-astra","context_window":400000,"supported_reasoning_levels":[{"effort":"low"},{"effort":"high"}]}]}`
+	})
+	blankBuiltinKeys(t)
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	diffCfg := mustCfg(t, `{"providers":{"openai":{"auth":"oauth","baseUrl":"`+diffSrv.URL+`"}}}`)
+	diffReg, err := NewRegistry(diffCfg, diffSrv.Client(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	diffReg.SetOAuth("openai", func(context.Context, llm.Request) (Credential, error) {
+		return Credential{Token: "sub-tok", OAuth: true}, nil
+	})
+	diffReg.DiscoverModels(context.Background())
+	if astra, ok := diffReg.Lookup("openai/gpt-6-astra"); !ok || astra.ContextWindow != 400000 || astra.WindowAssumed {
+		t.Fatalf("FillGaps quirk clobbered server window: got %+v (ok=%v), want 400000", astra, ok)
+	}
+
 	// API-key id-only payload still receives the gap-fill defaults.
 	apiSrv := jsonServer(t, nil, func(*http.Request) (int, string) { return 200, `{"data":[{"id":"gpt-6-luna"}]}` })
 	blankBuiltinKeys(t)

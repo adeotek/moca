@@ -56,8 +56,9 @@ func baseName(s string) string {
 // the head word and the rule's first word, and treats non-literal words as
 // possibly matching. Allow compares the head text exactly (so /tmp/x/git does
 // not satisfy `git *`) and matches non-literal words only with a standalone *.
-// fold relaxes the ALLOW arm to a case-insensitive comparison of every literal
-// word: Windows resolves a cmdlet name case-insensitively, so a rule written
+// fold relaxes every literal word comparison to case-insensitive (deny, ask and
+// allow alike, SPECS §11.0): Windows resolves a cmdlet name case-insensitively, so
+// a rule written in either casing matches every spelling.
 // `Get-ChildItem` must cover `get-childitem` there (and only there — the fold is
 // set from the shell's GOOS, never globally, because Linux paths are exact).
 func (r Rule) match(cmd []Word, conservative, fold bool) bool {

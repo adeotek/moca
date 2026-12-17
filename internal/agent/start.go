@@ -63,6 +63,10 @@ type StartOptions struct {
 	// front end that validates the model before starting (ACP's checkModel)
 	// hands it over, so the session does not build and discover a second one.
 	Registry *provider.Registry
+	// InitCtx, when set, cancels startup/resume before opening or mutating a
+	// session file on disk (used by ACP session/load and session/resume so a
+	// $/cancel_request during discovery does not repair or mutate the file).
+	InitCtx context.Context
 	// CaptureCodemodeDisplay asks the tool layer to record the display-only
 	// trace of each codemode call (the TUI's preview row and pager). It is off
 	// by default and set only by tui.Run: -p, ACP and `moca execute` leave it
@@ -159,13 +163,15 @@ func prepare(o StartOptions, jailRoot string, applyHygiene bool, spillDir, resum
 	} else if o.Model == "" && resumeModel != "" {
 		reg.RevalidateMissing(context.Background(), resumeModel)
 		if _, ok := reg.Lookup(resumeModel); !ok {
-			// A caller-supplied registry built without the resumed model's
-			// provider (an ad-hoc local-model session: naming the model is
-			// the opt-in) cannot grow a provider in place: rebuild it with
-			// the resume opt-in, as a nil Registry would.
-			var err error
-			if reg, err = openRegistry(o, resumeModel); err != nil {
-				return nil, err
+			// A caller-supplied registry built without an ad-hoc local-model
+			// provider (naming the model is the opt-in) cannot grow that
+			// provider in place: rebuild it with the resume opt-in, as a nil
+			// Registry would. Missing cloud models stay on the caller's
+			// registry so discovery isn't run twice.
+			if pn, _, err := config.SplitModel(resumeModel); err == nil && config.IsLocalProvider(pn) {
+				if reg, err = openRegistry(o, resumeModel); err != nil {
+					return nil, err
+				}
 			}
 		}
 	}

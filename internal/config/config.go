@@ -597,7 +597,7 @@ func (c *Config) applyDefaults() {
 		}
 		c.Providers[name] = p
 	}
-	for _, q := range []string{c.Model, c.ModelHard, c.Context.SummaryModel} {
+	for _, q := range []string{c.Model, c.ModelHard, c.Context.SummaryModel, c.Permissions.Auto.Model} {
 		if p, _, err := SplitModel(q); err == nil {
 			c.UseProvider(p)
 		}

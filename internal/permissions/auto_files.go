@@ -27,13 +27,13 @@ func sedVerdict(ws []Word, conf pathFunc) autoVerdict {
 			dd = true
 		case strings.HasPrefix(t, "--"):
 			name, val, eq := strings.Cut(t, "=")
-			switch name {
-			case "--in-place":
+			switch {
+			case longIs(name, "--in-place"):
 				inPlace = true
 				if strings.Contains(val, "/") {
 					return autoAsk // a backup written elsewhere (GNU `*` with a directory)
 				}
-			case "--expression":
+			case longIs(name, "--expression"):
 				fromOpt = true
 				if !eq {
 					if i+1 >= len(ws) || !ws[i+1].Literal {
@@ -43,12 +43,13 @@ func sedVerdict(ws []Word, conf pathFunc) autoVerdict {
 					val = ws[i].Text
 				}
 				scripts = append(scripts, val)
-			case "--line-length":
+			case name == "--line-length":
 				if !eq {
 					i++
 				}
-			case "--quiet", "--silent", "--regexp-extended", "--separate", "--null-data", "--unbuffered",
-				"--posix", "--debug", "--sandbox", "--follow-symlinks", "--binary":
+			case name == "--quiet" || name == "--silent" || name == "--regexp-extended" || name == "--separate" ||
+				name == "--null-data" || name == "--unbuffered" || name == "--posix" || name == "--debug" ||
+				name == "--sandbox" || name == "--follow-symlinks" || name == "--binary":
 			default:
 				return autoUnsure // --file and anything unknown
 			}
@@ -144,12 +145,17 @@ func sedAllWriteTargets(args []Word) []string {
 		}
 		var cand string
 		switch {
-		case !afterDash && strings.HasPrefix(t, "--expression="):
-			cand = strings.TrimPrefix(t, "--expression=")
-		case !afterDash && t == "--expression":
-			if i+1 < len(args) && args[i+1].Literal {
-				i++
-				cand = args[i].Text
+		case !afterDash && strings.HasPrefix(t, "--"):
+			name, val, eq := strings.Cut(t, "=")
+			if longIs(name, "--expression") {
+				if eq {
+					cand = val
+				} else if i+1 < len(args) && args[i+1].Literal {
+					i++
+					cand = args[i].Text
+				}
+			} else {
+				continue
 			}
 		case !afterDash && t == "-e":
 			if i+1 < len(args) && args[i+1].Literal {
@@ -201,20 +207,37 @@ func sedScript(s string) autoVerdict {
 func sedScriptScan(s string) (autoVerdict, []string) {
 	n := len(s)
 	// skip returns the index after the closing delimiter d starting at i.
-	skip := func(i int, d byte, regex bool) (int, bool) {
+	// When a bracket expression `[` appears in a regex, GNU and BSD sed can
+	// split delimiters differently, so skip returns bracket=true (caller marks
+	// unsure) while still scanning past the bracket class to locate any
+	// following `w`/`W`/`e` flags or commands.
+	skip := func(i int, d byte, regex bool) (next int, ok, bracket bool) {
+		inBracket := false
 		for j := i; j < n; j++ {
+			if inBracket {
+				switch s[j] {
+				case '\\':
+					j++
+				case ']':
+					inBracket = false
+				case '\n':
+					return j, false, bracket
+				}
+				continue
+			}
 			switch {
 			case s[j] == '\\':
 				j++
 			case s[j] == d:
-				return j + 1, true
+				return j + 1, true, bracket
 			case regex && s[j] == '[':
-				return 0, false
+				bracket = true
+				inBracket = true
 			case s[j] == '\n':
-				return 0, false
+				return j, false, bracket
 			}
 		}
-		return 0, false
+		return n, false, bracket
 	}
 	toEOL := func(i int) int {
 		for i < n && s[i] != '\n' {
@@ -244,9 +267,14 @@ func sedScriptScan(s string) (autoVerdict, []string) {
 				i++
 				d = s[i]
 			}
-			j, ok := skip(i+1, d, true)
+			j, ok, bracket := skip(i+1, d, true)
+			if bracket {
+				v = v.and(autoUnsure)
+			}
 			if !ok {
-				return v.and(autoUnsure), writes
+				v = v.and(autoUnsure)
+				i = j
+				continue
 			}
 			i = j
 			for i < n && (s[i] == 'I' || s[i] == 'M') {
@@ -258,15 +286,23 @@ func sedScriptScan(s string) (autoVerdict, []string) {
 		switch c {
 		case 's', 'y':
 			if i >= n || s[i] == '\n' || s[i] == '\\' {
-				return v.and(autoUnsure), writes
+				v = v.and(autoUnsure)
+				continue
 			}
 			d := s[i]
-			j, ok := skip(i+1, d, c == 's')
-			if !ok {
-				return v.and(autoUnsure), writes
+			j, ok, bracket := skip(i+1, d, c == 's')
+			if bracket {
+				v = v.and(autoUnsure)
 			}
-			if j, ok = skip(j, d, false); !ok {
-				return v.and(autoUnsure), writes
+			if !ok {
+				v = v.and(autoUnsure)
+				i = j
+				continue
+			}
+			if j, ok, _ = skip(j, d, false); !ok {
+				v = v.and(autoUnsure)
+				i = j
+				continue
 			}
 			for ; j < n && s[j] != ';' && s[j] != '\n' && s[j] != '}'; j++ {
 				switch f := s[j]; {
@@ -286,7 +322,7 @@ func sedScriptScan(s string) (autoVerdict, []string) {
 					(f >= '0' && f <= '9') || f == ' ' || f == '\t'):
 				case f == ' ' || f == '\t':
 				default:
-					return v.and(autoUnsure), writes
+					v = v.and(autoUnsure)
 				}
 			}
 			i = j
@@ -313,13 +349,25 @@ func sedScriptScan(s string) (autoVerdict, []string) {
 			for i < n && s[i] != ';' && s[i] != '\n' {
 				i++
 			}
+		case 'r', 'R':
+			// r/R reads a file (unsure), and terminates at ';' or newline.
+			// Keep scanning after it so a trailing `w`/`e` is never missed.
+			v = v.and(autoUnsure)
+			for i < n && s[i] != ';' && s[i] != '\n' {
+				i++
+			}
 		case 'q', 'Q', 'l', 'L':
 			for i < n && (s[i] == ' ' || (s[i] >= '0' && s[i] <= '9')) {
 				i++
 			}
 		case 'p', 'd', 'D', 'n', 'N', 'g', 'G', 'h', 'H', 'x', 'P', '=', 'z', 'F':
 		default:
-			return v.and(autoUnsure), writes // r/R (read a file) and anything unknown
+			// Unknown command: mark unsure, skip to the next command boundary
+			// so later w/W/e commands on the same or following lines still run.
+			v = v.and(autoUnsure)
+			for i < n && s[i] != ';' && s[i] != '\n' && s[i] != '}' {
+				i++
+			}
 		}
 	}
 	return v, writes
