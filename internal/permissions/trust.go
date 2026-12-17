@@ -22,7 +22,9 @@ type TrustStore struct {
 
 func LoadTrust(path string) (*TrustStore, error) {
 	t := &TrustStore{path: path, m: map[string]bool{}}
-	if _, err := os.Stat(filepath.Dir(path)); errors.Is(err, fs.ErrNotExist) {
+	// A missing store is an empty store and must not require creating or
+	// locking a sidecar in the config directory (which may be read-only).
+	if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
 		return t, nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

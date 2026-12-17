@@ -96,6 +96,20 @@ func TestStartUpdateCapsOversizedRawInput(t *testing.T) {
 	if len(eu.RawInput) == 0 || !strings.Contains(string(eu.RawInput), `"path":"code.go"`) {
 		t.Fatalf("large edit with HTML chars dropped RawInput: %s", eu.RawInput)
 	}
+
+	// Escape-heavy strings (control bytes become six-byte \u00XX sequences)
+	// must shrink the per-string cap until the encoded result fits, not drop
+	// RawInput just because the first capped encoding exceeded the budget.
+	ctrl := strings.Repeat("\x01", 100<<10)
+	ctrlRaw, _ := json.Marshal(map[string]any{"path": "ctrl.go", "old_string": ctrl, "new_string": ctrl})
+	cu := startUpdate("5", "/w", llm.ToolCall{ID: "5", Name: "edit", Input: ctrlRaw})
+	if len(cu.RawInput) == 0 || !strings.Contains(string(cu.RawInput), `"path":"ctrl.go"`) {
+		t.Fatalf("large edit with control-byte strings dropped RawInput")
+	}
+	if len(cu.RawInput) > 3*outputCap+512 {
+		t.Fatalf("RawInput is %d bytes, want bounded", len(cu.RawInput))
+	}
+	conform(t, "SessionNotification", SessionNotification{SessionID: "abcd1234", Update: cu})
 }
 
 // A huge meta string (path/pattern/url) must not reach Title, Locations or a

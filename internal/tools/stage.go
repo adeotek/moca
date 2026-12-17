@@ -166,11 +166,11 @@ func relWithin(base, abs string) (string, bool) {
 			}
 			sep := string(filepath.Separator)
 			if strings.HasSuffix(lb, sep) {
-				if strings.HasPrefix(lp, lb) {
-					return p[len(b):], true
+				if suffix, ok := foldPrefixSuffix(p, lb); ok {
+					return suffix, true
 				}
-			} else if strings.HasPrefix(lp, lb+sep) {
-				return p[len(b)+len(sep):], true
+			} else if suffix, ok := foldPrefixSuffix(p, lb+sep); ok {
+				return suffix, true
 			}
 		}
 		return "", false
@@ -180,6 +180,27 @@ func relWithin(base, abs string) (string, bool) {
 	}
 	if realBase, err := filepath.EvalSymlinks(base); err == nil && realBase != base {
 		return check(realBase, abs)
+	}
+	return "", false
+}
+
+// foldPrefixSuffix reports p's suffix after prefixLower, matching the prefix
+// case-insensitively while slicing the ORIGINAL p. Lowercasing can change byte
+// length (U+0130 İ is 2 bytes and lowers to 1-byte i; U+1E9E ẞ is 3 → 2), so
+// using len(b) on p would mis-slice or panic on Unicode paths.
+func foldPrefixSuffix(p, prefixLower string) (string, bool) {
+	matched := 0
+	for i := 0; i < len(p) && matched < len(prefixLower); {
+		r, size := utf8.DecodeRuneInString(p[i:])
+		ls := strings.ToLower(string(r))
+		if matched+len(ls) > len(prefixLower) || prefixLower[matched:matched+len(ls)] != ls {
+			return "", false
+		}
+		matched += len(ls)
+		i += size
+		if matched == len(prefixLower) {
+			return p[i:], true
+		}
 	}
 	return "", false
 }

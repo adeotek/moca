@@ -882,7 +882,7 @@ func TestAutoGlobSymlinkMatchesStayUnsafe(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := NewShell(nil, j, "linux").AutoView(j)
-	for _, cmd := range []string{`cat esc?pe/secret`, `cat */secret`, `cat escape/secre?`, `cat escap?`, `cat [^x]scape/secret`} {
+	for _, cmd := range []string{`cat esc?pe/secret`, `cat */secret`, `cat escape/secre?`, `cat escap?`, `cat [^x]scape/secret`, `cat [!x]scape/secret`, `cat [[:alpha:]]scape/secret`} {
 		if _, _, unsure, err := s.Check(cmd); err != nil || len(unsure) == 0 {
 			t.Errorf("%q: unsure=%v err=%v, want unsure (glob matches an outside symlink)", cmd, unsure, err)
 		}

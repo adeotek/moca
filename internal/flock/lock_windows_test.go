@@ -247,6 +247,24 @@ func TestAccessDeniedNotTreatedAsHeld(t *testing.T) {
 		assertPermanentAccessDenied(t, p)
 	})
 
+	t.Run("readable_parent_absent_file_create_denied", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "readable-create-denied")
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		p := filepath.Join(dir, "x.lock")
+		// Read/traverse/attributes are allowed; creating a file is not. The
+		// absent lock file makes NtQueryAttributesFile report
+		// STATUS_OBJECT_NAME_NOT_FOUND, which must not be mistaken for the
+		// delete-pending window.
+		applyDenyDACL(t, dir, "D:P(A;;FA;;;WD)(D;;0x2;;;WD)(D;;0x4;;;WD)")
+		requireCreateDenied(t, p)
+		if _, err := os.Stat(p); !errors.Is(err, os.ErrNotExist) {
+			t.Skipf("os.Stat(%s) = %v, expected ErrNotExist with read/traverse allowed", p, err)
+		}
+		assertPermanentAccessDenied(t, p)
+	})
+
 	t.Run("readonly_file", func(t *testing.T) {
 		p := filepath.Join(t.TempDir(), "ro.lock")
 		if err := os.WriteFile(p, nil, 0o600); err != nil {

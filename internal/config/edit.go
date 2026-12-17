@@ -139,6 +139,52 @@ func nested(keys []string, arr []string) string {
 
 func concat(parts ...[]byte) []byte { return slices.Concat(parts...) }
 
+// resolveLinkTarget resolves a symlink target physically, component by
+// component: `..` is applied only after the preceding component has been
+// resolved through the filesystem, so `sub2/../x` where sub2 is a symlink
+// follows the symlink before going up (lexical cleaning would cancel them).
+// Existing symlinks are canonicalised with EvalSymlinks; a nonexistent tail is
+// kept as-is for the caller to create.
+func resolveLinkTarget(base, target string) (string, error) {
+	if target == "" {
+		return "", errors.New("empty symlink target")
+	}
+	cur := base
+	rest := target
+	if filepath.IsAbs(target) {
+		vol := filepath.VolumeName(target)
+		cur = vol + string(filepath.Separator)
+		rest = strings.TrimPrefix(target, vol)
+		rest = strings.TrimLeft(rest, `/\`)
+	} else if r, err := filepath.EvalSymlinks(base); err == nil {
+		cur = r
+	}
+	parts := strings.FieldsFunc(rest, func(r rune) bool {
+		return r == '/' || (os.PathSeparator == '\\' && r == '\\')
+	})
+	for _, part := range parts {
+		switch part {
+		case "", ".":
+			continue
+		case "..":
+			if fi, err := os.Stat(cur); err != nil || !fi.IsDir() {
+				return "", fmt.Errorf("%s: cannot traverse .. through a non-directory", cur)
+			}
+			cur = filepath.Dir(cur)
+			continue
+		}
+		next := filepath.Join(cur, part)
+		if r, err := filepath.EvalSymlinks(next); err == nil {
+			cur = r
+			continue
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return "", err
+		}
+		cur = next
+	}
+	return filepath.Clean(cur), nil
+}
+
 // prepEdit resolves the edit target: a config managed by a dotfile tool is a
 // symlink, so the target is edited (the link survives and the managed copy is
 // the one that changes); an existing file's mode is kept. A dangling symlink
@@ -160,16 +206,17 @@ func prepEdit(path string) (string, os.FileMode, error) {
 			if rerr != nil {
 				return "", 0, rerr
 			}
+			base := ""
 			if !filepath.IsAbs(target) {
-				dir := filepath.Dir(cur)
-				if realDir, derr := filepath.EvalSymlinks(dir); derr == nil {
-					dir = realDir
-				}
-				target = filepath.Join(dir, target)
+				base = filepath.Dir(cur)
 			}
-			cur = filepath.Clean(target)
-			if resolved, rerr := filepath.EvalSymlinks(cur); rerr == nil {
-				cur = resolved
+			resolved, terr := resolveLinkTarget(base, target)
+			if terr != nil {
+				return "", 0, terr
+			}
+			cur = resolved
+			if resolvedReal, rerr := filepath.EvalSymlinks(cur); rerr == nil {
+				cur = resolvedReal
 				break
 			} else if !errors.Is(rerr, fs.ErrNotExist) {
 				break
@@ -246,10 +293,22 @@ func editUnderLock(
 	defer unlock()
 
 	// Re-resolve after acquiring the lock in case a peer just created the target.
-	p, mode, err := prepEdit(path)
+	p2, mode, err := prepEdit(path)
 	if err != nil {
 		return false, err
 	}
+	if p2 != p {
+		// A common cause is a symlinked temp/config prefix canonicalising once
+		// the file exists (e.g. /var vs /private/var); that is the same file and
+		// the lock covers it. A different physical target means the symlink was
+		// retargeted after we took the lock: refuse rather than write unlocked.
+		r1, e1 := filepath.EvalSymlinks(p)
+		r2, e2 := filepath.EvalSymlinks(p2)
+		if e1 != nil || e2 != nil || r1 != r2 {
+			return false, fmt.Errorf("%s changed while acquiring the lock", path)
+		}
+	}
+	p = p2
 	src, err := os.ReadFile(p)
 	if errors.Is(err, fs.ErrNotExist) {
 		out, cerr := create()

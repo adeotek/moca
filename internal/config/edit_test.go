@@ -519,4 +519,34 @@ func TestCreateMissingConfigHonoursLockAndMerges(t *testing.T) {
 			t.Fatalf("expected physical target %s to be created: %v", wantTarget, err)
 		}
 	})
+
+	t.Run("DanglingSymlinkDoubleDotThroughSymlinkedComponent", func(t *testing.T) {
+		base := t.TempDir()
+		parent := filepath.Join(base, "config", "moca")
+		if err := os.MkdirAll(parent, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		subTarget := filepath.Join(base, "elsewhere", "deep", "sub")
+		if err := os.MkdirAll(subTarget, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(subTarget, filepath.Join(parent, "sub2")); err != nil {
+			t.Fatal(err)
+		}
+		link := filepath.Join(parent, "link.jsonc")
+		if err := os.Symlink("sub2/../cfg.jsonc", link); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := SetString(link, []string{"providers", "openai"}, "auth", "oauth"); err != nil {
+			t.Fatalf("SetString through double-dot symlink: %v", err)
+		}
+		want := filepath.Join(base, "elsewhere", "deep", "cfg.jsonc")
+		if _, err := os.Stat(want); err != nil {
+			t.Fatalf("expected physical target %s to be created: %v", want, err)
+		}
+		wrong := filepath.Join(parent, "cfg.jsonc")
+		if _, err := os.Stat(wrong); !os.IsNotExist(err) {
+			t.Fatalf("lexical resolution wrote the wrong file %s (err=%v)", wrong, err)
+		}
+	})
 }

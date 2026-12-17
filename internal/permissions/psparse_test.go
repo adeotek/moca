@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 // readPayload loads one recorded wrapper reply.
@@ -341,5 +342,41 @@ func TestWindowsParseCache(t *testing.T) {
 	}
 	if n := psParseCache.len(); n > psCacheMax {
 		t.Errorf("cache len = %d, want <= %d", n, psCacheMax)
+	}
+}
+
+// A timed-out request must bound its join of the stdout reader: killing the
+// child may fail or a descendant may keep stdout open, and blocking on <-ch
+// forever while holding p.mu would wedge every later parse. Closing outPipe
+// unblocks the reader and request returns the timeout.
+func TestPSSidecarRequestTimeoutUnblocksReader(t *testing.T) {
+	oldTimeout, oldGrace := psTimeout, psKillGrace
+	psTimeout, psKillGrace = 20*time.Millisecond, 20*time.Millisecond
+	t.Cleanup(func() { psTimeout, psKillGrace = oldTimeout, oldGrace })
+
+	inR, inW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	outR, outW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer inR.Close()
+	defer inW.Close()
+	defer outW.Close()
+	p := &psSidecar{in: inW, out: bufio.NewReaderSize(outR, 64<<10), outPipe: outR}
+	done := make(chan error, 1)
+	go func() {
+		_, err := p.request("Get-Item x")
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, errPSTimeout) {
+			t.Fatalf("request error = %v, want errPSTimeout", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("request blocked in the reader join after timeout")
 	}
 }

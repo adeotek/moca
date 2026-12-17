@@ -337,3 +337,19 @@ func TestCaseInsensitiveSchemesAndExtendedPrefixes(t *testing.T) {
 		}
 	}
 }
+
+// Truncated PEM blocks with non-standard layouts must not leak key material:
+// a body on the same line as the header, and a short final base64 fragment.
+func TestRedactSpansTruncatedPEMEdgeForms(t *testing.T) {
+	hdr := "-----BEGIN " + "RSA PRIVATE KEY-----"
+	sameLine := "before\n" + hdr + "MIIEpAIBAAKCAQEA1234567890\nplain trailing sentence"
+	got, n := RedactSpans(sameLine)
+	if n != 1 || strings.Contains(got, "MIIEpAIBAAKCAQEA") || !strings.Contains(got, "plain trailing sentence") {
+		t.Fatalf("RedactSpans(same-line PEM body) = %q, %d", got, n)
+	}
+	shortTail := "before\n" + hdr + "\nMIIEpAIBAAKCAQEA1234567890\nabc"
+	got, n = RedactSpans(shortTail)
+	if n != 1 || strings.Contains(got, "MIIEpAIBAAKCAQEA") || strings.Contains(got, "abc") {
+		t.Fatalf("RedactSpans(short tail PEM) = %q, %d", got, n)
+	}
+}

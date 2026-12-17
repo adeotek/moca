@@ -1120,6 +1120,38 @@ func TestLiveEffectJournalOrdersIntentBeforeOutcome(t *testing.T) {
 	}
 }
 
+// A failed first effect intent aborts the journal; the lane latches that state
+// so a guest catching the refusal and trying another effect is refused cleanly
+// without calling BeginLive a second time (which the real journal rejects with
+// "begin already recorded", obscuring the original journal failure).
+func TestLiveIntentFailureLatchesBrokenJournal(t *testing.T) {
+	env, root := liveEnv(t)
+	j := env.Journal.(*liveJournal)
+	j.fail = "intent"
+	r := liveRun(t, env, `const out=[]; for (let i=0;i<2;i++){`+
+		` try { await tools.shell({command:"printf x > p.txt"}); }`+
+		` catch(e){ out.push({cls:e.class, msg:e.message}); } } return out;`)
+	if r.IsError {
+		t.Fatalf("guest caught both refusals, program failed: %s", r.Content)
+	}
+	out := decodeLive(t, r)
+	if len(out.Effects) != 2 || out.Effects[0].Outcome != effectRefused || out.Effects[1].Outcome != effectRefused {
+		t.Fatalf("rows = %+v, want two refused rows", out.Effects)
+	}
+	if got := strings.Join(j.calls, ","); got != "live-begin,intent:1,abort" {
+		t.Fatalf("journal phases = %s, want live-begin,intent:1,abort", got)
+	}
+	if strings.Contains(string(out.Value), "begin already recorded") {
+		t.Fatalf("second effect reached BeginLive after the abort: %s", out.Value)
+	}
+	if !strings.Contains(string(out.Value), "no longer usable") {
+		t.Fatalf("second refusal did not explain the broken journal: %s", out.Value)
+	}
+	if _, err := os.Stat(filepath.Join(root, "p.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a refused command ran: %v", err)
+	}
+}
+
 // A live command is never run without a journal it can be recovered from.
 func TestLiveShellRefusesWithoutAJournal(t *testing.T) {
 	env, root := liveEnv(t)

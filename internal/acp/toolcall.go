@@ -128,28 +128,38 @@ func startUpdate(id, cwd string, call llm.ToolCall) ToolCall {
 
 // capRawInput bounds rawInput JSON so a large write/edit call cannot emit an
 // oversized JSON-RPC frame (F-7). Inputs within limit pass through unchanged;
-// larger JSON objects have their string fields capped at limit, and anything
-// that still exceeds 2*limit+512 is omitted.
+// larger JSON objects have their string fields capped at limit, and if JSON
+// escaping still expands the encoded result past the budget the string cap is
+// halved and re-encoded until it fits. Only a structurally huge object (keys
+// alone past the budget) is omitted.
 func capRawInput(raw json.RawMessage, limit int) json.RawMessage {
 	if len(raw) <= limit {
 		return raw
 	}
-	var obj map[string]any
-	if json.Unmarshal(raw, &obj) != nil {
+	if limit <= 0 {
 		return nil
 	}
-	capJSONValue(obj, limit)
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(obj); err != nil {
-		return nil
+	maxBytes := 3*limit + 512
+	for capN := limit; ; capN /= 2 {
+		var obj map[string]any
+		if json.Unmarshal(raw, &obj) != nil {
+			return nil
+		}
+		capJSONValue(obj, capN)
+		var buf bytes.Buffer
+		enc := json.NewEncoder(&buf)
+		enc.SetEscapeHTML(false)
+		if err := enc.Encode(obj); err != nil {
+			return nil
+		}
+		b := bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
+		if len(b) <= maxBytes {
+			return b
+		}
+		if capN == 0 {
+			return nil
+		}
 	}
-	b := bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
-	if len(b) > 3*limit+512 {
-		return nil
-	}
-	return b
 }
 
 func capJSONValue(v any, limit int) any {

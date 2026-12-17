@@ -116,6 +116,31 @@ func TestTrustStoreSetRemainsUsableAfterAnError(t *testing.T) {
 	_ = context.Background()
 }
 
+func TestTrustStoreLoadMissingFileWorksInReadOnlyDir(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "trust.json")
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Skipf("chmod read-only dir: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	probe := filepath.Join(dir, "probe")
+	if f, err := os.Create(probe); err == nil {
+		_ = f.Close()
+		_ = os.Remove(probe)
+		t.Skip("directory remains writable (root or platform ACL)")
+	}
+	s, err := LoadTrust(p)
+	if err != nil {
+		t.Fatalf("LoadTrust on missing file in read-only dir: %v", err)
+	}
+	if s == nil {
+		t.Fatal("LoadTrust returned nil store")
+	}
+	if _, err := os.Stat(p + ".lock"); !os.IsNotExist(err) {
+		t.Fatalf("LoadTrust created a lock sidecar for a missing store: %v", err)
+	}
+}
+
 func TestTrustStoreSetRefreshesInMemoryMapAndCleansTempOnFailure(t *testing.T) {
 	dir := t.TempDir()
 	p := filepath.Join(dir, "trust.json")

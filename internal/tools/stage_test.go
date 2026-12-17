@@ -2051,3 +2051,20 @@ func TestStageLookupAndOverlayUseSamePath(t *testing.T) {
 		t.Fatalf("revalidate rejected case-variant path on case-insensitive FS: %v", err)
 	}
 }
+
+// relWithin's case-insensitive fallback must slice the original path by encoded
+// prefix length, not by len(base): Unicode simple case folding changes byte
+// length (İ 2→1, ẞ 3→2) and the old indexing could return garbage or panic.
+func TestRelWithinCaseInsensitiveUnicodeFold(t *testing.T) {
+	old := caseInsensitiveFS
+	caseInsensitiveFS = true
+	t.Cleanup(func() { caseInsensitiveFS = old })
+
+	sep := string(filepath.Separator)
+	base := sep + "İİİ"
+	abs := sep + "iii" + sep + "x"
+	rel, ok := relWithin(base, abs)
+	if !ok || rel != "x" {
+		t.Fatalf("relWithin(%q, %q) = %q/%v, want x/true", base, abs, rel, ok)
+	}
+}

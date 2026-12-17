@@ -116,12 +116,14 @@ func TestAutoWindowsConfinedMutators(t *testing.T) {
 		"Tee-Object -FilePath out.txt":     {},
 		"Get-ChildItem | Out-File out.txt": {},
 		// outside, a drive path, a provider path, .git and the guarded root
-		`Set-Content C:\Windows\x hi`:   {every: []string{"set-content"}},
-		`Copy-Item a.txt C:\temp\b.txt`: {every: []string{"copy-item"}},
-		`New-Item -Path .`:              {},
-		"Move-Item x .git/y":            {every: []string{"move-item"}},
-		"Set-Content . hi":              {every: []string{"set-content"}},
-		`Out-File HKLM:\x`:              {every: []string{"out-file"}},
+		`Set-Content C:\Windows\x hi`:          {every: []string{"set-content"}},
+		`Set-Content safe.txt,..\* hi`:         {every: []string{"set-content"}},
+		`Set-Content safe.txt,C:\Windows\* hi`: {every: []string{"set-content"}},
+		`Copy-Item a.txt C:\temp\b.txt`:        {every: []string{"copy-item"}},
+		`New-Item -Path .`:                     {},
+		"Move-Item x .git/y":                   {every: []string{"move-item"}},
+		"Set-Content . hi":                     {every: []string{"set-content"}},
+		`Out-File HKLM:\x`:                     {every: []string{"out-file"}},
 		// a tree merged into the workdir root may carry .git: the classifier
 		// judges it (the Unix `cp -r evil/. .` rule)
 		"Copy-Item -Recurse . .": {unsure: []string{"copy-item"}},

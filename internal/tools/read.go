@@ -164,8 +164,9 @@ func (readTool) Run(_ context.Context, env *Env, input json.RawMessage) Result {
 		var sum [32]byte
 		copy(sum[:], h.Sum(nil))
 		if env.Reads != nil {
-			if after, serr := f.Stat(); serr == nil && os.SameFile(dfi, after) && after.Size() == cw.n {
-				env.Reads.RecordStamp(abs, after.ModTime(), cw.n, sum)
+			now, serr := os.Stat(abs)
+			if serr == nil && os.SameFile(dfi, now) && now.Size() == cw.n {
+				env.Reads.RecordStamp(abs, now.ModTime(), cw.n, sum)
 			}
 		}
 		if strings.HasSuffix(a.Path, "_test.go") {

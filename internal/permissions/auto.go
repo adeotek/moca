@@ -126,16 +126,16 @@ func anyUnplaceable(ws []Word) bool {
 // relGlob reports a word that is a relative wildcard pattern: at least one `*`
 // or `?`, and nothing that could anchor it outside the workdir (a root, a
 // drive or provider colon, `..`, `~`, a variable `$`, a subexpression, a
-// Windows `%var%`, backtick escape, or bracket expression `[...]` where Bash
-// `[^...]` differs from Go filepath.Glob). The shell expands it against the
-// cwd, so the set it can name is enclosed by the same rule that makes a literal
-// relative path readable.
+// Windows `%var%`, backtick escape, or a bracket expression where Bash and Go
+// filepath.Match disagree). The shell expands it against the cwd, so the set it
+// can name is enclosed by the same rule that makes a literal relative path
+// readable.
 func relGlob(s string) bool {
 	s = strings.Trim(s, `"'`)
 	if s == "" || strings.HasPrefix(s, "/") || strings.HasPrefix(s, `\`) {
 		return false
 	}
-	if strings.ContainsAny(s, ":~$`%{}()@") || strings.Contains(s, "[^") {
+	if strings.ContainsAny(s, ":~$`%{}()@") || !bracketSafe(s) {
 		return false
 	}
 	if !strings.ContainsAny(s, "*?[") {
@@ -145,6 +145,41 @@ func relGlob(s string) bool {
 		if c == ".." || (c != "" && strings.TrimRight(c, ". ") != c) {
 			return false
 		}
+	}
+	return true
+}
+
+// bracketSafe accepts only plain ASCII bracket classes whose meaning matches
+// between Bash and Go filepath.Match. Bash's negation `[!...]`, POSIX classes
+// `[[:...:]]`, collating/equivalence classes and `^` negation differ from Go's
+// matcher; a mismatch would let globMatchesWithinRoot see no match for a word
+// Bash expands to an outside symlink. Anything not provably shared fails closed.
+func bracketSafe(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] != '[' {
+			continue
+		}
+		j := strings.IndexByte(s[i+1:], ']')
+		if j < 0 {
+			return false
+		}
+		body := s[i+1 : i+1+j]
+		if body == "" {
+			return false
+		}
+		for k := 0; k < len(body); k++ {
+			c := body[k]
+			if c == '-' {
+				if k == 0 || k == len(body)-1 {
+					return false
+				}
+				continue
+			}
+			if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '.' || c == '_') {
+				return false
+			}
+		}
+		i += j + 1
 	}
 	return true
 }

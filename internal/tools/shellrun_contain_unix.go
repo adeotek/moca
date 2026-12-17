@@ -25,6 +25,11 @@ func containProcess(cmd *exec.Cmd) (func(), error) {
 	}
 	pgid := cmd.Process.Pid
 	return func() {
-		_ = syscall.Kill(-pgid, syscall.SIGKILL)
+		// Check the group exists before signalling: after Wait reaps the leader,
+		// an empty group is gone and its pgid could in principle be recycled;
+		// a surviving descendant keeps the group alive and still gets SIGKILL.
+		if err := syscall.Kill(-pgid, 0); err == nil {
+			_ = syscall.Kill(-pgid, syscall.SIGKILL)
+		}
 	}, nil
 }

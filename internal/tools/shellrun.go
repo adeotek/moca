@@ -9,7 +9,6 @@ import (
 	"os/exec"
 	"runtime"
 	"strings"
-	"sync/atomic"
 	"time"
 	"unicode/utf8"
 )
@@ -66,9 +65,7 @@ func RunShell(ctx context.Context, dir string, env []string, command string, tim
 	cmd.WaitDelay = 2 * time.Second
 	// Cancel kills the whole process group before Wait reaps the child,
 	// avoiding any race with PID reuse on cancel/timeout.
-	var canceled atomic.Bool
 	cmd.Cancel = func() error {
-		canceled.Store(true)
 		KillProcessGroup(cmd)
 		return nil
 	}
@@ -89,14 +86,12 @@ func RunShell(ctx context.Context, dir string, env []string, command string, tim
 		// path exists to end, and a quiet fallback would hide it again.
 		slog.Warn("containment: unavailable", "reason", cerr)
 	} else {
-		defer func() {
-			// On Windows release() closes the Job Object handle and must always
-			// run. On Unix, when cmd.Cancel already killed -pgid before Wait
-			// reaped the leader, skip the redundant post-reap kill.
-			if runtime.GOOS == "windows" || !canceled.Load() {
-				release()
-			}
-		}()
+		// On Windows release() closes the Job Object handle and must always
+		// run. On Unix release() checks the process group first and kills it
+		// only while it still exists: this keeps killing a racing surviving
+		// member even after cmd.Cancel, while avoiding a signal to a recycled
+		// pgid when the group is already empty.
+		defer release()
 	}
 	werr := cmd.Wait()
 	out := ShellOutput{Output: strings.ToValidUTF8(w.String(), "\uFFFD"), Started: true}

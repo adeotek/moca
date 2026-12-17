@@ -151,7 +151,14 @@ func tryOpenLock(path string) (f *os.File, pending bool, err error) {
 			return f, false, nil
 		}
 		if errors.Is(err, syscall.ERROR_ACCESS_DENIED) {
-			if st2, ok2 := queryPathNTStatus(path); ok2 && (st2 == statusDeletePending || st2 == statusObjectNameNotFound) {
+			// A still-deleted pending entry is the only positive evidence that
+			// makes ACCESS_DENIED transient. Object-name-not-found can also mean
+			// the file never existed and this directory simply denies creation
+			// (read/traverse allowed, add-file denied): treating that as pending
+			// would turn a permanent denial back into ErrHeld / an infinite
+			// Lock poll. Return the real error unless the second query still
+			// sees delete-pending.
+			if st2, ok2 := queryPathNTStatus(path); ok2 && st2 == statusDeletePending {
 				return nil, true, nil
 			}
 		}

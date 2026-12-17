@@ -619,10 +619,14 @@ func winConfinedVerdict(name string, args []Word, spec winSpec, conf pathFunc) a
 		case opMaybeWrite:
 			// Extra positional operand: an array destination element (literal
 			// values from a flattened all-constant array) or ordinary data
-			// (a positional -Value). A path-like one is write-checked; after a
-			// cd every relative spelling is path-like too (conf("") is pathOut).
+			// (a positional -Value). A non-literal one may be a wildcard or a
+			// dynamic array destination (e.g. Set-Content safe,..\* — the
+			// wildcard marks the element non-literal), so it cannot be waved
+			// through as data. A path-like one is write-checked; after a cd
+			// every relative spelling is path-like too (conf("") is pathOut).
 			if !op.w.Literal {
-				continue // a dynamic array is the parameter's own value; a dynamic value is data
+				v = v.and(autoAsk)
+				continue
 			}
 			t := strings.Trim(op.w.Text, `"'`)
 			if !winPathLike(op.w.Text) && conf(".", true) != pathOut && (strings.ContainsRune(t, ':') || conf(t, true) == pathOK) {

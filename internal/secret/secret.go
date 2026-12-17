@@ -257,8 +257,18 @@ func extendPEMSpan(s string, _, hdrEnd int) int {
 		return hdrEnd + loc[1]
 	}
 	// Truncated block without END footer: consume subsequent armor header lines
-	// and base64-shaped lines (supporting both real newlines and literal "\n").
+	// and base64-shaped lines (supporting both real newlines and literal `\n`).
 	pos := hdrEnd
+	// A non-standard/truncated PEM can put its first body line immediately after
+	// the header without a separator; consume the remainder of that line too.
+	if pos < len(s) && s[pos] != '\n' && s[pos] != '\r' && !strings.HasPrefix(s[pos:], `\n`) {
+		for pos < len(s) && s[pos] != '\n' && s[pos] != '\r' && !strings.HasPrefix(s[pos:], `\n`) {
+			pos++
+		}
+		if pos == len(s) {
+			return pos
+		}
+	}
 	for pos < len(s) {
 		var sepLen int
 		switch {
@@ -286,13 +296,47 @@ func extendPEMSpan(s string, _, hdrEnd int) int {
 			pos = lineEnd
 			continue
 		}
-		if isPEMBodyLine(line) {
+		if isPEMBodyLine(line) || (isPEMBase64(line) && pemOnlySeparators(s[lineEnd:])) {
 			pos = lineEnd
 			continue
 		}
 		break
 	}
 	return pos
+}
+
+// pemOnlySeparators reports whether rest contains only line separators and
+// whitespace: a short base64 fragment at the very end of an unclosed PEM is
+// still key material, while a short word followed by prose is not.
+func pemOnlySeparators(rest string) bool {
+	for len(rest) > 0 {
+		switch {
+		case strings.HasPrefix(rest, "\r\n"):
+			rest = rest[2:]
+		case rest[0] == '\n' || rest[0] == '\r':
+			rest = rest[1:]
+		case strings.HasPrefix(rest, `\n`):
+			rest = rest[2:]
+		default:
+			return strings.TrimSpace(rest) == ""
+		}
+	}
+	return true
+}
+
+func isPEMBase64(line string) bool {
+	if line == "" {
+		return false
+	}
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		ok := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+			c == '+' || c == '/' || c == '=' || c == '.' || c == '-'
+		if !ok {
+			return false
+		}
+	}
+	return true
 }
 
 func isPEMBodyLine(line string) bool {
@@ -309,15 +353,7 @@ func isPEMBodyLine(line string) bool {
 	if len(line) < 4 {
 		return false
 	}
-	for i := 0; i < len(line); i++ {
-		c := line[i]
-		ok := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
-			c == '+' || c == '/' || c == '=' || c == '.' || c == '-'
-		if !ok {
-			return false
-		}
-	}
-	return true
+	return isPEMBase64(line)
 }
 
 // wordChar is an ASCII letter or digit: what a token prefix must not follow.

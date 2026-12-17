@@ -548,6 +548,11 @@ type liveLane struct {
 	lane         string
 	rows         []effectRow
 	journalBegun bool
+	// journalBroken latches the state after Abort failed the journal over an
+	// intent that never landed: the journal is started-but-terminal, so a later
+	// effect must be refused before calling BeginLive again (the real journal
+	// answers "begin already recorded" and the batch stays dead).
+	journalBroken bool
 	// intentSeqs marks the effect sequences whose content-free intent
 	// actually reached the journal. An outcome record for any other
 	// sequence (a refused shell whose before-hook never ran, after an
@@ -577,6 +582,9 @@ func (l *liveLane) effects() []effectRow {
 // no journal means no dispatch, not an unlocked attempt. what names the
 // effect in the refusal ("command", "MCP call").
 func (l *liveLane) beginJournal(what string) error {
+	if l.journalBroken {
+		return fmt.Errorf("the crash journal is no longer usable after an intent failure; the %s was not run (%s)", what, JournalRemedy)
+	}
 	if l.journalBegun {
 		return nil
 	}
@@ -653,7 +661,7 @@ func (l *liveLane) shell(ctx context.Context, raw json.RawMessage) (json.RawMess
 		if err := l.env.Journal.EffectIntent(JournalEffect{Seq: id.Seq, Op: "shell"}); err != nil {
 			if len(l.intentSeqs) == 0 && l.env.Journal != nil {
 				_ = l.env.Journal.Abort("intent failed")
-				l.journalBegun = false
+				l.journalBroken = true
 			}
 			barrier = true
 			l.rows[idx].Outcome, l.rows[idx].Cause = effectRefused, "journal"
@@ -883,7 +891,7 @@ func (l *liveLane) mcpCall(ctx context.Context, raw json.RawMessage) (json.RawMe
 		if err := l.env.Journal.EffectIntent(JournalEffect{Seq: id.Seq, Op: "mcp"}); err != nil {
 			if len(l.intentSeqs) == 0 && l.env.Journal != nil {
 				_ = l.env.Journal.Abort("intent failed")
-				l.journalBegun = false
+				l.journalBroken = true
 			}
 			barrier = true
 			barrierErr = fmt.Errorf("the crash journal could not record this MCP call's intent (%v); it was not made", err)
