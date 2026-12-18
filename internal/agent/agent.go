@@ -201,6 +201,9 @@ type Agent struct {
 	now                  func() time.Time
 	summaryCooldownUntil time.Time
 	summaryFails         int
+	// subdirHints delivers nested project instructions once per touched
+	// subdirectory without modifying the cached system prompt.
+	subdirHints *subdirHintTracker
 	// execPlan/execPlanRel: the plan file a RunPlan run executes (abs, display).
 	execPlan, execPlanRel string
 	hard                  *savedModel
@@ -253,6 +256,9 @@ func (a *Agent) clock() func() time.Time {
 
 func New(o Options) (*Agent, error) {
 	a := &Agent{opts: o, entries: o.Prior}
+	if o.Env != nil {
+		a.subdirHints = newSubdirHintTracker(o.Env.Root)
+	}
 	a.codemode = o.Config.CodemodeMode() == config.CodemodeOn
 	// The codemode programs and the outer batch check their admission barrier
 	// (§4.2) against this session's steering queue. Off never consults it, so

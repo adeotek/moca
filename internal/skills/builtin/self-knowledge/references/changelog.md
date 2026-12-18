@@ -27,6 +27,9 @@
 - **Opt-in run budgets** (`context.maxInputTokens`, `context.maxWallSeconds`, default 0/off):
   reaching either between batches wraps the run up cleanly with a warning, a budget meter segment
   and `Outcome.Budget`, and `-p` exits 3.
+- **Progressive subdirectory instructions** (`internal/agent/subdir_hints.go`): first touch of a
+  subdirectory appends one hash-deduped, 16K-capped `AGENTS.override.md`/`AGENTS.md`/`CLAUDE.md`
+  hint to the tool result (never the system prompt), with symlink containment and home/root disable.
 
 ## v0.9.3 (2026-12-17)
 
