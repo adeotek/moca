@@ -208,7 +208,7 @@ func (shellTool) run(ctx context.Context, env *Env, input json.RawMessage, befor
 		timeout = *a.Timeout
 	}
 	if timeout < 1 || timeout > 300 {
-		return shellRun{Result: errorf("timeout must be 1..300 seconds"), Class: "invalid_args"}
+		return shellRun{Result: errorf("timeout must be 1..300 seconds (got %d; unit is seconds, not milliseconds)", timeout), Class: "invalid_args"}
 	}
 	if strings.TrimSpace(a.Command) == "" {
 		return shellRun{Result: errorf("empty command"), Class: "invalid_args"}
@@ -255,7 +255,13 @@ func (shellTool) run(ctx context.Context, env *Env, input json.RawMessage, befor
 			return shellRun{Result: errorf("refused: %v", err), Class: "refused"}
 		}
 	}
+	// The program's active clock measures the script, not the wall time of a
+	// serial shell command it awaits: suspend it for the shell call (the
+	// command's own timeout still bounds it). A codemode-live shell is exempt
+	// from the active deadline; a direct tool use has no clock to pause.
+	resume := PauseActiveClock(ctx)
 	out, err := RunShell(ctx, env.Root, env.ShellEnv, a.Command, time.Duration(timeout)*time.Second)
+	resume()
 	rep := shellRun{Started: out.Started, ExitCode: out.ExitCode, TimedOut: out.TimedOut,
 		Output: out.Output, CtxErr: ctx.Err(), Err: err}
 	if err != nil {

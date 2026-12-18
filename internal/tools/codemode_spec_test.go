@@ -3,10 +3,14 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/adeotek/moca/internal/llm"
 )
 
 // The mode-on declaration is its own frozen surface: the eight-tool golden
@@ -68,6 +72,36 @@ func TestCodemodeSurfaceIsTheTwoToolPair(t *testing.T) {
 	}
 	if specs[1].Description != (webTool{}).Spec().Description || string(specs[1].Schema) != string((webTool{}).Spec().Schema) {
 		t.Fatal("the mode-on web tool must be the frozen direct web tool, byte for byte")
+	}
+}
+
+func TestCodemodeShellPausesActiveClock(t *testing.T) {
+	// A live-lane shell awaited by the script is wall time the script is not
+	// spending: the 150 ms active budget must not kill a 250 ms command with a
+	// 5 s shell timeout.
+	cmd := "sleep 0.25"
+	if runtime.GOOS == "windows" {
+		cmd = "Start-Sleep -Milliseconds 250"
+	}
+	env, _ := testEnv(t)
+	env.ShellEnv = os.Environ()
+	env.Commands = &fakeCmds{}
+	env.Journal = &liveJournal{}
+	env.Effect = EffectIdentity{Session: "session-header", Entry: "use-1", Ordinal: 2}
+	program := fmt.Sprintf(`const r = await tools.shell({command:%q, timeout:5}); return 7;`, cmd)
+	in, err := json.Marshal(map[string]any{"program": program, "lane": "live", "timeout_ms": 150})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := NewRegistry(codemodeTool{}).Run(context.Background(), env, llm.ToolCall{Name: "codemode", Input: in})
+	if res.IsError {
+		t.Fatalf("the shell call overran the program's active clock: %s (%s)", res.Content, res.Summary)
+	}
+	var out struct {
+		Value int `json:"value"`
+	}
+	if err := json.Unmarshal([]byte(res.Content), &out); err != nil || out.Value != 7 {
+		t.Fatalf("live result = %q / %v, want value 7", res.Content, err)
 	}
 }
 

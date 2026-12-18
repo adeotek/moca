@@ -93,6 +93,9 @@ deadline inside that band, it is not a ceiling on the configured value. No other
 is accepted. A program is evaluated **once**, never restarted from source; there is no replay, no
 second interpreter and no speculative execution. One execution slot exists per process: a second
 concurrent program is refused as `busy` rather than queued.
+A live `tools.shell` call pauses the active clock while the command runs; the command's own
+`timeout` (30 s default, 300 s cap) still bounds it, so a shell call does not consume the
+program's `timeout_ms` budget.
 
 **ABI.** `internal/codemode/abi.json` is the machine-readable contract: reactor exports, required
 and allowed imports, forbidden imports, memory and frame limits, run statuses, the frame shape and
@@ -186,7 +189,7 @@ band; the default is 10 s, so a supplied value can lower or raise it).
 | one reply frame | 320 KiB |
 | linear memory | 32 MiB (512 pages) |
 | JS heap / linear stack / JS stack | 12 MiB / 2 MiB / 1 MiB |
-| active budget | 10 s default, 1–30 s band; a live command has its own 30 s default, 300 s cap |
+| active budget | 10 s default, 1–30 s band; a live command has its own 30 s default, 300 s cap and pauses the active clock while it runs |
 | attempted host calls | 64 default, 1–256 band; invalid and refused calls and batch elements are charged; exhaustion is sticky. `text`/`log` events are **not** counted here — they are charged to the output budget only, so a program's diagnostics cannot exhaust its grants (the per-kind record ceiling is 200). |
 | combined output (`value` + `text` + `log`) | 32 KiB default, 1–65536 bytes; charged before appending |
 | cumulative inspected bytes | 256 MiB per program |

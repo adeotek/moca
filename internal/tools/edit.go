@@ -15,6 +15,10 @@ import (
 
 type editTool struct{}
 
+// editMaxOutput caps the model-facing diff an edit returns; the full diff is
+// spilled for offset/limit reads instead of injected into every later turn.
+const editMaxOutput = 8_000
+
 func (editTool) Spec() llm.ToolSpec {
 	return llm.ToolSpec{Name: "edit", Description: "Replace old_string with new_string in a file that was read in " +
 		"this session. old_string must match exactly once (include surrounding lines to disambiguate) unless " +
@@ -118,6 +122,7 @@ func (editTool) Run(ctx context.Context, env *Env, input json.RawMessage) Result
 	}
 	oL, nL := norm(orig), norm(out)
 	diff := formatDiff(a.Path, oL, nL, hunks)
+	detail := Truncate(diff, shellDetailMax)
 	adds, dels := 0, 0
 	for _, l := range strings.Split(diff, "\n")[2:] { // skip the ---/+++ header
 		switch {
@@ -134,6 +139,16 @@ func (editTool) Run(ctx context.Context, env *Env, input json.RawMessage) Result
 		ranges = append(ranges, fmt.Sprintf("%d-%d", start, start+max(len(h.New), 1)-1))
 		shift += len(h.New) - len(h.Old)
 	}
-	content := fmt.Sprintf("%schanged lines %s; file now %d lines", diff, strings.Join(ranges, ", "), len(nL))
-	return Result{Content: content, Summary: fmt.Sprintf("%s [+%d −%d]", a.Path, adds, dels), Detail: diff}
+	body := diff
+	if len(diff) > editMaxOutput {
+		body = Truncate(diff, editMaxOutput)
+		if !strings.HasSuffix(body, "\n") {
+			body += "\n"
+		}
+		if note, _ := Spill(env, "edit", diff); note != "" {
+			body += note + "\n"
+		}
+	}
+	content := fmt.Sprintf("%schanged lines %s; file now %d lines", body, strings.Join(ranges, ", "), len(nL))
+	return Result{Content: content, Summary: fmt.Sprintf("%s [+%d −%d]", a.Path, adds, dels), Detail: detail}
 }

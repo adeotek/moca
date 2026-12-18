@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/adeotek/moca/internal/compact"
 	"github.com/adeotek/moca/internal/config"
@@ -34,6 +36,22 @@ var (
 // minUsefulOutput is the smallest output budget a fitted request may carry;
 // below it the plan returns contextCannotFit instead of a truncated answer.
 const minUsefulOutput = 256
+
+// summaryCooldowns are the escalating summarizer-failure cooldowns (index =
+// a.summaryFails clamped at the last slot): a stalled summarizer falls back
+// deterministically and is not retried on every turn.
+var summaryCooldowns = [...]time.Duration{60 * time.Second, 300 * time.Second, 900 * time.Second}
+
+func (a *Agent) armSummaryCooldown() {
+	idx := a.summaryFails
+	if idx > len(summaryCooldowns)-1 {
+		idx = len(summaryCooldowns) - 1
+	}
+	a.summaryCooldownUntil = a.clock()().Add(summaryCooldowns[idx])
+	if a.summaryFails < len(summaryCooldowns)-1 {
+		a.summaryFails++
+	}
+}
 
 // summarizerUnavailable reports whether a compaction failure is a
 // configuration problem — the cheap model or its credential is unusable —
@@ -215,6 +233,7 @@ func (a *Agent) Compact(ctx context.Context) error {
 	a.usage, a.cost = a.usage.Add(u), a.cost+cost
 	a.anchorValid = false
 	a.mu.Unlock()
+	a.summaryFails, a.summaryCooldownUntil = 0, time.Time{}
 	a.emit(Compacted{TokensBefore: before, TokensAfter: a.ContextTokens()})
 	return nil
 }
@@ -258,16 +277,23 @@ func (a *Agent) prepareRequest(ctx context.Context, allowCompact bool) error {
 		return a.prepareOutput(est, b)
 	}
 	if allowCompact {
-		err := a.Compact(ctx)
-		switch {
-		case err == nil, errors.Is(err, ErrNothingToCompact):
-			// Fall through to the ceiling/band checks.
-		case summarizerUnavailable(err):
-			a.emit(Warning{Text: "auto-compaction skipped: " + err.Error()})
-		default:
-			return err
+		if !a.summaryCooldownUntil.IsZero() && a.clock()().Before(a.summaryCooldownUntil) {
+			slog.Debug("auto-compaction skipped: summary cooldown active", "until", a.summaryCooldownUntil)
+		} else {
+			err := a.Compact(ctx)
+			switch {
+			case err == nil, errors.Is(err, ErrNothingToCompact):
+				a.summaryFails, a.summaryCooldownUntil = 0, time.Time{}
+			case summarizerUnavailable(err):
+				a.emit(Warning{Text: "auto-compaction skipped: " + err.Error()})
+			case ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded):
+				return err
+			default:
+				a.armSummaryCooldown()
+				a.emit(Warning{Text: "auto-compaction failed (falling back if needed): " + err.Error()})
+			}
+			est = a.ContextTokens()
 		}
-		est = a.ContextTokens()
 	}
 	if est > b.Ceiling() {
 		// No summarizer (or no useful summary) left the request over the hard
