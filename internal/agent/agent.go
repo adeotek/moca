@@ -154,6 +154,9 @@ type Outcome struct {
 	// Stuck: the run was stopped after the same call failed identically
 	// tools.RepeatStopAt times (§14) — like MaxSteps, an incomplete run.
 	Stuck bool
+	// Budget: the run stopped at a configured token or wall-clock budget
+	// (context.maxInputTokens / context.maxWallSeconds) and wrapped up.
+	Budget bool
 }
 
 type Agent struct {
@@ -797,6 +800,11 @@ func (a *Agent) RunWith(ctx context.Context, prompt string, o RunOpts) (Outcome,
 	return out, err
 }
 
+// budgetText is the persisted wrap-up instruction when a run budget fires.
+func budgetText(kind, detail string) string {
+	return fmt.Sprintf("You have reached the %s budget (%s) for this run. Do not call tools. Summarize what you did, what remains, and how to continue.", kind, detail)
+}
+
 func (a *Agent) run(ctx context.Context, prompt string, o RunOpts) (Outcome, error) {
 	// Per-run tool state (plan deliverable, changes awaiting verification,
 	// identical-failure counts): tools/runstate.go.
@@ -842,6 +850,27 @@ func (a *Agent) run(ctx context.Context, prompt string, o RunOpts) (Outcome, err
 			out, err := a.wrapUp(ctx, wrapUpText)
 			out.MaxSteps = true
 			return out, err
+		}
+		if maxIn := a.opts.Config.Context.MaxInputTokens; maxIn > 0 {
+			u, _ := a.Totals()
+			runIn := (u.Input - baseUsage.Input) + (u.CacheRead - baseUsage.CacheRead) + (u.CacheWrite - baseUsage.CacheWrite)
+			if runIn >= maxIn {
+				detail := fmt.Sprintf("%s / %s", fmtK(runIn), fmtK(maxIn))
+				a.emit(Warning{fmt.Sprintf("run wrapped up: token budget reached (%s input tokens)", detail)})
+				out, err := a.wrapUp(ctx, budgetText("input token", detail))
+				out.Budget = true
+				return out, err
+			}
+		}
+		if maxWall := a.opts.Config.Context.MaxWallSeconds; maxWall > 0 {
+			elapsed := a.clock()().Sub(runStart)
+			if elapsed >= time.Duration(maxWall)*time.Second {
+				detail := fmt.Sprintf("%s / %.1f min", fmtDur(elapsed), float64(maxWall)/60)
+				a.emit(Warning{fmt.Sprintf("run wrapped up: wall-clock budget reached (%s)", detail)})
+				out, err := a.wrapUp(ctx, budgetText("wall-clock", detail))
+				out.Budget = true
+				return out, err
+			}
 		}
 		if a.plan && !reserved && !a.opts.Env.PlanWrote && maxSteps >= 4 && step == maxSteps-2 {
 			// Two steps before the tool-less wrap-up: a long investigation
@@ -1015,6 +1044,8 @@ func (a *Agent) run(ctx context.Context, prompt string, o RunOpts) (Outcome, err
 					Output:    u.Output - baseUsage.Output,
 					Cost:      c - baseCost,
 					Elapsed:   a.clock()().Sub(runStart),
+					MaxInput:  a.opts.Config.Context.MaxInputTokens,
+					MaxWall:   a.opts.Config.Context.MaxWallSeconds,
 				}
 				r = tools.AppendNotice(r, call.Name, "meter", meterLine(st))
 			}

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/adeotek/moca/internal/config"
 	"github.com/adeotek/moca/internal/llm"
@@ -49,6 +50,14 @@ func toolTurn(calls ...[2]string) string {
 	}
 	sb.WriteString("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n")
 	return sb.String()
+}
+
+// toolTurnUsage is toolTurn with an explicit usage report: budget tests use
+// it to plant a chosen run delta.
+func toolTurnUsage(prompt, completion int, calls ...[2]string) string {
+	base := toolTurn(calls...)
+	usage := fmt.Sprintf("data: {\"choices\":[],\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d}}\n\n", prompt, completion)
+	return strings.Replace(base, "data: [DONE]\n\n", usage+"data: [DONE]\n\n", 1)
 }
 
 func newScript(t *testing.T, turns ...string) *scriptServer {
@@ -513,6 +522,130 @@ func TestTotalsConcurrentWithRun(t *testing.T) {
 	u, _ := a.Totals()
 	if u.Input == 0 {
 		t.Fatalf("expected non-zero input usage after run, got %+v", u)
+	}
+}
+
+func TestTokenBudgetWrapsUp(t *testing.T) {
+	s := newScript(t,
+		toolTurnUsage(200, 0, [2]string{"ls", `{}`}),
+		textTurn("summary"),
+	)
+	a, _, evs := startTestWith(t, s, "", "")
+	a.opts.Config.Context.MaxInputTokens = 100
+	out, err := a.Run(context.Background(), "go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !out.Budget || out.Text != "summary" {
+		t.Fatalf("outcome = %+v, want Budget with the wrap-up text", out)
+	}
+	var warned bool
+	for _, e := range *evs {
+		if w, ok := e.(Warning); ok && strings.Contains(w.Text, "token budget reached") {
+			warned = true
+		}
+	}
+	if !warned {
+		t.Fatal("token budget wrap-up must emit a warning")
+	}
+	bodies := snapshotBodies(s)
+	if len(bodies) != 2 {
+		t.Fatalf("requests = %d, want the tool turn plus one wrap-up", len(bodies))
+	}
+	last, _ := json.Marshal(bodies[1]["messages"])
+	if !strings.Contains(string(last), "input token budget") {
+		t.Fatalf("wrap-up request lost the budget instruction: %s", last)
+	}
+}
+
+func TestWallBudgetWrapsUp(t *testing.T) {
+	s := newScript(t,
+		toolTurnUsage(10, 0, [2]string{"ls", `{}`}),
+		textTurn("summary"),
+	)
+	a, _, evs := startTestWith(t, s, "", "")
+	base := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	a.now = func() time.Time { return base.Add(time.Duration(s.bodyCount()) * 10 * time.Second) }
+	a.opts.Config.Context.MaxWallSeconds = 10
+	out, err := a.Run(context.Background(), "go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !out.Budget || out.Text != "summary" {
+		t.Fatalf("outcome = %+v, want Budget with the wrap-up text", out)
+	}
+	var warned bool
+	for _, e := range *evs {
+		if w, ok := e.(Warning); ok && strings.Contains(w.Text, "wall-clock budget reached") {
+			warned = true
+		}
+	}
+	if !warned {
+		t.Fatal("wall-clock budget wrap-up must emit a warning")
+	}
+	if got := len(snapshotBodies(s)); got != 2 {
+		t.Fatalf("requests = %d, want the tool turn plus one wrap-up", got)
+	}
+}
+
+func TestBudgetNeverSplitsABatch(t *testing.T) {
+	s := newScript(t,
+		toolTurnUsage(200, 0, [2]string{"ls", `{}`}, [2]string{"ls", `{}`}),
+		textTurn("summary"),
+	)
+	a, _, _ := startTestWith(t, s, "", "")
+	a.opts.Config.Context.MaxInputTokens = 100
+	out, err := a.Run(context.Background(), "go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !out.Budget {
+		t.Fatalf("outcome = %+v, want Budget", out)
+	}
+	results := 0
+	for _, e := range a.entries {
+		if e.Type == session.TypeToolResult {
+			results++
+		}
+	}
+	if results != 2 {
+		t.Fatalf("tool results = %d, want both calls of the batch completed", results)
+	}
+}
+
+func TestBudgetOffByDefault(t *testing.T) {
+	s := newScript(t,
+		toolTurnUsage(100_000, 0, [2]string{"ls", `{}`}),
+		textTurn("done"),
+	)
+	a, _, _ := startTestWith(t, s, "", "")
+	out, err := a.Run(context.Background(), "go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.Budget || out.Text != "done" {
+		t.Fatalf("outcome = %+v, want the ordinary run (budgets default off)", out)
+	}
+}
+
+func TestBudgetMeterSegment(t *testing.T) {
+	s := newScript(t,
+		toolTurnUsage(500, 0, [2]string{"ls", `{}`}),
+		textTurn("done"),
+	)
+	a, _, _ := startTestWith(t, s, "", "")
+	a.opts.Config.Context.MaxInputTokens = 1000
+	if _, err := a.Run(context.Background(), "go"); err != nil {
+		t.Fatal(err)
+	}
+	var result string
+	for _, e := range a.entries {
+		if e.Type == session.TypeToolResult && e.ToolResult != nil {
+			result = e.ToolResult.Content
+		}
+	}
+	if !strings.Contains(result, "budget in 0.5K/1.0K") {
+		t.Fatalf("meter missing the budget input segment: %q", result)
 	}
 }
 

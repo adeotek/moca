@@ -24,6 +24,9 @@
   tool result of every non-empty batch gets `[meter: batch N/M · ctx … · in/out · $cost · elapsed]`
   appended before persistence (codemode carries it as a JSON `meter` field); disabled with
   `"context": { "meter": false }`.
+- **Opt-in run budgets** (`context.maxInputTokens`, `context.maxWallSeconds`, default 0/off):
+  reaching either between batches wraps the run up cleanly with a warning, a budget meter segment
+  and `Outcome.Budget`, and `-p` exits 3.
 
 ## v0.9.3 (2026-12-17)
 

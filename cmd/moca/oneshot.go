@@ -191,7 +191,7 @@ func runOneShot(ctx context.Context, o Options, cfg config.Config, stdout, stder
 		return exitFor(ctx, err)
 	}
 	fmt.Fprintln(stdout, out.Text)
-	if out.MaxSteps || out.Stuck {
+	if out.MaxSteps || out.Stuck || out.Budget {
 		return exitMaxSteps
 	}
 	// Phase-1 contract kept: a final turn cut off at the token limit or

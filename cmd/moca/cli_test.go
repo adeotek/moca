@@ -485,6 +485,32 @@ func TestOneShotMaxStepsExit3(t *testing.T) {
 	}
 }
 
+func TestOneShotBudgetExit3(t *testing.T) {
+	tool := "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c\",\"function\":{\"name\":\"ls\",\"arguments\":\"{}\"}}]}}]}\n\n" +
+		"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n" +
+		"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":0}}\n\ndata: [DONE]\n\n"
+	final := "data: {\"choices\":[{\"delta\":{\"content\":\"stopped\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+	n := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		if n < 1 {
+			io.WriteString(w, tool)
+		} else {
+			io.WriteString(w, final)
+		}
+		n++
+	}))
+	defer srv.Close()
+	t.Setenv("MOCA_T_KEY", "k")
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	cfg := writeCfg(t, `{"model":"loc/m","context":{"maxInputTokens":50},"providers":{"loc":{"baseUrl":"`+srv.URL+`","protocol":"openai-completions","auth":"api_key","apiKey":"env:MOCA_T_KEY","models":{"m":{"contextWindow":32768}}}}}`)
+	var out, errb bytes.Buffer
+	if code := run(context.Background(), []string{"--config", cfg, "-p", "x"}, nil, &out, &errb); code != 3 || out.String() != "stopped\n" {
+		t.Fatalf("code %d out %q err %q", code, out.String(), errb.String())
+	}
+}
+
 func TestNoApproveSkipsProjectInstructions(t *testing.T) {
 	var sawRules bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
