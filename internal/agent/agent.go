@@ -801,6 +801,9 @@ func (a *Agent) run(ctx context.Context, prompt string, o RunOpts) (Outcome, err
 	// Per-run tool state (plan deliverable, changes awaiting verification,
 	// identical-failure counts): tools/runstate.go.
 	a.opts.Env.BeginRun()
+	// The run's runtime meter bases (per-run deltas; Task 9).
+	runStart := a.clock()()
+	baseUsage, baseCost := a.Totals()
 	// The typed text is what the user typed — never the whole prompt (a -p
 	// prompt, an ACP attachment and a template expansion are not typed). The
 	// user signal is structural: only Agent.Remember sets it.
@@ -999,6 +1002,21 @@ func (a *Agent) run(ctx context.Context, prompt string, o RunOpts) (Outcome, err
 					use = uses[i]
 				}
 				r, j = a.runTool(ctx, call, use)
+			}
+			if i == len(calls)-1 && a.opts.Config.Context.MeterEnabled() {
+				u, c := a.Totals()
+				st := meterState{
+					Batches:   batches,
+					MaxSteps:  a.opts.Config.Context.MaxSteps,
+					CtxTokens: a.ContextTokens(),
+					CtxWindow: a.Budget().Effective,
+					Input:     (u.Input - baseUsage.Input) + (u.CacheRead - baseUsage.CacheRead) + (u.CacheWrite - baseUsage.CacheWrite),
+					CacheRead: u.CacheRead - baseUsage.CacheRead,
+					Output:    u.Output - baseUsage.Output,
+					Cost:      c - baseCost,
+					Elapsed:   a.clock()().Sub(runStart),
+				}
+				r = tools.AppendNotice(r, call.Name, "meter", meterLine(st))
 			}
 			if err := a.resultWithJournal(call, r, j); err != nil {
 				return Outcome{}, err

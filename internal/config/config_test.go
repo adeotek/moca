@@ -578,6 +578,36 @@ func TestResolveMode(t *testing.T) {
 	}
 }
 
+func TestContextMeterDefaultOn(t *testing.T) {
+	c, err := Parse([]byte(`{"model":"opencode-go/glm-5.3-flash"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Context.Meter != nil || !c.Context.MeterEnabled() {
+		t.Fatalf("meter default = %v / enabled %v, want nil / true", c.Context.Meter, c.Context.MeterEnabled())
+	}
+}
+
+func TestContextMeterOff(t *testing.T) {
+	c, err := Parse([]byte(`{"context":{"meter":false}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Context.Meter == nil || c.Context.MeterEnabled() {
+		t.Fatalf("meter off = %v / enabled %v", c.Context.Meter, c.Context.MeterEnabled())
+	}
+	c, err = Parse([]byte(`{"context":{"meter":true}}`))
+	if err != nil || !c.Context.MeterEnabled() {
+		t.Fatalf("meter true = %+v / %v", c.Context.Meter, err)
+	}
+}
+
+func TestContextMeterStrictDecode(t *testing.T) {
+	if _, err := Parse([]byte(`{"context":{"meter":"yes"}}`)); err == nil {
+		t.Fatal(`"meter":"yes" must fail strict decode`)
+	}
+}
+
 func TestContextTriggerConfig(t *testing.T) {
 	c, err := Parse([]byte(`{"context":{"compactAtPercent":0,"maxWindowTokens":0,"summaryModel":"opencode-go/glm-5.3"}}`))
 	if err != nil {
