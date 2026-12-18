@@ -79,6 +79,16 @@ type Metrics struct {
 	EditRefusals        int            `json:"editRefusals,omitempty"`
 	Hints               int            `json:"hints,omitempty"`
 	SystemPromptTokens  int            `json:"systemPromptTokens,omitempty"`
+	// Context and timeout instruments (PR A): prompt size peaks/means,
+	// how many tool batches ran before the first landed write/edit,
+	// oversized results, and shell timeouts with their re-runs.
+	PeakPrompt             int `json:"peakPrompt,omitempty"`
+	MeanPrompt             int `json:"meanPrompt,omitempty"`
+	BatchesBeforeFirstEdit int `json:"batchesBeforeFirstEdit"` // -1 when run never succeeds on write/edit
+	BigResults             int `json:"bigResults,omitempty"`
+	BigResultChars         int `json:"bigResultChars,omitempty"`
+	TimeoutResults         int `json:"timeoutResults,omitempty"`
+	RerunAfterTimeout      int `json:"rerunAfterTimeout,omitempty"`
 	// ThinkingDropped sums the thinking blocks the provider reported dropping
 	// for the session (anthropic input_transformations, prefix_binding_mismatch):
 	// non-zero means a preserved-thinking route saw history that no longer
@@ -186,7 +196,7 @@ func parseReadWindow(content string) (from, to int, lines map[int]string, ok boo
 
 // Collect computes the metrics of one transcript.
 func Collect(entries []session.Entry) Metrics {
-	m := Metrics{Calls: map[string]int{}, Residency: map[string]int{}, Nudges: map[string]int{}}
+	m := Metrics{Calls: map[string]int{}, Residency: map[string]int{}, Nudges: map[string]int{}, BatchesBeforeFirstEdit: -1}
 	callNames := map[string]string{}
 	callInputs := map[string]json.RawMessage{} // the repeated-failure key's input, by call id
 	pending := map[string]readArgs{}
@@ -199,6 +209,9 @@ func Collect(entries []session.Entry) Metrics {
 	editAt := map[string]int{}
 	live := map[string]*liveResult{}
 	seenFail := map[string]bool{}
+	timedOutCmds := map[string]bool{}
+	batchIdx, promptSum := 0, 0
+	batchCounted := false
 
 	var usages []usageRec
 	var gap []string
@@ -221,8 +234,13 @@ func Collect(entries []session.Entry) Metrics {
 		assistantUsage := e.Type == session.TypeMessage && e.Message != nil &&
 			e.Message.Role == llm.RoleAssistant && e.Usage != nil
 		if assistantUsage {
+			promptTok := e.Usage.Input + e.Usage.CacheRead + e.Usage.CacheWrite
+			if promptTok > m.PeakPrompt {
+				m.PeakPrompt = promptTok
+			}
+			promptSum += promptTok
 			usages = append(usages, usageRec{
-				prompt:    e.Usage.Input + e.Usage.CacheRead + e.Usage.CacheWrite,
+				prompt:    promptTok,
 				cacheRead: e.Usage.CacheRead,
 				after:     strings.Join(gap, ","),
 			})
@@ -243,6 +261,7 @@ func Collect(entries []session.Entry) Metrics {
 		case session.TypeMessage:
 			if e.Message != nil && e.Message.Role == llm.RoleAssistant {
 				m.Steps++
+				batchCounted = false
 			}
 			if e.Nudge != "" {
 				m.Nudges[e.Nudge]++
@@ -253,13 +272,18 @@ func Collect(entries []session.Entry) Metrics {
 				continue
 			}
 			c := e.ToolUse.Call
+			if !batchCounted {
+				batchIdx++
+				batchCounted = true
+			}
 			callNames[c.ID] = c.Name
 			callInputs[c.ID] = c.Input
 			m.Calls[c.Name]++
 			var in struct {
-				Path   string `json:"path"`
-				Offset int    `json:"offset"`
-				Limit  int    `json:"limit"`
+				Path    string `json:"path"`
+				Offset  int    `json:"offset"`
+				Limit   int    `json:"limit"`
+				Command string `json:"command"`
 			}
 			_ = json.Unmarshal(c.Input, &in)
 			switch c.Name {
@@ -272,12 +296,30 @@ func Collect(entries []session.Entry) Metrics {
 				if strings.Contains(filepath.ToSlash(in.Path), ".moca/skills/") {
 					skillWrite[c.ID] = true
 				}
+			case "shell":
+				if timedOutCmds[strings.Join(strings.Fields(in.Command), " ")] {
+					m.RerunAfterTimeout++
+				}
 			}
 		case session.TypeToolResult:
 			if e.ToolResult == nil {
 				continue
 			}
 			tr := e.ToolResult
+			if len(tr.Content) > 8000 {
+				m.BigResults++
+				m.BigResultChars += len(tr.Content)
+			}
+			if strings.Contains(tr.Content, "[timed out after ") {
+				m.TimeoutResults++
+				if callNames[tr.CallID] == "shell" {
+					var in struct {
+						Command string `json:"command"`
+					}
+					_ = json.Unmarshal(callInputs[tr.CallID], &in)
+					timedOutCmds[strings.Join(strings.Fields(in.Command), " ")] = true
+				}
+			}
 			if skillWrite[tr.CallID] {
 				// A refused skill write is not a write: the guard said no.
 				if tr.IsError {
@@ -298,6 +340,9 @@ func Collect(entries []session.Entry) Metrics {
 			tool := callNames[tr.CallID]
 			if tool == "" {
 				tool = "?"
+			}
+			if (tool == "write" || tool == "edit") && !tr.IsError && m.BatchesBeforeFirstEdit == -1 {
+				m.BatchesBeforeFirstEdit = batchIdx - 1
 			}
 			tokens := compact.Tokens(len(tr.Content))
 			if elided[e.ID] {
@@ -350,6 +395,9 @@ func Collect(entries []session.Entry) Metrics {
 	}
 	if n := len(entries); n > 1 {
 		m.Seconds = math.Round(entries[n-1].Time.Sub(entries[0].Time).Seconds()*10) / 10
+	}
+	if m.Steps > 0 {
+		m.MeanPrompt = promptSum / m.Steps
 	}
 	if len(usages) > 0 {
 		m.FirstPrompt, m.FirstCacheRead = usages[0].prompt, usages[0].cacheRead
