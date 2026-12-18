@@ -19,6 +19,12 @@ type Adapter interface {
 	Stream(ctx context.Context, req llm.Request, emit func(llm.Event)) (llm.Response, error)
 }
 
+// KeepaliveAdapter is the optional cache-refresh seam: it re-sends a cached
+// request with a 1-token output ceiling (no thinking) and returns the usage.
+type KeepaliveAdapter interface {
+	Keepalive(ctx context.Context, req llm.Request) (llm.Usage, error)
+}
+
 type Credential struct {
 	Token   string
 	OAuth   bool              // bearer token from `moca login` (phase 7)

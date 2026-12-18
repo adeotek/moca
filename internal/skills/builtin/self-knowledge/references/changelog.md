@@ -30,6 +30,9 @@
 - **Progressive subdirectory instructions** (`internal/agent/subdir_hints.go`): first touch of a
   subdirectory appends one hash-deduped, 16K-capped `AGENTS.override.md`/`AGENTS.md`/`CLAUDE.md`
   hint to the tool result (never the system prompt), with symlink containment and home/root disable.
+- **Anthropic prompt-cache keepalive** (`context.cacheKeepaliveSeconds`, default 240 s; `internal/agent/keepalive.go`):
+  a cost-bounded background refresh keeps an ephemeral cache warm during long blocking shell/codemode
+  calls (1-token request, thinking omitted), stopping on tool end, cache miss or HTTP 400/404/422.
 
 ## v0.9.3 (2026-12-17)
 

@@ -121,7 +121,8 @@
     "summaryModel": "", // optional provider/model for compaction summaries; empty = model
     "meter": true, // per-batch [meter: …] runtime line on the last tool result; false disables
     "maxInputTokens": 0, // opt-in run ceiling: input tokens before a graceful wrap-up; 0 = off
-    "maxWallSeconds": 0 // opt-in run ceiling: wall-clock seconds before a graceful wrap-up; 0 = off
+    "maxWallSeconds": 0, // opt-in run ceiling: wall-clock seconds before a graceful wrap-up; 0 = off
+    "cacheKeepaliveSeconds": 240 // Anthropic cache refresh during a blocking shell/codemode call; 0 = off, must be < 300
   },
 
   // Pre-edit snapshots under the data dir; how long they are kept.

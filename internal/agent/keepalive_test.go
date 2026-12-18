@@ -1,0 +1,146 @@
+package agent
+
+import (
+	"context"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/adeotek/moca/internal/config"
+	"github.com/adeotek/moca/internal/llm"
+	"github.com/adeotek/moca/internal/provider"
+)
+
+func TestShouldWarmCacheEconomics(t *testing.T) {
+	m := provider.Model{Cost: config.CostConfig{Input: 3, Output: 15, CacheRead: 0.3, CacheWrite: 3.75}}
+	cheapWrite := m
+	cheapWrite.Cost.CacheWrite = 0.2
+	freeRead := m
+	freeRead.Cost.CacheRead = 0
+	for _, tc := range []struct {
+		name     string
+		model    provider.Model
+		cached   int
+		uncached int
+		spent    float64
+		observed float64
+		want     bool
+	}{
+		{"below the cacheable prefix", m, 1023, 100, 0, 0, false},
+		{"no cache-read price", freeRead, 10000, 1000, 0, 0, false},
+		{"cache write no more expensive than read", cheapWrite, 10000, 1000, 0, 0, false},
+		{"worth it", m, 10000, 1000, 0, 0, true},
+		{"spent budget exhausted", m, 10000, 1000, 0.032, 0, false},
+		{"observed warm cost too high", m, 10000, 1000, 0, 0.04, false},
+	} {
+		if got := shouldWarmCache(tc.model, tc.cached, tc.uncached, tc.spent, tc.observed); got != tc.want {
+			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+type fakeKeepaliveAdapter struct {
+	mu     sync.Mutex
+	calls  int
+	usages []llm.Usage
+	errs   []error
+	called chan struct{}
+}
+
+func (f *fakeKeepaliveAdapter) Stream(context.Context, llm.Request, func(llm.Event)) (llm.Response, error) {
+	return llm.Response{}, nil
+}
+
+func (f *fakeKeepaliveAdapter) Keepalive(_ context.Context, _ llm.Request) (llm.Usage, error) {
+	f.mu.Lock()
+	i := f.calls
+	f.calls++
+	var u llm.Usage
+	var err error
+	if len(f.usages) > 0 {
+		u = f.usages[min(i, len(f.usages)-1)]
+	}
+	if len(f.errs) > 0 {
+		err = f.errs[min(i, len(f.errs)-1)]
+	}
+	f.mu.Unlock()
+	select {
+	case f.called <- struct{}{}:
+	default:
+	}
+	return u, err
+}
+
+func (f *fakeKeepaliveAdapter) count() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls
+}
+
+func setupKeepalive(t *testing.T, fake *fakeKeepaliveAdapter) (*Agent, chan time.Time) {
+	t.Helper()
+	a, _, _ := startTestWith(t, newScript(t), "", "")
+	a.model.Cost = config.CostConfig{Input: 3, Output: 15, CacheRead: 0.3, CacheWrite: 3.75}
+	a.adapter = fake
+	a.lastTurnAt = time.Now()
+	a.lastReq = llm.Request{Model: "fake/m"}
+	a.lastCacheTokens = 10_000
+	a.lastUncachedTokens = 1_000
+	timer := make(chan time.Time, 1)
+	a.keepaliveAfter = func(time.Duration) <-chan time.Time { return timer }
+	return a, timer
+}
+
+func TestKeepaliveStopsWhenCommandEnds(t *testing.T) {
+	fake := &fakeKeepaliveAdapter{usages: []llm.Usage{{CacheRead: 10_000, Output: 1}}, called: make(chan struct{}, 1)}
+	a, timer := setupKeepalive(t, fake)
+	stop := a.startKeepalive(context.Background())
+	timer <- time.Now()
+	select {
+	case <-fake.called:
+	case <-time.After(time.Second):
+		t.Fatal("keepalive did not fire")
+	}
+	stop()
+	if n := fake.count(); n != 1 {
+		t.Fatalf("keepalive calls after stop = %d, want 1", n)
+	}
+}
+
+func TestKeepaliveDisablesOnCacheMissAnd4xx(t *testing.T) {
+	// Cache miss: the response lost the prefix, so no further refresh for this call.
+	fake := &fakeKeepaliveAdapter{usages: []llm.Usage{{CacheRead: 5_000, Output: 1}}, called: make(chan struct{}, 1)}
+	a, timer := setupKeepalive(t, fake)
+	stop := a.startKeepalive(context.Background())
+	timer <- time.Now()
+	select {
+	case <-fake.called:
+	case <-time.After(time.Second):
+		t.Fatal("keepalive did not fire on the miss case")
+	}
+	stop()
+	if n := fake.count(); n != 1 {
+		t.Fatalf("keepalive calls after a cache miss = %d, want 1", n)
+	}
+	if a.keepaliveOff {
+		t.Fatal("a cache miss must not disable keepalive for the session")
+	}
+
+	// A 4xx refusal disables keepalive for the rest of the session.
+	fake2 := &fakeKeepaliveAdapter{errs: []error{&provider.HTTPError{Status: 404, Body: "no keepalive"}}, called: make(chan struct{}, 1)}
+	b, timer2 := setupKeepalive(t, fake2)
+	stop2 := b.startKeepalive(context.Background())
+	timer2 <- time.Now()
+	select {
+	case <-fake2.called:
+	case <-time.After(time.Second):
+		t.Fatal("keepalive did not fire on the 4xx case")
+	}
+	stop2()
+	if !b.keepaliveOff {
+		t.Fatal("HTTP 404 must set keepaliveOff for the session")
+	}
+	if n := fake2.count(); n != 1 {
+		t.Fatalf("keepalive calls after 4xx = %d, want 1", n)
+	}
+}

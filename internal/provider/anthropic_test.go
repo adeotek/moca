@@ -265,6 +265,42 @@ data: {"type":"message_stop"}
 
 `
 
+func TestAnthropicKeepalive(t *testing.T) {
+	body := "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5,\"cache_read_input_tokens\":1000,\"cache_creation_input_tokens\":0,\"output_tokens\":0}}}\n\n" +
+		"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n" +
+		"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+	var got map[string]any
+	var hdr http.Header
+	srv := sseServer(t, 200, body, &got, &hdr)
+	defer srv.Close()
+	ad, ok := newAnthropic(Model{Provider: "anthropic", ID: "x", ThinkingMode: "adaptive",
+		ThinkingLevelMap: map[llm.Effort]string{llm.EffortHigh: "high"}}, srv.URL, keyCred("k"), srv.Client()).(KeepaliveAdapter)
+	if !ok {
+		t.Fatal("the anthropic adapter must implement KeepaliveAdapter")
+	}
+	req := llm.Request{Model: "claude-x", System: "sys", MaxTokens: 1000, Effort: llm.EffortHigh,
+		Messages: []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{{Type: llm.BlockText, Text: "hi"}}}}}
+	u, err := ad.Keepalive(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got["max_tokens"] != float64(1) {
+		t.Fatalf("max_tokens = %v, want 1", got["max_tokens"])
+	}
+	if _, has := got["thinking"]; has {
+		t.Fatalf("thinking must be omitted from the keepalive body: %v", got)
+	}
+	if _, has := got["output_config"]; has {
+		t.Fatalf("output_config must be omitted with thinking disabled: %v", got)
+	}
+	if hdr.Get("x-api-key") != "k" || hdr.Get("anthropic-version") != "2023-06-01" {
+		t.Fatalf("headers = %v", hdr)
+	}
+	if u.Input != 5 || u.CacheRead != 1000 || u.Output != 1 {
+		t.Fatalf("usage = %+v, want input 5 cache_read 1000 output 1", u)
+	}
+}
+
 // Redacted thinking carries its opaque payload in `data`, complete at
 // content_block_start. It must be captured and replayed verbatim as
 // redacted_thinking — replaying it as an empty thinking block is a 400.

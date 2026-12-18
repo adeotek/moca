@@ -204,6 +204,13 @@ type Agent struct {
 	// subdirHints delivers nested project instructions once per touched
 	// subdirectory without modifying the cached system prompt.
 	subdirHints *subdirHintTracker
+	// Cache keepalive state: the last request and its cache split, whether
+	// the provider refused keepalive this session, and a test timer seam.
+	lastReq            llm.Request
+	lastCacheTokens    int
+	lastUncachedTokens int
+	keepaliveOff       bool
+	keepaliveAfter     func(time.Duration) <-chan time.Time
 	// execPlan/execPlanRel: the plan file a RunPlan run executes (abs, display).
 	execPlan, execPlanRel string
 	hard                  *savedModel
@@ -637,6 +644,9 @@ func (a *Agent) turn(ctx context.Context, choice llm.ToolChoice) (llm.Response, 
 	a.mu.Lock()
 	n := compact.UsageTokens(resp.Usage)
 	a.anchorTokens, a.anchorEntries, a.anchorValid = n, len(a.entries), n > 0
+	a.lastReq = req
+	a.lastCacheTokens = resp.Usage.CacheRead
+	a.lastUncachedTokens = resp.Usage.Input + resp.Usage.CacheWrite
 	// Calibrate the fallback from this request's character count and the
 	// provider's input usage. 0.95 is a conservative margin; a ratio outside
 	// [1,20] is not trustworthy and keeps the previous value.

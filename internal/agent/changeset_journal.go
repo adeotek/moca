@@ -158,6 +158,10 @@ func (a *Agent) withSubdirHint(call llm.ToolCall, res tools.Result) tools.Result
 }
 
 func (a *Agent) runTool(ctx context.Context, call llm.ToolCall, use session.Entry) (tools.Result, *session.Journal) {
+	if call.Name == "shell" || call.Name == "codemode" {
+		stop := a.startKeepalive(ctx)
+		defer stop()
+	}
 	if (!a.codemode || call.Name != "codemode") && (!tools.IsMutatingTool(call.Name) || mcpIndexRead(call)) {
 		return a.withSubdirHint(call, a.opts.Tools.Run(ctx, a.opts.Env, call)), nil
 	}
