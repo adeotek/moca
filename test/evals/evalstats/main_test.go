@@ -175,3 +175,33 @@ func TestSummarizeShowsCacheColumns(t *testing.T) {
 		t.Fatalf("cache columns missing: %s", out)
 	}
 }
+
+func TestMetricsContextAndTimeouts(t *testing.T) {
+	big := strings.Repeat("x", 9000)
+	entries := []session.Entry{
+		{Type: session.TypeMessage, Message: &llm.Message{Role: llm.RoleUser}},
+		asstUsage(4000, 1000), // prompt 5000
+		toolUse("c1", "read", `{"path":"a.go"}`),
+		toolResult("r1", "c1", big),
+		toolUse("c2", "shell", `{"command":"sleep 30"}`),
+		{ID: "r2", Type: session.TypeToolResult, ToolResult: &llm.ToolResult{
+			CallID: "c2", Content: "x [timed out after 30s — process group killed]", IsError: true}},
+		asstUsage(1000, 3000), // prompt 4000
+		toolUse("c3", "edit", `{"path":"a.go"}`),
+		toolResult("r3", "c3", "changed lines 1-2"),
+		toolUse("c4", "shell", `{"command":"sleep   30"}`),
+	}
+	m := Collect(entries)
+	if m.PeakPrompt != 5000 || m.MeanPrompt != 4500 {
+		t.Fatalf("prompt peak/mean = %d/%d, want 5000/4500", m.PeakPrompt, m.MeanPrompt)
+	}
+	if m.BatchesBeforeFirstEdit != 1 {
+		t.Fatalf("batchesBeforeFirstEdit = %d, want 1", m.BatchesBeforeFirstEdit)
+	}
+	if m.BigResults != 1 || m.BigResultChars != 9000 {
+		t.Fatalf("big results = %d/%d, want 1/9000", m.BigResults, m.BigResultChars)
+	}
+	if m.TimeoutResults != 1 || m.RerunAfterTimeout != 1 {
+		t.Fatalf("timeouts/rerun = %d/%d, want 1/1", m.TimeoutResults, m.RerunAfterTimeout)
+	}
+}

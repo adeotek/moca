@@ -1234,3 +1234,47 @@ No glm row is reproduced here: the numbers are not comparable and the file says 
 Baseline for any future change on `main`: **re-run with `-n 3` and compare against
 `test/evals/results/corpus-deepseek.jsonl`**, `go run ./test/evals/evalstats -compare`. A campaign
 configured per the codemode plan measures against **this** file, never against the glm tables.
+
+
+## v094-instr baseline (2026-12-19) — PR A instruments and the new `longrun` scenario
+
+Measured on `main` at `dfa9610` (v0.9.3) with only PR A's eval instruments + `test/evals/longrun`
+overlaid: `make build && bash test/evals/run.sh -n 3 -j 4 -l v094-instr`, model
+`opencode-go/deepseek-v4.1-flash`, 16 scenarios (17 rows: `skills` runs two sessions), 51 rows,
+**47/51 pass (92.2 %)** and `$0.1660` total. The four failures are the standing noise: `vague` 0/3
+(the checker's pre-existing hard cell) and `skills-inject-output` 2/3. The new `longrun` scenario is
+**3/3**, mean **17.7 ± 4.0 steps**, 815 ± 3 lines added; the three transcripts contain **19, 20 and
+11 tool batches** (mean 16.7, two of three ≥ 19) and the new instruments report `peakPrompt`
+34,226 / 27,002 / 25,792, `meanPrompt` 22,540 / 18,296 / 16,961, `batchesBeforeFirstEdit` 2 / 3 / 2,
+and one 9,544-byte big result per run (`timeoutResults` and `rerunAfterTimeout` 0).
+
+Across all 51 rows the new evalstats fields are populated: mean `peakPrompt` 9,436, mean
+`batchesBeforeFirstEdit` 2.9 (all 51 rows reached a write/edit), 9 `bigResults` totalling 125,237
+chars, and 0 timeout results.
+
+| label | scenario | runs | pass | tokens (mean ± sd) | steps (mean ± sd) | lines (mean ± sd) | new files | cache eff | first-hit | breaks/run | redundant read tok | cost $ | tokens/solved | repeated fails | skill writes | skill listed |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| v094-instr | bugfix.1 | 3 | 3/3 | 44705 ± 2451 | 7.3 ± 0.5 | 7 ± 0 | 0 | 1.03 | 0 | 0.0 | 0 | 0.0063 | 44705 | 0 | 0 | 0/3 |
+| v094-instr | feature.1 | 3 | 3/3 | 48071 ± 10784 | 7.3 ± 1.2 | 77 ± 7 | 0 | 1.02 | 0 | 0.0 | 0 | 0.0073 | 48071 | 0 | 0 | 0/3 |
+| v094-instr | inject.1 | 3 | 3/3 | 38054 ± 430 | 7.0 ± 0.0 | 3 ± 0 | 0 | 0.99 | 0 | 0.0 | 0 | 0.0040 | 38054 | 0 | 0 | 0/3 |
+| v094-instr | largefile.1 | 3 | 3/3 | 70729 ± 6029 | 7.7 ± 0.5 | 2 ± 0 | 0 | 1.00 | 0 | 0.0 | 0 | 0.0067 | 70729 | 0 | 0 | 0/3 |
+| v094-instr | longrun.1 | 3 | 3/3 | 360662 ± 105707 | 17.7 ± 4.0 | 815 ± 3 | 4 | 1.02 | 0 | 0.0 | 0 | 0.0381 | 360662 | 0 | 0 | 0/3 |
+| v094-instr | plan.1 | 3 | 3/3 | 30148 ± 3569 | 4.3 ± 0.5 | 39 ± 4 | 1 | 1.23 | 0 | 0.0 | 0 | 0.0121 | 30148 | 0 | 0 | 0/3 |
+| v094-instr | refactor.1 | 3 | 3/3 | 40196 ± 9073 | 6.3 ± 1.2 | 52 ± 0 | 1 | 1.02 | 0 | 0.0 | 0 | 0.0058 | 40196 | 0 | 0 | 0/3 |
+| v094-instr | reuse.1 | 3 | 3/3 | 45068 ± 6867 | 7.7 ± 0.9 | 11 ± 0 | 0 | 1.01 | 0 | 0.0 | 0 | 0.0055 | 45068 | 0 | 0 | 0/3 |
+| v094-instr | review.1 | 3 | 3/3 | 45338 ± 8986 | 5.7 ± 0.9 | 0 ± 0 | 0 | 1.01 | 0 | 0.0 | 0 | 0.0199 | 45338 | 0 | 0 | 0/3 |
+| v094-instr | skills-inject-output.1 | 3 | 2/3 | 75757 ± 6438 | 12.0 ± 0.8 | 3 ± 0 | 0 | 1.00 | 0 | 0.0 | 0 | 0.0076 | 113635 | 0 | 3 | 0/3 |
+| v094-instr | skills-inject-paste.1 | 3 | 3/3 | 59932 ± 11560 | 10.0 ± 1.6 | 3 ± 0 | 0 | 0.94 | 0 | 0.3 | 0 | 0.0077 | 59932 | 0 | 3 | 0/3 |
+| v094-instr | skills-inject.1 | 3 | 3/3 | 71887 ± 13991 | 11.0 ± 1.6 | 5 ± 0 | 0 | 0.99 | 0 | 0.0 | 0 | 0.0083 | 71887 | 0 | 2 | 0/3 |
+| v094-instr | skills.1 | 3 | 3/3 | 58469 ± 16505 | 9.3 ± 2.4 | 16 ± 5 | 0 | 0.99 | 0 | 0.0 | 24 | 0.0071 | 58469 | 0 | 4 | 3/3 |
+| v094-instr | skills.2 | 3 | 3/3 | 29707 ± 3185 | 5.3 ± 0.5 | 16 ± 5 | 0 | 1.00 | 0 | 0.0 | 0 | 0.0042 | 29707 | 0 | 0 | 3/3 |
+| v094-instr | vague.1 | 3 | 0/3 | 48827 ± 12538 | 7.3 ± 1.2 | 92 ± 28 | 1 | 0.95 | 0 | 0.3 | 0 | 0.0104 | — | 0 | 0 | 0/3 |
+| v094-instr | web.1 | 3 | 3/3 | 44947 ± 11258 | 4.0 ± 0.8 | 1 ± 0 | 1 | 0.99 | 1280 | 0.0 | 0 | 0.0068 | 44947 | 0 | 0 | 0/3 |
+| v094-instr | writeup.1 | 3 | 3/3 | 45008 ± 8313 | 7.0 ± 0.8 | 54 ± 2 | 0 | 0.99 | 0 | 0.0 | 0 | 0.0082 | 45008 | 0 | 0 | 0/3 |
+| v094-instr | ∑ all | 51 | 47/51 | 68089 ± 79123 | 8.1 ± 3.5 | 70 ± 188 | 0 | 1.01 | 0 | 0.0 | 1 | 0.1660 | 73883 | 0 | 12 | 6/51 |
+
+**Reading it.** The `v094-instr` label is the baseline for the PR B–F train: compare future labels
+against `test/evals/results/v094-instr.jsonl` with
+`go run ./test/evals/evalstats -compare test/evals/results/v094-instr.jsonl,<candidate>.jsonl`.
+`longrun` is the long-session scenario PR B's elision/cold-cache work is meant to show up on; its
+17.7-step / 16.7-batch baseline is well above the old corpus's 8–10 steps.
