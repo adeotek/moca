@@ -129,12 +129,14 @@ func TestEndUpdateCodemodeReceiptCommandsFirst(t *testing.T) {
 		"command: git status --short",
 		"#3 · read · completed · 1ms",
 		`args: {"path":"go.mod"}`,
+		"files:",
+		"edited a.go · applied · 12 bytes",
 		"output #1:\nFAIL",
 		"output #2:\nM a.go",
 		`reply #3:`,
 		`{"content":"module x"}`,
-		"files:",
-		"edited a.go · applied · 12 bytes",
+		"diff a.go:",
+		"--- a/a.go\n+++ b/a.go",
 		"+b",
 		"program return:",
 		"text:\ndone",
@@ -246,5 +248,135 @@ func TestEndUpdateCodemodeWithoutRecordKeepsTheJSON(t *testing.T) {
 	u := endUpdate("1", "/w", call("codemode", `{"program":"…"}`), tools.Result{Content: env})
 	if len(u.Content) != 1 || u.Content[0].Content.Text != env {
 		t.Fatalf("recordless codemode must keep its JSON content, got %+v", u.Content)
+	}
+}
+
+// A timed-out shell op's captured output goes to the outputs block as a
+// partial output and only its status line stays inline: the next op's
+// command must survive the 8 KiB cap.
+func TestEndUpdateCodemodePartialOutputDoesNotHideNextCommand(t *testing.T) {
+	env := `{"version":1,"text":[],"calls":2,"ms":30,"value":null}`
+	big := strings.Repeat("z", 10<<10)
+	rec := &tools.CodemodeDisplay{Lane: "live", Ops: []tools.DisplayOp{
+		{Kind: "shell", Command: "sleep 100", Cwd: "/w", Timeout: 30 * time.Second,
+			Outcome: "outcome_unknown", Cause: "timeout", Output: big,
+			Reply: big + "\n[timed out after 30s — process group killed]", Elapsed: 30 * time.Second},
+		{Kind: "shell", Command: "git status --short", Outcome: "completed", Output: "M a.go\n", Elapsed: time.Millisecond},
+	}}
+	u := endUpdate("1", "/w", call("codemode", `{"program":"…","lane":"live"}`), tools.Result{Content: env, CodemodeDisplay: rec})
+	txt := u.Content[0].Content.Text
+	if len(txt) > outputCap+64 {
+		t.Fatalf("receipt not head-capped: %d bytes", len(txt))
+	}
+	for _, want := range []string{
+		"command: sleep 100",
+		"reason: [timed out after 30s — process group killed]",
+		"command: git status --short",
+		"output #1 (partial):",
+	} {
+		if !strings.Contains(txt, want) {
+			t.Fatalf("capped receipt lost %q:\n%s", want, capHead(txt, 2000))
+		}
+	}
+	if strings.Index(txt, "command: git status --short") > strings.Index(txt, "output #1 (partial):") {
+		t.Fatalf("the second command was pushed behind the partial output:\n%s", capHead(txt, 2000))
+	}
+}
+
+// A refused stage op carrying 8 KiB of arguments shows a compact preview
+// inline and defers the full copy to outputs: the next op's command survives.
+func TestEndUpdateCodemodeLargeArgsDoNotHideNextCommand(t *testing.T) {
+	env := `{"version":1,"text":[],"calls":2,"ms":30,"value":null}`
+	args, err := json.Marshal(map[string]string{"path": "big.txt", "content": strings.Repeat("y", 8<<10)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := &tools.CodemodeDisplay{Lane: "stage", Ops: []tools.DisplayOp{
+		{Kind: "stage", Target: "big.txt", Outcome: "refused", Cause: "host", Args: args,
+			Reply: "refused: writes outside the workdir need an approval", Elapsed: time.Millisecond},
+		{Kind: "shell", Command: "git status --short", Outcome: "completed", Output: "M a.go\n", Elapsed: time.Millisecond},
+	}}
+	u := endUpdate("1", "/w", call("codemode", `{"program":"…"}`), tools.Result{Content: env, CodemodeDisplay: rec})
+	txt := u.Content[0].Content.Text
+	if len(txt) > outputCap+64 {
+		t.Fatalf("receipt not head-capped: %d bytes", len(txt))
+	}
+	for _, want := range []string{"command: git status --short", "args: {\"content\":\"yyyy", "args #1:"} {
+		if !strings.Contains(txt, want) {
+			t.Fatalf("capped receipt lost %q:\n%s", want, capHead(txt, 2000))
+		}
+	}
+	if strings.Index(txt, "command: git status --short") > strings.Index(txt, "args #1:") {
+		t.Fatalf("the second command was pushed behind the full arguments:\n%s", capHead(txt, 2000))
+	}
+}
+
+// A large tools.read reply in a stage-lane program must not hide the staged
+// file outcome: the files rows precede the outputs, and the diff follows.
+func TestEndUpdateCodemodeFilesSurviveLargeReadReply(t *testing.T) {
+	env := `{"version":1,"text":[],"calls":2,"ms":40,"applied":[{"op":"edit","path":"note.txt","status":"applied","bytes":9}],"value":3}`
+	reply := `{"lines":[{"text":"` + strings.Repeat("r", 8<<10) + `"}]}`
+	rec := &tools.CodemodeDisplay{Lane: "stage", Ops: []tools.DisplayOp{
+		{Kind: "read", Target: "huge.txt", Outcome: "completed", Args: json.RawMessage(`{"path":"huge.txt"}`),
+			Reply: reply, Elapsed: time.Millisecond},
+	}, Files: []tools.DisplayFile{
+		{Op: "edit", Path: "note.txt", Status: "applied", Bytes: 9,
+			Diff: "--- a/note.txt\n+++ b/note.txt\n@@ -1 +1 @@\n-old\n+new"},
+	}}
+	u := endUpdate("1", "/w", call("codemode", `{"program":"…"}`), tools.Result{Content: env, CodemodeDisplay: rec})
+	txt := u.Content[0].Content.Text
+	for _, want := range []string{"files:", "edited note.txt · applied · 9 bytes"} {
+		if !strings.Contains(txt, want) {
+			t.Fatalf("capped receipt lost the staged outcome %q:\n%s", want, capHead(txt, 2000))
+		}
+	}
+	if strings.Index(txt, "edited note.txt · applied · 9 bytes") > strings.Index(txt, "reply #1:") {
+		t.Fatalf("the files rows must precede the read reply:\n%s", capHead(txt, 2000))
+	}
+	full := codemodeReceipt(rec, env, false)
+	if strings.Index(full, "reply #1:") > strings.Index(full, "diff note.txt:") {
+		t.Fatalf("the diff must follow the outputs:\n%s", full)
+	}
+}
+
+// A non-envelope failure (a recovered panic, a marshal error) still leads
+// with the outer message even when operations were recorded, and a
+// record-only stop still says its cause.
+func TestEndUpdateCodemodeNonEnvelopeFailureLeadsWithFacts(t *testing.T) {
+	ops := []tools.DisplayOp{
+		{Kind: "shell", Command: "git status --short", Outcome: "completed", Output: "M a.go\n"},
+	}
+	u := endUpdate("1", "/w", call("codemode", `{"program":"…"}`),
+		tools.Result{IsError: true, Content: "internal error in codemode: boom — this is a moca bug", CodemodeDisplay: &tools.CodemodeDisplay{Lane: "live", Ops: ops}})
+	if u.Status != statusFailed {
+		t.Fatalf("status = %q, want failed", u.Status)
+	}
+	txt := u.Content[0].Content.Text
+	if !strings.Contains(txt, "failure:") || !strings.Contains(txt, "message: internal error in codemode: boom") {
+		t.Fatalf("the outer failure text was dropped:\n%s", txt)
+	}
+	if strings.Index(txt, "message: internal error") > strings.Index(txt, "command: git status --short") {
+		t.Fatalf("the failure facts must lead the operations:\n%s", txt)
+	}
+
+	u = endUpdate("2", "/w", call("codemode", `{"program":"…"}`),
+		tools.Result{IsError: true, Content: "plain text result", CodemodeDisplay: &tools.CodemodeDisplay{Stop: "cancel", Ops: ops}})
+	txt = u.Content[0].Content.Text
+	if !strings.Contains(txt, "stopped (cancel):") {
+		t.Fatalf("a record-only stop lost its cause:\n%s", txt)
+	}
+	if strings.Index(txt, "stopped (cancel):") > strings.Index(txt, "command: git status --short") {
+		t.Fatalf("the stop facts must lead the operations:\n%s", txt)
+	}
+}
+
+// A pure-local live call that dispatched nothing and returned null still gets
+// a receipt line, not the raw envelope JSON.
+func TestEndUpdateCodemodePureLocalNull(t *testing.T) {
+	env := `{"version":1,"text":[],"calls":0,"ms":1,"value":null}`
+	u := endUpdate("1", "/w", call("codemode", `{"program":"const x = 1;"}`),
+		tools.Result{Content: env, CodemodeDisplay: &tools.CodemodeDisplay{Lane: "live"}})
+	if got := u.Content[0].Content.Text; got != "computed locally (0 host calls)" {
+		t.Fatalf("pure-local null receipt = %q", got)
 	}
 }

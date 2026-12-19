@@ -32,9 +32,10 @@ import (
 // is the tool-result shape, separate from the guest completion object the
 // engine validates: {value,text,calls,ms} stay for compatible runs and a
 // program whose return cannot cross the bridge reports status
-// "unserializable" instead of a silent null. It is exported because the TUI
-// reads the same envelope: a live pager's return section and a replay
-// receipt must accept exactly the version this package stamps.
+// "unserializable" instead of a silent null. It is exported because the
+// interactive front ends read the same envelope through the shared reader in
+// codemode_receipt.go (the TUI pager and the ACP card): a live return section
+// and a replay receipt must accept exactly the version this package stamps.
 const CodemodeEnvelopeVersion = 1
 
 // codemodeDescription is frozen by internal/tools/codemode_spec_test.go and
@@ -121,15 +122,18 @@ type codemodeError struct {
 	// absent for an ordinary failure, and it is never inferred from guest
 	// text — the agent's queue and the engine's latch decide it.
 	Stop string `json:"stop,omitempty"`
-	// Value/Text carry what the program had already produced when it was
+	// Text and Log carry what the program had already produced when it was
 	// stopped, so a steer does not throw away a computation the user can
 	// still use. They are never present on an ordinary failure.
-	Value json.RawMessage `json:"value,omitempty"`
-	Text  []string        `json:"text,omitempty"`
+	Text []string `json:"text,omitempty"`
 	// Log carries the diagnostics the program emitted before it failed or was
 	// stopped: the output is kept even when the run does not complete, which
 	// is exactly when it is most useful.
 	Log []string `json:"log,omitempty"`
+	// Value is the envelope's last field, as on codemodeOutput: a display
+	// that head-caps the JSON keeps the failure facts, the text and the log
+	// before a large partial value is where the cut lands.
+	Value json.RawMessage `json:"value,omitempty"`
 }
 
 func (codemodeTool) Run(ctx context.Context, env *Env, input json.RawMessage) Result {

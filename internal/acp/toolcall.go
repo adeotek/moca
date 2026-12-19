@@ -183,8 +183,8 @@ func capJSONValue(v any, limit int) any {
 // endUpdate reports a finished call: a diff for write/edit, the summary for
 // read (never the file body), capped output text for the rest. A codemode
 // call with a display record reports the host-observed receipt instead of the
-// result JSON (codemode.go): commands first, then outputs, files and the
-// program's return.
+// result JSON (codemode.go): commands first, then the staged-file outcome
+// rows, the outputs and diffs, and the program's return.
 func endUpdate(id, cwd string, call llm.ToolCall, r tools.Result) ToolCall {
 	u := ToolCall{SessionUpdate: updToolUpdate, ToolCallID: id, Status: statusCompleted}
 	if r.IsError {
@@ -192,11 +192,13 @@ func endUpdate(id, cwd string, call llm.ToolCall, r tools.Result) ToolCall {
 	}
 	if call.Name == "codemode" && r.CodemodeDisplay != nil {
 		// The card text is rendered from the display record, not the
-		// model-facing envelope — the envelope leads with the program's value
-		// and is head-capped, so a long output buried the metadata and a shell
-		// program's command was not in the result at all. A failed or stopped
-		// call carries the envelope's own facts leading the receipt.
-		if txt := codemodeReceipt(r.CodemodeDisplay, r.Content); txt != "" {
+		// model-facing envelope — the envelope used to lead with the
+		// program's value and the whole content is head-capped at 8 KiB, so
+		// a long output buried the metadata and a shell program's command
+		// was not in the result at all. A failed or stopped call carries the
+		// envelope's own facts leading the receipt; a failure that never
+		// became a readable envelope still leads with its message.
+		if txt := codemodeReceipt(r.CodemodeDisplay, r.Content, r.IsError); txt != "" {
 			u.Content = textContent(capHead(txt, outputCap))
 			return u
 		}

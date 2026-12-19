@@ -7,17 +7,25 @@
 - **ACP codemode cards show the host-observed receipt** (`internal/acp/codemode.go`): ACP sessions
   enable the display-only codemode trace (`CaptureCodemodeDisplay`, as the TUI does; `-p` and
   `moca execute` stay off), and a codemode call's tool-call content is the rendered receipt
-  instead of the model-facing result JSON — each operation's header, command (or arguments),
-  cwd, timeout, exit/cause and refusal reason first in dispatch order, then the `output #n:` /
-  `reply #n:` blocks, the `files:` rows with their pre-rendered diffs, and the `program return:`
-  — so a long output is where the 8 KB head cap cuts, never a later command. A failed call leads
-  with the envelope's `failure:` facts, a stopped one with `stopped (<stop>):`; a call with no
-  display record (a `session/load` replay) keeps the raw JSON.
+  instead of the model-facing result JSON — each operation's header, command (or a bounded
+  single-line argument preview), cwd, timeout, exit/cause and refusal-reason preview first in
+  dispatch order, then the `files:` staged-file outcome rows, the `output #n:` / `reply #n:`
+  blocks (with the deferred full `args #n:` / `reason #n:` of any previewed field and
+  `output #n (partial):` for an unknown-outcome shell command), the `diff <path>:` blocks and the
+  `program return:` — so a long output, argument or diff is where the 8 KB head cap cuts, never a
+  later command or staged-file row. The envelope's `failure:` facts lead a failed call, a stopped
+  one leads with `stopped (<stop>):`, a failure that never became a readable envelope (a
+  recovered panic, a marshal error) still leads with its message, a pure-local call that
+  dispatched nothing and returned null reads `computed locally (0 host calls)`, and a call with
+  no display record (a `session/load` replay) keeps the raw JSON.
 - **The codemode result envelope puts `value` last** (`internal/tools/codemode.go`): `text`,
-  `log`, `calls`, `ms`, `applied`, `batch` and `effects` come before the program's value, so a
-  head-capped JSON view cuts the output rather than the metadata. The envelope reader, failure
-  facts, program-return section, files block and outcome words now live in
-  `internal/tools/codemode_receipt.go`, shared by the TUI pager and the ACP card.
+  `log`, `calls`, `ms`, `applied`, `batch` and `effects` come before the program's value — on
+  `codemodeError` too (`text`/`log` before a partial `value`) — so a head-capped JSON view cuts
+  the output rather than the metadata. An appended `meter`/`hint` field is inserted without
+  re-ordering the members (`internal/tools/tool.go`), so the default-config meter no longer moves
+  `version` behind `value`. The envelope reader, failure facts, program-return section, files
+  blocks and outcome words now live in `internal/tools/codemode_receipt.go`, shared by the TUI
+  pager and the ACP card.
 - **Docs:** the live benchmark dashboard is linked from `README.md` and `docs/BENCHMARKS.md`
   ([adeotek.github.io/coding-agent-bench](https://adeotek.github.io/coding-agent-bench/index.html)).
 

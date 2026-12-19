@@ -161,8 +161,9 @@ for that reason alone.
 
 The program's JSON-serializable return value is the tool result. A success is
 `{"version":1,"text":[…],"calls":N,"ms":N,"value":…}` — `value` is the envelope's last field, so a
-display that head-caps the JSON cuts the output before the metadata; a live program adds `effects`
-rows and a staged program adds `applied`/`batch`. A failure is
+display that head-caps the JSON cuts the output before the metadata (a stopped envelope keeps
+`value` last after `text`/`log` too, and an appended `meter`/`hint` field never re-orders the
+members); a live program adds `effects` rows and a staged program adds `applied`/`batch`. A failure is
 `{"version":1,"status":"failed","class":…,"message":…}`; a value JSON cannot carry (a cycle, a
 BigInt, a function) is
 `"status":"unserializable"` with a message, never a silent null — the value is walked before it is
@@ -179,7 +180,7 @@ program cannot authorize files or publish state by forging one. Failures carry a
 status rather than a class. `text` and `log` are kept even when the program later throws, and all
 of them are charged to the output budget before being appended.
 
-The receipt the interactive front ends show — the TUI's row, pager body and replay, and the ACP card text (each operation's command and arguments first, then the outputs, the staged-file rows and the program's return; a failed call leads with its failure facts, a stopped one with the stop) — is host-side display data — assembled from these facts and the session, and a replay re-reads the stored envelope's content-free `effects[]` ledger (an `outcome_unknown` effect keeps its "it may have run" sentence and qualifies the status) or, for a crash-recovered call, pages the journal's own plain-text receipt — and it never appears in the model's tool result; the `tuigate` capture leg greps the recorded provider request bodies for a runtime marker. The display capture is on for the two interactive front ends (the TUI and ACP sessions); `-p`, `moca execute` and the trust prompt leave it off.
+The receipt the interactive front ends show — the TUI's row, pager body and replay, and the ACP card text (each operation's command and bounded argument/reason preview first, then the staged-file outcome rows, the outputs with any deferred full arguments and reasons, the staged-file diffs and the program's return; a failed call leads with its failure facts, a stopped one with the stop, and a failure that is not a readable envelope still leads with its message) — is host-side display data — assembled from these facts and the session, and a replay re-reads the stored envelope's content-free `effects[]` ledger (an `outcome_unknown` effect keeps its "it may have run" sentence and qualifies the status) or, for a crash-recovered call, pages the journal's own plain-text receipt — and it never appears in the model's tool result; the `tuigate` capture leg greps the recorded provider request bodies for a runtime marker. The display capture is on for the two interactive front ends (the TUI and ACP sessions); `-p`, `moca execute` and the trust prompt leave it off.
 
 The bounds are build constants, not config keys; only `timeout_ms` changes the deadline (the 1–30 s
 band; the default is 10 s, so a supplied value can lower or raise it).

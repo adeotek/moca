@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"reflect"
@@ -28,9 +29,11 @@ type Result struct {
 	// CodemodeDisplay is the display-only trace of what the host observed
 	// around one codemode call. It is for the interactive front ends' display
 	// (the TUI's preview row and pager; the ACP card's receipt text), is never
-	// serialized (not into sessions, journals, sidecars or the ACP wire), and
-	// is nil unless the front end asked for it (tui.Run, ACP sessions) — the
-	// model-facing Content/Summary are unchanged by its presence.
+	// serialized as a field (not into sessions, journals, sidecars or the
+	// model result; the ACP card renders its facts into the card's text
+	// content), and is nil unless the front end asked for it (tui.Run, ACP
+	// sessions) — the model-facing Content/Summary are unchanged by its
+	// presence.
 	CodemodeDisplay *CodemodeDisplay `json:"-"`
 }
 
@@ -775,14 +778,10 @@ func appendNotice(res Result, toolName, key, notice string, newline bool) Result
 		return res
 	}
 	if toolName == "codemode" && strings.HasPrefix(strings.TrimSpace(res.Content), "{") {
-		var obj map[string]json.RawMessage
-		if err := json.Unmarshal([]byte(res.Content), &obj); err == nil {
-			if b, err := json.Marshal(strings.TrimSpace(notice)); err == nil {
-				obj[key] = b
-				if out, err := json.Marshal(obj); err == nil {
-					res.Content = string(out)
-					return res
-				}
+		if b, err := json.Marshal(strings.TrimSpace(notice)); err == nil {
+			if out, ok := insertJSONField(res.Content, key, b); ok {
+				res.Content = out
+				return res
 			}
 		}
 	}
@@ -792,6 +791,81 @@ func appendNotice(res Result, toolName, key, notice string, newline bool) Result
 		res.Content += notice
 	}
 	return res
+}
+
+// insertJSONField sets one member of a JSON object while keeping the existing
+// member order. The codemode envelope depends on that order: Value is the last
+// field on purpose so a head-capped view keeps the metadata first. A
+// map[string]json.RawMessage round-trip cannot be used here — encoding/json
+// sorts map keys, which moved "version" behind "value" on every metered call.
+// An object that carries "value" keeps it last even when the new member is
+// inserted.
+func insertJSONField(content, key string, value json.RawMessage) (string, bool) {
+	dec := json.NewDecoder(strings.NewReader(content))
+	tok, err := dec.Token()
+	if err != nil || tok != json.Delim('{') {
+		return "", false
+	}
+	type member struct {
+		key string
+		raw json.RawMessage
+	}
+	var members []member
+	replaced := false
+	for dec.More() {
+		kt, err := dec.Token()
+		if err != nil {
+			return "", false
+		}
+		k, ok := kt.(string)
+		if !ok {
+			return "", false
+		}
+		var raw json.RawMessage
+		if err := dec.Decode(&raw); err != nil {
+			return "", false
+		}
+		if k == key {
+			raw = value
+			replaced = true
+		}
+		members = append(members, member{k, raw})
+	}
+	if _, err := dec.Token(); err != nil { // the closing '}'
+		return "", false
+	}
+	if _, err := dec.Token(); err != io.EOF { // trailing data: not one object
+		return "", false
+	}
+	if !replaced {
+		members = append(members, member{key, value})
+	}
+	if key != "value" {
+		for i := 0; i < len(members)-1; i++ {
+			if members[i].key == "value" {
+				v := members[i]
+				copy(members[i:], members[i+1:])
+				members[len(members)-1] = v
+				break
+			}
+		}
+	}
+	var b strings.Builder
+	b.WriteByte('{')
+	for i, m := range members {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		kb, err := json.Marshal(m.key)
+		if err != nil {
+			return "", false
+		}
+		b.Write(kb)
+		b.WriteByte(':')
+		b.Write(m.raw)
+	}
+	b.WriteByte('}')
+	return b.String(), true
 }
 
 // runRecovered runs one tool call, turning a panic inside the tool into an

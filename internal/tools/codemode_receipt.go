@@ -100,7 +100,16 @@ func codemodeEnvelopeFailed(e CodemodeEnvelope) bool {
 // adds nothing.
 func CodemodeFailureFacts(content string) string {
 	e, ok := ParseCodemodeEnvelope(content)
-	if !ok || !codemodeEnvelopeFailed(e) {
+	if !ok {
+		return ""
+	}
+	return e.FailureFacts()
+}
+
+// FailureFacts is CodemodeFailureFacts for an envelope already parsed: one
+// json.Unmarshal serves both the failure facts and the program return.
+func (e CodemodeEnvelope) FailureFacts() string {
+	if !codemodeEnvelopeFailed(e) {
 		return ""
 	}
 	lines := []string{"failure:", "status: " + e.Status}
@@ -120,6 +129,11 @@ func CodemodeProgramReturn(content string) string {
 	if !ok {
 		return ""
 	}
+	return e.ProgramReturn()
+}
+
+// ProgramReturn is CodemodeProgramReturn for an envelope already parsed.
+func (e CodemodeEnvelope) ProgramReturn() string {
 	var parts []string
 	if len(e.Text) > 0 {
 		parts = append(parts, "text:\n"+strings.TrimRight(strings.Join(e.Text, "\n"), "\n"))
@@ -136,6 +150,23 @@ func CodemodeProgramReturn(content string) string {
 	return "program return:\n" + strings.Join(parts, "\n")
 }
 
+// codemodeFileRow is one staged file's outcome line: verb, path, status and
+// byte count.
+func codemodeFileRow(f DisplayFile) string {
+	verb := "replaced"
+	switch {
+	case f.Op == "edit":
+		verb = "edited"
+	case f.Op == "create" || f.Created:
+		verb = "created"
+	}
+	status := f.Status
+	if status == "" {
+		status = "unknown"
+	}
+	return fmt.Sprintf("%s %s · %s · %d bytes", verb, f.Path, status, f.Bytes)
+}
+
 // CodemodeFilesBlock is the staged-file outcomes section: the confirmed stage
 // rows, their verb and bytes, and the pre-rendered diff for an applied text
 // change. The diff is the display record's own generated hunk — printed,
@@ -147,23 +178,39 @@ func CodemodeFilesBlock(files []DisplayFile) string {
 		if i > 0 {
 			lines = append(lines, "")
 		}
-		verb := "replaced"
-		switch {
-		case f.Op == "edit":
-			verb = "edited"
-		case f.Op == "create" || f.Created:
-			verb = "created"
-		}
-		status := f.Status
-		if status == "" {
-			status = "unknown"
-		}
-		lines = append(lines, fmt.Sprintf("%s %s · %s · %d bytes", verb, f.Path, status, f.Bytes))
+		lines = append(lines, codemodeFileRow(f))
 		if f.Diff != "" {
 			lines = append(lines, strings.TrimRight(f.Diff, "\n"))
 		}
 	}
 	return strings.Join(lines, "\n")
+}
+
+// CodemodeFilesSummary is the files: header with one outcome row per staged
+// file and no diffs. The ACP receipt puts it before the outputs so every
+// outcome survives the head cap even when one diff is large; the diffs follow
+// the outputs (CodemodeFilesDiffs).
+func CodemodeFilesSummary(files []DisplayFile) string {
+	if len(files) == 0 {
+		return ""
+	}
+	lines := []string{"files:"}
+	for _, f := range files {
+		lines = append(lines, codemodeFileRow(f))
+	}
+	return strings.Join(lines, "\n")
+}
+
+// CodemodeFilesDiffs is each staged file's pre-rendered diff under its own
+// `diff <path>:` header, in landing order; empty when no file carries one.
+func CodemodeFilesDiffs(files []DisplayFile) string {
+	var parts []string
+	for _, f := range files {
+		if d := strings.TrimRight(f.Diff, "\n"); d != "" {
+			parts = append(parts, "diff "+f.Path+":\n"+d)
+		}
+	}
+	return strings.Join(parts, "\n\n")
 }
 
 // CodemodeOutcomeWord is an observed operation outcome in display words. A
