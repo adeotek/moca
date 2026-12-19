@@ -287,17 +287,43 @@ func TestAnthropicKeepalive(t *testing.T) {
 	if got["max_tokens"] != float64(1) {
 		t.Fatalf("max_tokens = %v, want 1", got["max_tokens"])
 	}
-	if _, has := got["thinking"]; has {
-		t.Fatalf("thinking must be omitted from the keepalive body: %v", got)
+	// H-1: the thinking parameters must be preserved verbatim — dropping them
+	// changes the cached request and would miss the cache being kept warm.
+	th, ok := got["thinking"].(map[string]any)
+	if !ok || th["type"] != "adaptive" {
+		t.Fatalf("adaptive thinking must be preserved in the keepalive body: %v", got)
 	}
-	if _, has := got["output_config"]; has {
-		t.Fatalf("output_config must be omitted with thinking disabled: %v", got)
+	oc, ok := got["output_config"].(map[string]any)
+	if !ok || oc["effort"] != "high" {
+		t.Fatalf("output_config must be preserved with thinking: %v", got)
 	}
 	if hdr.Get("x-api-key") != "k" || hdr.Get("anthropic-version") != "2023-06-01" {
 		t.Fatalf("headers = %v", hdr)
 	}
 	if u.Input != 5 || u.CacheRead != 1000 || u.Output != 1 {
 		t.Fatalf("usage = %+v, want input 5 cache_read 1000 output 1", u)
+	}
+}
+
+// H-1: budget-mode thinking needs max_tokens above budget_tokens, so it
+// cannot share the 1-token keepalive ceiling; the request is refused before
+// anything is sent.
+func TestAnthropicKeepaliveRefusesBudgetThinking(t *testing.T) {
+	var got map[string]any
+	srv := sseServer(t, 200, "", &got, nil)
+	defer srv.Close()
+	ad, ok := newAnthropic(Model{Provider: "anthropic", ID: "x", MaxOutput: 64000, ThinkingMode: "budget",
+		ThinkingLevelMap: map[llm.Effort]string{llm.EffortHigh: "high"}}, srv.URL, keyCred("k"), srv.Client()).(KeepaliveAdapter)
+	if !ok {
+		t.Fatal("the anthropic adapter must implement KeepaliveAdapter")
+	}
+	req := llm.Request{Model: "claude-x", System: "sys", MaxTokens: 8192, Effort: llm.EffortHigh,
+		Messages: []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{{Type: llm.BlockText, Text: "hi"}}}}}
+	if _, err := ad.Keepalive(context.Background(), req); !errors.Is(err, ErrKeepaliveUnsupported) {
+		t.Fatalf("err = %v, want ErrKeepaliveUnsupported", err)
+	}
+	if got != nil {
+		t.Fatalf("a budget-thinking keepalive must not send a request: %v", got)
 	}
 }
 

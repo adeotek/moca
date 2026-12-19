@@ -79,6 +79,26 @@ func TestStopReasonMaxSteps(t *testing.T) {
 	}
 }
 
+// M-4: a run wrapped up by a configured token/wall-clock budget reports
+// max_turns, like the step limit.
+func TestStopReasonBudget(t *testing.T) {
+	turn := toolTurn([2]string{"ls", `{}`})
+	turn = strings.Replace(turn, "data: [DONE]\n\n",
+		"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":200,\"completion_tokens\":5}}\n\ndata: [DONE]\n\n", 1)
+	s := newScript(t, turn, textTurn("budget wrap up"))
+	o := testOptions(t, s)
+	o.Config.Context.MaxInputTokens = 100
+	c := startClient(t, o)
+	sid := c.newSession(t.TempDir())
+	stop, err := c.prompt(sid, "go")
+	if err != nil {
+		t.Fatalf("err %+v", err)
+	}
+	if stop != stopMaxTurns {
+		t.Fatalf("stop %q, want %q", stop, stopMaxTurns)
+	}
+}
+
 // A run that fails answers -32603 carrying the error, never a stop reason.
 func TestPromptFailureIsInternal(t *testing.T) {
 	// A 200 that is not an SSE stream is not retryable (§8): the run fails at

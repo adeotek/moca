@@ -5,16 +5,25 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 
 	"github.com/adeotek/moca/internal/llm"
+	"github.com/adeotek/moca/internal/session"
 	"github.com/adeotek/moca/internal/tools"
 )
 
-const subdirHintMaxBytes = 16_384
+const (
+	subdirHintMaxBytes = 16_384
+	// subdirHintMaxRead caps how much of an instruction file is ever read into
+	// memory (the digest and truncation source); an oversized file cannot
+	// exhaust the process.
+	subdirHintMaxRead = 1 << 20
+)
 
 var subdirSkipDirs = map[string]bool{
 	".git": true, "node_modules": true, "vendor": true, ".venv": true,
@@ -22,6 +31,8 @@ var subdirSkipDirs = map[string]bool{
 }
 
 var subdirNames = []string{"AGENTS.override.md", "AGENTS.md", "CLAUDE.md"}
+
+var subdirHintHeaderRe = regexp.MustCompile(`^\[subdir instructions: (.+)\]$`)
 
 // subdirHintTracker delivers nested AGENTS/CLAUDE instructions on first touch
 // of a subdirectory, without ever touching the (cached) system prompt.
@@ -65,10 +76,19 @@ func newSubdirHintTracker(workdir string) *subdirHintTracker {
 		return t
 	}
 	t.seenDirs[t.root] = true // root instructions were loaded at startup
-	for _, name := range subdirNames {
-		if b, err := os.ReadFile(filepath.Join(t.root, name)); err == nil && len(b) > 0 {
+	// Seed the digest with the instruction file LoadInstructions actually
+	// loads at the root — AGENTS.md when it exists, else CLAUDE.md; the root
+	// loader never reads AGENTS.override.md, so its digest must not suppress a
+	// subdirectory copy.
+	for _, name := range []string{"AGENTS.md", "CLAUDE.md"} {
+		p := filepath.Join(t.root, name)
+		if info, err := os.Stat(p); err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		if b, ok := readHintFile(p); ok {
 			t.digests[digestHex(b)] = true
 		}
+		break
 	}
 	return t
 }
@@ -76,6 +96,65 @@ func newSubdirHintTracker(workdir string) *subdirHintTracker {
 func digestHex(b []byte) string {
 	h := sha256.Sum256(b)
 	return hex.EncodeToString(h[:])
+}
+
+// readHintFile reads a regular, non-empty instruction file, capped at
+// subdirHintMaxRead bytes: a FIFO or a huge file never blocks or inflates a
+// start.
+func readHintFile(path string) ([]byte, bool) {
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+		return nil, false
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, false
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, subdirHintMaxRead))
+	if err != nil || len(b) == 0 {
+		return nil, false
+	}
+	return b, true
+}
+
+// seedPrior marks directories and content digests already delivered by an
+// earlier session (the [subdir instructions: …] notices persisted in its tool
+// results), so a resumed session does not repeat a hint.
+func (t *subdirHintTracker) seedPrior(prior []session.Entry) {
+	if t.disabled {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, e := range prior {
+		if e.Type != session.TypeToolResult || e.ToolResult == nil || e.ToolResult.IsError {
+			continue
+		}
+		for _, line := range strings.Split(e.ToolResult.Content, "\n") {
+			m := subdirHintHeaderRe.FindStringSubmatch(strings.TrimRight(line, "\r"))
+			if m == nil {
+				continue
+			}
+			rel := filepath.Clean(filepath.FromSlash(strings.TrimSpace(m[1])))
+			if rel == "." || filepath.IsAbs(rel) || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				continue
+			}
+			if dir := filepath.Dir(filepath.Join(t.root, rel)); dir != t.root {
+				t.seenDirs[dir] = true
+			}
+			// Seed the digest too, matching the in-session dedupe: an
+			// identical file in another directory stays silent.
+			if resolved, err := filepath.EvalSymlinks(filepath.Join(t.root, rel)); err == nil {
+				if rr, err := filepath.Rel(t.root, resolved); err == nil && rr != ".." &&
+					!strings.HasPrefix(rr, ".."+string(filepath.Separator)) && !filepath.IsAbs(rr) {
+					if b, ok := readHintFile(resolved); ok {
+						t.digests[digestHex(b)] = true
+					}
+				}
+			}
+		}
+	}
 }
 
 // Check returns the first subdirectories' instruction hint for a tool call, or
@@ -122,20 +201,17 @@ func (t *subdirHintTracker) checkDir(dir string) string {
 			}
 			rrel, err := filepath.Rel(t.root, resolved)
 			if err != nil || rrel == ".." || strings.HasPrefix(rrel, ".."+string(filepath.Separator)) || filepath.IsAbs(rrel) {
-				// A symlink target outside the workdir: refuse this dir.
-				return ""
-			}
-			info, err := os.Stat(resolved)
-			if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+				// A symlink target outside the workdir: skip this candidate,
+				// not the whole directory/parent walk.
 				continue
 			}
-			b, err := os.ReadFile(resolved)
-			if err != nil || len(b) == 0 {
+			b, ok := readHintFile(resolved)
+			if !ok {
 				continue
 			}
 			d := digestHex(b)
 			if t.digests[d] {
-				return ""
+				continue
 			}
 			t.digests[d] = true
 			body := string(b)
@@ -166,6 +242,30 @@ func skipPath(root, dir string) bool {
 	return false
 }
 
+// resolveHintDir resolves symlinks on a directory path the same way the
+// tracker resolved its root, so a tool path through a symlinked workspace
+// (/tmp → /private/tmp on macOS) still maps inside the root. A path that does
+// not exist yet resolves its deepest existing ancestor.
+func resolveHintDir(p string) string {
+	clean := filepath.Clean(p)
+	if eval, err := filepath.EvalSymlinks(clean); err == nil {
+		return eval
+	}
+	rest := ""
+	cur := clean
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return clean
+		}
+		rest = filepath.Join(filepath.Base(cur), rest)
+		if eval, err := filepath.EvalSymlinks(parent); err == nil {
+			return filepath.Join(eval, rest)
+		}
+		cur = parent
+	}
+}
+
 func subdirCandidateDirs(root string, call llm.ToolCall) []string {
 	switch call.Name {
 	case "read", "edit", "write", "search", "ls":
@@ -187,7 +287,7 @@ func subdirCandidateDirs(root string, call llm.ToolCall) []string {
 		} else {
 			abs = filepath.Dir(abs) // a new file's parent is the touched dir
 		}
-		return []string{abs}
+		return []string{resolveHintDir(abs)}
 	case "shell":
 		var in struct {
 			Command string `json:"command"`
@@ -200,8 +300,53 @@ func subdirCandidateDirs(root string, call llm.ToolCall) []string {
 	return nil
 }
 
+// splitShellWords splits one simple command segment into words, honouring
+// single and double quotes and backslash escapes so `cd "dir with spaces"`
+// yields the whole path.
+func splitShellWords(s string) []string {
+	var words []string
+	var cur strings.Builder
+	inWord := false
+	var quote rune
+	escaped := false
+	for _, r := range s {
+		switch {
+		case escaped:
+			cur.WriteRune(r)
+			escaped = false
+			inWord = true
+		case r == '\\' && quote != '\'':
+			escaped = true
+			inWord = true
+		case quote != 0:
+			if r == quote {
+				quote = 0
+			} else {
+				cur.WriteRune(r)
+			}
+		case r == '\'' || r == '"':
+			quote = r
+			inWord = true
+		case r == ' ' || r == '\t' || r == '\r':
+			if inWord {
+				words = append(words, cur.String())
+				cur.Reset()
+				inWord = false
+			}
+		default:
+			cur.WriteRune(r)
+			inWord = true
+		}
+	}
+	if inWord {
+		words = append(words, cur.String())
+	}
+	return words
+}
+
 // shellCDDirs scans simple `cd <dir>` segments (ignoring `-` and flags) and
-// returns each resolved directory the command changes into.
+// returns each resolved directory the command changes into. A subshell or
+// compound opener (`(cd sub && ...)`, `{ cd sub; ... }`) is stripped first.
 func shellCDDirs(root, command string) []string {
 	segs := strings.FieldsFunc(command, func(r rune) bool {
 		return r == ';' || r == '\n'
@@ -231,7 +376,9 @@ func shellCDDirs(root, command string) []string {
 	cwd := root
 	var out []string
 	for _, part := range parts {
-		fields := strings.Fields(strings.TrimSpace(part))
+		trimmed := strings.TrimSpace(part)
+		trimmed = strings.TrimSpace(strings.TrimLeft(trimmed, "({"))
+		fields := splitShellWords(trimmed)
 		if len(fields) == 0 || fields[0] != "cd" {
 			continue
 		}
@@ -240,7 +387,7 @@ func shellCDDirs(root, command string) []string {
 			if f == "-" || strings.HasPrefix(f, "-") {
 				continue
 			}
-			target = strings.Trim(f, `"'`)
+			target = f
 			break
 		}
 		if target == "" {
@@ -249,7 +396,7 @@ func shellCDDirs(root, command string) []string {
 		if !filepath.IsAbs(target) {
 			target = filepath.Join(cwd, target)
 		}
-		cwd = filepath.Clean(target)
+		cwd = resolveHintDir(target)
 		out = append(out, cwd)
 	}
 	return out

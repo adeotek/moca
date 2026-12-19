@@ -149,7 +149,7 @@ func mcpIndexRead(call llm.ToolCall) bool {
 // for the whole call: a stage or effect that cannot record itself refuses
 // before writing or running.
 func (a *Agent) withSubdirHint(call llm.ToolCall, res tools.Result) tools.Result {
-	if a.subdirHints != nil && !res.IsError {
+	if a.subdirHints != nil && a.opts.Env != nil && a.opts.Env.Trusted && !res.IsError {
 		if hint := a.subdirHints.Check(call); hint != "" {
 			res = tools.AppendNotice(res, call.Name, "subdirHint", hint)
 		}

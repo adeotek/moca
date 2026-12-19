@@ -82,6 +82,7 @@ func TestOutcomeKind(t *testing.T) {
 		{Outcome{}, nil, "done"},
 		{Outcome{MaxSteps: true}, nil, "max_steps"},
 		{Outcome{Stuck: true}, nil, "stuck"},
+		{Outcome{Budget: true}, nil, "budget"},
 		{Outcome{}, context.Canceled, "interrupted"},
 		{Outcome{}, errors.New("x"), "error"},
 	}

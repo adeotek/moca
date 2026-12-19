@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/adeotek/moca/internal/compact"
+	"github.com/adeotek/moca/internal/llm"
 	"github.com/adeotek/moca/internal/session"
 	"github.com/adeotek/moca/internal/tools"
 )
@@ -46,7 +47,42 @@ type agedCand struct {
 var (
 	exitSuffixRe    = regexp.MustCompile(`\[exit (\d+)\]\s*$`)
 	timeoutSuffixRe = regexp.MustCompile(`\[(timed out[^\]]*)\]\s*$`)
+	noticeLineRe    = regexp.MustCompile(`^\[(meter|hint): .*\]$`)
+	subdirHintRe    = regexp.MustCompile(`^\[subdir instructions: .*\]$`)
 )
+
+// stripTrailingNotices removes harness-appended notices ([meter: …],
+// [hint: …], and a trailing multi-line [subdir instructions: …] block) from
+// the end of a tool result, so the tool's own status line stays last and the
+// pruned stub reports the real exit status and output tail.
+func stripTrailingNotices(content string) string {
+	t := strings.TrimRight(content, " 	\r\n")
+	for {
+		lines := strings.Split(t, "\n")
+		n := len(lines)
+		for n > 0 && noticeLineRe.MatchString(lines[n-1]) {
+			n--
+		}
+		lines = lines[:n]
+		// A subdir instructions block starts at its header line and its file
+		// body runs to the end of the result.
+		cut := -1
+		for i := n - 1; i >= 0; i-- {
+			if subdirHintRe.MatchString(lines[i]) {
+				cut = i
+				break
+			}
+		}
+		if cut >= 0 {
+			lines = lines[:cut]
+		}
+		next := strings.TrimRight(strings.Join(lines, "\n"), " 	\r\n")
+		if next == t {
+			return t
+		}
+		t = next
+	}
+}
 
 func contentLines(s string) int {
 	if s == "" {
@@ -82,14 +118,15 @@ func formatPrunedStub(name string, input json.RawMessage, content, spillNote str
 		}
 		_ = json.Unmarshal(input, &in)
 		cmd := headRunes(stubOneLine(in.Command), 80)
-		body := content
+		clean := stripTrailingNotices(content)
+		body := clean
 		exit := "[exit ?]"
-		if m := exitSuffixRe.FindStringSubmatch(content); m != nil {
+		if m := exitSuffixRe.FindStringSubmatch(clean); m != nil {
 			exit = "[exit " + m[1] + "]"
-			body = content[:len(content)-len(m[0])]
-		} else if m := timeoutSuffixRe.FindStringSubmatch(content); m != nil {
+			body = clean[:len(clean)-len(m[0])]
+		} else if m := timeoutSuffixRe.FindStringSubmatch(clean); m != nil {
 			exit = "[" + m[1] + "]"
-			body = content[:len(content)-len(m[0])]
+			body = clean[:len(clean)-len(m[0])]
 		}
 		extra := ""
 		if exit != "[exit 0]" {
@@ -108,7 +145,8 @@ func formatPrunedStub(name string, input json.RawMessage, content, spillNote str
 		if target == "" {
 			target = "."
 		}
-		return fmt.Sprintf("[pruned search: '%s' in %s -> %d lines | %s]", stubOneLine(in.Pattern), target, contentLines(content), spillNote)
+		return fmt.Sprintf("[pruned search: '%s' in %s -> %d lines | %s]",
+			headRunes(stubOneLine(in.Pattern), 80), headRunes(stubOneLine(target), 80), contentLines(content), spillNote)
 	default:
 		var in struct {
 			Path string `json:"path"`
@@ -122,8 +160,21 @@ func formatPrunedStub(name string, input json.RawMessage, content, spillNote str
 		if target == "" {
 			target = "?"
 		}
-		return fmt.Sprintf("[pruned %s: %s (%d lines) | %s]", name, stubOneLine(target), contentLines(content), spillNote)
+		return fmt.Sprintf("[pruned %s: %s (%d lines) | %s]", name, headRunes(stubOneLine(target), 80), contentLines(content), spillNote)
 	}
+}
+
+// lastPriorTurnAt is the time of the last assistant message in a resumed
+// transcript, so the cold-cache elision gate knows how stale the cache is on
+// the first turn after a resume.
+func lastPriorTurnAt(prior []session.Entry) time.Time {
+	var at time.Time
+	for _, e := range prior {
+		if e.Type == session.TypeMessage && e.Message != nil && e.Message.Role == llm.RoleAssistant && !e.Time.IsZero() {
+			at = e.Time
+		}
+	}
+	return at
 }
 
 // agedResults returns older completed results beyond the protected suffix:

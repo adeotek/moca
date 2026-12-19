@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -20,10 +21,17 @@ type Adapter interface {
 }
 
 // KeepaliveAdapter is the optional cache-refresh seam: it re-sends a cached
-// request with a 1-token output ceiling (no thinking) and returns the usage.
+// request with a 1-token output ceiling and returns the usage. The request's
+// thinking parameters are kept verbatim so the prompt-cache key is unchanged;
+// a request that cannot take a 1-token ceiling returns ErrKeepaliveUnsupported.
 type KeepaliveAdapter interface {
 	Keepalive(ctx context.Context, req llm.Request) (llm.Usage, error)
 }
+
+// ErrKeepaliveUnsupported is returned by Keepalive when the request's
+// parameters cannot be re-sent with a 1-token ceiling without changing its
+// prompt-cache key (anthropic budget-mode thinking).
+var ErrKeepaliveUnsupported = errors.New("keepalive unsupported for this request")
 
 type Credential struct {
 	Token   string

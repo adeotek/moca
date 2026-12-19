@@ -187,6 +187,11 @@ func TestMetricsContextAndTimeouts(t *testing.T) {
 		{ID: "r2", Type: session.TypeToolResult, ToolResult: &llm.ToolResult{
 			CallID: "c2", Content: "x [timed out after 30s — process group killed]", IsError: true}},
 		asstUsage(1000, 3000), // prompt 4000
+		// An assistant turn without usage and a read result that merely
+		// mentions the timeout marker must not skew the metrics.
+		{Type: session.TypeMessage, Message: &llm.Message{Role: llm.RoleAssistant}},
+		toolUse("c5", "read", `{"path":"shell.go"}`),
+		toolResult("r5", "c5", `return "[timed out after "`),
 		toolUse("c3", "edit", `{"path":"a.go"}`),
 		toolResult("r3", "c3", "changed lines 1-2"),
 		toolUse("c4", "shell", `{"command":"sleep   30"}`),

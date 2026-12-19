@@ -1361,14 +1361,15 @@ CV 1.1%; candidate 38,303–41,724, CV 2.8%; n=9 candidate mean 39,912, +4.9%); 
 **`longrun` 5/6.** `n6#6` failed the checker with `no TestSummary in internal/ledger`: the model
 named its tests `TestSummaryGrouping`/`TestSummarySort`/… and `TestRenderSummaryTable`/… while
 the fixture spec (`test/evals/longrun/fixture/docs/spec.md:208-211`) mandates `TestSummary` and
-`TestRenderSummary` — a model miss, not a checker bug (kept at
-`~/.hermes/cache/scratch/moca-eval-longrun.Qjy9Eu`).
+`TestRenderSummary` — a model miss, not a checker bug (kept in the run's local scratch directory).
 
 **The corpus never reached the context-pressure paths.** Across both labels no transcript has a
 `pruned ` stub or a `compaction` entry, and the meter lines top out at `ctx 30.8K/1000K`
 (`v094-meter`) and `ctx 33.9K/1000K` (`v094-meter-n6`) — 3.4% of the model's 1000K window. The
-elision gate is `max(25K, ctx/4)` (= 250K at this window) and compaction fires at 80% (800K), so
-neither can fire in this corpus; only the PR B edit-diff cap (`largefile`) is actually exercised.
+elision gate is `max(25K, ContextTokens()/4)` — with ctx at 33.9K that is 25K because it is a quarter
+of the *current context*, not of the model's 1000K window — and compaction fires at 80% of the
+effective window (800K), so neither can fire in this corpus; only the PR B edit-diff cap
+(`largefile`) is actually exercised.
 
 **Is the train better?** On this corpus: **no measured net token-efficiency win** — 0.92
 [0.81, 1.08] for A–C at n=3, 0.99 [0.80, 1.28] for the seven-scenario A–F subset at n=6, pass

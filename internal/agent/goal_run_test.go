@@ -336,6 +336,23 @@ func TestGoalMaxStepsNeverReviews(t *testing.T) {
 	}
 }
 
+// A budget-wrapped round pauses without a review call.
+func TestGoalBudgetNeverReviews(t *testing.T) {
+	s := newScript(t, toolTurnUsage(200, 0, [2]string{"ls", `{}`}), textTurn("budget wrap up"))
+	a, _, _ := startTest(t, s, 40)
+	a.opts.Config.Context.MaxInputTokens = 100
+	out, err := a.StartGoal(context.Background(), "objective")
+	if err != nil || !out.Budget {
+		t.Fatalf("%+v %v", out, err)
+	}
+	if len(reviewBodies(s)) != 0 {
+		t.Fatal("a budget-wrapped round must not be reviewed")
+	}
+	if g, _ := a.Goal(); g.Status != session.GoalPaused || !strings.Contains(g.Reason, "budget") {
+		t.Fatalf("goal %+v", g)
+	}
+}
+
 // A stuck round (the same failing call repeated) pauses without a review.
 func TestGoalStuckNeverReviews(t *testing.T) {
 	fail := toolTurn([2]string{"read", `{"path":"nope"}`})

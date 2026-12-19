@@ -31,8 +31,6 @@ func fmtK(n int) string {
 	return fmt.Sprintf("%.1fK", float64(n)/1000)
 }
 
-func fmtDur(d time.Duration) string { return fmtElapsed(d) }
-
 func fmtElapsed(d time.Duration) string {
 	if d < time.Hour {
 		return fmt.Sprintf("%.1f min", d.Minutes())
@@ -40,6 +38,16 @@ func fmtElapsed(d time.Duration) string {
 	h := int(d / time.Hour)
 	m := int((d % time.Hour) / time.Minute)
 	return fmt.Sprintf("%dh %02dm", h, m)
+}
+
+// fmtBudgetPair renders an elapsed/ceiling pair in one unit system: the
+// compact minute form below an hour and the hour-minute form from an hour up
+// (a 2 h ceiling never prints as "120.0 min" beside a "1h 05m" elapsed).
+func fmtBudgetPair(elapsed, ceiling time.Duration) string {
+	if ceiling < time.Hour && elapsed < time.Hour {
+		return fmt.Sprintf("%.1f/%.1f min", elapsed.Minutes(), ceiling.Minutes())
+	}
+	return fmtElapsed(elapsed) + " / " + fmtElapsed(ceiling)
 }
 
 // meterLine renders the factual [meter: …] line for a batch. Deterministic
@@ -62,7 +70,7 @@ func meterLine(st meterState) string {
 		parts = append(parts, fmt.Sprintf("budget in %s/%s", fmtK(st.Input), fmtK(st.MaxInput)))
 	}
 	if st.MaxWall > 0 {
-		parts = append(parts, fmt.Sprintf("budget %.1f/%.1f min", st.Elapsed.Minutes(), float64(st.MaxWall)/60))
+		parts = append(parts, "budget "+fmtBudgetPair(st.Elapsed, time.Duration(st.MaxWall)*time.Second))
 	}
 	return "[meter: " + strings.Join(parts, " · ") + "]"
 }

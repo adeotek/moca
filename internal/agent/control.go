@@ -140,11 +140,22 @@ func (a *Agent) restoreModel(q string, e llm.Effort) error {
 // applyModel makes the switch SetModel and restoreModel have checked: the
 // previous pair is restored if the new model does not resolve.
 func (a *Agent) applyModel(q string, e llm.Effort) error {
+	a.mu.Lock()
 	prev, prevAd, prevE := a.model, a.adapter, a.effort
+	a.mu.Unlock()
 	if err := a.setModel(q, e); err != nil {
+		a.mu.Lock()
 		a.model, a.adapter, a.effort = prev, prevAd, prevE
+		a.mu.Unlock()
 		return err
 	}
+	// A new model has its own cache and its own keepalive compatibility: a
+	// refusal (or a cached request) from the old model must not carry over.
+	a.mu.Lock()
+	a.keepaliveOff = false
+	a.lastReq = llm.Request{}
+	a.lastCacheTokens, a.lastUncachedTokens = 0, 0
+	a.mu.Unlock()
 	a.recordModel()
 	return nil
 }

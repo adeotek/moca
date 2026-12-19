@@ -984,7 +984,7 @@ func coerceInputForStruct(input json.RawMessage, typ reflect.Type) json.RawMessa
 		s = strings.TrimSpace(s)
 		switch ft.Kind() {
 		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-			n, err := strconv.ParseInt(s, 10, 64)
+			n, err := strconv.ParseInt(s, 10, ft.Bits())
 			if err != nil {
 				continue
 			}

@@ -242,8 +242,8 @@ func TestEditCapsLargeDiff(t *testing.T) {
 	if r.IsError {
 		t.Fatalf("edit failed: %s", r.Content)
 	}
-	if len(r.Content) > editMaxOutput+600 {
-		t.Fatalf("model-facing edit content is %d bytes, want <= %d", len(r.Content), editMaxOutput+600)
+	if len(r.Content) > editMaxOutput {
+		t.Fatalf("model-facing edit content is %d bytes, want <= %d", len(r.Content), editMaxOutput)
 	}
 	if !strings.Contains(r.Content, "changed lines ") {
 		t.Fatalf("content lost the changed-lines summary: %q", r.Content[:min(len(r.Content), 200)])

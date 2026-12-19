@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/adeotek/moca/internal/llm"
 	"github.com/adeotek/moca/internal/provider"
 )
 
@@ -24,6 +25,28 @@ func shouldWarmCache(m provider.Model, cachedTokens, uncachedTokens int, spentUS
 	missSavings := missFull - hitCost
 	warmCost := max(hitCost+float64(uncachedTokens)*m.Cost.Input/1e6+m.Cost.Output/1e6, observedWarmUSD)
 	return warmCost < missSavings && spentUSD+warmCost <= missSavings
+}
+
+// recordCacheAccounting splits a completed turn's prompt usage for the
+// keepalive economics: tokens the turn just wrote to the cache are warm for
+// the next request; only input read outside the cache stays uncached. A
+// no-cache-write request (a compaction summary) leaves its writes cold.
+func recordCacheAccounting(u llm.Usage, noCacheWrite bool) (cached, uncached int) {
+	cached, uncached = u.CacheRead, u.Input
+	if noCacheWrite {
+		uncached += u.CacheWrite
+	} else {
+		cached += u.CacheWrite
+	}
+	return cached, uncached
+}
+
+// keepaliveUnsupported reports whether the request cannot be re-sent with a
+// 1-token ceiling without changing its prompt-cache key: budget-mode thinking
+// requires max_tokens above budget_tokens, so the refresh is skipped rather
+// than sent with thinking stripped.
+func keepaliveUnsupported(m provider.Model, req llm.Request) bool {
+	return m.ThinkingMode == "budget" && req.Effort != llm.EffortOff && m.BudgetTokens(req.MaxTokens, req.Effort) > 0
 }
 
 func (a *Agent) keepaliveWait(d time.Duration) <-chan time.Time {
@@ -47,7 +70,8 @@ func (a *Agent) startKeepalive(ctx context.Context) func() {
 		return noop
 	}
 	a.mu.Lock()
-	if a.keepaliveOff || a.lastReq.Model == "" || a.lastCacheTokens <= 0 {
+	model := a.model
+	if a.keepaliveOff || a.lastReq.Model == "" || a.lastCacheTokens <= 0 || keepaliveUnsupported(model, a.lastReq) {
 		a.mu.Unlock()
 		return noop
 	}
@@ -58,6 +82,7 @@ func (a *Agent) startKeepalive(ctx context.Context) func() {
 	if lastTurn.IsZero() {
 		lastTurn = a.clock()()
 	}
+	kaCtx, kaCancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	var once sync.Once
 	var wg sync.WaitGroup
@@ -75,14 +100,17 @@ func (a *Agent) startKeepalive(ctx context.Context) func() {
 			select {
 			case <-done:
 				return
-			case <-ctx.Done():
+			case <-kaCtx.Done():
 				return
 			case <-ch:
 			}
-			if !shouldWarmCache(a.model, cached, uncached, spent, observedWarm) {
+			if !shouldWarmCache(model, cached, uncached, spent, observedWarm) {
 				return
 			}
-			u, err := ka.Keepalive(ctx, req)
+			// Anchor the next tick to the pre-request time so a slow HTTP
+			// round-trip cannot push the refresh past the cache TTL.
+			started := a.clock()()
+			u, err := ka.Keepalive(kaCtx, req)
 			if err != nil {
 				var he *provider.HTTPError
 				if errors.As(err, &he) && (he.Status == 400 || he.Status == 404 || he.Status == 422) {
@@ -92,7 +120,7 @@ func (a *Agent) startKeepalive(ctx context.Context) func() {
 				}
 				return
 			}
-			cost := a.model.CostOf(u)
+			cost := model.CostOf(u)
 			a.mu.Lock()
 			a.usage, a.cost = a.usage.Add(u), a.cost+cost
 			a.mu.Unlock()
@@ -105,11 +133,14 @@ func (a *Agent) startKeepalive(ctx context.Context) func() {
 			if cost > observedWarm {
 				observedWarm = cost
 			}
-			next = a.clock()().Add(interval)
+			next = started.Add(interval)
 		}
 	}()
 	return func() {
-		once.Do(func() { close(done) })
+		once.Do(func() {
+			close(done)
+			kaCancel() // abort an in-flight HTTP request / SSE read
+		})
 		wg.Wait()
 	}
 }

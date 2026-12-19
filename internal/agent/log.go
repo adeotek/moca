@@ -37,6 +37,8 @@ func outcomeKind(out Outcome, err error) string {
 		return "max_steps"
 	case out.Stuck:
 		return "stuck"
+	case out.Budget:
+		return "budget"
 	}
 	return "done"
 }

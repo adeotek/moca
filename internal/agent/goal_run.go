@@ -97,6 +97,9 @@ func (a *Agent) runGoalLoop(ctx context.Context, prompt string, o RunOpts) (out 
 		if out.MaxSteps || out.Stuck {
 			return out, a.pauseJoined(g.ID, "the run ended at its step or stuck limit — /goal resume continues from the current state", err)
 		}
+		if out.Budget {
+			return out, a.pauseJoined(g.ID, "the run reached its configured budget — /goal resume continues from the current state", err)
+		}
 		// Review BEFORE enforcing the round cap: the eighth continuation
 		// still gets its completion check.
 		verdict, rerr := a.reviewGoal(ctx, g)

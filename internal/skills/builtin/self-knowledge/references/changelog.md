@@ -4,13 +4,15 @@
 
 ### Context and tool efficiency
 
-- **Large edit diffs are capped for the model** (`internal/tools/edit.go`): diffs over 8 000 bytes are
-  truncated with the full diff spilled and a pointer note appended; `Result.Detail` keeps the
-  previous 30 000-byte cap, and the changed-lines summary stays.
+- **Large edit diffs are capped for the model** (`internal/tools/edit.go`): the whole model-facing
+  result stays within 8 000 bytes — the diff is truncated with the full diff spilled and a pointer
+  note appended; `Result.Detail` (the TUI detail) is now capped at 30 000 bytes, and the
+  changed-lines summary stays.
 - **Elision works in a single-prompt run** (`internal/agent/elision.go`): the aging window is the
   newest three tool-result batches instead of two user turns, stubs name the shell command/exit/
-  line count (or search/read target) and the spill pointer, and a cold prompt cache (5 minutes
-  without a request) lowers the unforced aged gate to 16K tokens.
+  line count (or search/read target) and the spill pointer — trailing harness notices are stripped
+  before parsing the exit line — and a cold prompt cache (5 minutes without a request; seeded from
+  the last assistant turn on resume) lowers the unforced aged gate to 16K tokens.
 - **Summarizer failures no longer abort the turn** (`internal/agent/compaction.go`): a failed
   auto-compaction emits a warning, arms an escalating 60 s/300 s/900 s cooldown and falls back to
   deterministic compaction above the hard ceiling.
@@ -26,13 +28,18 @@
   `"context": { "meter": false }`.
 - **Opt-in run budgets** (`context.maxInputTokens`, `context.maxWallSeconds`, default 0/off):
   reaching either between batches wraps the run up cleanly with a warning, a budget meter segment
-  and `Outcome.Budget`, and `-p` exits 3.
+  and `Outcome.Budget`, and `-p` exits 3 (`/goal` pauses on it, ACP reports `max_turns`, the run-end
+  log says `budget`, and wall-clock values print in one unit system).
 - **Progressive subdirectory instructions** (`internal/agent/subdir_hints.go`): first touch of a
-  subdirectory appends one hash-deduped, 16K-capped `AGENTS.override.md`/`AGENTS.md`/`CLAUDE.md`
-  hint to the tool result (never the system prompt), with symlink containment and home/root disable.
+  subdirectory in a trusted workdir appends one hash-deduped, 16K-capped
+  `AGENTS.override.md`/`AGENTS.md`/`CLAUDE.md` hint to the tool result (never the system prompt),
+  with symlink containment, home/root disable, bounded regular-file reads, `(cd …)`/quoted-path
+  shell parsing, and resumed sessions seeded from their prior hints.
 - **Anthropic prompt-cache keepalive** (`context.cacheKeepaliveSeconds`, default 240 s; `internal/agent/keepalive.go`):
   a cost-bounded background refresh keeps an ephemeral cache warm during long blocking shell/codemode
-  calls (1-token request, thinking omitted), stopping on tool end, cache miss or HTTP 400/404/422.
+  calls (1-token request with the request's own thinking parameters preserved; budget-mode thinking
+  skipped), cancelling an in-flight refresh on tool end and stopping on a cache miss or HTTP
+  400/404/422; `cache_write` tokens count as warm for the next request.
 
 ## v0.9.3 (2026-12-17)
 
