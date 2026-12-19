@@ -148,9 +148,18 @@ func mcpIndexRead(call llm.ToolCall) bool {
 // effect. In on mode the outer tool is codemode and the journal is required
 // for the whole call: a stage or effect that cannot record itself refuses
 // before writing or running.
+func (a *Agent) withSubdirHint(call llm.ToolCall, res tools.Result) tools.Result {
+	if a.subdirHints != nil && !res.IsError {
+		if hint := a.subdirHints.Check(call); hint != "" {
+			res = tools.AppendNotice(res, call.Name, "subdirHint", hint)
+		}
+	}
+	return res
+}
+
 func (a *Agent) runTool(ctx context.Context, call llm.ToolCall, use session.Entry) (tools.Result, *session.Journal) {
 	if (!a.codemode || call.Name != "codemode") && (!tools.IsMutatingTool(call.Name) || mcpIndexRead(call)) {
-		return a.opts.Tools.Run(ctx, a.opts.Env, call), nil
+		return a.withSubdirHint(call, a.opts.Tools.Run(ctx, a.opts.Env, call)), nil
 	}
 	j, ordinal, jerr := a.openCallJournal(use)
 	if jerr != nil {
@@ -173,7 +182,7 @@ func (a *Agent) runTool(ctx context.Context, call llm.ToolCall, use session.Entr
 		a.opts.Env.JournalRequired = false
 		a.opts.Env.Effect = tools.EffectIdentity{}
 	}()
-	return a.opts.Tools.Run(ctx, a.opts.Env, call), j
+	return a.withSubdirHint(call, a.opts.Tools.Run(ctx, a.opts.Env, call)), j
 }
 
 // reconcileJournal runs before session.Repair on a second-process resume. It
