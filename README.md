@@ -171,7 +171,7 @@ No API key and no model list: moca asks the server (`/api/tags`, `/api/show`) wh
 
 VS Code (any ACP client extension) and Paseo take the same command line: `moca acp`. Optional flags apply to every session the editor opens: `--model provider/model`, `--effort <level>`, `--mode ask|auto|yolo|plan` (the legacy `default` is accepted as `ask`), `--approve` / `--no-approve`. By default a folder you already answered in moca's TUI trust prompt keeps that answer; any other folder the editor opens is trusted (project rules, AGENTS.md, project skills/prompts and project MCP servers apply).
 
-What you get: streamed replies and thinking, tool calls with diffs, approval prompts, cancel, the permission-mode picker, the model and effort pickers, your prompt templates and skills in the `/` menu, session titles, context-usage and compaction info, warnings as notices (where the editor supports them), and session history: reopen, resume, close and delete past moca sessions of the folder. Not supported: images, editor-provided MCP servers (configure them in moca), and TUI-only commands (`/compact`, `/undo`, …).
+What you get: streamed replies and thinking, tool calls with diffs, codemode receipts, approval prompts, cancel, the permission-mode picker, the model and effort pickers, your prompt templates and skills in the `/` menu, session titles, context-usage and compaction info, warnings as notices (where the editor supports them), and session history: reopen, resume, close and delete past moca sessions of the folder. Not supported: images, editor-provided MCP servers (configure them in moca), and TUI-only commands (`/compact`, `/undo`, …).
 
 ## Debugging / logs
 
@@ -314,9 +314,11 @@ written, so a crash is a recorded fact rather than a guess.
 
 Each call lands in the transcript as one numbered receipt — a one-row summary and a pager body with
 the full call detail you can open and search — and the receipt is rebuilt (without the live
-detail) when you resume the session. The receipt is host-observed facts only: the program's tool result
-is what the guest returned, so the display trace never enters the model's prompt or the session file — it is
-memory-only, and the receipt is rebuilt from the persisted envelope.
+detail) when you resume the session. In `moca acp` the tool-call card carries the same receipt;
+a session reopened by the editor falls back to the result envelope. The receipt is host-observed
+facts only: the program's tool result is what the guest returned, so the display trace never enters
+the model's prompt or the session file — it is memory-only, and the receipt is rebuilt from the
+persisted envelope.
 
 **Measured** (2026-12, 336 sessions, $6.66, both arms identical except the switch, 70–98 runs per arm
 per scenario):

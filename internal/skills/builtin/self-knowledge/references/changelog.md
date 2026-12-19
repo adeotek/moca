@@ -29,6 +29,18 @@
 - **Docs:** the live benchmark dashboard is linked from `README.md` and `docs/BENCHMARKS.md`
   ([adeotek.github.io/coding-agent-bench](https://adeotek.github.io/coding-agent-bench/index.html)).
 
+### Review passes
+
+- **Branch review closed:** a 9-finding codemode ACP receipt review (H-1, M-1–M-4, L-1–L-4) is
+  fixed with regression tests — a notice (`meter`/`hint`) inserted without re-ordering the
+  envelope (`version` first, `value` last), bounded `args:`/`reason:` previews with the full copy
+  deferred to the outputs block and `output #n (partial):` for an unknown-outcome shell command,
+  staged-file rows before the outputs with their diffs after them, non-envelope failures and
+  record-only stops still leading with their facts, `codemodeError.Value` last, an end-to-end
+  ACP live-receipt and `session/load` replay test, the pure-local null receipt line
+  (`computed locally (0 host calls)`) and the shared envelope reader. The review report was
+  never tracked and is not cited; findings live in SPECS §15 and this changelog.
+
 ## v0.9.4 (2026-12-19)
 
 ### Context and tool efficiency
