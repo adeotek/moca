@@ -486,6 +486,33 @@ func TestFormatPrunedStubStripsHarnessNotices(t *testing.T) {
 	}
 }
 
+// M-1: a command's stdout line matching [subdir instructions: …] above
+// [exit N] is output, not a trailing notice — the exit line must survive.
+func TestFormatPrunedStubKeepsExitAboveSubdirLikeStdout(t *testing.T) {
+	note := "[output saved to /tmp/p.txt — read it]"
+	in := json.RawMessage(`{"command":"cat AGENTS.md"}`)
+	content := "before\n[subdir instructions: sub/AGENTS.md]\nrule body\n[exit 0]\n[meter: batch 1/10]"
+	stub := formatPrunedStub("shell", in, content, note)
+	if !strings.Contains(stub, "-> [exit 0], 3 lines |") {
+		t.Fatalf("shell stub lost its exit line to stdout: %q", stub)
+	}
+	if strings.Contains(stub, "last:") || strings.Contains(stub, "meter") {
+		t.Fatalf("stub reported a failure or leaked a notice: %q", stub)
+	}
+	// A real trailing notice after the status line still strips, and search /
+	// read stubs count lines without the notice (L-3).
+	hinted := "a\nb\n[exit 0]\n[subdir instructions: sub/AGENTS.md]\nSUB RULE\n[meter: batch 1/10]"
+	stub = formatPrunedStub("shell", in, hinted, note)
+	if !strings.Contains(stub, "-> [exit 0], 2 lines |") || strings.Contains(stub, "SUB RULE") {
+		t.Fatalf("trailing notice not stripped: %q", stub)
+	}
+	search := formatPrunedStub("search", json.RawMessage(`{"pattern":"TODO"}`),
+		"a\nb\n[meter: batch 1/10]\n[subdir instructions: sub/AGENTS.md]\nRULE\n", note)
+	if !strings.Contains(search, "2 lines") {
+		t.Fatalf("search stub counted trailing notices: %q", search)
+	}
+}
+
 // L-1: search pattern and default target are capped like the shell command.
 func TestFormatPrunedStubCapsSearchAndTarget(t *testing.T) {
 	long := strings.Repeat("p", 200)

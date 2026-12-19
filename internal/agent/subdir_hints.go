@@ -62,17 +62,18 @@ func newSubdirHintTracker(workdir string) *subdirHintTracker {
 		root = eval
 	}
 	t.root = filepath.Clean(root)
-	// Security containment: home is not a project, and / is never one.
+	// Security containment: home is not a project, and no filesystem root
+	// (/ on Unix, a drive or UNC root on Windows) is one.
 	if home, err := os.UserHomeDir(); err == nil {
 		if eval, err := filepath.EvalSymlinks(home); err == nil {
 			home = eval
 		}
-		if t.root == filepath.Clean(home) || t.root == string(filepath.Separator) {
+		if t.root == filepath.Clean(home) || isRootDir(t.root) {
 			t.disabled = true
 			return t
 		}
 	}
-	if t.root == string(filepath.Separator) {
+	if isRootDir(t.root) {
 		t.disabled = true
 		return t
 	}
@@ -92,6 +93,13 @@ func newSubdirHintTracker(workdir string) *subdirHintTracker {
 		break
 	}
 	return t
+}
+
+// isRootDir reports whether path is a filesystem root: `/` on Unix, `C:\` or
+// a UNC root on Windows. A root's directory is itself, which is true of no
+// other cleaned path.
+func isRootDir(path string) bool {
+	return filepath.Dir(path) == path
 }
 
 func digestHex(b []byte) string {
@@ -121,24 +129,48 @@ func readHintFile(path string) ([]byte, bool) {
 
 // seedPrior marks directories and content digests already delivered by an
 // earlier session (the [subdir instructions: …] notices persisted in its tool
-// results), so a resumed session does not repeat a hint.
+// results), so a resumed session does not repeat a hint. Only the live window
+// counts (entries the latest compaction summarized away are no longer in the
+// model's context), and a notice is recognized structurally: it follows the
+// tool's own status line and names an instruction file, so command output or
+// a file that merely prints a matching line cannot suppress a directory (L-3).
 func (t *subdirHintTracker) seedPrior(prior []session.Entry) {
 	if t.disabled {
 		return
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	for _, e := range prior {
+	start := 0
+	if c, idx := session.LatestCompaction(prior); c != nil {
+		start = idx
+		for i, e := range prior {
+			if e.ID == c.FirstKeptEntryID {
+				start = i
+				break
+			}
+		}
+	}
+	for _, e := range prior[start:] {
 		if e.Type != session.TypeToolResult || e.ToolResult == nil || e.ToolResult.IsError {
 			continue
 		}
-		for _, line := range strings.Split(e.ToolResult.Content, "\n") {
+		lines := strings.Split(e.ToolResult.Content, "\n")
+		scanFrom := 0
+		for i, line := range lines {
+			if exitSuffixRe.MatchString(line) || timeoutSuffixRe.MatchString(line) {
+				scanFrom = i + 1
+			}
+		}
+		for _, line := range lines[scanFrom:] {
 			m := subdirHintHeaderRe.FindStringSubmatch(strings.TrimRight(line, "\r"))
 			if m == nil {
 				continue
 			}
 			rel := filepath.Clean(filepath.FromSlash(strings.TrimSpace(m[1])))
 			if rel == "." || filepath.IsAbs(rel) || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				continue
+			}
+			if !slices.Contains(subdirNames, filepath.Base(rel)) {
 				continue
 			}
 			if dir := filepath.Dir(filepath.Join(t.root, rel)); dir != t.root {
@@ -158,20 +190,21 @@ func (t *subdirHintTracker) seedPrior(prior []session.Entry) {
 	}
 }
 
-// Check returns the first subdirectories' instruction hint for a tool call, or
-// "" when the call touches nothing new.
+// Check returns the instruction hints for every touched subdirectory, joined,
+// or "" when the call touches nothing new.
 func (t *subdirHintTracker) Check(call llm.ToolCall) string {
 	if t.disabled {
 		return ""
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	var hints []string
 	for _, dir := range subdirCandidateDirs(t.root, call) {
 		if hint := t.checkDir(dir); hint != "" {
-			return hint
+			hints = append(hints, hint)
 		}
 	}
-	return ""
+	return strings.Join(hints, "\n")
 }
 
 // checkDir returns the instruction hints dir needs, walking upward at most 5
@@ -394,30 +427,50 @@ func shellCDDirs(root, command string) []string {
 		}
 	}
 	cwd := root
+	var cwdStack []string
 	var out []string
 	for _, part := range parts {
 		trimmed := strings.TrimSpace(part)
-		trimmed = strings.TrimSpace(strings.TrimLeft(trimmed, "({"))
+		// A subshell opener `(` saves the enclosing cwd: a `cd` inside
+		// `( … )` does not leak past the closing paren (M-4). A brace group
+		// `{ … }` runs in the current shell, so only its opener is stripped.
+		opens := 0
+		for strings.HasPrefix(trimmed, "(") {
+			opens++
+			trimmed = strings.TrimSpace(trimmed[1:])
+		}
+		for i := 0; i < opens; i++ {
+			cwdStack = append(cwdStack, cwd)
+		}
+		trimmed = strings.TrimSpace(strings.TrimLeft(trimmed, "{"))
 		fields := splitShellWords(trimmed)
-		if len(fields) == 0 || fields[0] != "cd" {
-			continue
-		}
-		target := ""
-		for _, f := range fields[1:] {
-			if f == "-" || strings.HasPrefix(f, "-") {
-				continue
+		if len(fields) > 0 && fields[0] == "cd" {
+			target := ""
+			for _, f := range fields[1:] {
+				if f == "-" || strings.HasPrefix(f, "-") {
+					continue
+				}
+				target = f
+				break
 			}
-			target = f
-			break
+			if target != "" {
+				if !filepath.IsAbs(target) {
+					target = filepath.Join(cwd, target)
+				}
+				cwd = resolveHintDir(target)
+				out = append(out, cwd)
+			}
 		}
-		if target == "" {
-			continue
+		closes := 0
+		rest := strings.TrimSpace(part)
+		for strings.HasSuffix(rest, ")") {
+			closes++
+			rest = strings.TrimSpace(strings.TrimSuffix(rest, ")"))
 		}
-		if !filepath.IsAbs(target) {
-			target = filepath.Join(cwd, target)
+		for ; closes > 0 && len(cwdStack) > 0; closes-- {
+			cwd = cwdStack[len(cwdStack)-1]
+			cwdStack = cwdStack[:len(cwdStack)-1]
 		}
-		cwd = resolveHintDir(target)
-		out = append(out, cwd)
 	}
 	return out
 }

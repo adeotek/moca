@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -378,5 +379,96 @@ func TestSubdirHintsShellCDVariants(t *testing.T) {
 	hint := tr2.Check(subCall("shell", `{"command":"cd \"dir with spaces\" && go test ./..."}`))
 	if !strings.Contains(hint, "SPACED RULE") {
 		t.Fatalf("quoted cd hint = %q", hint)
+	}
+}
+
+// M-4: a subshell `(cd …)` does not leak its cwd into later segments, and one
+// call touching several directories joins all their hints.
+func TestSubdirHintsSubshellScopeAndMultiDir(t *testing.T) {
+	root := t.TempDir()
+	for _, dir := range []string{"a", "b"} {
+		if err := os.MkdirAll(filepath.Join(root, dir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFile(t, root, filepath.Join("a", "AGENTS.md"), "A RULE\n")
+	writeFile(t, root, filepath.Join("b", "AGENTS.md"), "B RULE\n")
+	const cmd = `{"command":"(cd a && go test ./...) && (cd b && go test ./...)"}`
+	want := []string{resolveHintDir(filepath.Join(root, "a")), resolveHintDir(filepath.Join(root, "b"))}
+	if got := shellCDDirs(root, `(cd a && go test ./...) && (cd b && go test ./...)`); !slices.Equal(got, want) {
+		t.Fatalf("shellCDDirs = %v, want %v", got, want)
+	}
+	tr := newSubdirHintTracker(root)
+	if hint := tr.Check(subCall("shell", cmd)); !strings.Contains(hint, "A RULE") || !strings.Contains(hint, "B RULE") {
+		t.Fatalf("multi-dir go-test hint = %q, want both rules", hint)
+	}
+	// Plain sequential cds in one call collect every touched directory too.
+	tr2 := newSubdirHintTracker(root)
+	if hint := tr2.Check(subCall("shell", `{"command":"cd a && ls && cd ../b && ls"}`)); !strings.Contains(hint, "A RULE") || !strings.Contains(hint, "B RULE") {
+		t.Fatalf("sequential cd hint = %q, want both rules", hint)
+	}
+	// A brace group runs in the current shell: its cd persists to the next
+	// segment, so `{ cd a; }; cd b` resolves b under a.
+	got := shellCDDirs(root, `{ cd a; }; cd b`)
+	if len(got) != 2 || got[1] != resolveHintDir(filepath.Join(root, "a", "b")) {
+		t.Fatalf("brace-group cd leak = %v, want [root/a root/a/b]", got)
+	}
+}
+
+// L-1: the root-dir disable check is portable (drive/UNC roots included).
+func TestSubdirHintsRootDisableIsPortable(t *testing.T) {
+	root := string(filepath.Separator)
+	if wd, err := os.Getwd(); err == nil {
+		if vol := filepath.VolumeName(wd); vol != "" {
+			root = vol + string(filepath.Separator)
+		}
+	}
+	if !isRootDir(root) {
+		t.Fatalf("isRootDir(%q) = false, want true", root)
+	}
+	if isRootDir(filepath.Join(root, "tmp")) {
+		t.Fatalf("isRootDir(%q) = true, want false", filepath.Join(root, "tmp"))
+	}
+	if tr := newSubdirHintTracker(root); !tr.disabled {
+		t.Fatalf("filesystem root %q must disable subdir hints", root)
+	}
+}
+
+// L-3: seedPrior counts only the live window after the latest compaction and
+// recognizes a notice structurally, so command output printing a matching
+// line and hints summarized away by compaction cannot suppress a directory.
+func TestSubdirHintsSeedPriorIgnoresOutputAndCompactedHistory(t *testing.T) {
+	root := t.TempDir()
+	for _, dir := range []string{"a", "b", "c"} {
+		if err := os.MkdirAll(filepath.Join(root, dir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFile(t, root, filepath.Join("a", "AGENTS.md"), "A RULE\n")
+	writeFile(t, root, filepath.Join("b", "AGENTS.md"), "B RULE\n")
+	writeFile(t, root, filepath.Join("c", "AGENTS.md"), "C RULE\n")
+	prior := []session.Entry{
+		// A real notice for c before the latest compaction: summarized away,
+		// so c must be delivered again.
+		{ID: "e0", Type: session.TypeToolResult, ToolResult: &llm.ToolResult{CallID: "c0",
+			Content: "ok\n[exit 0]\n[subdir instructions: c/AGENTS.md]\nC RULE\n"}},
+		{ID: "cmp", Type: session.TypeCompaction, Compaction: &session.Compaction{Summary: "s", FirstKeptEntryID: "e2"}},
+		// A real notice for a in the live window: seeded.
+		{ID: "e2", Type: session.TypeToolResult, ToolResult: &llm.ToolResult{CallID: "c2",
+			Content: "ok\n[exit 0]\n[subdir instructions: a/AGENTS.md]\nA RULE\n"}},
+		// A matching line in command output above [exit 0]: not a notice.
+		{ID: "e3", Type: session.TypeToolResult, ToolResult: &llm.ToolResult{CallID: "c3",
+			Content: "diff\n[subdir instructions: b/AGENTS.md]\nfake body\n[exit 0]\n"}},
+	}
+	tr := newSubdirHintTracker(root)
+	tr.seedPrior(prior)
+	if hint := tr.Check(subCall("read", `{"path":"a/x.go"}`)); hint != "" {
+		t.Fatalf("live-window notice was not seeded: %q", hint)
+	}
+	if hint := tr.Check(subCall("read", `{"path":"b/x.go"}`)); !strings.Contains(hint, "B RULE") {
+		t.Fatalf("stdout line suppressed directory b: %q", hint)
+	}
+	if hint := tr.Check(subCall("read", `{"path":"c/x.go"}`)); !strings.Contains(hint, "C RULE") {
+		t.Fatalf("pre-compaction hint suppressed directory c: %q", hint)
 	}
 }

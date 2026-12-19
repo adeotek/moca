@@ -260,8 +260,8 @@ func (shellTool) run(ctx context.Context, env *Env, input json.RawMessage, befor
 	// command's own timeout still bounds it). A codemode-live shell is exempt
 	// from the active deadline; a direct tool use has no clock to pause.
 	resume := PauseActiveClock(ctx)
+	defer resume()
 	out, err := RunShell(ctx, env.Root, env.ShellEnv, a.Command, time.Duration(timeout)*time.Second)
-	resume()
 	rep := shellRun{Started: out.Started, ExitCode: out.ExitCode, TimedOut: out.TimedOut,
 		Output: out.Output, CtxErr: ctx.Err(), Err: err}
 	if err != nil {

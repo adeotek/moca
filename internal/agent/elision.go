@@ -65,9 +65,15 @@ func stripTrailingNotices(content string) string {
 		}
 		lines = lines[:n]
 		// A subdir instructions block starts at its header line and its file
-		// body runs to the end of the result.
+		// body runs to the end of the result. Harness notices always follow
+		// the tool's own status line, so the scan stops at the last
+		// [exit N]/timeout line: a matching line in command stdout (git diff,
+		// rg, a test log) is output, not a notice (M-1).
 		cut := -1
 		for i := n - 1; i >= 0; i-- {
+			if exitSuffixRe.MatchString(lines[i]) || timeoutSuffixRe.MatchString(lines[i]) {
+				break
+			}
 			if subdirHintRe.MatchString(lines[i]) {
 				cut = i
 				break
@@ -111,6 +117,7 @@ func lastNonEmptyLine(s string) string {
 // result: the tool, its target/command and status metadata, and the spill
 // pointer where the full output can be read.
 func formatPrunedStub(name string, input json.RawMessage, content, spillNote string) string {
+	content = stripTrailingNotices(content)
 	switch name {
 	case "shell":
 		var in struct {
@@ -118,7 +125,7 @@ func formatPrunedStub(name string, input json.RawMessage, content, spillNote str
 		}
 		_ = json.Unmarshal(input, &in)
 		cmd := headRunes(stubOneLine(in.Command), 80)
-		clean := stripTrailingNotices(content)
+		clean := content
 		body := clean
 		exit := "[exit ?]"
 		if m := exitSuffixRe.FindStringSubmatch(clean); m != nil {
@@ -374,7 +381,10 @@ func (a *Agent) elide(force bool) error {
 		// compaction boundary) takes everything eligible; a cold cache lowers
 		// the gate to 16K because there is no live prefix to protect.
 		gate := max(25_000, a.ContextTokens()/4)
-		if !force && !a.lastTurnAt.IsZero() && a.clock()().Sub(a.lastTurnAt) >= coldCacheTTL {
+		a.mu.Lock()
+		lastTurn := a.lastTurnAt
+		a.mu.Unlock()
+		if !force && !lastTurn.IsZero() && a.clock()().Sub(lastTurn) >= coldCacheTTL {
 			gate = coldCacheMinTokens
 		}
 		if !force && agedSaved < gate {

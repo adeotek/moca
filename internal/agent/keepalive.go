@@ -83,6 +83,7 @@ func (a *Agent) startKeepalive(ctx context.Context) func() {
 	req := a.lastReq
 	cached, uncached := a.lastCacheTokens, a.lastUncachedTokens
 	lastTurn := a.lastTurnAt
+	spent := a.keepaliveSpent
 	a.mu.Unlock()
 	now := a.clock()()
 	if lastTurn.IsZero() {
@@ -98,7 +99,7 @@ func (a *Agent) startKeepalive(ctx context.Context) func() {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		spent, observedWarm := 0.0, 0.0
+		observedWarm := 0.0
 		next := lastTurn.Add(interval)
 		for {
 			wait := next.Sub(a.clock()())
@@ -121,24 +122,49 @@ func (a *Agent) startKeepalive(ctx context.Context) func() {
 			started := a.clock()()
 			u, err := ka.Keepalive(kaCtx, req)
 			if err != nil {
-				var he *provider.HTTPError
-				if errors.As(err, &he) && (he.Status == 400 || he.Status == 404 || he.Status == 422) {
+				// A cancelled refresh can still have received message_start:
+				// that usage was billed, so book it before giving up (L-3).
+				if u != (llm.Usage{}) {
+					cost := model.CostOf(u)
 					a.mu.Lock()
-					a.keepaliveOff = true
+					a.usage, a.cost = a.usage.Add(u), a.cost+cost
 					a.mu.Unlock()
 				}
+				var he *provider.HTTPError
+				status, off := 0, false
+				if errors.As(err, &he) {
+					status = he.Status
+					if status == 400 || status == 404 || status == 422 {
+						a.mu.Lock()
+						a.keepaliveOff = true
+						a.mu.Unlock()
+						off = true
+					}
+				}
+				// Status and flags only — never the error body (§13.5).
+				slog.Debug("cache_keepalive_failed", "status", status, "disabled", off, "canceled", kaCtx.Err() != nil)
 				return
 			}
 			cost := model.CostOf(u)
+			warm := u.CacheRead >= cached && u.CacheWrite == 0
+			if warm {
+				spent += cost
+			}
 			a.mu.Lock()
 			a.usage, a.cost = a.usage.Add(u), a.cost+cost
+			if warm {
+				// A warm refresh renewed the provider's TTL: both the next
+				// blocking call's schedule and the cold-cache elision gate
+				// must measure freshness from this refresh, not the last turn.
+				a.lastTurnAt = started
+				a.keepaliveSpent = spent
+			}
 			a.mu.Unlock()
 			slog.Debug("cache_keepalive", "cache_read", u.CacheRead, "cache_write", u.CacheWrite,
 				"input", u.Input, "output", u.Output, "cost", cost)
-			if u.CacheRead < cached || u.CacheWrite > 0 {
+			if !warm {
 				return // missed cache: stop further refreshes for this command
 			}
-			spent += cost
 			if cost > observedWarm {
 				observedWarm = cost
 			}

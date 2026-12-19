@@ -196,7 +196,8 @@ type Agent struct {
 	summaryFallbackWarned bool
 	// lastTurnAt, summaryFails and summaryCooldownUntil drive the cold-cache
 	// aged-prune gate and the summarizer-failure cooldown (time injectable for
-	// hermetic tests).
+	// hermetic tests). A warm keepalive refresh advances lastTurnAt too: it
+	// renewed the provider's cache TTL. Written under mu.
 	lastTurnAt           time.Time
 	now                  func() time.Time
 	summaryCooldownUntil time.Time
@@ -205,11 +206,14 @@ type Agent struct {
 	// subdirectory without modifying the cached system prompt.
 	subdirHints *subdirHintTracker
 	// Cache keepalive state: the last request and its cache split, whether
-	// the provider refused keepalive this session, and a test timer seam.
+	// the provider refused keepalive this session, the turn's warming spend
+	// (shared by sequential blocking calls within one batch, reset per turn),
+	// and a test timer seam.
 	lastReq            llm.Request
 	lastCacheTokens    int
 	lastUncachedTokens int
 	keepaliveOff       bool
+	keepaliveSpent     float64
 	keepaliveAfter     func(time.Duration) <-chan time.Time
 	// execPlan/execPlanRel: the plan file a RunPlan run executes (abs, display).
 	execPlan, execPlanRel string
@@ -667,6 +671,7 @@ func (a *Agent) turn(ctx context.Context, choice llm.ToolChoice) (llm.Response, 
 		}
 	}
 	a.lastTurnAt = a.clock()()
+	a.keepaliveSpent = 0
 	a.mu.Unlock()
 	a.emit(TurnEnd{Message: resp.Message, Usage: resp.Usage, Cost: cost, Stop: resp.Stop})
 	return resp, calls, uses, nil

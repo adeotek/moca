@@ -480,6 +480,70 @@ func TestCompactionFailureArmsCooldownAndFallsBack(t *testing.T) {
 	}
 }
 
+// M-3: an internal summarizer timeout (DeadlineExceeded while the run's own
+// context is alive) arms the cooldown and falls back deterministically
+// instead of aborting the turn.
+type deadlineSummarizer struct{ calls int }
+
+func (d *deadlineSummarizer) Stream(context.Context, llm.Request, func(llm.Event)) (llm.Response, error) {
+	d.calls++
+	return llm.Response{}, context.DeadlineExceeded
+}
+
+func TestInternalSummarizerTimeoutFallsBack(t *testing.T) {
+	a, _, evs := startTestWith(t, newScript(t), "", minWindowModel)
+	// An unresolvable summary model forces the active-model adapter fallback.
+	a.opts.Config.Context.SummaryModel = "nope/missing"
+	ad := &deadlineSummarizer{}
+	a.adapter = ad
+	if _, err := a.append(session.Entry{Type: session.TypeMessage, Message: userText("go")}); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 4; i++ {
+		id := fmt.Sprintf("c%d", i)
+		if _, err := a.append(session.Entry{Type: session.TypeMessage, Message: &llm.Message{
+			Role: llm.RoleAssistant, Content: []llm.ContentBlock{{Type: llm.BlockText, Text: fmt.Sprintf("step %d", i)}},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.append(session.Entry{Type: session.TypeToolUse, ToolUse: &session.ToolUse{
+			MessageID: "m", Call: llm.ToolCall{ID: id, Name: "shell", Input: json.RawMessage(fmt.Sprintf(`{"command":"cmd %d"}`, i))},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.append(session.Entry{Type: session.TypeToolResult, ToolResult: &llm.ToolResult{
+			CallID: id, Content: strings.Repeat(string(rune('a'+i)), 10_000),
+		}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if est, ceiling := a.ContextTokens(), a.Budget().Ceiling(); est <= ceiling {
+		t.Fatalf("setup: estimate %d must exceed ceiling %d", est, ceiling)
+	}
+	if err := a.prepareRequest(context.Background(), true); err != nil {
+		t.Fatalf("an internal summarizer deadline must not abort the request: %v", err)
+	}
+	if ad.calls == 0 {
+		t.Fatal("the summarizer was not called")
+	}
+	if a.summaryFails != 1 || a.summaryCooldownUntil.IsZero() {
+		t.Fatalf("cooldown not armed: fails=%d until=%v", a.summaryFails, a.summaryCooldownUntil)
+	}
+	var warned bool
+	for _, e := range *evs {
+		if w, ok := e.(Warning); ok && strings.Contains(w.Text, "auto-compaction failed (falling back if needed)") {
+			warned = true
+		}
+	}
+	if !warned {
+		t.Fatal("missing the summarizer-failure fallback warning")
+	}
+	c, _ := session.LatestCompaction(a.entries)
+	if c == nil || !c.Fallback {
+		t.Fatalf("a failed summarizer above the ceiling must fall back deterministically: %+v", c)
+	}
+}
+
 // Repeated compactions (Global Constraint): the second one summarizes from the
 // first one's kept boundary, is fed the first summary, and the file lists
 // accumulate even though the call that read the file is long out of the window.

@@ -158,6 +158,7 @@ func (a *Agent) applyModel(q string, e llm.Effort) error {
 	a.keepaliveOff = false
 	a.lastReq = llm.Request{}
 	a.lastCacheTokens, a.lastUncachedTokens = 0, 0
+	a.keepaliveSpent = 0
 	a.mu.Unlock()
 	a.recordModel()
 	return nil

@@ -15,16 +15,19 @@
 - **Progressive subdirectory instructions** (`internal/agent/subdir_hints.go`): first touch of a
   subdirectory in a trusted workdir appends one hash-deduped, 16K-capped
   `AGENTS.override.md`/`AGENTS.md`/`CLAUDE.md` hint to the tool result (never the system prompt),
-  with symlink containment, home/root disable, bounded regular-file reads, `(cd …)`/quoted-path
-  shell parsing, resumed sessions seeded from their prior hints, and unseen ancestor directories
-  joined into one root-first notice.
+  with symlink containment, filesystem-root/home disable, bounded regular-file reads,
+  subshell-scoped `(cd …)`/quoted-path shell parsing, hints joined across every directory a call
+  touches, resumed sessions seeded only from the post-compaction live window (structurally
+  recognized notices only), and unseen ancestor directories joined into one root-first notice.
 - **Anthropic prompt-cache keepalive** (`context.cacheKeepaliveSeconds`, default 240 s;
   `internal/agent/keepalive.go`): a cost-bounded background refresh keeps an ephemeral cache warm
   during long blocking shell/codemode calls (1-token request with the request's own thinking
   parameters preserved; budget-mode thinking skipped; a refresh does not start once the last
   request is older than the 5-minute cache TTL), cancelling an in-flight refresh on tool end and
   stopping on a cache miss or HTTP 400/404/422; `cache_write` tokens count as warm for the next
-  request.
+  request. A warm refresh advances the freshness anchor and the turn's warming spend cap is
+  shared across sequential calls in one batch; a failed refresh logs its status (never the error
+  body) and books any billed partial usage.
 - **Large edit diffs are capped for the model** (`internal/tools/edit.go`): the whole model-facing
   result stays within 8 000 bytes — the diff is truncated with the full diff spilled and a pointer
   note appended; `Result.Detail` (the TUI detail) is now capped at 30 000 bytes, and the
@@ -32,11 +35,14 @@
 - **Elision works in a single-prompt run** (`internal/agent/elision.go`): the aging window is the
   newest three tool-result batches instead of two user turns, stubs name the shell command/exit/
   line count (or search/read target) and the spill pointer — trailing harness notices are stripped
-  before parsing the exit line — and a cold prompt cache (5 minutes without a request; seeded from
-  the last assistant turn on resume) lowers the unforced aged gate to 16K tokens.
+  before parsing the exit line, with the scan bounded by the shell status line so command output
+  cannot be truncated — and a cold prompt cache (5 minutes without a request; seeded from the last
+  assistant turn on resume, advanced by a warm keepalive refresh) lowers the unforced aged gate to
+  16K tokens.
 - **Summarizer failures no longer abort the turn** (`internal/agent/compaction.go`): a failed
   auto-compaction emits a warning, arms an escalating 60 s/300 s/900 s cooldown and falls back to
-  deterministic compaction above the hard ceiling.
+  deterministic compaction above the hard ceiling; an internal summarizer timeout (e.g. an OAuth
+  refresh deadline) falls back while the run's own context is alive.
 - **String-encoded arguments are coerced on a type mismatch** (`internal/tools/tool.go`):
   `decode[T]` accepts `"120"`/`"true"` for int/bool fields only when strict decode hit a JSON
   type mismatch; unknown fields and ambiguous strings (`"12.5"`, `"yes"`) remain errors.
@@ -57,6 +63,16 @@
   `v094-meter-n6` — no measured net token-efficiency win (seven-scenario 0.99 [0.80, 1.28]);
   `largefile` is the one pinned win (0.82 tokens/solved at +17% steps) and `inject` the one pinned
   loss (+4%, the persisted `[meter: …]` lines replaying in the prefix).
+
+### Review passes
+
+- **Branch reviews closed:** a 17-finding context-efficiency and keepalive review and its 8-finding
+  second pass are fixed with regression tests (trust-gated and symlink-contained subdirectory hints,
+  keepalive cancellation, freshness and cache accounting, notice stripping and the exit-line scan
+  bound, the internal summarizer timeout fallback, subshell-scoped `cd` and multi-directory hints).
+  M-2's live Anthropic check of adaptive-thinking keepalive stays unverified (no key; the failure
+  path self-disables with status-only logging). The `docs/reviews/` reports were removed before
+  release; findings live in SPECS §15 and this changelog.
 
 ## v0.9.3 (2026-12-17)
 
