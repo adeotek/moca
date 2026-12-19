@@ -2,7 +2,10 @@
 
 Every number here comes from the same harness, on the same 12 tasks, with every agent and tool
 version pinned. The harness lives in [adeotek/coding-agent-bench](https://github.com/adeotek/coding-agent-bench)
-and the full reports are in its `docs/`. Runs are cheap enough to repeat, which is the point:
+and the full reports are in its `docs/`; the live comparison dashboard — moca against OpenCode, Pi
+and Hermes Agent on the same model, with 95% confidence intervals and tokens/cost per solved task —
+is at [adeotek.github.io/coding-agent-bench](https://adeotek.github.io/coding-agent-bench/index.html).
+Runs are cheap enough to repeat, which is the point:
 moca's own scores have moved 6 → 7 → 10 → 8 on this subset, and this page reports the moving
 number rather than the best one.
 

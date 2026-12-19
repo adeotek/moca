@@ -19,6 +19,8 @@ moca is a coding agent for the terminal, inspired by Claude Code, OpenCode and P
 
 **46 s median agent-run** on Terminal-Bench 2.0, the fastest of the four agents measured · **10/12** on that 12-task subset at moca's best, **8/12** at the newest run — the number moves, and every run is in [BENCHMARKS.md](docs/BENCHMARKS.md) with the losses named.
 
+**Live comparison:** [adeotek.github.io/coding-agent-bench](https://adeotek.github.io/coding-agent-bench/index.html) — moca against OpenCode, Pi and Hermes Agent on Terminal-Bench 2.0 with the same model: solve rate with 95% confidence intervals, tokens and cost per solved task, every run browsable.
+
 ### Why not Claude Code, OpenCode or pi?
 
 If you are short of accuracy on hard tasks today, use one of them: on the same 12 tasks pi solved 11/12 where moca solved 6/12 (moca v0.5.1-beta; its own best since is 10/12), and Claude Code brings Anthropic's own model. moca's case is the shape of the thing — one static binary with no runtime, eight tools whose schemas do not change under you, ~200 tokens of MCP no matter how many servers you have, skills that migrate unchanged, sessions you can read — and a codebase you can read in an afternoon. If that is not what you are short of, the others are better at what they do, and [the numbers say so](docs/BENCHMARKS.md).
@@ -169,7 +171,7 @@ No API key and no model list: moca asks the server (`/api/tags`, `/api/show`) wh
 
 VS Code (any ACP client extension) and Paseo take the same command line: `moca acp`. Optional flags apply to every session the editor opens: `--model provider/model`, `--effort <level>`, `--mode ask|auto|yolo|plan` (the legacy `default` is accepted as `ask`), `--approve` / `--no-approve`. By default a folder you already answered in moca's TUI trust prompt keeps that answer; any other folder the editor opens is trusted (project rules, AGENTS.md, project skills/prompts and project MCP servers apply).
 
-What you get: streamed replies and thinking, tool calls with diffs, approval prompts, cancel, the permission-mode picker, the model and effort pickers, your prompt templates and skills in the `/` menu, session titles, context-usage and compaction info, warnings as notices (where the editor supports them), and session history: reopen, resume, close and delete past moca sessions of the folder. Not supported: images, editor-provided MCP servers (configure them in moca), and TUI-only commands (`/compact`, `/undo`, …).
+What you get: streamed replies and thinking, tool calls with diffs, codemode receipts, approval prompts, cancel, the permission-mode picker, the model and effort pickers, your prompt templates and skills in the `/` menu, session titles, context-usage and compaction info, warnings as notices (where the editor supports them), and session history: reopen, resume, close and delete past moca sessions of the folder. Not supported: images, editor-provided MCP servers (configure them in moca), and TUI-only commands (`/compact`, `/undo`, …).
 
 ## Debugging / logs
 
@@ -312,9 +314,11 @@ written, so a crash is a recorded fact rather than a guess.
 
 Each call lands in the transcript as one numbered receipt — a one-row summary and a pager body with
 the full call detail you can open and search — and the receipt is rebuilt (without the live
-detail) when you resume the session. The receipt is host-observed facts only: the program's tool result
-is what the guest returned, so the display trace never enters the model's prompt or the session file — it is
-memory-only, and the receipt is rebuilt from the persisted envelope.
+detail) when you resume the session. In `moca acp` the tool-call card carries the same receipt;
+a session reopened by the editor falls back to the result envelope. The receipt is host-observed
+facts only: the program's tool result is what the guest returned, so the display trace never enters
+the model's prompt or the session file — it is memory-only, and the receipt is rebuilt from the
+persisted envelope.
 
 **Measured** (2026-12, 336 sessions, $6.66, both arms identical except the switch, 70–98 runs per arm
 per scenario):
@@ -456,7 +460,7 @@ make release        # six cross-compiled binaries in dist/ (linux, darwin, windo
 
 ## Docs
 
-[`docs/specs/SPECS.md`](docs/specs/SPECS.md) — the single source of truth for design, specs, features and constraints · [`BENCHMARKS.md`](docs/BENCHMARKS.md) — every measured run, losses included · [`docs/specs/external-tools.md`](docs/specs/external-tools.md) — rtk, graphify, skills, prompts · [`docs/themes/tui-theme-builder.html`](docs/themes/tui-theme-builder.html) — live TUI theme builder (emits a `tui.theme` block) · [`CONTRIBUTING.md`](docs/CONTRIBUTING.md) · [`SECURITY.md`](docs/SECURITY.md) · [`PRIVACY.md`](docs/PRIVACY.md) — what moca stores and transmits, credentials, retention and your choices.
+[`docs/specs/SPECS.md`](docs/specs/SPECS.md) — the single source of truth for design, specs, features and constraints · [`BENCHMARKS.md`](docs/BENCHMARKS.md) — every measured run, losses included · [benchmark dashboard](https://adeotek.github.io/coding-agent-bench/index.html) — moca vs OpenCode, Pi and Hermes Agent, live numbers with confidence intervals · [`docs/specs/external-tools.md`](docs/specs/external-tools.md) — rtk, graphify, skills, prompts · [`docs/themes/tui-theme-builder.html`](docs/themes/tui-theme-builder.html) — live TUI theme builder (emits a `tui.theme` block) · [`CONTRIBUTING.md`](docs/CONTRIBUTING.md) · [`SECURITY.md`](docs/SECURITY.md) · [`PRIVACY.md`](docs/PRIVACY.md) — what moca stores and transmits, credentials, retention and your choices.
 
 ## Status
 

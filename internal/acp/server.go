@@ -406,7 +406,10 @@ func (srv *Server) startOptions(cfg config.Config, s *session) agent.StartOption
 	slog.Info("mode", "mode", mode, "plan", plan) // final: after the project layer (§13.5)
 	return agent.StartOptions{Config: cfg, Workdir: s.cwd, Model: srv.opts.Model, Effort: srv.opts.Effort,
 		Trusted: s.trusted, Mode: agent.PermMode(mode), Plan: plan, Ask: s.ask, Emit: s.emit,
-		HTTP: srv.opts.HTTP, Slug: "acp", ConfigPath: srv.opts.ConfigPath}
+		HTTP: srv.opts.HTTP, Slug: "acp", ConfigPath: srv.opts.ConfigPath,
+		// The codemode card is the host-observed receipt, as in the TUI: the
+		// editor's user sees the commands and outputs, never the model's JSON.
+		CaptureCodemodeDisplay: true}
 }
 
 func (srv *Server) newSession(ctx context.Context, params json.RawMessage) (any, error) {

@@ -68,9 +68,10 @@ type StartOptions struct {
 	// $/cancel_request during discovery does not repair or mutate the file).
 	InitCtx context.Context
 	// CaptureCodemodeDisplay asks the tool layer to record the display-only
-	// trace of each codemode call (the TUI's preview row and pager). It is off
-	// by default and set only by tui.Run: -p, ACP and `moca execute` leave it
-	// off, so the trace never widens what a non-interactive front end
+	// trace of each codemode call (the TUI's preview row and pager, the ACP
+	// card text). It is off by default and set only by the two interactive
+	// front ends (tui.Run and the ACP session start): -p and `moca execute`
+	// leave it off, so the trace never widens what a non-interactive front end
 	// discloses.
 	CaptureCodemodeDisplay bool
 }
