@@ -3,7 +3,11 @@ package agent
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
 
 	"github.com/adeotek/moca/internal/compact"
 	"github.com/adeotek/moca/internal/session"
@@ -22,23 +26,123 @@ import (
 // Compaction resets the cache anyway and elides whatever is stale.
 const elideMinTokens = 8000
 
+// Cold-cache pruning: when no request has run for five minutes the prompt
+// cache is cold anyway, so an unforced elision can cross a lower aged gate
+// (16K instead of the 25K/25% normal gate).
+const (
+	coldCacheTTL       = 5 * time.Minute
+	coldCacheMinTokens = 16_000
+)
+
 // agedCand is one older completed tool result eligible for pruning with a
-// spill pointer.
+// spill pointer, plus the call metadata its factual stub carries.
 type agedCand struct {
 	id, content string
 	tokens      int
+	name        string
+	input       json.RawMessage
+}
+
+var (
+	exitSuffixRe    = regexp.MustCompile(`\[exit (\d+)\]\s*$`)
+	timeoutSuffixRe = regexp.MustCompile(`\[(timed out[^\]]*)\]\s*$`)
+)
+
+func contentLines(s string) int {
+	if s == "" {
+		return 0
+	}
+	n := strings.Count(s, "\n")
+	if !strings.HasSuffix(s, "\n") {
+		n++
+	}
+	return n
+}
+
+func stubOneLine(s string) string { return strings.Join(strings.Fields(s), " ") }
+
+func lastNonEmptyLine(s string) string {
+	lines := strings.Split(s, "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		if l := strings.TrimSpace(lines[i]); l != "" {
+			return l
+		}
+	}
+	return ""
+}
+
+// formatPrunedStub builds the one-line factual replacement for an aged tool
+// result: the tool, its target/command and status metadata, and the spill
+// pointer where the full output can be read.
+func formatPrunedStub(name string, input json.RawMessage, content, spillNote string) string {
+	switch name {
+	case "shell":
+		var in struct {
+			Command string `json:"command"`
+		}
+		_ = json.Unmarshal(input, &in)
+		cmd := headRunes(stubOneLine(in.Command), 80)
+		body := content
+		exit := "[exit ?]"
+		if m := exitSuffixRe.FindStringSubmatch(content); m != nil {
+			exit = "[exit " + m[1] + "]"
+			body = content[:len(content)-len(m[0])]
+		} else if m := timeoutSuffixRe.FindStringSubmatch(content); m != nil {
+			exit = "[" + m[1] + "]"
+			body = content[:len(content)-len(m[0])]
+		}
+		extra := ""
+		if exit != "[exit 0]" {
+			if last := lastNonEmptyLine(body); last != "" {
+				extra = ", last: " + headRunes(stubOneLine(last), 100)
+			}
+		}
+		return fmt.Sprintf("[pruned shell: `%s` -> %s, %d lines%s | %s]", cmd, exit, contentLines(body), extra, spillNote)
+	case "search":
+		var in struct {
+			Pattern string `json:"pattern"`
+			Path    string `json:"path"`
+		}
+		_ = json.Unmarshal(input, &in)
+		target := in.Path
+		if target == "" {
+			target = "."
+		}
+		return fmt.Sprintf("[pruned search: '%s' in %s -> %d lines | %s]", stubOneLine(in.Pattern), target, contentLines(content), spillNote)
+	default:
+		var in struct {
+			Path string `json:"path"`
+			URL  string `json:"url"`
+		}
+		_ = json.Unmarshal(input, &in)
+		target := in.Path
+		if target == "" {
+			target = in.URL
+		}
+		if target == "" {
+			target = "?"
+		}
+		return fmt.Sprintf("[pruned %s: %s (%d lines) | %s]", name, stubOneLine(target), contentLines(content), spillNote)
+	}
 }
 
 // agedResults returns older completed results beyond the protected suffix:
-// the newest min(20K, keepRecent, 40K) tool-output tokens, the last two user
-// turns, errors, and the latest result per path stay. The saving estimate
-// reserves the spill stub's own text.
+// the newest min(20K, keepRecent, 40K) tool-output tokens, the last three
+// tool-result batches (single-prompt runs included), errors, and the latest
+// result per path stay. The saving estimate reserves the spill stub's own text.
 func agedResults(live []compact.Entry, keepRecent int) ([]agedCand, int) {
 	protect := max(20_000, min(keepRecent, 40_000))
 	// Pair each result with the call that preceded it (sequentially, because
 	// providers may reuse call IDs across turns).
 	resultPath := make([]string, len(live))
-	calls := map[string]string{} // active call id -> canonical path
+	resultName := make([]string, len(live))
+	resultInput := make([]json.RawMessage, len(live))
+	type callMeta struct {
+		path  string
+		name  string
+		input json.RawMessage
+	}
+	calls := map[string]callMeta{}
 	for i, e := range live {
 		switch e.Kind {
 		case compact.KindToolUse:
@@ -52,21 +156,30 @@ func agedResults(live []compact.Entry, keepRecent int) ([]agedCand, int) {
 			if json.Unmarshal(e.Call.Input, &in) == nil && in.Path != "" {
 				p = filepath.Clean(in.Path)
 			}
-			calls[e.Call.ID] = p
+			calls[e.Call.ID] = callMeta{path: p, name: e.Call.Name, input: e.Call.Input}
 		case compact.KindToolResult:
 			if e.Result != nil {
-				resultPath[i] = calls[e.Result.CallID]
+				cm := calls[e.Result.CallID]
+				resultPath[i] = cm.path
+				resultName[i] = cm.name
+				resultInput[i] = cm.input
 			}
 		}
 	}
 	latest := map[string]bool{}
-	tokens, userTurns := 0, 0
+	tokens, toolBatches := 0, 0
+	inResultGroup := false
 	var out []agedCand
 	saved := 0
 	for i := len(live) - 1; i >= 0; i-- {
 		e := live[i]
-		if e.Kind == compact.KindUser {
-			userTurns++
+		if e.Kind == compact.KindToolResult && e.Result != nil {
+			if !inResultGroup {
+				toolBatches++
+				inResultGroup = true
+			}
+		} else {
+			inResultGroup = false
 		}
 		if e.Kind != compact.KindToolResult || e.Result == nil {
 			continue
@@ -84,10 +197,11 @@ func agedResults(live []compact.Entry, keepRecent int) ([]agedCand, int) {
 			continue
 		}
 		tokens += compact.EntryTokens(e)
-		if userTurns < 2 || tokens <= protect || e.Result.IsError || isLatest {
+		if toolBatches < 4 || tokens <= protect || e.Result.IsError || isLatest {
 			continue
 		}
-		out = append(out, agedCand{id: e.ID, content: e.Result.Content, tokens: compact.EntryTokens(e)})
+		out = append(out, agedCand{id: e.ID, content: e.Result.Content, tokens: compact.EntryTokens(e),
+			name: resultName[i], input: resultInput[i]})
 		saved += max(0, compact.EntryTokens(e)-80) // spill stub headroom
 	}
 	return out, saved
@@ -206,8 +320,13 @@ func (a *Agent) elide(force bool) error {
 		}
 		// Mid-run pruning rewrites the prompt cache: only cross the 25K/25%
 		// gate when a summary will not reset it anyway. A forced pass (at a
-		// compaction boundary) takes everything eligible.
-		if !force && agedSaved < max(25_000, a.ContextTokens()/4) {
+		// compaction boundary) takes everything eligible; a cold cache lowers
+		// the gate to 16K because there is no live prefix to protect.
+		gate := max(25_000, a.ContextTokens()/4)
+		if !force && !a.lastTurnAt.IsZero() && a.clock()().Sub(a.lastTurnAt) >= coldCacheTTL {
+			gate = coldCacheMinTokens
+		}
+		if !force && agedSaved < gate {
 			cands, agedSaved = nil, 0
 		}
 	}
@@ -220,7 +339,7 @@ func (a *Agent) elide(force bool) error {
 		if err != nil || note == "" {
 			continue
 		}
-		stub := "[pruned: " + note + "]"
+		stub := formatPrunedStub(c.name, c.input, c.content, note)
 		stubs[c.id] = stub
 		ids = append(ids, c.id)
 		saved += max(0, c.tokens-compact.Tokens(len(stub)))

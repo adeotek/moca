@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased
+
+### Context and tool efficiency
+
+- **Large edit diffs are capped for the model** (`internal/tools/edit.go`): diffs over 8 000 bytes are
+  truncated with the full diff spilled and a pointer note appended; `Result.Detail` keeps the
+  previous 30 000-byte cap, and the changed-lines summary stays.
+- **Elision works in a single-prompt run** (`internal/agent/elision.go`): the aging window is the
+  newest three tool-result batches instead of two user turns, stubs name the shell command/exit/
+  line count (or search/read target) and the spill pointer, and a cold prompt cache (5 minutes
+  without a request) lowers the unforced aged gate to 16K tokens.
+- **Summarizer failures no longer abort the turn** (`internal/agent/compaction.go`): a failed
+  auto-compaction emits a warning, arms an escalating 60 s/300 s/900 s cooldown and falls back to
+  deterministic compaction above the hard ceiling.
+- **String-encoded arguments are coerced on a type mismatch** (`internal/tools/tool.go`):
+  `decode[T]` accepts `"120"`/`"true"` for int/bool fields only when strict decode hit a JSON
+  type mismatch; unknown fields and ambiguous strings (`"12.5"`, `"yes"`) remain errors.
+- **Shell timeout and codemode clock** (`internal/tools/shell.go`): out-of-range timeouts name the
+  value and that the unit is seconds, not milliseconds; a live codemode `tools.shell` call pauses
+  the program's active clock while the command runs.
+
 ## v0.9.3 (2026-12-17)
 
 ### TUI visual & UX redesign

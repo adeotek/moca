@@ -47,6 +47,22 @@ func TestShellToolApprovals(t *testing.T) {
 	}
 }
 
+func TestShellTimeoutErrorNamesUnits(t *testing.T) {
+	env, _ := testEnv(t)
+	env.ShellEnv = os.Environ()
+	env.Commands = &fakeCmds{}
+	for _, bad := range []int{0, 301, 12345} {
+		r := run(t, shellTool{}, env, map[string]any{"command": "true", "timeout": bad})
+		if !r.IsError {
+			t.Fatalf("timeout %d was accepted", bad)
+		}
+		want := fmt.Sprintf("got %d", bad)
+		if !strings.Contains(r.Content, "timeout must be 1..300 seconds") || !strings.Contains(r.Content, want) || !strings.Contains(r.Content, "milliseconds") {
+			t.Fatalf("timeout %d error = %q, want range, got and unit advisory", bad, r.Content)
+		}
+	}
+}
+
 func TestShellToolRunsAtRoot(t *testing.T) {
 	env, root := testEnv(t)
 	env.ShellEnv = os.Environ()
@@ -297,80 +313,6 @@ func TestShellOwnBreakageDoesNotArmInvestigation(t *testing.T) {
 }
 
 // ---- the live lane's shell path (P3a) --------------------------------------
-
-// liveJournal is the tools.Journal double for a live program: it records the
-// phases and can run a probe at the pre-dispatch intent and after the outcome,
-// so ordering is checked against disk, not just against call order.
-type liveJournal struct {
-	calls     []string
-	ops       []string
-	fail      string
-	onIntent  func()
-	onOutcome func()
-	// intents is the sequences whose intent was written; an outcome for any
-	// other sequence is the mismatch a real journal refuses on resume.
-	intents    map[int]bool
-	violations []string
-}
-
-func (j *liveJournal) err(step string) error {
-	if j.fail == step {
-		return errors.New("injected journal failure")
-	}
-	return nil
-}
-
-func (j *liveJournal) Begin(JournalBatch) error {
-	j.calls = append(j.calls, "batch-begin")
-	return j.err("begin")
-}
-func (j *liveJournal) Intent(JournalTarget) error {
-	j.calls = append(j.calls, "target-intent")
-	return j.err("intent")
-}
-func (j *liveJournal) Landed(JournalTarget) error {
-	j.calls = append(j.calls, "target-landed")
-	return j.err("landed")
-}
-func (j *liveJournal) Abort(string) error {
-	j.calls = append(j.calls, "abort")
-	return nil
-}
-func (j *liveJournal) BeginLive() error {
-	j.calls = append(j.calls, "live-begin")
-	return j.err("live-begin")
-}
-func (j *liveJournal) EffectIntent(e JournalEffect) error {
-	j.ops = append(j.ops, e.Op)
-	j.calls = append(j.calls, fmt.Sprintf("intent:%d", e.Seq))
-	if err := j.err("intent"); err != nil {
-		return err
-	}
-	if j.intents == nil {
-		j.intents = map[int]bool{}
-	}
-	j.intents[e.Seq] = true
-	if j.onIntent != nil {
-		j.onIntent()
-	}
-	return nil
-}
-func (j *liveJournal) EffectOutcome(e JournalEffect, outcome, cause string) error {
-	j.ops = append(j.ops, e.Op)
-	j.calls = append(j.calls, fmt.Sprintf("outcome:%d:%s:%s", e.Seq, outcome, cause))
-	if !j.intents[e.Seq] {
-		// The real journal refuses a session whose outcome names no intent;
-		// record it so a test can assert the fake's own contract held.
-		j.violations = append(j.violations, fmt.Sprintf("outcome for effect %d has no intent", e.Seq))
-	}
-	if err := j.err("outcome"); err != nil {
-		return err
-	}
-	if j.onOutcome != nil {
-		j.onOutcome()
-	}
-	return nil
-}
 
 // The display records the runner's pre-truncation capture, its effective
 // timeout and its per-op elapsed around the whole invocation — the host facts
@@ -698,25 +640,22 @@ func TestLiveShellTimeoutIsACauseNotEvidence(t *testing.T) {
 	}
 }
 
-// The program's own deadline is the same fact: the engine reports timeout and
-// the effect row still says outcome_unknown, because the command had started.
-func TestLiveShellProgramDeadlineLeavesOutcomeUnknown(t *testing.T) {
+// A live shell call pauses the active clock (Task 7 contract): a program
+// deadline shorter than an awaited shell command must not kill the program
+// while the shell runs — the command completes and its rows are completed.
+func TestLiveShellProgramDeadlineDoesNotCancelAnAwaitedShell(t *testing.T) {
 	env, root := liveEnv(t)
-	r := liveRun(t, env, `await tools.shell({command:"echo early > early.txt"}); await tools.shell({command:"sleep 5"}); return 1;`,
-		map[string]any{"timeout_ms": 1000})
-	if !r.IsError {
-		t.Fatalf("a program deadline must fail the call: %s", r.Content)
+	r := liveRun(t, env, `await tools.shell({command:"echo early > early.txt"}); await tools.shell({command:"sleep 0.8"}); return 1;`,
+		map[string]any{"timeout_ms": 300})
+	if r.IsError {
+		t.Fatalf("the active clock must pause during an awaited shell: %s", r.Content)
 	}
 	out := decodeLive(t, r)
-	if out.Class != "timeout" {
-		t.Fatalf("class = %q, want timeout", out.Class)
-	}
-	if len(out.Effects) != 2 || out.Effects[0].Outcome != effectCompleted ||
-		out.Effects[1].Outcome != effectUnknown || out.Effects[1].Cause != "timeout" {
-		t.Fatalf("rows = %+v", out.Effects)
+	if len(out.Effects) != 2 || out.Effects[0].Outcome != effectCompleted || out.Effects[1].Outcome != effectCompleted {
+		t.Fatalf("rows = %+v, want both completed", out.Effects)
 	}
 	if b, err := os.ReadFile(filepath.Join(root, "early.txt")); err != nil || string(b) != "early\n" {
-		t.Fatalf("the deadline un-ran the earlier command: %q / %v", b, err)
+		t.Fatalf("the earlier command did not land: %q / %v", b, err)
 	}
 }
 

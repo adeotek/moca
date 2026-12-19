@@ -4,12 +4,16 @@
 package tools
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
+	"reflect"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"time"
 
@@ -887,11 +891,108 @@ func skillHint(env *Env, call llm.ToolCall, res Result) string {
 func decode[T any](input json.RawMessage, v *T) *Result {
 	dec := json.NewDecoder(strings.NewReader(string(input)))
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(v); err != nil {
+	err := dec.Decode(v)
+	if err != nil {
+		var te *json.UnmarshalTypeError
+		if errors.As(err, &te) {
+			if fixed := coerceInputForStruct(input, reflect.TypeOf(v).Elem()); !bytes.Equal(fixed, input) {
+				var fresh T
+				d2 := json.NewDecoder(bytes.NewReader(fixed))
+				d2.DisallowUnknownFields()
+				if err2 := d2.Decode(&fresh); err2 == nil {
+					*v = fresh
+					return nil
+				} else {
+					err = err2
+				}
+			}
+		}
 		r := errorf("invalid arguments: %v", err)
 		return &r
 	}
 	return nil
+}
+
+// coerceInputForStruct conservatively unquotes a string-encoded int or bool
+// for an exported, json-tagged struct field when strict decoding failed with
+// a JSON type mismatch (open-weight models commonly send "120"/"true"). All
+// other fields and values are left untouched so strict decode still refuses
+// unknown fields and ambiguous strings.
+func coerceInputForStruct(input json.RawMessage, typ reflect.Type) json.RawMessage {
+	for typ.Kind() == reflect.Pointer {
+		typ = typ.Elem()
+	}
+	if typ.Kind() != reflect.Struct {
+		return input
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(input, &raw); err != nil || raw == nil {
+		return input
+	}
+	fields := map[string]reflect.Type{}
+	for i := 0; i < typ.NumField(); i++ {
+		f := typ.Field(i)
+		if !f.IsExported() {
+			continue
+		}
+		name := f.Name
+		if tag := f.Tag.Get("json"); tag != "" {
+			n := strings.Split(tag, ",")[0]
+			if n == "-" {
+				continue
+			}
+			if n != "" {
+				name = n
+			}
+		}
+		ft := f.Type
+		for ft.Kind() == reflect.Pointer {
+			ft = ft.Elem()
+		}
+		fields[name] = ft
+	}
+	changed := false
+	for name, val := range raw {
+		ft, ok := fields[name]
+		if !ok {
+			continue
+		}
+		trimmed := bytes.TrimSpace(val)
+		if len(trimmed) == 0 || trimmed[0] != '"' {
+			continue
+		}
+		var s string
+		if json.Unmarshal(trimmed, &s) != nil {
+			continue
+		}
+		s = strings.TrimSpace(s)
+		switch ft.Kind() {
+		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+			n, err := strconv.ParseInt(s, 10, 64)
+			if err != nil {
+				continue
+			}
+			raw[name] = json.RawMessage(strconv.FormatInt(n, 10))
+			changed = true
+		case reflect.Bool:
+			switch strings.ToLower(s) {
+			case "true":
+				raw[name] = json.RawMessage("true")
+				changed = true
+			case "false":
+				raw[name] = json.RawMessage("false")
+				changed = true
+			}
+		}
+	}
+	if !changed {
+		return input
+	}
+	out, err := json.Marshal(raw)
+	if err != nil {
+		return input
+	}
+	return out
 }
 
 func errorf(format string, a ...any) Result {

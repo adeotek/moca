@@ -225,6 +225,42 @@ func TestFormatDiffClampsPastEOF(t *testing.T) {
 	}
 }
 
+// TestEditCapsLargeDiff: a bulk edit must not inject its whole diff into the
+// model-facing result; the cut carries the spill pointer instead.
+func TestEditCapsLargeDiff(t *testing.T) {
+	env, root := testEnv(t)
+	env.SpillDir = t.TempDir()
+	p := filepath.Join(root, "big.json")
+	if err := os.WriteFile(p, []byte("{\"k\":\"old\"}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run(t, readTool{}, env, map[string]any{"path": "big.json"})
+	big := strings.Repeat("x", 100_000)
+	r := run(t, editTool{}, env, map[string]any{
+		"path": "big.json", "old_string": "\"old\"", "new_string": "\"" + big + "\"",
+	})
+	if r.IsError {
+		t.Fatalf("edit failed: %s", r.Content)
+	}
+	if len(r.Content) > editMaxOutput+600 {
+		t.Fatalf("model-facing edit content is %d bytes, want <= %d", len(r.Content), editMaxOutput+600)
+	}
+	if !strings.Contains(r.Content, "changed lines ") {
+		t.Fatalf("content lost the changed-lines summary: %q", r.Content[:min(len(r.Content), 200)])
+	}
+	files, err := filepath.Glob(filepath.Join(env.SpillDir, "edit-*.txt"))
+	if err != nil || len(files) != 1 {
+		t.Fatalf("spill files = %v (err %v), want one edit-*.txt", files, err)
+	}
+	b, err := os.ReadFile(files[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), big) {
+		t.Fatalf("spill file does not contain the full diff (%d bytes)", len(b))
+	}
+}
+
 // Regression test for L-5: replace_all with multiple matches on one line (or
 // overlapping line spans) must emit a single merged hunk with accurate counts.
 func TestEditReplaceAllSameLineMergesHunk(t *testing.T) {

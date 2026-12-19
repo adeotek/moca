@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/adeotek/moca/internal/config"
 	"github.com/adeotek/moca/internal/llm"
@@ -413,6 +414,72 @@ func TestSummarizerOverflowRetriesWithHalfThePayload(t *testing.T) {
 	}
 }
 
+// TestCompactionFailureArmsCooldownAndFallsBack: a summarizer that fails
+// above the hard ceiling falls back deterministically, emits a warning and
+// arms the cooldown; the next above-trigger preflight skips the summarizer.
+func TestCompactionFailureArmsCooldownAndFallsBack(t *testing.T) {
+	turns := append(bigToolTurns(2),
+		`HTTP400:{"error":{"message":"summarizer broken"}}`,
+		toolTurn([2]string{"ls", `{}`}),
+		textTurn("done"),
+	)
+	s := newScript(t, turns...)
+	a, _, evs := startTestWith(t, s, "", minWindowModel)
+	a.opts.Env.Commands = allowAll{}
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	a.now = func() time.Time { return now }
+	out, err := a.Run(context.Background(), "make output")
+	if err != nil || out.Text != "done" {
+		t.Fatalf("run must continue after a summarizer failure, got %q / %v", out.Text, err)
+	}
+	var warned bool
+	for _, e := range *evs {
+		if w, ok := e.(Warning); ok && strings.Contains(w.Text, "auto-compaction failed (falling back if needed):") {
+			warned = true
+		}
+	}
+	if !warned {
+		t.Fatal("a failed summarizer must emit the fallback warning")
+	}
+	entries, _ := session.ReadFile(a.Session().Path())
+	var fallback bool
+	for _, e := range entries {
+		if e.Type == session.TypeCompaction && e.Compaction != nil && e.Compaction.Fallback {
+			fallback = true
+		}
+	}
+	if !fallback {
+		t.Fatal("above the ceiling a failed summarizer must fall back to compactDeterministic")
+	}
+	if a.summaryFails != 1 || a.summaryCooldownUntil.IsZero() {
+		t.Fatalf("cooldown not armed: fails=%d until=%v", a.summaryFails, a.summaryCooldownUntil)
+	}
+	if got := len(summaryBodies(s)); got != 1 {
+		t.Fatalf("summary requests after failure = %d, want 1", got)
+	}
+	// While the cooldown is active a fresh above-trigger request must not call
+	// the summarizer again.
+	for i := 0; i < 2; i++ {
+		id := fmt.Sprintf("x%d", i)
+		if _, err := a.append(session.Entry{Type: session.TypeToolUse, ToolUse: &session.ToolUse{
+			MessageID: "m", Call: llm.ToolCall{ID: id, Name: "shell", Input: json.RawMessage(fmt.Sprintf(`{"command":"cat %d"}`, i))},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.append(session.Entry{Type: session.TypeToolResult, ToolResult: &llm.ToolResult{
+			CallID: id, Content: strings.Repeat("z", 80_000),
+		}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := a.prepareRequest(context.Background(), true); err != nil {
+		t.Fatalf("prepareRequest under cooldown: %v", err)
+	}
+	if got := len(summaryBodies(s)); got != 1 {
+		t.Fatalf("summarizer called again during cooldown: %d requests", got)
+	}
+}
+
 // Repeated compactions (Global Constraint): the second one summarizes from the
 // first one's kept boundary, is fed the first summary, and the file lists
 // accumulate even though the call that read the file is long out of the window.
@@ -426,6 +493,10 @@ func TestRepeatedCompactionBuildsOnThePreviousOne(t *testing.T) {
 	turns = append(turns, textTurn("r2 done"), textTurn("## Goal\nS2marker"), textTurn("## Turn\nS2b"))
 	s := newScript(t, turns...)
 	a, work, _ := startTestWith(t, s, "", bigModel)
+	// Keep the kept tail smaller than the aged-elision protected window
+	// (20K): forced elision before Compact would otherwise leave the whole
+	// live window inside keepRecent and make the second compaction a no-op.
+	a.opts.Config.Context.KeepRecentTokens = 4096
 	a.opts.Env.Commands = allowAll{}
 	if err := os.WriteFile(filepath.Join(work, "a.txt"), []byte("hello\n"), 0o644); err != nil {
 		t.Fatal(err)

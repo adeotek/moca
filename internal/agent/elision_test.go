@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/adeotek/moca/internal/compact"
 	"github.com/adeotek/moca/internal/config"
@@ -219,7 +220,7 @@ func TestAgedPruneSpillsAndStubs(t *testing.T) {
 		t.Fatal("aged prune must persist spill-pointer stubs")
 	}
 	for id, stub := range stubs {
-		if !strings.Contains(stub, "pruned:") || !strings.Contains(stub, "saved to") {
+		if !strings.Contains(stub, "pruned ") || !strings.Contains(stub, "saved to") {
 			t.Fatalf("stub %s: %q", id, stub)
 		}
 	}
@@ -389,6 +390,118 @@ func TestElideUnforcedOnHistoryBoundDoesNotSpillToDisk(t *testing.T) {
 	}
 	if ents, err := os.ReadDir(a.opts.Env.SpillDir); err == nil && len(ents) != 0 {
 		t.Fatalf("unforced elide on HistoryBound model leaked %d orphan spill file(s)", len(ents))
+	}
+}
+
+func TestAgedResultsFiresInSingleUserPromptRun(t *testing.T) {
+	var live []compact.Entry
+	live = append(live, compact.Entry{ID: "u0", Kind: compact.KindUser, Msg: userText("one prompt")})
+	big := strings.Repeat("x", 12_000) // ≈3000 tokens per result
+	for i := 0; i < 10; i++ {
+		cid := fmt.Sprintf("c%d", i)
+		live = append(live,
+			compact.Entry{ID: "use" + cid, Kind: compact.KindToolUse,
+				Call: &llm.ToolCall{ID: cid, Name: "shell", Input: json.RawMessage(fmt.Sprintf(`{"command":"go test ./... #%d"}`, i))}},
+			compact.Entry{ID: "res" + cid, Kind: compact.KindToolResult,
+				Result: &llm.ToolResult{CallID: cid, Content: big}},
+		)
+	}
+	cands, saved := agedResults(live, 4096)
+	if len(cands) == 0 || saved < 9000 {
+		t.Fatalf("single-prompt aged results = %d cands, %d saved; want the oldest batches eligible", len(cands), saved)
+	}
+	var oldest bool
+	for _, c := range cands {
+		if c.id == "resc0" {
+			oldest = true
+			if c.name != "shell" || !strings.Contains(string(c.input), "go test") {
+				t.Fatalf("aged cand lost call metadata: %+v", c)
+			}
+		}
+	}
+	if !oldest {
+		t.Fatalf("oldest batch resc0 missing from %v", cands)
+	}
+}
+
+func TestFormatPrunedStubIncludesCommandAndExit(t *testing.T) {
+	note := "[output saved to /tmp/p.txt — read it]"
+	shell := formatPrunedStub("shell", json.RawMessage(`{"command":"go test ./..."}`),
+		"ok\nFAIL TestLimit\n[exit 1]\n", note)
+	for _, want := range []string{"[pruned shell:", "`go test ./...`", "[exit 1]", "2 lines", "last: FAIL TestLimit", note} {
+		if !strings.Contains(shell, want) {
+			t.Fatalf("shell stub %q missing %q", shell, want)
+		}
+	}
+	timeout := formatPrunedStub("shell", json.RawMessage(`{"command":"sleep 99"}`),
+		"started\n[timed out after 30s — process group killed]\n", note)
+	for _, want := range []string{"sleep 99", "[timed out after 30s", "started"} {
+		if !strings.Contains(timeout, want) {
+			t.Fatalf("timeout stub %q missing %q", timeout, want)
+		}
+	}
+	search := formatPrunedStub("search", json.RawMessage(`{"pattern":"TODO","path":"src"}`), "a\nb\nc\n", note)
+	for _, want := range []string{"[pruned search:", "'TODO' in src", "3 lines", note} {
+		if !strings.Contains(search, want) {
+			t.Fatalf("search stub %q missing %q", search, want)
+		}
+	}
+	read := formatPrunedStub("read", json.RawMessage(`{"path":"internal/a.go"}`), "l1\nl2", note)
+	if !strings.Contains(read, "[pruned read: internal/a.go (2 lines)") || !strings.Contains(read, note) {
+		t.Fatalf("read stub %q", read)
+	}
+	web := formatPrunedStub("web", json.RawMessage(`{"url":"https://example.com"}`), "x\n", note)
+	if !strings.Contains(web, "[pruned web: https://example.com (1 lines)") || !strings.Contains(web, note) {
+		t.Fatalf("web stub %q", web)
+	}
+}
+
+func TestColdCachePrunesAtLowerGate(t *testing.T) {
+	a, _, _ := startTestWith(t, newScript(t), "", minWindowModel)
+	if _, err := a.append(session.Entry{Type: session.TypeMessage, Message: userText("go")}); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 14; i++ {
+		id := fmt.Sprintf("c%d", i)
+		if _, err := a.append(session.Entry{Type: session.TypeToolUse, ToolUse: &session.ToolUse{
+			MessageID: "m", Call: llm.ToolCall{ID: id, Name: "shell", Input: json.RawMessage(fmt.Sprintf(`{"command":"cmd %d"}`, i))},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.append(session.Entry{Type: session.TypeToolResult, ToolResult: &llm.ToolResult{
+			CallID: id, Content: strings.Repeat(string(rune('a'+i%26)), 12_000),
+		}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	live, _ := a.liveEntries()
+	_, agedSaved := agedResults(live, a.Budget().KeepRecent)
+	if agedSaved < coldCacheMinTokens || agedSaved >= 25_000 {
+		t.Fatalf("agedSaved = %d, want between %d and 25000", agedSaved, coldCacheMinTokens)
+	}
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	a.now = func() time.Time { return now }
+	a.lastTurnAt = now.Add(-1 * time.Minute)
+	if err := a.elide(false); err != nil {
+		t.Fatal(err)
+	}
+	hasElision := func() bool {
+		for _, e := range a.entries {
+			if e.Type == session.TypeElision {
+				return true
+			}
+		}
+		return false
+	}
+	if hasElision() {
+		t.Fatal("a warm cache must keep the normal 25K gate")
+	}
+	now = now.Add(5 * time.Minute)
+	if err := a.elide(false); err != nil {
+		t.Fatal(err)
+	}
+	if !hasElision() {
+		t.Fatal("a cold cache (6 min since the last turn) must prune at the 16K gate")
 	}
 }
 

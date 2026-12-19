@@ -191,6 +191,13 @@ type Agent struct {
 	// summaryFallbackWarned gates the once-per-session summary-model fallback
 	// warning.
 	summaryFallbackWarned bool
+	// lastTurnAt, summaryFails and summaryCooldownUntil drive the cold-cache
+	// aged-prune gate and the summarizer-failure cooldown (time injectable for
+	// hermetic tests).
+	lastTurnAt           time.Time
+	now                  func() time.Time
+	summaryCooldownUntil time.Time
+	summaryFails         int
 	// execPlan/execPlanRel: the plan file a RunPlan run executes (abs, display).
 	execPlan, execPlanRel string
 	hard                  *savedModel
@@ -231,6 +238,14 @@ type Agent struct {
 	goalSet    bool
 	goalSeq    int
 	runBatches int
+}
+
+// clock returns the session's clock function; tests may inject a.now.
+func (a *Agent) clock() func() time.Time {
+	if a.now != nil {
+		return a.now
+	}
+	return time.Now
 }
 
 func New(o Options) (*Agent, error) {
@@ -624,6 +639,7 @@ func (a *Agent) turn(ctx context.Context, choice llm.ToolChoice) (llm.Response, 
 	}
 	a.mu.Unlock()
 	a.emit(TurnEnd{Message: resp.Message, Usage: resp.Usage, Cost: cost, Stop: resp.Stop})
+	a.lastTurnAt = a.clock()()
 	return resp, calls, uses, nil
 }
 
