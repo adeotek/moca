@@ -59,7 +59,7 @@ moca config sample    # print a complete, commented user config (every option, d
 moca config check     # validate your config and the project's .moca/config.jsonc, listing every issue
 ```
 
-`moca config sample` is the full reference: copy it to `~/.config/moca/config.jsonc` and edit — the active values are the built-in defaults, so an unchanged copy behaves identically. `moca config check` reports unknown keys, malformed JSONC, rule syntax and `line:col` for each issue (exit 2 when there are any); the project file is only read for a trusted workdir and says so when it isn't.
+`context.meter` (default on) appends a per-batch `[meter: …]` runtime line to the last tool result; `"context": { "meter": false }` disables it. `moca config sample` is the full reference: copy it to `~/.config/moca/config.jsonc` and edit — the active values are the built-in defaults, so an unchanged copy behaves identically. `moca config check` reports unknown keys, malformed JSONC, rule syntax and `line:col` for each issue (exit 2 when there are any); the project file is only read for a trusted workdir and says so when it isn't.
 
 Each version extracts its built-in skills to its own directory under `~/.local/share/moca/builtin-skills/` and keeps the older ones, so a moca still running from the previous version is not pulled out from under. Once nothing older is running, `moca prune` removes every one but the current version's (`moca prune --dry-run` lists them first); sessions, snapshots, history and your config are never touched.
 

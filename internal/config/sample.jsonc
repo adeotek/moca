@@ -118,7 +118,8 @@
     "progressNudgeAt": 12, // tool batches with no file change before one "start acting" nudge; 0 disables
     "compactAtPercent": 75, // operating trigger as % of the effective window; 0 = reserve trigger
     "maxWindowTokens": 0, // working-window cap; 0 = the model's advertised window (no cap)
-    "summaryModel": "" // optional provider/model for compaction summaries; empty = model
+    "summaryModel": "", // optional provider/model for compaction summaries; empty = model
+    "meter": true // per-batch [meter: …] runtime line on the last tool result; false disables
   },
 
   // Pre-edit snapshots under the data dir; how long they are kept.

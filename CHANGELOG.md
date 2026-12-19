@@ -20,6 +20,10 @@
 - **Shell timeout and codemode clock** (`internal/tools/shell.go`): out-of-range timeouts name the
   value and that the unit is seconds, not milliseconds; a live codemode `tools.shell` call pauses
   the program's active clock while the command runs.
+- **Per-batch runtime meter** (`context.meter`, default on; `internal/agent/meter.go`): the last
+  tool result of every non-empty batch gets `[meter: batch N/M · ctx … · in/out · $cost · elapsed]`
+  appended before persistence (codemode carries it as a JSON `meter` field); disabled with
+  `"context": { "meter": false }`.
 
 ## v0.9.3 (2026-12-17)
 

@@ -755,16 +755,28 @@ func (r *Registry) Run(ctx context.Context, env *Env, call llm.ToolCall) Result 
 // appendHint adds one hint to a tool result. Every ordinary tool renders
 // plain text, so the hint follows as prose; the codemode receipt is JSON by
 // contract — the model parses it — so the hint rides in a "hint" field rather
-// than making the object unparseable.
+// than making the object unparseable. Hint strings carry their own leading
+// newline (or are codemode fields), so the legacy append is raw.
 func appendHint(res Result, toolName, hint string) Result {
-	if hint == "" {
+	return appendNotice(res, toolName, "hint", hint, false)
+}
+
+// AppendNotice attaches one factual bracketed notice (meter, subdir hint, …)
+// to a tool result. Ordinary tools get "\n" + notice; codemode's JSON receipt
+// carries it as a field keyed by key so the object stays parseable.
+func AppendNotice(res Result, toolName, key, notice string) Result {
+	return appendNotice(res, toolName, key, notice, true)
+}
+
+func appendNotice(res Result, toolName, key, notice string, newline bool) Result {
+	if notice == "" {
 		return res
 	}
 	if toolName == "codemode" && strings.HasPrefix(strings.TrimSpace(res.Content), "{") {
 		var obj map[string]json.RawMessage
 		if err := json.Unmarshal([]byte(res.Content), &obj); err == nil {
-			if b, err := json.Marshal(strings.TrimSpace(hint)); err == nil {
-				obj["hint"] = b
+			if b, err := json.Marshal(strings.TrimSpace(notice)); err == nil {
+				obj[key] = b
 				if out, err := json.Marshal(obj); err == nil {
 					res.Content = string(out)
 					return res
@@ -772,7 +784,11 @@ func appendHint(res Result, toolName, hint string) Result {
 			}
 		}
 	}
-	res.Content += hint
+	if newline {
+		res.Content += "\n" + notice
+	} else {
+		res.Content += notice
+	}
 	return res
 }
 

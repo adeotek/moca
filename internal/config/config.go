@@ -532,7 +532,13 @@ type ContextConfig struct {
 	// SummaryModel is the dedicated compaction summarizer, provider/model.
 	// Empty resolves the configured `model`, then the active model.
 	SummaryModel string `json:"summaryModel"`
+	// Meter toggles the per-batch [meter: …] notice (default on; nil = on).
+	Meter *bool `json:"meter"`
 }
+
+// MeterEnabled reports whether the per-batch meter notice is on: absent
+// defaults to true; an explicit false disables it.
+func (c ContextConfig) MeterEnabled() bool { return c.Meter == nil || *c.Meter }
 
 // DefaultCompactAtPercent is the operating trigger when
 // context.compactAtPercent is absent.
