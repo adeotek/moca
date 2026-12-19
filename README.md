@@ -19,6 +19,8 @@ moca is a coding agent for the terminal, inspired by Claude Code, OpenCode and P
 
 **46 s median agent-run** on Terminal-Bench 2.0, the fastest of the four agents measured · **10/12** on that 12-task subset at moca's best, **8/12** at the newest run — the number moves, and every run is in [BENCHMARKS.md](docs/BENCHMARKS.md) with the losses named.
 
+**Live comparison:** [adeotek.github.io/coding-agent-bench](https://adeotek.github.io/coding-agent-bench/index.html) — moca against OpenCode, Pi and Hermes Agent on Terminal-Bench 2.0 with the same model: solve rate with 95% confidence intervals, tokens and cost per solved task, every run browsable.
+
 ### Why not Claude Code, OpenCode or pi?
 
 If you are short of accuracy on hard tasks today, use one of them: on the same 12 tasks pi solved 11/12 where moca solved 6/12 (moca v0.5.1-beta; its own best since is 10/12), and Claude Code brings Anthropic's own model. moca's case is the shape of the thing — one static binary with no runtime, eight tools whose schemas do not change under you, ~200 tokens of MCP no matter how many servers you have, skills that migrate unchanged, sessions you can read — and a codebase you can read in an afternoon. If that is not what you are short of, the others are better at what they do, and [the numbers say so](docs/BENCHMARKS.md).
@@ -456,7 +458,7 @@ make release        # six cross-compiled binaries in dist/ (linux, darwin, windo
 
 ## Docs
 
-[`docs/specs/SPECS.md`](docs/specs/SPECS.md) — the single source of truth for design, specs, features and constraints · [`BENCHMARKS.md`](docs/BENCHMARKS.md) — every measured run, losses included · [`docs/specs/external-tools.md`](docs/specs/external-tools.md) — rtk, graphify, skills, prompts · [`docs/themes/tui-theme-builder.html`](docs/themes/tui-theme-builder.html) — live TUI theme builder (emits a `tui.theme` block) · [`CONTRIBUTING.md`](docs/CONTRIBUTING.md) · [`SECURITY.md`](docs/SECURITY.md) · [`PRIVACY.md`](docs/PRIVACY.md) — what moca stores and transmits, credentials, retention and your choices.
+[`docs/specs/SPECS.md`](docs/specs/SPECS.md) — the single source of truth for design, specs, features and constraints · [`BENCHMARKS.md`](docs/BENCHMARKS.md) — every measured run, losses included · [benchmark dashboard](https://adeotek.github.io/coding-agent-bench/index.html) — moca vs OpenCode, Pi and Hermes Agent, live numbers with confidence intervals · [`docs/specs/external-tools.md`](docs/specs/external-tools.md) — rtk, graphify, skills, prompts · [`docs/themes/tui-theme-builder.html`](docs/themes/tui-theme-builder.html) — live TUI theme builder (emits a `tui.theme` block) · [`CONTRIBUTING.md`](docs/CONTRIBUTING.md) · [`SECURITY.md`](docs/SECURITY.md) · [`PRIVACY.md`](docs/PRIVACY.md) — what moca stores and transmits, credentials, retention and your choices.
 
 ## Status
 
