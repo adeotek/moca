@@ -4,11 +4,15 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/adeotek/moca/internal/llm"
 	"github.com/adeotek/moca/internal/tools"
 )
+
+// exitPtr is one observed exit code for a codemode display fixture.
+func exitPtr(n int) *int { return &n }
 
 func call(name, input string) llm.ToolCall {
 	return llm.ToolCall{ID: "call_0", Name: name, Input: json.RawMessage(input)}
@@ -93,5 +97,154 @@ func TestCapKeepsUTF8(t *testing.T) {
 	}
 	if capHead("short", outputCap) != "short" || capTail("short", outputCap) != "short" {
 		t.Fatal("short strings must pass unchanged")
+	}
+}
+
+// The codemode card is the host-observed receipt, not the model-facing result
+// JSON: every operation's command comes before any output, so a long output
+// cannot push a later command past the head cap, and the JSON envelope (which
+// carries no command for a `return r` shell program) is not the card text.
+func TestEndUpdateCodemodeReceiptCommandsFirst(t *testing.T) {
+	env := `{"version":1,"text":["done"],"calls":2,"ms":28,"effects":[],"value":{"exit_code":0,"output":"big"}}`
+	rec := &tools.CodemodeDisplay{Lane: "live", Elapsed: 1205 * time.Millisecond, Ops: []tools.DisplayOp{
+		{Kind: "shell", Command: "go test ./... 2>&1 | tail -5", Cwd: "/w", Timeout: 30 * time.Second,
+			Outcome: "completed", Exit: exitPtr(1), Output: "FAIL\n", Elapsed: 1200 * time.Millisecond},
+		{Kind: "shell", Command: "git status --short", Cwd: "/w", Timeout: 30 * time.Second,
+			Outcome: "completed", Exit: exitPtr(0), Output: "M a.go\n", Elapsed: 5 * time.Millisecond},
+		{Kind: "read", Target: "go.mod", Outcome: "completed", Args: json.RawMessage(`{"path":"go.mod"}`),
+			Reply: `{"content":"module x"}`, Elapsed: time.Millisecond},
+	}, Files: []tools.DisplayFile{
+		{Op: "edit", Path: "a.go", Status: "applied", Bytes: 12, Diff: "--- a/a.go\n+++ b/a.go\n@@ -1 +1 @@\n-a\n+b"},
+	}}
+	u := endUpdate("1", "/w", call("codemode", `{"program":"…","lane":"live"}`), tools.Result{Content: env, CodemodeDisplay: rec})
+	if u.Status != statusCompleted || len(u.Content) != 1 || u.Content[0].Type != "content" {
+		t.Fatalf("codemode update: %+v", u)
+	}
+	txt := u.Content[0].Content.Text
+	marks := []string{
+		"#1 · shell · completed · 1200ms",
+		"command: go test ./... 2>&1 | tail -5",
+		"exit: 1",
+		"#2 · shell · completed · 5ms",
+		"command: git status --short",
+		"#3 · read · completed · 1ms",
+		`args: {"path":"go.mod"}`,
+		"output #1:\nFAIL",
+		"output #2:\nM a.go",
+		`reply #3:`,
+		`{"content":"module x"}`,
+		"files:",
+		"edited a.go · applied · 12 bytes",
+		"+b",
+		"program return:",
+		"text:\ndone",
+		`value: {"exit_code":0,"output":"big"}`,
+	}
+	last := -1
+	for _, want := range marks {
+		i := strings.Index(txt, want)
+		if i < 0 {
+			t.Fatalf("receipt lacks %q:\n%s", want, txt)
+		}
+		if i < last {
+			t.Fatalf("%q is out of order in the receipt:\n%s", want, txt)
+		}
+		last = i
+	}
+	if strings.Contains(txt, `"version":1`) {
+		t.Fatalf("the card must be the receipt, not the result JSON:\n%s", txt)
+	}
+	conform(t, "SessionNotification", SessionNotification{SessionID: "abcd1234", Update: u})
+}
+
+// The receipt is head-capped like every ACP content: with op #1's output
+// filling the cap, every command still survives and the cut lands in the
+// output — what the raw JSON envelope could not keep, because its value came
+// before the metadata.
+func TestEndUpdateCodemodeReceiptCapsAfterCommands(t *testing.T) {
+	env := `{"version":1,"text":[],"calls":2,"ms":28,"value":{"exit_code":0,"output":"` + strings.Repeat("x", outputCap) + `"}}`
+	rec := &tools.CodemodeDisplay{Lane: "live", Elapsed: 1205 * time.Millisecond, Ops: []tools.DisplayOp{
+		{Kind: "shell", Command: "go test ./...", Outcome: "completed", Output: strings.Repeat("x", outputCap), Elapsed: 1200 * time.Millisecond},
+		{Kind: "shell", Command: "git status --short", Outcome: "completed", Output: "M a.go\n", Elapsed: 5 * time.Millisecond},
+	}}
+	u := endUpdate("1", "/w", call("codemode", `{"program":"…","lane":"live"}`), tools.Result{Content: env, CodemodeDisplay: rec})
+	txt := u.Content[0].Content.Text
+	if len(txt) > outputCap+64 {
+		t.Fatalf("receipt not head-capped: %d bytes", len(txt))
+	}
+	for _, want := range []string{"command: go test ./...", "command: git status --short", "output #1:"} {
+		if !strings.Contains(txt, want) {
+			t.Fatalf("the capped receipt lost %q:\n%s", want, txt)
+		}
+	}
+	if strings.Index(txt, "command: git status --short") > strings.Index(txt, "output #1:") {
+		t.Fatalf("a command was pushed behind the outputs:\n%s", txt)
+	}
+}
+
+// A failed codemode call leads with the envelope's own failure facts and still
+// carries the host-observed operations; an unserializable return takes the
+// same path with its own status and no class.
+func TestEndUpdateCodemodeFailedLeadsWithFacts(t *testing.T) {
+	env := `{"version":1,"status":"failed","class":"host","message":"ls docs: the host call failed","calls":1,"ms":18}`
+	rec := &tools.CodemodeDisplay{Lane: "live", Elapsed: 18 * time.Millisecond, Ops: []tools.DisplayOp{
+		{Kind: "shell", Command: "ls docs", Outcome: "completed"},
+	}}
+	u := endUpdate("1", "/w", call("codemode", `{"program":"…"}`), tools.Result{IsError: true, Content: env, CodemodeDisplay: rec})
+	if u.Status != statusFailed || len(u.Content) != 1 {
+		t.Fatalf("failed codemode update: %+v", u)
+	}
+	txt := u.Content[0].Content.Text
+	for _, want := range []string{"failure:", "status: failed", "class: host", "message: ls docs: the host call failed", "command: ls docs"} {
+		if !strings.Contains(txt, want) {
+			t.Fatalf("failed receipt lacks %q:\n%s", want, txt)
+		}
+	}
+	if strings.Index(txt, "status: failed") > strings.Index(txt, "command: ls docs") {
+		t.Fatalf("the failure facts must lead the operations:\n%s", txt)
+	}
+	conform(t, "SessionNotification", SessionNotification{SessionID: "abcd1234", Update: u})
+
+	un := `{"version":1,"status":"unserializable","message":"the program's return has no JSON representation","calls":1,"ms":7}`
+	u = endUpdate("2", "/w", call("codemode", `{"program":"…"}`), tools.Result{IsError: true, Content: un,
+		CodemodeDisplay: &tools.CodemodeDisplay{Lane: "live", Ops: rec.Ops}})
+	txt = u.Content[0].Content.Text
+	for _, want := range []string{"status: unserializable", "the program's return has no JSON representation"} {
+		if !strings.Contains(txt, want) {
+			t.Fatalf("unserializable receipt lacks %q:\n%s", want, txt)
+		}
+	}
+	if strings.Contains(txt, "class:") {
+		t.Fatalf("an unserializable return carries no class:\n%s", txt)
+	}
+}
+
+// A stopped program says so on the card too: the TUI names the stop in the
+// pager title, so the ACP card text has to carry the stop and its cause.
+func TestEndUpdateCodemodeStoppedSaysSo(t *testing.T) {
+	env := `{"version":1,"status":"stopped","class":"cancelled","message":"the user sent a message while this program ran, so no new work was started","stop":"steer","calls":1,"ms":12}`
+	rec := &tools.CodemodeDisplay{Lane: "live", Stop: "steer", Elapsed: 12 * time.Millisecond, Ops: []tools.DisplayOp{
+		{Kind: "shell", Command: "sleep 5", Outcome: "refused", Cause: "steer", Reply: "the command was not run", Elapsed: time.Millisecond},
+	}}
+	u := endUpdate("1", "/w", call("codemode", `{"program":"…","lane":"live"}`), tools.Result{IsError: true, Content: env, CodemodeDisplay: rec})
+	if u.Status != statusFailed {
+		t.Fatalf("stopped codemode status: %q", u.Status)
+	}
+	txt := u.Content[0].Content.Text
+	for _, want := range []string{"stopped (steer):", "class: cancelled", "command: sleep 5", "reason: the command was not run"} {
+		if !strings.Contains(txt, want) {
+			t.Fatalf("stopped receipt lacks %q:\n%s", want, txt)
+		}
+	}
+}
+
+// A codemode call with no display record — a replayed session (history.go
+// builds a Result from the stored content alone), or a result the collector
+// never saw — keeps the raw envelope JSON, byte for byte when it fits.
+func TestEndUpdateCodemodeWithoutRecordKeepsTheJSON(t *testing.T) {
+	env := `{"version":1,"text":[],"calls":1,"ms":5,"value":{"exit_code":0,"output":"hi"}}`
+	u := endUpdate("1", "/w", call("codemode", `{"program":"…"}`), tools.Result{Content: env})
+	if len(u.Content) != 1 || u.Content[0].Content.Text != env {
+		t.Fatalf("recordless codemode must keep its JSON content, got %+v", u.Content)
 	}
 }

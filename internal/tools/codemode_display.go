@@ -2,7 +2,8 @@ package tools
 
 // codemode_display.go is the display-only capture record: a factual trace of
 // what the host observed around one outer codemode call, attached to the
-// model-facing Result as a non-serialized field for the interactive TUI. It is
+// model-facing Result as a non-serialized field for the interactive front ends
+// (the TUI's row and pager, the ACP card's receipt text). It is
 // presentation data, never part of the model receipt and never persisted
 // (SPECS §4, docs/specs/codemode.md).
 //
@@ -344,7 +345,7 @@ func (e *Env) recordDispatchAnswer(kind string, call codemode.Call, v json.RawMe
 // the dispatcher's admission barrier or an unserved capability. The outcome is
 // refused and the reason rides in Cause/Reply — a refused inner call is shown
 // even when the guest caught the error. Capture off is the model's own path
-// (-p, ACP, `moca execute`, trust), so no copy is built there.
+// (-p, `moca execute`, trust), so no copy is built there.
 func (e *Env) recordDispatchRefusal(call codemode.Call, cause, reason string, elapsed time.Duration) {
 	if e.displayOf() == nil {
 		return
@@ -363,7 +364,7 @@ func (e *Env) recordDispatchRefusal(call codemode.Call, cause, reason string, el
 
 // refuseShell records a shell call the lane refused before it could dispatch
 // anything: the requested command is shown, the outcome is refused, and the
-// reason rides in Reply. Capture off is the model's own path (-p, ACP,
+// reason rides in Reply. Capture off is the model's own path (-p,
 // `moca execute`, trust), so the copies are not built at all there.
 func (l *liveLane) refuseShell(raw json.RawMessage, msg string) {
 	if l.env.displayOf() == nil {

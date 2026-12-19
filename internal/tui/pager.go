@@ -9,6 +9,8 @@ import (
 	"charm.land/bubbles/v2/viewport"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+
+	"github.com/adeotek/moca/internal/tools"
 )
 
 // pagerModel is the alt-screen view of one item's body (ctrl+o / /show n).
@@ -60,13 +62,13 @@ func newPager(it Item, w, h int, accent string) *pagerModel {
 		body = codemodeBody(it.Display)
 		// A call that dispatched operations and then failed carries its
 		// reason only in the envelope, so the receipt leads with it.
-		if facts := codemodeFailureFacts(it.Body); facts != "" {
+		if facts := tools.CodemodeFailureFacts(it.Body); facts != "" {
 			if body != "" {
 				facts += "\n\n" + body
 			}
 			body = facts
 		}
-		if ret := codemodeProgramReturn(it.Body); ret != "" {
+		if ret := tools.CodemodeProgramReturn(it.Body); ret != "" {
 			if body != "" {
 				body += "\n"
 			}

@@ -12,7 +12,6 @@ package tui
 // sanitizer would then grow.
 
 import (
-	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -216,7 +215,7 @@ func codemodeBody(rec *tools.CodemodeDisplay) string {
 		blocks = append(blocks, codemodeOpBlock(i+1, op))
 	}
 	if len(rec.Files) > 0 {
-		blocks = append(blocks, codemodeFileBlock(rec.Files))
+		blocks = append(blocks, tools.CodemodeFilesBlock(rec.Files))
 	}
 	return strings.Join(blocks, "\n\n")
 }
@@ -231,7 +230,7 @@ func codemodeOpBlock(n int, op tools.DisplayOp) string {
 	if kind == "" {
 		kind = "operation"
 	}
-	lines := []string{fmt.Sprintf("#%d · %s · %s · %s", n, kind, codemodeOutcome(op), codemodeMS(op.Elapsed))}
+	lines := []string{fmt.Sprintf("#%d · %s · %s · %s", n, kind, tools.CodemodeOutcomeWord(op.Outcome), codemodeMS(op.Elapsed))}
 	if op.Kind == "shell" || op.Command != "" {
 		if cmd := op.Command; cmd != "" {
 			lines = append(lines, "command: "+cmd)
@@ -268,85 +267,11 @@ func codemodeOpBlock(n int, op tools.DisplayOp) string {
 	return strings.Join(lines, "\n")
 }
 
-// codemodeOutcome is the block's observed outcome in display words. A refused
-// or unstarted operation says `not run — refused` with its reason (the cause
-// field keeps timeout/cancel distinct).
-func codemodeOutcome(op tools.DisplayOp) string {
-	switch op.Outcome {
-	case "completed":
-		return "completed"
-	case "outcome_unknown":
-		return "started · outcome unknown"
-	case "refused", "not_started":
-		return "not run — refused"
-	case "":
-		return "unknown"
-	}
-	return op.Outcome
-}
-
-// codemodeFileBlock is the file outcomes section: the confirmed stage rows,
-// their verb and bytes, and the pre-rendered diff for an applied text change.
-// The diff is Task 1's stageHunks→formatDiff output — printed, never
-// regenerated — so a discarded proposal cannot grow a diff it never had.
-func codemodeFileBlock(files []tools.DisplayFile) string {
-	lines := []string{"files:"}
-	for i, f := range files {
-		if i > 0 {
-			lines = append(lines, "")
-		}
-		verb := "replaced"
-		switch {
-		case f.Op == "edit":
-			verb = "edited"
-		case f.Op == "create" || f.Created:
-			verb = "created"
-		}
-		status := f.Status
-		if status == "" {
-			status = "unknown"
-		}
-		lines = append(lines, fmt.Sprintf("%s %s · %s · %d bytes", verb, f.Path, status, f.Bytes))
-		if f.Diff != "" {
-			lines = append(lines, strings.TrimRight(f.Diff, "\n"))
-		}
-	}
-	return strings.Join(lines, "\n")
-}
-
-// codemodeEnvelope is the model-facing result envelope as the pager's return
-// section and the replay receipt read it. Only data is taken from it: the
-// display facts stay in the record.
-type codemodeEnvelope struct {
-	Version   int                 `json:"version"`
-	Status    string              `json:"status"`
-	Class     string              `json:"class"`
-	Message   string              `json:"message"`
-	Calls     int                 `json:"calls"`
-	MS        int64               `json:"ms"`
-	Discarded int                 `json:"discarded"`
-	Unknown   int                 `json:"unknown"`
-	Landed    []string            `json:"landed"`
-	Applied   []codemodeEnvTarget `json:"applied"`
-	Batch     *codemodeEnvBatch   `json:"batch"`
-	Effects   []codemodeEnvEffect `json:"effects"`
-	Value     json.RawMessage     `json:"value"`
-	Text      []string            `json:"text"`
-	Log       []string            `json:"log"`
-}
-
-// codemodeEnvEffect is one live effect row as the envelope carries it: the
-// call's sequence, its operation, its typed outcome and — for an unknown
-// outcome — the cause. It is content-free by construction (internal/tools'
-// effectRow carries no command, arguments or output), so a replay may show it
-// verbatim: it is the only place the durable "an effect may have run" fact
-// survives a session.
-type codemodeEnvEffect struct {
-	Seq     int    `json:"seq"`
-	Op      string `json:"op"`
-	Outcome string `json:"outcome"`
-	Cause   string `json:"cause"`
-}
+// codemodeOutcome, codemodeFileBlock, the envelope reader (codemodeEnvelope,
+// codemodeParseEnvelope, codemodeEnvelopeFailed), the failure facts and the
+// program-return section live in internal/tools/codemode_receipt.go now: the
+// ACP card renders the same facts from the same bytes. The TUI keeps its own
+// layout (the per-op pager blocks above).
 
 // The effect outcomes the producer stamps (internal/tools' effect rows). An
 // unknown outcome is the one that must never be summarized as a success: the
@@ -356,88 +281,6 @@ const (
 	effectOutcomeRefused   = "refused"
 	effectOutcomeUnknown   = "outcome_unknown"
 )
-
-type codemodeEnvTarget struct {
-	Op      string `json:"op"`
-	Path    string `json:"path"`
-	Status  string `json:"status"`
-	Bytes   int    `json:"bytes"`
-	Created bool   `json:"created"`
-}
-
-type codemodeEnvBatch struct {
-	Outcome string              `json:"outcome"`
-	Targets []codemodeEnvTarget `json:"targets"`
-}
-
-// codemodeParseEnvelope accepts only an envelope this build understands: a
-// missing, malformed or older receipt must say so, never borrow facts. The
-// accepted version is the tools package's own constant, so a producer-side
-// bump can never leave the TUI silently reading an older wire shape.
-func codemodeParseEnvelope(content string) (codemodeEnvelope, bool) {
-	var e codemodeEnvelope
-	if strings.TrimSpace(content) == "" {
-		return e, false
-	}
-	if json.Unmarshal([]byte(content), &e) != nil || e.Version != tools.CodemodeEnvelopeVersion {
-		return e, false
-	}
-	return e, true
-}
-
-// codemodeEnvelopeFailed reports whether the outer envelope is a failure the
-// pager must state: an ordinary failed run, or a program whose return JSON
-// cannot carry (a completion status that is still an error). A stopped or
-// successful envelope is not one — the record's own stop word and the row
-// already say what happened.
-func codemodeEnvelopeFailed(e codemodeEnvelope) bool {
-	return e.Status == "failed" || e.Status == "unserializable"
-}
-
-// codemodeFailureFacts is the outer result's own receipt — status, class and
-// message — as the pager's leading section. It reads the model-facing envelope
-// the live item already carries in Body (the same reader as
-// codemodeProgramReturn), never the display record: a call that dispatched
-// operations and then failed keeps the record's row and op blocks, and this
-// section is how the outer failure reaches the same pager. A success, stop or
-// unreadable envelope adds nothing, so those bodies are unchanged.
-func codemodeFailureFacts(content string) string {
-	e, ok := codemodeParseEnvelope(content)
-	if !ok || !codemodeEnvelopeFailed(e) {
-		return ""
-	}
-	lines := []string{"failure:", "status: " + e.Status}
-	if e.Class != "" {
-		lines = append(lines, "class: "+e.Class)
-	}
-	if e.Message != "" {
-		lines = append(lines, "message: "+e.Message)
-	}
-	return strings.Join(lines, "\n")
-}
-
-// codemodeProgramReturn is the program's own return — guest text, log and
-// value — as data under distinct labels, never as host operation rows.
-func codemodeProgramReturn(content string) string {
-	e, ok := codemodeParseEnvelope(content)
-	if !ok {
-		return ""
-	}
-	var parts []string
-	if len(e.Text) > 0 {
-		parts = append(parts, "text:\n"+strings.TrimRight(strings.Join(e.Text, "\n"), "\n"))
-	}
-	if len(e.Log) > 0 {
-		parts = append(parts, "log:\n"+strings.TrimRight(strings.Join(e.Log, "\n"), "\n"))
-	}
-	if v := strings.TrimSpace(string(e.Value)); v != "" && v != "null" {
-		parts = append(parts, "value: "+v)
-	}
-	if len(parts) == 0 {
-		return ""
-	}
-	return "program return:\n" + strings.Join(parts, "\n")
-}
 
 // codemodeMS is the record's elapsed in the unit the design's rows use.
 func codemodeMS(d time.Duration) string { return fmt.Sprintf("%dms", d.Milliseconds()) }

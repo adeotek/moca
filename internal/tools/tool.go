@@ -26,9 +26,10 @@ type Result struct {
 	Summary string
 	Detail  string
 	// CodemodeDisplay is the display-only trace of what the host observed
-	// around one codemode call. It is for the interactive TUI's preview and
-	// pager, is never serialized (not into sessions, journals, sidecars or
-	// ACP), and is nil unless the front end asked for it (tui.Run) — the
+	// around one codemode call. It is for the interactive front ends' display
+	// (the TUI's preview row and pager; the ACP card's receipt text), is never
+	// serialized (not into sessions, journals, sidecars or the ACP wire), and
+	// is nil unless the front end asked for it (tui.Run, ACP sessions) — the
 	// model-facing Content/Summary are unchanged by its presence.
 	CodemodeDisplay *CodemodeDisplay `json:"-"`
 }
@@ -550,8 +551,9 @@ type Env struct {
 	internalRefusal bool
 	// CaptureCodemodeDisplay asks Registry.Run to build a display trace for
 	// a codemode call. It is off by default and set only by the interactive
-	// TUI: -p, ACP, `moca execute` and the trust prompt leave it off, so a
-	// trace can never widen disclosure beyond the local pager.
+	// front ends (the TUI and ACP sessions): -p, `moca execute` and the trust
+	// prompt leave it off, so a trace can never widen disclosure where nobody
+	// renders it.
 	CaptureCodemodeDisplay bool
 	// codemodeDisplay is the collector bound for the call in flight (the same
 	// per-call lifecycle as effectCall): Registry.Run creates it, the

@@ -442,13 +442,13 @@ func envelopeJSON(rest string) string {
 // the whole body is sanitized before it reaches the viewport (V4-10).
 func TestCodemodeBodyProgramReturn(t *testing.T) {
 	content := envelopeJSON(`"value":{"n":1},"text":["done"],"log":["l1"],"calls":2,"ms":28}`)
-	sec := codemodeProgramReturn(content)
+	sec := tools.CodemodeProgramReturn(content)
 	for _, want := range []string{"program return:", "text:", "done", "log:", "l1", `value: {"n":1}`} {
 		if !strings.Contains(sec, want) {
 			t.Fatalf("return section lacks %q: %q", want, sec)
 		}
 	}
-	if sec := codemodeProgramReturn("not an envelope"); sec != "" {
+	if sec := tools.CodemodeProgramReturn("not an envelope"); sec != "" {
 		t.Fatalf("a non-envelope adds no section: %q", sec)
 	}
 }
@@ -460,11 +460,11 @@ func TestCodemodeBodyProgramReturn(t *testing.T) {
 // unavailable". An older receipt still says so instead of borrowing facts.
 func TestCodemodeEnvelopeVersionPin(t *testing.T) {
 	current := fmt.Sprintf(`{"version":%d,"value":{"n":1},"text":["done"],"calls":2,"ms":28}`, tools.CodemodeEnvelopeVersion)
-	if sec := codemodeProgramReturn(current); !strings.Contains(sec, "program return:") {
+	if sec := tools.CodemodeProgramReturn(current); !strings.Contains(sec, "program return:") {
 		t.Fatalf("the current envelope version must keep the live program-return section: %q", sec)
 	}
 	older := fmt.Sprintf(`{"version":%d,"status":"failed","message":"boom","calls":0,"ms":1}`, tools.CodemodeEnvelopeVersion-1)
-	if _, ok := codemodeParseEnvelope(older); ok {
+	if _, ok := tools.ParseCodemodeEnvelope(older); ok {
 		t.Fatalf("an older envelope must not be read as current: %q", older)
 	}
 	if body := codemodeReceiptBody(older); body != "details unavailable" {

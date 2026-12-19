@@ -71,20 +71,24 @@ func (codemodeTool) Spec() llm.ToolSpec {
 	return llm.ToolSpec{Name: "codemode", Description: codemodeDescription, Schema: json.RawMessage(codemodeSchema)}
 }
 
-// codemodeOutput is the successful result envelope.
+// codemodeOutput is the successful result envelope. Value is deliberately the
+// last field: a display that head-caps the JSON (the ACP content cap is 8 KiB)
+// keeps the metadata, the guest text, the applied rows and the content-free
+// effects ledger before the value — and the output it usually carries — is
+// where the cut lands.
 type codemodeOutput struct {
-	Version int             `json:"version"`
-	Value   json.RawMessage `json:"value"`
-	Text    []string        `json:"text"`
-	Log     []string        `json:"log,omitempty"`
-	Calls   int             `json:"calls"`
-	MS      int64           `json:"ms"`
-	Applied []stageOutcome  `json:"applied,omitempty"`
-	Batch   *stageBatch     `json:"batch,omitempty"`
+	Version int            `json:"version"`
+	Text    []string       `json:"text"`
+	Log     []string       `json:"log,omitempty"`
+	Calls   int            `json:"calls"`
+	MS      int64          `json:"ms"`
+	Applied []stageOutcome `json:"applied,omitempty"`
+	Batch   *stageBatch    `json:"batch,omitempty"`
 	// Effects is the live program's per-call host ledger (§4.2, P3a): one row
 	// per admitted shell effect with its typed outcome and, for an unknown
 	// outcome, the cause. It is content-free — no command, arguments or output.
-	Effects []effectRow `json:"effects,omitempty"`
+	Effects []effectRow     `json:"effects,omitempty"`
+	Value   json.RawMessage `json:"value"`
 }
 
 // codemodeError is the failed result envelope: a typed status, never a null

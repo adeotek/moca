@@ -290,7 +290,7 @@ func (m *model) resumeSession(path string) tea.Cmd {
 // version) still says only that the details are unavailable: nothing here may
 // reconstruct a command from JS.
 func codemodeReceiptBody(content string) string {
-	e, ok := codemodeParseEnvelope(content)
+	e, ok := tools.ParseCodemodeEnvelope(content)
 	if !ok {
 		if isPlainReceipt(content) {
 			return "recovered receipt:\n" + strings.TrimRight(content, "\n")
@@ -344,7 +344,7 @@ func isPlainReceipt(content string) bool {
 
 // codemodeUnknownEffects counts the ledger rows whose outcome is unknown: each
 // one may have run.
-func codemodeUnknownEffects(e codemodeEnvelope) int {
+func codemodeUnknownEffects(e tools.CodemodeEnvelope) int {
 	n := 0
 	for _, f := range e.Effects {
 		if f.Outcome == effectOutcomeUnknown {
@@ -359,7 +359,7 @@ func codemodeUnknownEffects(e codemodeEnvelope) int {
 // completed one is already counted by `calls`. The text is content-free — op,
 // sequence, outcome, cause — and the unknown row carries the same sentence the
 // model's own receipt and the live display use.
-func codemodeEffectsBlock(e codemodeEnvelope) []string {
+func codemodeEffectsBlock(e tools.CodemodeEnvelope) []string {
 	out := make([]string, 0, len(e.Effects)+1)
 	for _, f := range e.Effects {
 		if f.Outcome == effectOutcomeCompleted || f.Outcome == "" {
@@ -399,7 +399,7 @@ func causeOr(cause, fallback string) string {
 
 // codemodeConfirmedPaths is what the receipt proves landed: the applied array
 // when present, else the landed list, else the batch's applied rows.
-func codemodeConfirmedPaths(e codemodeEnvelope) []string {
+func codemodeConfirmedPaths(e tools.CodemodeEnvelope) []string {
 	var out []string
 	for _, f := range e.Applied {
 		if f.Path != "" {
@@ -432,7 +432,7 @@ func codemodeConfirmedPaths(e codemodeEnvelope) []string {
 // the body, so row and pager agree, and a crash-recovered receipt says so
 // instead of claiming its details are unavailable.
 func codemodeReceiptRow(content string) string {
-	e, ok := codemodeParseEnvelope(content)
+	e, ok := tools.ParseCodemodeEnvelope(content)
 	if !ok {
 		if isPlainReceipt(content) {
 			return "· receipt only (recovered)"

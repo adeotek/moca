@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased
+
+### Codemode ACP card
+
+- **ACP codemode cards show the host-observed receipt** (`internal/acp/codemode.go`): ACP sessions
+  enable the display-only codemode trace (`CaptureCodemodeDisplay`, as the TUI does; `-p` and
+  `moca execute` stay off), and a codemode call's tool-call content is the rendered receipt
+  instead of the model-facing result JSON — each operation's header, command (or arguments),
+  cwd, timeout, exit/cause and refusal reason first in dispatch order, then the `output #n:` /
+  `reply #n:` blocks, the `files:` rows with their pre-rendered diffs, and the `program return:`
+  — so a long output is where the 8 KB head cap cuts, never a later command. A failed call leads
+  with the envelope's `failure:` facts, a stopped one with `stopped (<stop>):`; a call with no
+  display record (a `session/load` replay) keeps the raw JSON.
+- **The codemode result envelope puts `value` last** (`internal/tools/codemode.go`): `text`,
+  `log`, `calls`, `ms`, `applied`, `batch` and `effects` come before the program's value, so a
+  head-capped JSON view cuts the output rather than the metadata. The envelope reader, failure
+  facts, program-return section, files block and outcome words now live in
+  `internal/tools/codemode_receipt.go`, shared by the TUI pager and the ACP card.
+- **Docs:** the live benchmark dashboard is linked from `README.md` and `docs/BENCHMARKS.md`
+  ([adeotek.github.io/coding-agent-bench](https://adeotek.github.io/coding-agent-bench/index.html)).
+
 ## v0.9.4 (2026-12-19)
 
 ### Context and tool efficiency
