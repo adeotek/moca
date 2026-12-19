@@ -1,5 +1,46 @@
 # Changelog
 
+## v0.9.5 (2026-12-19)
+
+### Codemode ACP card
+
+- **ACP codemode cards show the host-observed receipt** (`internal/acp/codemode.go`): ACP sessions
+  enable the display-only codemode trace (`CaptureCodemodeDisplay`, as the TUI does; `-p` and
+  `moca execute` stay off), and a codemode call's tool-call content is the rendered receipt
+  instead of the model-facing result JSON — each operation's header, command (or a bounded
+  single-line argument preview), cwd, timeout, exit/cause and refusal-reason preview first in
+  dispatch order, then the `files:` staged-file outcome rows, the `output #n:` / `reply #n:`
+  blocks (with the deferred full `args #n:` / `reason #n:` of any previewed field and
+  `output #n (partial):` for an unknown-outcome shell command), the `diff <path>:` blocks and the
+  `program return:` — so a long output, argument or diff is where the 8 KB head cap cuts, never a
+  later command or staged-file row. The envelope's `failure:` facts lead a failed call, a stopped
+  one leads with `stopped (<stop>):`, a failure that never became a readable envelope (a
+  recovered panic, a marshal error) still leads with its message, a pure-local call that
+  dispatched nothing and returned null reads `computed locally (0 host calls)`, and a call with
+  no display record (a `session/load` replay) keeps the raw JSON.
+- **The codemode result envelope puts `value` last** (`internal/tools/codemode.go`): `text`,
+  `log`, `calls`, `ms`, `applied`, `batch` and `effects` come before the program's value — on
+  `codemodeError` too (`text`/`log` before a partial `value`) — so a head-capped JSON view cuts
+  the output rather than the metadata. An appended `meter`/`hint` field is inserted without
+  re-ordering the members (`internal/tools/tool.go`), so the default-config meter no longer moves
+  `version` behind `value`. The envelope reader, failure facts, program-return section, files
+  blocks and outcome words now live in `internal/tools/codemode_receipt.go`, shared by the TUI
+  pager and the ACP card.
+- **Docs:** the live benchmark dashboard is linked from `README.md` and `docs/BENCHMARKS.md`
+  ([adeotek.github.io/coding-agent-bench](https://adeotek.github.io/coding-agent-bench/index.html)).
+
+### Review passes
+
+- **Branch review closed:** a 9-finding codemode ACP receipt review (H-1, M-1–M-4, L-1–L-4) is
+  fixed with regression tests — a notice (`meter`/`hint`) inserted without re-ordering the
+  envelope (`version` first, `value` last), bounded `args:`/`reason:` previews with the full copy
+  deferred to the outputs block and `output #n (partial):` for an unknown-outcome shell command,
+  staged-file rows before the outputs with their diffs after them, non-envelope failures and
+  record-only stops still leading with their facts, `codemodeError.Value` last, an end-to-end
+  ACP live-receipt and `session/load` replay test, the pure-local null receipt line
+  (`computed locally (0 host calls)`) and the shared envelope reader. The review report was
+  never tracked and is not cited; findings live in SPECS §15 and this changelog.
+
 ## v0.9.4 (2026-12-19)
 
 ### Context and tool efficiency

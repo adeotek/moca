@@ -32,9 +32,10 @@ import (
 // is the tool-result shape, separate from the guest completion object the
 // engine validates: {value,text,calls,ms} stay for compatible runs and a
 // program whose return cannot cross the bridge reports status
-// "unserializable" instead of a silent null. It is exported because the TUI
-// reads the same envelope: a live pager's return section and a replay
-// receipt must accept exactly the version this package stamps.
+// "unserializable" instead of a silent null. It is exported because the
+// interactive front ends read the same envelope through the shared reader in
+// codemode_receipt.go (the TUI pager and the ACP card): a live return section
+// and a replay receipt must accept exactly the version this package stamps.
 const CodemodeEnvelopeVersion = 1
 
 // codemodeDescription is frozen by internal/tools/codemode_spec_test.go and
@@ -71,20 +72,24 @@ func (codemodeTool) Spec() llm.ToolSpec {
 	return llm.ToolSpec{Name: "codemode", Description: codemodeDescription, Schema: json.RawMessage(codemodeSchema)}
 }
 
-// codemodeOutput is the successful result envelope.
+// codemodeOutput is the successful result envelope. Value is deliberately the
+// last field: a display that head-caps the JSON (the ACP content cap is 8 KiB)
+// keeps the metadata, the guest text, the applied rows and the content-free
+// effects ledger before the value — and the output it usually carries — is
+// where the cut lands.
 type codemodeOutput struct {
-	Version int             `json:"version"`
-	Value   json.RawMessage `json:"value"`
-	Text    []string        `json:"text"`
-	Log     []string        `json:"log,omitempty"`
-	Calls   int             `json:"calls"`
-	MS      int64           `json:"ms"`
-	Applied []stageOutcome  `json:"applied,omitempty"`
-	Batch   *stageBatch     `json:"batch,omitempty"`
+	Version int            `json:"version"`
+	Text    []string       `json:"text"`
+	Log     []string       `json:"log,omitempty"`
+	Calls   int            `json:"calls"`
+	MS      int64          `json:"ms"`
+	Applied []stageOutcome `json:"applied,omitempty"`
+	Batch   *stageBatch    `json:"batch,omitempty"`
 	// Effects is the live program's per-call host ledger (§4.2, P3a): one row
 	// per admitted shell effect with its typed outcome and, for an unknown
 	// outcome, the cause. It is content-free — no command, arguments or output.
-	Effects []effectRow `json:"effects,omitempty"`
+	Effects []effectRow     `json:"effects,omitempty"`
+	Value   json.RawMessage `json:"value"`
 }
 
 // codemodeError is the failed result envelope: a typed status, never a null
@@ -117,15 +122,18 @@ type codemodeError struct {
 	// absent for an ordinary failure, and it is never inferred from guest
 	// text — the agent's queue and the engine's latch decide it.
 	Stop string `json:"stop,omitempty"`
-	// Value/Text carry what the program had already produced when it was
+	// Text and Log carry what the program had already produced when it was
 	// stopped, so a steer does not throw away a computation the user can
 	// still use. They are never present on an ordinary failure.
-	Value json.RawMessage `json:"value,omitempty"`
-	Text  []string        `json:"text,omitempty"`
+	Text []string `json:"text,omitempty"`
 	// Log carries the diagnostics the program emitted before it failed or was
 	// stopped: the output is kept even when the run does not complete, which
 	// is exactly when it is most useful.
 	Log []string `json:"log,omitempty"`
+	// Value is the envelope's last field, as on codemodeOutput: a display
+	// that head-caps the JSON keeps the failure facts, the text and the log
+	// before a large partial value is where the cut lands.
+	Value json.RawMessage `json:"value,omitempty"`
 }
 
 func (codemodeTool) Run(ctx context.Context, env *Env, input json.RawMessage) Result {

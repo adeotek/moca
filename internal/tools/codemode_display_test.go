@@ -3,7 +3,8 @@
 package tools
 
 // The display trace's producer contract (Task 1): what the host observed,
-// recorded as a non-serialized Result field for the interactive TUI only. Every
+// recorded as a non-serialized Result field for the interactive front ends
+// (the TUI, and the ACP card since the codemode card receipt). Every
 // test here drives the real codemode reactor through the real registry and a
 // real temp-dir filesystem; nothing is inferred from the guest source, and
 // nothing here may change the model-facing result.
@@ -23,6 +24,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"testing"
@@ -921,9 +923,10 @@ func TestCodemodeDisplayNeverReachesModelFacingOrPersistedSurfaces(t *testing.T)
 	}
 }
 
-// Capture is a TUI-only switch: exactly one non-test assignment turns it on,
-// and it is the interactive front end's.
-func TestOnlyTheInteractiveTUIEnablesTheDisplay(t *testing.T) {
+// Capture is the interactive front ends' switch: exactly two non-test
+// assignments turn it on — the TUI's and the ACP session's — and nothing else
+// (plain `-p`, `moca execute`, the trust prompt) may build the record.
+func TestOnlyInteractiveFrontEndsEnableTheDisplay(t *testing.T) {
 	enable := regexp.MustCompile(`CaptureCodemodeDisplay\s*[:=]\s*true`)
 	var found []string
 	err := filepath.WalkDir(filepath.Join("..", ".."), func(p string, d fs.DirEntry, err error) error {
@@ -952,8 +955,9 @@ func TestOnlyTheInteractiveTUIEnablesTheDisplay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"../../internal/tui/app.go"}
-	if len(found) != 1 || found[0] != want[0] {
+	sort.Strings(found)
+	want := []string{"../../internal/acp/server.go", "../../internal/tui/app.go"}
+	if len(found) != len(want) || found[0] != want[0] || found[1] != want[1] {
 		t.Fatalf("capture enabled at %v, want only %v", found, want)
 	}
 }
