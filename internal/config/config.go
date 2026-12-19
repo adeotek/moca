@@ -534,6 +534,10 @@ type ContextConfig struct {
 	SummaryModel string `json:"summaryModel"`
 	// Meter toggles the per-batch [meter: …] notice (default on; nil = on).
 	Meter *bool `json:"meter"`
+	// MaxInputTokens and MaxWallSeconds are opt-in run ceilings (0 = off;
+	// negative values are refused). Reaching either wraps the run up cleanly.
+	MaxInputTokens int `json:"maxInputTokens"`
+	MaxWallSeconds int `json:"maxWallSeconds"`
 }
 
 // MeterEnabled reports whether the per-batch meter notice is on: absent
@@ -846,6 +850,12 @@ func (c Config) Validate() error {
 	}
 	if c.Context.MaxSteps < 1 || c.Context.ReserveTokens < 1 || c.Context.KeepRecentTokens < 1 {
 		return fmt.Errorf("context: reserveTokens, keepRecentTokens and maxSteps must be positive")
+	}
+	if c.Context.MaxInputTokens < 0 {
+		return fmt.Errorf("context.maxInputTokens must be >= 0 (0 disables)")
+	}
+	if c.Context.MaxWallSeconds < 0 {
+		return fmt.Errorf("context.maxWallSeconds must be >= 0 (0 disables)")
 	}
 	if p := c.Context.CompactAtPercent; p != nil && (*p < 0 || *p > 80) {
 		return fmt.Errorf("context.compactAtPercent must be 0 (reserve trigger) or 1..80, got %d", *p)

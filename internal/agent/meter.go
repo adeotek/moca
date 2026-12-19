@@ -31,6 +31,8 @@ func fmtK(n int) string {
 	return fmt.Sprintf("%.1fK", float64(n)/1000)
 }
 
+func fmtDur(d time.Duration) string { return fmtElapsed(d) }
+
 func fmtElapsed(d time.Duration) string {
 	if d < time.Hour {
 		return fmt.Sprintf("%.1f min", d.Minutes())

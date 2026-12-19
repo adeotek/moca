@@ -578,6 +578,35 @@ func TestResolveMode(t *testing.T) {
 	}
 }
 
+func TestContextBudgetKeys(t *testing.T) {
+	for _, tc := range []struct {
+		src      string
+		in, wall int
+	}{
+		{`{"model":"opencode-go/glm-5.3-flash"}`, 0, 0},
+		{`{"context":{"maxInputTokens":0,"maxWallSeconds":0}}`, 0, 0},
+		{`{"context":{"maxInputTokens":500000,"maxWallSeconds":1800}}`, 500000, 1800},
+	} {
+		c, err := Parse([]byte(tc.src))
+		if err != nil {
+			t.Fatalf("%s: %v", tc.src, err)
+		}
+		if c.Context.MaxInputTokens != tc.in || c.Context.MaxWallSeconds != tc.wall {
+			t.Fatalf("%s: got %d/%d, want %d/%d", tc.src, c.Context.MaxInputTokens, c.Context.MaxWallSeconds, tc.in, tc.wall)
+		}
+	}
+	for _, src := range []string{
+		`{"context":{"maxInputTokens":-1}}`,
+		`{"context":{"maxWallSeconds":-5}}`,
+		`{"context":{"maxInputTokens":"500"}}`,
+		`{"context":{"maxWallSeconds":"10"}}`,
+	} {
+		if _, err := Parse([]byte(src)); err == nil {
+			t.Errorf("%s: expected a validation/strict-decode error", src)
+		}
+	}
+}
+
 func TestContextMeterDefaultOn(t *testing.T) {
 	c, err := Parse([]byte(`{"model":"opencode-go/glm-5.3-flash"}`))
 	if err != nil {
