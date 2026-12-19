@@ -184,6 +184,33 @@ func TestKeepaliveSkipsBudgetThinking(t *testing.T) {
 	}
 }
 
+// A last request older than the ephemeral cache TTL is already cold: a start
+// must not pay a full cache write for an entry the next turn cannot hit.
+func TestKeepaliveSkipsStaleCache(t *testing.T) {
+	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	if keepaliveFresh(now, now.Add(-coldCacheTTL)) {
+		t.Fatal("a request at the TTL boundary is cold")
+	}
+	if !keepaliveFresh(now, now.Add(-coldCacheTTL+time.Second)) {
+		t.Fatal("a request inside the TTL is warm")
+	}
+	if !keepaliveFresh(now, time.Time{}) {
+		t.Fatal("a zero last-turn timestamp must not block keepalive")
+	}
+	fake := &fakeKeepaliveAdapter{called: make(chan struct{}, 1)}
+	a, timer := setupKeepalive(t, fake)
+	a.now = func() time.Time { return now }
+	a.lastTurnAt = now.Add(-10 * time.Minute)
+	stop := a.startKeepalive(context.Background())
+	timer <- now
+	select {
+	case <-fake.called:
+		t.Fatal("stale keepalive fired after the cache TTL")
+	case <-time.After(100 * time.Millisecond):
+	}
+	stop()
+}
+
 // blockingKeepalive never answers until its context is cancelled.
 type blockingKeepalive struct {
 	started  chan struct{}

@@ -309,6 +309,32 @@ func TestSubdirHintsIgnoreNonRegularAndCapReads(t *testing.T) {
 	}
 }
 
+// M-2: a single touch of a deep path delivers every unseen ancestor's file,
+// root-first, and a second touch repeats nothing.
+func TestSubdirHintsJoinsAncestorHints(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "a", "b"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, root, filepath.Join("a", "AGENTS.md"), "PARENT RULE\n")
+	writeFile(t, root, filepath.Join("a", "b", "AGENTS.md"), "CHILD RULE\n")
+	tr := newSubdirHintTracker(root)
+	hint := tr.Check(subCall("read", `{"path":"a/b/file.go"}`))
+	p, c := strings.Index(hint, "PARENT RULE"), strings.Index(hint, "CHILD RULE")
+	if p < 0 || c < 0 || p > c {
+		t.Fatalf("nested hints must be joined root-first: %q", hint)
+	}
+	if !strings.Contains(hint, "[subdir instructions: a/AGENTS.md]") || !strings.Contains(hint, "[subdir instructions: a/b/AGENTS.md]") {
+		t.Fatalf("nested hint headers missing: %q", hint)
+	}
+	if again := tr.Check(subCall("read", `{"path":"a/b/file.go"}`)); again != "" {
+		t.Fatalf("ancestor hints repeated on the next touch: %q", again)
+	}
+	if hint := tr.Check(subCall("read", `{"path":"a/other.go"}`)); hint != "" {
+		t.Fatalf("touching the parent again repeated its hint: %q", hint)
+	}
+}
+
 // M-6: a resumed session seeds delivered dirs and digests from its prior
 // tool results and does not repeat a hint.
 func TestSubdirHintsSeedPriorOnResume(t *testing.T) {

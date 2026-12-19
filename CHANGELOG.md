@@ -34,11 +34,11 @@
   subdirectory in a trusted workdir appends one hash-deduped, 16K-capped
   `AGENTS.override.md`/`AGENTS.md`/`CLAUDE.md` hint to the tool result (never the system prompt),
   with symlink containment, home/root disable, bounded regular-file reads, `(cd …)`/quoted-path
-  shell parsing, and resumed sessions seeded from their prior hints.
+  shell parsing, and resumed sessions seeded from their prior hints, and unseen ancestor directories joined into one root-first notice.
 - **Anthropic prompt-cache keepalive** (`context.cacheKeepaliveSeconds`, default 240 s; `internal/agent/keepalive.go`):
   a cost-bounded background refresh keeps an ephemeral cache warm during long blocking shell/codemode
   calls (1-token request with the request's own thinking parameters preserved; budget-mode thinking
-  skipped), cancelling an in-flight refresh on tool end and stopping on a cache miss or HTTP
+  skipped; a refresh does not start once the last request is older than the 5-minute cache TTL), cancelling an in-flight refresh on tool end and stopping on a cache miss or HTTP
   400/404/422; `cache_write` tokens count as warm for the next request.
 
 ## v0.9.3 (2026-12-17)

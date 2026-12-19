@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 
@@ -173,12 +174,18 @@ func (t *subdirHintTracker) Check(call llm.ToolCall) string {
 	return ""
 }
 
+// checkDir returns the instruction hints dir needs, walking upward at most 5
+// levels and stopping before the workdir root. Every unseen ancestor's file
+// joins the same notice, root-first, so one touch of a deep path delivers all
+// the rules that apply to it instead of dropping the parents on a single-touch
+// read or edit.
 func (t *subdirHintTracker) checkDir(dir string) string {
 	walk := filepath.Clean(dir)
+	var hints []string // leaf-first while walking up
 	levels := 0
 	for levels < 5 {
 		if walk == t.root {
-			return ""
+			break
 		}
 		rel, err := filepath.Rel(t.root, walk)
 		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
@@ -193,38 +200,51 @@ func (t *subdirHintTracker) checkDir(dir string) string {
 			continue
 		}
 		t.seenDirs[walk] = true
-		for _, name := range subdirNames {
-			cand := filepath.Join(walk, name)
-			resolved, err := filepath.EvalSymlinks(cand)
-			if err != nil {
-				continue
-			}
-			rrel, err := filepath.Rel(t.root, resolved)
-			if err != nil || rrel == ".." || strings.HasPrefix(rrel, ".."+string(filepath.Separator)) || filepath.IsAbs(rrel) {
-				// A symlink target outside the workdir: skip this candidate,
-				// not the whole directory/parent walk.
-				continue
-			}
-			b, ok := readHintFile(resolved)
-			if !ok {
-				continue
-			}
-			d := digestHex(b)
-			if t.digests[d] {
-				continue
-			}
-			t.digests[d] = true
-			body := string(b)
-			if len(body) > subdirHintMaxBytes {
-				body = tools.Truncate(body, subdirHintMaxBytes)
-				body += "\n[full file: " + filepath.ToSlash(rrel) + "]"
-			}
-			// Keep the pointer path relative to the workdir in the header too.
-			href := filepath.ToSlash(rrel)
-			return fmt.Sprintf("[subdir instructions: %s]\n%s", href, body)
+		if h := t.hintInDir(walk); h != "" {
+			hints = append(hints, h)
 		}
 		walk = filepath.Dir(walk)
 		levels++
+	}
+	if len(hints) == 0 {
+		return ""
+	}
+	slices.Reverse(hints)
+	return strings.Join(hints, "\n")
+}
+
+// hintInDir returns the first unconsumed instruction file in walk (priority
+// order AGENTS.override.md, AGENTS.md, CLAUDE.md), capped and path-pointed.
+func (t *subdirHintTracker) hintInDir(walk string) string {
+	for _, name := range subdirNames {
+		cand := filepath.Join(walk, name)
+		resolved, err := filepath.EvalSymlinks(cand)
+		if err != nil {
+			continue
+		}
+		rrel, err := filepath.Rel(t.root, resolved)
+		if err != nil || rrel == ".." || strings.HasPrefix(rrel, ".."+string(filepath.Separator)) || filepath.IsAbs(rrel) {
+			// A symlink target outside the workdir: skip this candidate,
+			// not the whole directory/parent walk.
+			continue
+		}
+		b, ok := readHintFile(resolved)
+		if !ok {
+			continue
+		}
+		d := digestHex(b)
+		if t.digests[d] {
+			continue
+		}
+		t.digests[d] = true
+		body := string(b)
+		if len(body) > subdirHintMaxBytes {
+			body = tools.Truncate(body, subdirHintMaxBytes)
+			body += "\n[full file: " + filepath.ToSlash(rrel) + "]"
+		}
+		// Keep the pointer path relative to the workdir in the header too.
+		href := filepath.ToSlash(rrel)
+		return fmt.Sprintf("[subdir instructions: %s]\n%s", href, body)
 	}
 	return ""
 }

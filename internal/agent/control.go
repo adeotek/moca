@@ -102,8 +102,11 @@ func (a *Agent) NudgeTexts() map[string]string {
 // recordModel persists a model_change entry and drops the usage anchor: after
 // a switch the estimate falls back to chars/4 of the whole request (§6).
 func (a *Agent) recordModel() {
+	a.mu.Lock()
+	q, eff := a.model.Qualified(), string(a.effort)
+	a.mu.Unlock()
 	a.append(session.Entry{Type: session.TypeModelChange,
-		ModelChange: &session.ModelChange{Model: a.model.Qualified(), Effort: string(a.effort)}})
+		ModelChange: &session.ModelChange{Model: q, Effort: eff}})
 	a.mu.Lock()
 	a.anchorValid = false
 	a.charsPerToken = 0
@@ -163,9 +166,12 @@ func (a *Agent) applyModel(q string, e llm.Effort) error {
 // SetEffort clamps to the current model's supported levels and records the
 // effective level.
 func (a *Agent) SetEffort(e llm.Effort) (llm.Effort, error) {
+	a.mu.Lock()
 	a.effort = a.model.ClampEffort(e)
+	eff := a.effort
+	a.mu.Unlock()
 	a.recordModel()
-	return a.effort, nil
+	return eff, nil
 }
 
 func (a *Agent) HardOn() bool { return a.hard != nil }

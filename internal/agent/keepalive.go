@@ -49,6 +49,14 @@ func keepaliveUnsupported(m provider.Model, req llm.Request) bool {
 	return m.ThinkingMode == "budget" && req.Effort != llm.EffortOff && m.BudgetTokens(req.MaxTokens, req.Effort) > 0
 }
 
+// keepaliveFresh reports whether the last request still sits inside the
+// provider's 5-minute ephemeral cache TTL. A colder last request cannot be
+// kept warm: the first refresh would pay a full cache write for an entry the
+// next real turn could not read as a hit.
+func keepaliveFresh(now, lastTurn time.Time) bool {
+	return lastTurn.IsZero() || now.Sub(lastTurn) < coldCacheTTL
+}
+
 func (a *Agent) keepaliveWait(d time.Duration) <-chan time.Time {
 	if a.keepaliveAfter != nil {
 		return a.keepaliveAfter(d)
@@ -65,13 +73,10 @@ func (a *Agent) startKeepalive(ctx context.Context) func() {
 	if interval <= 0 {
 		return noop
 	}
-	ka, ok := a.adapter.(provider.KeepaliveAdapter)
-	if !ok {
-		return noop
-	}
 	a.mu.Lock()
 	model := a.model
-	if a.keepaliveOff || a.lastReq.Model == "" || a.lastCacheTokens <= 0 || keepaliveUnsupported(model, a.lastReq) {
+	ka, ok := a.adapter.(provider.KeepaliveAdapter)
+	if !ok || a.keepaliveOff || a.lastReq.Model == "" || a.lastCacheTokens <= 0 || keepaliveUnsupported(model, a.lastReq) {
 		a.mu.Unlock()
 		return noop
 	}
@@ -79,8 +84,12 @@ func (a *Agent) startKeepalive(ctx context.Context) func() {
 	cached, uncached := a.lastCacheTokens, a.lastUncachedTokens
 	lastTurn := a.lastTurnAt
 	a.mu.Unlock()
+	now := a.clock()()
 	if lastTurn.IsZero() {
-		lastTurn = a.clock()()
+		lastTurn = now
+	}
+	if !keepaliveFresh(now, lastTurn) {
+		return noop
 	}
 	kaCtx, kaCancel := context.WithCancel(ctx)
 	done := make(chan struct{})

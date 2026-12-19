@@ -31,7 +31,9 @@ func TestMeterLineFormat(t *testing.T) {
 		{"over an hour", func() meterState { s := base; s.Elapsed = 65 * time.Minute; return s }(),
 			"[meter: batch 4/40 · ctx 21.4K/128K 17% · in 61.2K (cache 54.1K) out 0.4K · $0.0021 · 1h 05m]"},
 		{"budget segments", func() meterState { s := base; s.MaxInput = 50_000; s.MaxWall = 3600; return s }(),
-			"[meter: batch 4/40 · ctx 21.4K/128K 17% · in 61.2K (cache 54.1K) out 0.4K · $0.0021 · 1.8 min · budget in 61.2K/50.0K · budget 1.8 min / 1h 00m]"},
+			"[meter: batch 4/40 · ctx 21.4K/128K 17% · in 61.2K (cache 54.1K) out 0.4K · $0.0021 · 1.8 min · budget in 61.2K/50.0K · budget 0h 01m / 1h 00m]"},
+		{"hour wall budget pair", func() meterState { s := base; s.Elapsed = 65 * time.Minute; s.MaxWall = 7200; return s }(),
+			"[meter: batch 4/40 · ctx 21.4K/128K 17% · in 61.2K (cache 54.1K) out 0.4K · $0.0021 · 1h 05m · budget 1h 05m / 2h 00m]"},
 		{"sub-hour wall budget", func() meterState { s := base; s.MaxWall = 600; return s }(),
 			"[meter: batch 4/40 · ctx 21.4K/128K 17% · in 61.2K (cache 54.1K) out 0.4K · $0.0021 · 1.8 min · budget 1.8/10.0 min]"},
 	} {
