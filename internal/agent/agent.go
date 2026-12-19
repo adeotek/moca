@@ -196,7 +196,8 @@ type Agent struct {
 	summaryFallbackWarned bool
 	// lastTurnAt, summaryFails and summaryCooldownUntil drive the cold-cache
 	// aged-prune gate and the summarizer-failure cooldown (time injectable for
-	// hermetic tests).
+	// hermetic tests). A warm keepalive refresh advances lastTurnAt too: it
+	// renewed the provider's cache TTL. Written under mu.
 	lastTurnAt           time.Time
 	now                  func() time.Time
 	summaryCooldownUntil time.Time
@@ -204,6 +205,16 @@ type Agent struct {
 	// subdirHints delivers nested project instructions once per touched
 	// subdirectory without modifying the cached system prompt.
 	subdirHints *subdirHintTracker
+	// Cache keepalive state: the last request and its cache split, whether
+	// the provider refused keepalive this session, the turn's warming spend
+	// (shared by sequential blocking calls within one batch, reset per turn),
+	// and a test timer seam.
+	lastReq            llm.Request
+	lastCacheTokens    int
+	lastUncachedTokens int
+	keepaliveOff       bool
+	keepaliveSpent     float64
+	keepaliveAfter     func(time.Duration) <-chan time.Time
 	// execPlan/execPlanRel: the plan file a RunPlan run executes (abs, display).
 	execPlan, execPlanRel string
 	hard                  *savedModel
@@ -256,9 +267,15 @@ func (a *Agent) clock() func() time.Time {
 
 func New(o Options) (*Agent, error) {
 	a := &Agent{opts: o, entries: o.Prior}
-	if o.Env != nil {
+	// Project instruction files are trust-gated (the root AGENTS.md /
+	// CLAUDE.md are only loaded for a trusted workdir), so the progressive
+	// subdirectory hints follow the same rule: an untrusted repository must
+	// never steer the agent through a nested AGENTS.override.md.
+	if o.Env != nil && o.Env.Trusted {
 		a.subdirHints = newSubdirHintTracker(o.Env.Root)
+		a.subdirHints.seedPrior(o.Prior)
 	}
+	a.lastTurnAt = lastPriorTurnAt(o.Prior)
 	a.codemode = o.Config.CodemodeMode() == config.CodemodeOn
 	// The codemode programs and the outer batch check their admission barrier
 	// (§4.2) against this session's steering queue. Off never consults it, so
@@ -305,7 +322,10 @@ func (a *Agent) setModel(q string, e llm.Effort) error {
 	if e == "" {
 		e = m.DefaultEffort()
 	}
-	a.model, a.adapter, a.effort = m, ad, m.ClampEffort(e)
+	e = m.ClampEffort(e)
+	a.mu.Lock()
+	a.model, a.adapter, a.effort = m, ad, e
+	a.mu.Unlock()
 	return nil
 }
 
@@ -637,6 +657,10 @@ func (a *Agent) turn(ctx context.Context, choice llm.ToolChoice) (llm.Response, 
 	a.mu.Lock()
 	n := compact.UsageTokens(resp.Usage)
 	a.anchorTokens, a.anchorEntries, a.anchorValid = n, len(a.entries), n > 0
+	a.lastReq = req
+	// Tokens the turn wrote to the cache are warm for the next request;
+	// only input read outside the cache stays uncached (H-3).
+	a.lastCacheTokens, a.lastUncachedTokens = recordCacheAccounting(resp.Usage, req.NoCacheWrite)
 	// Calibrate the fallback from this request's character count and the
 	// provider's input usage. 0.95 is a conservative margin; a ratio outside
 	// [1,20] is not trustworthy and keeps the previous value.
@@ -646,9 +670,10 @@ func (a *Agent) turn(ctx context.Context, choice llm.ToolChoice) (llm.Response, 
 			a.charsPerToken = ratio
 		}
 	}
+	a.lastTurnAt = a.clock()()
+	a.keepaliveSpent = 0
 	a.mu.Unlock()
 	a.emit(TurnEnd{Message: resp.Message, Usage: resp.Usage, Cost: cost, Stop: resp.Stop})
-	a.lastTurnAt = a.clock()()
 	return resp, calls, uses, nil
 }
 
@@ -871,7 +896,7 @@ func (a *Agent) run(ctx context.Context, prompt string, o RunOpts) (Outcome, err
 		if maxWall := a.opts.Config.Context.MaxWallSeconds; maxWall > 0 {
 			elapsed := a.clock()().Sub(runStart)
 			if elapsed >= time.Duration(maxWall)*time.Second {
-				detail := fmt.Sprintf("%s / %.1f min", fmtDur(elapsed), float64(maxWall)/60)
+				detail := fmtBudgetPair(elapsed, time.Duration(maxWall)*time.Second)
 				a.emit(Warning{fmt.Sprintf("run wrapped up: wall-clock budget reached (%s)", detail)})
 				out, err := a.wrapUp(ctx, budgetText("wall-clock", detail))
 				out.Budget = true

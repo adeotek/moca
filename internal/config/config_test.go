@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/adeotek/moca/internal/llm"
 )
@@ -574,6 +575,36 @@ func TestResolveMode(t *testing.T) {
 		m, p := ResolveMode(c.flag, c.cfg)
 		if m != c.mode || p != c.plan {
 			t.Errorf("ResolveMode(%q) = %q,%v; want %q,%v", c.flag, m, p, c.mode, c.plan)
+		}
+	}
+}
+
+func TestContextCacheKeepalive(t *testing.T) {
+	for _, tc := range []struct {
+		src  string
+		want time.Duration
+	}{
+		{`{"model":"opencode-go/glm-5.3-flash"}`, 240 * time.Second},
+		{`{"context":{"cacheKeepaliveSeconds":0}}`, 0},
+		{`{"context":{"cacheKeepaliveSeconds":120}}`, 120 * time.Second},
+		{`{"context":{"cacheKeepaliveSeconds":299}}`, 299 * time.Second},
+	} {
+		c, err := Parse([]byte(tc.src))
+		if err != nil {
+			t.Fatalf("%s: %v", tc.src, err)
+		}
+		if got := c.Context.CacheKeepalive(); got != tc.want {
+			t.Fatalf("%s: got %v, want %v", tc.src, got, tc.want)
+		}
+	}
+	for _, src := range []string{
+		`{"context":{"cacheKeepaliveSeconds":-1}}`,
+		`{"context":{"cacheKeepaliveSeconds":300}}`,
+		`{"context":{"cacheKeepaliveSeconds":600}}`,
+		`{"context":{"cacheKeepaliveSeconds":"120"}}`,
+	} {
+		if _, err := Parse([]byte(src)); err == nil {
+			t.Errorf("%s: expected a validation/strict-decode error", src)
 		}
 	}
 }

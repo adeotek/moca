@@ -310,15 +310,13 @@ func Collect(entries []session.Entry) Metrics {
 				m.BigResults++
 				m.BigResultChars += len(tr.Content)
 			}
-			if strings.Contains(tr.Content, "[timed out after ") {
+			if callNames[tr.CallID] == "shell" && strings.Contains(tr.Content, "[timed out after ") {
 				m.TimeoutResults++
-				if callNames[tr.CallID] == "shell" {
-					var in struct {
-						Command string `json:"command"`
-					}
-					_ = json.Unmarshal(callInputs[tr.CallID], &in)
-					timedOutCmds[strings.Join(strings.Fields(in.Command), " ")] = true
+				var in struct {
+					Command string `json:"command"`
 				}
+				_ = json.Unmarshal(callInputs[tr.CallID], &in)
+				timedOutCmds[strings.Join(strings.Fields(in.Command), " ")] = true
 			}
 			if skillWrite[tr.CallID] {
 				// A refused skill write is not a write: the guard said no.
@@ -396,10 +394,8 @@ func Collect(entries []session.Entry) Metrics {
 	if n := len(entries); n > 1 {
 		m.Seconds = math.Round(entries[n-1].Time.Sub(entries[0].Time).Seconds()*10) / 10
 	}
-	if m.Steps > 0 {
-		m.MeanPrompt = promptSum / m.Steps
-	}
 	if len(usages) > 0 {
+		m.MeanPrompt = promptSum / len(usages)
 		m.FirstPrompt, m.FirstCacheRead = usages[0].prompt, usages[0].cacheRead
 		var num, den int
 		for k := 1; k < len(usages); k++ {

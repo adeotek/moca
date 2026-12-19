@@ -456,6 +456,95 @@ func TestFormatPrunedStubIncludesCommandAndExit(t *testing.T) {
 	}
 }
 
+// H-4: trailing harness notices ([meter: …], [subdir instructions: …],
+// [hint: …]) must not hide the shell's own [exit N] / timeout line.
+func TestFormatPrunedStubStripsHarnessNotices(t *testing.T) {
+	note := "[output saved to /tmp/p.txt — read it]"
+	in := json.RawMessage(`{"command":"go test ./..."}`)
+	ok := "ok  pkg\nPASS\n[exit 0]\n[subdir instructions: sub/AGENTS.md]\nSUB RULE\n[meter: batch 1/40 · ctx 1.0K/64.0K 2% · 0.1 min]"
+	stub := formatPrunedStub("shell", in, ok, note)
+	if !strings.Contains(stub, "-> [exit 0], 2 lines |") {
+		t.Fatalf("succeeded shell stub = %q", stub)
+	}
+	if strings.Contains(stub, "last:") || strings.Contains(stub, "SUB RULE") || strings.Contains(stub, "meter") {
+		t.Fatalf("stub leaked a notice: %q", stub)
+	}
+	fail := "bad\nFAIL\n[exit 1]\n[subdir instructions: sub/AGENTS.md]\nSUB RULE\n[meter: batch 1/40]"
+	stub = formatPrunedStub("shell", in, fail, note)
+	if !strings.Contains(stub, "-> [exit 1], 2 lines, last: FAIL |") {
+		t.Fatalf("failing shell stub = %q", stub)
+	}
+	timeout := "slow\n[timed out after 30s — process group killed]\n[meter: batch 2/40]"
+	stub = formatPrunedStub("shell", in, timeout, note)
+	if !strings.Contains(stub, "[timed out after 30s — process group killed], 1 lines") {
+		t.Fatalf("timeout stub = %q", stub)
+	}
+	hinted := "ok\n[exit 0]\n[hint: record what this just proved]"
+	stub = formatPrunedStub("shell", in, hinted, note)
+	if !strings.Contains(stub, "-> [exit 0], 1 lines |") {
+		t.Fatalf("hinted shell stub = %q", stub)
+	}
+}
+
+// M-1: a command's stdout line matching [subdir instructions: …] above
+// [exit N] is output, not a trailing notice — the exit line must survive.
+func TestFormatPrunedStubKeepsExitAboveSubdirLikeStdout(t *testing.T) {
+	note := "[output saved to /tmp/p.txt — read it]"
+	in := json.RawMessage(`{"command":"cat AGENTS.md"}`)
+	content := "before\n[subdir instructions: sub/AGENTS.md]\nrule body\n[exit 0]\n[meter: batch 1/10]"
+	stub := formatPrunedStub("shell", in, content, note)
+	if !strings.Contains(stub, "-> [exit 0], 3 lines |") {
+		t.Fatalf("shell stub lost its exit line to stdout: %q", stub)
+	}
+	if strings.Contains(stub, "last:") || strings.Contains(stub, "meter") {
+		t.Fatalf("stub reported a failure or leaked a notice: %q", stub)
+	}
+	// A real trailing notice after the status line still strips, and search /
+	// read stubs count lines without the notice (L-3).
+	hinted := "a\nb\n[exit 0]\n[subdir instructions: sub/AGENTS.md]\nSUB RULE\n[meter: batch 1/10]"
+	stub = formatPrunedStub("shell", in, hinted, note)
+	if !strings.Contains(stub, "-> [exit 0], 2 lines |") || strings.Contains(stub, "SUB RULE") {
+		t.Fatalf("trailing notice not stripped: %q", stub)
+	}
+	search := formatPrunedStub("search", json.RawMessage(`{"pattern":"TODO"}`),
+		"a\nb\n[meter: batch 1/10]\n[subdir instructions: sub/AGENTS.md]\nRULE\n", note)
+	if !strings.Contains(search, "2 lines") {
+		t.Fatalf("search stub counted trailing notices: %q", search)
+	}
+}
+
+// L-1: search pattern and default target are capped like the shell command.
+func TestFormatPrunedStubCapsSearchAndTarget(t *testing.T) {
+	long := strings.Repeat("p", 200)
+	note := "[spill]"
+	search := formatPrunedStub("search", json.RawMessage(`{"pattern":"`+long+`","path":"`+long+`"}`), "a\n", note)
+	if strings.Contains(search, long) || len(search) > 300 {
+		t.Fatalf("uncapped search stub (%d bytes): %q", len(search), search)
+	}
+	web := formatPrunedStub("web", json.RawMessage(`{"url":"https://example.com/?q=`+long+`"}`), "a\n", note)
+	if strings.Contains(web, long) || len(web) > 300 {
+		t.Fatalf("uncapped web stub (%d bytes): %q", len(web), web)
+	}
+}
+
+// L-1: a resumed session seeds lastTurnAt from its last assistant turn.
+func TestLastPriorTurnAt(t *testing.T) {
+	t0 := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
+	prior := []session.Entry{
+		{Type: session.TypeSession, Time: t0},
+		{Type: session.TypeMessage, Time: t0.Add(time.Minute), Message: &llm.Message{Role: llm.RoleAssistant}},
+		{Type: session.TypeToolResult, Time: t0.Add(2 * time.Minute), ToolResult: &llm.ToolResult{}},
+		{Type: session.TypeMessage, Time: t0.Add(3 * time.Minute), Message: &llm.Message{Role: llm.RoleAssistant}},
+		{Type: session.TypeMessage, Time: t0.Add(4 * time.Minute), Message: &llm.Message{Role: llm.RoleUser}},
+	}
+	if got := lastPriorTurnAt(prior); !got.Equal(t0.Add(3 * time.Minute)) {
+		t.Fatalf("lastPriorTurnAt = %v, want %v", got, t0.Add(3*time.Minute))
+	}
+	if got := lastPriorTurnAt(nil); !got.IsZero() {
+		t.Fatalf("lastPriorTurnAt(nil) = %v", got)
+	}
+}
+
 func TestColdCachePrunesAtLowerGate(t *testing.T) {
 	a, _, _ := startTestWith(t, newScript(t), "", minWindowModel)
 	if _, err := a.append(session.Entry{Type: session.TypeMessage, Message: userText("go")}); err != nil {

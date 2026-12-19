@@ -64,6 +64,15 @@ TOTAL                      49.90
 EOF
 check_out range-list --file "$tmp/expenses.csv" --from 2026-01-05 --to 2026-01-31
 
+cat > "$tmp/want-to-only.txt" <<'EOF'
+DATE       CATEGORY       AMOUNT
+2026-01-03 food            12.50
+2026-01-04 transport        3.20
+2026-01-05 food             7.30
+TOTAL                      23.00
+EOF
+check_out to-only --file "$tmp/expenses.csv" --to 2026-01-05
+
 cat > "$tmp/want-summary.txt" <<'EOF'
 GROUP          COUNT       AVG    AMOUNT   SHARE
 books              2     13.75     27.50   34.3%
@@ -81,6 +90,15 @@ transport          2     13.90     27.80   34.7%
 TOTAL              7     11.44     80.10  100.0%
 EOF
 check_out count --file "$tmp/expenses.csv" --summary --sort count
+
+cat > "$tmp/want-sort-avg.txt" <<'EOF'
+GROUP          COUNT       AVG    AMOUNT   SHARE
+transport          2     13.90     27.80   34.7%
+books              2     13.75     27.50   34.3%
+food               3      8.27     24.80   31.0%
+TOTAL              7     11.44     80.10  100.0%
+EOF
+check_out sort-avg --file "$tmp/expenses.csv" --summary --sort avg
 
 cat > "$tmp/want-top.txt" <<'EOF'
 GROUP          COUNT       AVG    AMOUNT   SHARE
@@ -187,6 +205,22 @@ cat > "$tmp/want-html.txt" <<'EOF'
 </table>
 EOF
 check_out html --file "$tmp/expenses.csv" --summary --format html
+
+cat > "$tmp/entities.csv" <<'EOF'
+2026-01-01,a<b&c,1.00
+EOF
+cat > "$tmp/want-html-entities.txt" <<'EOF'
+<table>
+  <thead>
+    <tr><th>GROUP</th><th>COUNT</th><th>AVG</th><th>AMOUNT</th><th>SHARE</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>a&lt;b&amp;c</td><td>1</td><td>1.00</td><td>1.00</td><td>100.0%</td></tr>
+    <tr><td>TOTAL</td><td>1</td><td>1.00</td><td>1.00</td><td>100.0%</td></tr>
+  </tbody>
+</table>
+EOF
+check_out html-entities --file "$tmp/entities.csv" --summary --format html
 
 : > "$tmp/empty.csv"
 cat > "$tmp/want-empty.txt" <<'EOF'

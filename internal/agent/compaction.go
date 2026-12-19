@@ -286,7 +286,11 @@ func (a *Agent) prepareRequest(ctx context.Context, allowCompact bool) error {
 				a.summaryFails, a.summaryCooldownUntil = 0, time.Time{}
 			case summarizerUnavailable(err):
 				a.emit(Warning{Text: "auto-compaction skipped: " + err.Error()})
-			case ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded):
+			// Only the run's own context ending aborts the turn. An internal
+			// timeout inside Compact (an OAuth refresh's 30 s budget, a
+			// per-request client deadline) is a summarizer failure: arm the
+			// cooldown and fall back deterministically instead (M-3).
+			case ctx.Err() != nil:
 				return err
 			default:
 				a.armSummaryCooldown()

@@ -405,7 +405,7 @@ func (s *session) stopReason(ctx context.Context, out agent.Outcome, err error) 
 	case err != nil:
 		slog.Info("acp prompt failed", "session", s.id)
 		return nil, &RPCError{Code: codeInternal, Message: err.Error()}
-	case out.MaxSteps || out.Stuck:
+	case out.MaxSteps || out.Stuck || out.Budget:
 		return PromptResponse{StopReason: stopMaxTurns}, nil
 	}
 	s.mu.Lock()

@@ -168,10 +168,10 @@ type anthropicUsage struct {
 	CacheWrite int `json:"cache_creation_input_tokens"`
 }
 
-func (a *anthropicAdapter) Stream(ctx context.Context, req llm.Request, emit func(llm.Event)) (llm.Response, error) {
+func (a *anthropicAdapter) headers(ctx context.Context, req llm.Request) (http.Header, error) {
 	cred, err := a.cred(ctx, req)
 	if err != nil {
-		return llm.Response{}, err
+		return nil, err
 	}
 	hdr := http.Header{}
 	hdr.Set("anthropic-version", "2023-06-01")
@@ -182,6 +182,62 @@ func (a *anthropicAdapter) Stream(ctx context.Context, req llm.Request, emit fun
 	}
 	for k, v := range cred.Headers {
 		hdr.Set(k, v)
+	}
+	return hdr, nil
+}
+
+// Keepalive sends the cached request body with max_tokens=1 and the same
+// thinking/output_config parameters as the real request, then consumes the
+// SSE stream for its usage. It keeps Anthropic's 5-minute ephemeral cache
+// warm during a long blocking shell/codemode call. Changing thinking would
+// change the request and miss the very cache being kept warm (paying a 1.25×
+// write for an entry the next real turn cannot read); a budget-thinking body
+// needs max_tokens above budget_tokens, so it returns ErrKeepaliveUnsupported
+// and the agent skips the refresh.
+func (a *anthropicAdapter) Keepalive(ctx context.Context, req llm.Request) (llm.Usage, error) {
+	hdr, err := a.headers(ctx, req)
+	if err != nil {
+		return llm.Usage{}, err
+	}
+	body := a.body(req)
+	if t, ok := body["thinking"].(map[string]any); ok && t["type"] == "enabled" {
+		return llm.Usage{}, ErrKeepaliveUnsupported
+	}
+	body["max_tokens"] = 1
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	resp, err := post(ctx, a.hc, a.url, hdr, body)
+	if err != nil {
+		return llm.Usage{}, err
+	}
+	defer resp.Body.Close()
+	var out llm.Usage
+	err = readSSE(ctx, resp.Body, stallTimeout, func(_, data string) error {
+		var ev anthropicEvent
+		if err := json.Unmarshal([]byte(data), &ev); err != nil {
+			return fmt.Errorf("anthropic: bad event: %w", err)
+		}
+		switch ev.Type {
+		case "message_start":
+			u := ev.Message.Usage
+			out = llm.Usage{Input: u.Input, CacheRead: u.CacheRead, CacheWrite: u.CacheWrite, Output: u.Output}
+		case "message_delta":
+			out.Output = ev.Usage.Output
+		case "error":
+			return fmt.Errorf("anthropic: %s: %s", ev.Error.Type, ev.Error.Message)
+		}
+		return nil
+	})
+	if err != nil {
+		return out, err
+	}
+	return out, nil
+}
+
+func (a *anthropicAdapter) Stream(ctx context.Context, req llm.Request, emit func(llm.Event)) (llm.Response, error) {
+	hdr, err := a.headers(ctx, req)
+	if err != nil {
+		return llm.Response{}, err
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()

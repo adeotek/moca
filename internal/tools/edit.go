@@ -140,15 +140,25 @@ func (editTool) Run(ctx context.Context, env *Env, input json.RawMessage) Result
 		shift += len(h.New) - len(h.Old)
 	}
 	body := diff
-	if len(diff) > editMaxOutput {
-		body = Truncate(diff, editMaxOutput)
+	tail := fmt.Sprintf("changed lines %s; file now %d lines", strings.Join(ranges, ", "), len(nL))
+	if len(diff)+len(tail) > editMaxOutput {
+		note := ""
+		if n, _ := Spill(env, "edit", diff); n != "" {
+			note = n + "\n"
+		}
+		// The whole model-facing result stays within editMaxOutput bytes —
+		// the spill note and summary included — so a capped edit is not
+		// itself a big tool result. 64 bytes cover Truncate's omission marker.
+		budget := editMaxOutput - len(tail) - len(note) - 64
+		if budget < 0 {
+			budget = 0
+		}
+		body = Truncate(diff, budget)
 		if !strings.HasSuffix(body, "\n") {
 			body += "\n"
 		}
-		if note, _ := Spill(env, "edit", diff); note != "" {
-			body += note + "\n"
-		}
+		body += note
 	}
-	content := fmt.Sprintf("%schanged lines %s; file now %d lines", body, strings.Join(ranges, ", "), len(nL))
+	content := body + tail
 	return Result{Content: content, Summary: fmt.Sprintf("%s [+%d −%d]", a.Path, adds, dels), Detail: detail}
 }

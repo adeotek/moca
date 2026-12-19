@@ -102,8 +102,11 @@ func (a *Agent) NudgeTexts() map[string]string {
 // recordModel persists a model_change entry and drops the usage anchor: after
 // a switch the estimate falls back to chars/4 of the whole request (§6).
 func (a *Agent) recordModel() {
+	a.mu.Lock()
+	q, eff := a.model.Qualified(), string(a.effort)
+	a.mu.Unlock()
 	a.append(session.Entry{Type: session.TypeModelChange,
-		ModelChange: &session.ModelChange{Model: a.model.Qualified(), Effort: string(a.effort)}})
+		ModelChange: &session.ModelChange{Model: q, Effort: eff}})
 	a.mu.Lock()
 	a.anchorValid = false
 	a.charsPerToken = 0
@@ -140,11 +143,23 @@ func (a *Agent) restoreModel(q string, e llm.Effort) error {
 // applyModel makes the switch SetModel and restoreModel have checked: the
 // previous pair is restored if the new model does not resolve.
 func (a *Agent) applyModel(q string, e llm.Effort) error {
+	a.mu.Lock()
 	prev, prevAd, prevE := a.model, a.adapter, a.effort
+	a.mu.Unlock()
 	if err := a.setModel(q, e); err != nil {
+		a.mu.Lock()
 		a.model, a.adapter, a.effort = prev, prevAd, prevE
+		a.mu.Unlock()
 		return err
 	}
+	// A new model has its own cache and its own keepalive compatibility: a
+	// refusal (or a cached request) from the old model must not carry over.
+	a.mu.Lock()
+	a.keepaliveOff = false
+	a.lastReq = llm.Request{}
+	a.lastCacheTokens, a.lastUncachedTokens = 0, 0
+	a.keepaliveSpent = 0
+	a.mu.Unlock()
 	a.recordModel()
 	return nil
 }
@@ -152,9 +167,12 @@ func (a *Agent) applyModel(q string, e llm.Effort) error {
 // SetEffort clamps to the current model's supported levels and records the
 // effective level.
 func (a *Agent) SetEffort(e llm.Effort) (llm.Effort, error) {
+	a.mu.Lock()
 	a.effort = a.model.ClampEffort(e)
+	eff := a.effort
+	a.mu.Unlock()
 	a.recordModel()
-	return a.effort, nil
+	return eff, nil
 }
 
 func (a *Agent) HardOn() bool { return a.hard != nil }

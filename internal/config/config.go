@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const MinContextWindow = 16384
@@ -538,6 +539,25 @@ type ContextConfig struct {
 	// negative values are refused). Reaching either wraps the run up cleanly.
 	MaxInputTokens int `json:"maxInputTokens"`
 	MaxWallSeconds int `json:"maxWallSeconds"`
+	// CacheKeepaliveSeconds refreshes an Anthropic ephemeral cache during a
+	// long blocking shell/codemode call: nil = 240 s, 0 disables, valid 0..299.
+	CacheKeepaliveSeconds *int `json:"cacheKeepaliveSeconds"`
+}
+
+// DefaultCacheKeepaliveSeconds is the cache keepalive interval when the key
+// is absent.
+const DefaultCacheKeepaliveSeconds = 240
+
+// CacheKeepalive resolves the keepalive interval: absent = 240 s, 0 = off.
+func (c ContextConfig) CacheKeepalive() time.Duration {
+	secs := DefaultCacheKeepaliveSeconds
+	if c.CacheKeepaliveSeconds != nil {
+		secs = *c.CacheKeepaliveSeconds
+	}
+	if secs <= 0 {
+		return 0
+	}
+	return time.Duration(secs) * time.Second
 }
 
 // MeterEnabled reports whether the per-batch meter notice is on: absent
@@ -856,6 +876,9 @@ func (c Config) Validate() error {
 	}
 	if c.Context.MaxWallSeconds < 0 {
 		return fmt.Errorf("context.maxWallSeconds must be >= 0 (0 disables)")
+	}
+	if p := c.Context.CacheKeepaliveSeconds; p != nil && (*p < 0 || *p >= 300) {
+		return fmt.Errorf("context.cacheKeepaliveSeconds must be 0 (off) or 1..299, got %d", *p)
 	}
 	if p := c.Context.CompactAtPercent; p != nil && (*p < 0 || *p > 80) {
 		return fmt.Errorf("context.compactAtPercent must be 0 (reserve trigger) or 1..80, got %d", *p)

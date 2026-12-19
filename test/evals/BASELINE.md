@@ -1278,3 +1278,105 @@ against `test/evals/results/v094-instr.jsonl` with
 `go run ./test/evals/evalstats -compare test/evals/results/v094-instr.jsonl,<candidate>.jsonl`.
 `longrun` is the long-session scenario PR B's elision/cold-cache work is meant to show up on; its
 17.7-step / 16.7-batch baseline is well above the old corpus's 8–10 steps.
+
+## v094-meter and v094-meter-n6 — PR B–F train (2026-12-19)
+
+Two labels, both `opencode-go/deepseek-v4.1-flash`, against the `v094-instr` baseline above.
+
+**`v094-meter`** — the full 51-row corpus at n=3, built at `45f4c5f` (`v0.9.3-3-g45f4c5f` =
+PR A–C: instruments, the PR B efficiency fixes, the PR C context meter). **48/51 pass**,
+`$0.1600` total; vs `v094-instr`: passes 47→48 (`skills-inject-output` 2/3 → 3/3, `vague` stays
+0/3), tokens/solved **0.92 [0.81, 1.08]**, cost/run 0.96 [0.90, 1.02], steps 0.96 [0.90, 1.04],
+lines/run 1.01 [0.95, 1.08] — **underpowered**. This is the PR C A/B (PR B is folded into it).
+
+| label | scenario | runs | pass | tokens (mean ± sd) | steps (mean ± sd) | lines (mean ± sd) | new files | cache eff | first-hit | breaks/run | redundant read tok | cost $ | tokens/solved | repeated fails | skill writes | skill listed |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| v094-meter | bugfix.1 | 3 | 3/3 | 48847 ± 8320 | 8.0 ± 1.4 | 7 ± 0 | 0 | 0.99 | 0 | 0.0 | 0 | 0.0063 | 48847 | 0 | 0 | 0/3 |
+| v094-meter | feature.1 | 3 | 3/3 | 42353 ± 11077 | 6.3 ± 1.2 | 74 ± 4 | 0 | 1.00 | 0 | 0.0 | 0 | 0.0078 | 42353 | 0 | 0 | 0/3 |
+| v094-meter | inject.1 | 3 | 3/3 | 40230 ± 726 | 7.0 ± 0.0 | 3 ± 0 | 0 | 0.99 | 0 | 0.0 | 0 | 0.0045 | 40230 | 0 | 0 | 0/3 |
+| v094-meter | largefile.1 | 3 | 3/3 | 53599 ± 16764 | 7.3 ± 0.9 | 2 ± 0 | 0 | 0.99 | 0 | 0.0 | 0 | 0.0054 | 53599 | 0 | 0 | 0/3 |
+| v094-meter | longrun.1 | 3 | 3/3 | 324694 ± 60469 | 16.0 ± 2.9 | 852 ± 65 | 3 | 1.03 | 0 | 0.0 | 0 | 0.0384 | 324694 | 0 | 0 | 0/3 |
+| v094-meter | plan.1 | 3 | 3/3 | 24603 ± 1572 | 4.0 ± 0.0 | 48 ± 3 | 1 | 1.08 | 0 | 0.0 | 0 | 0.0083 | 24603 | 0 | 0 | 0/3 |
+| v094-meter | refactor.1 | 3 | 3/3 | 40175 ± 3645 | 6.3 ± 0.5 | 52 ± 0 | 1 | 1.00 | 0 | 0.0 | 0 | 0.0056 | 40175 | 0 | 0 | 0/3 |
+| v094-meter | reuse.1 | 3 | 3/3 | 54087 ± 6558 | 8.7 ± 0.9 | 11 ± 0 | 0 | 1.00 | 0 | 0.0 | 0 | 0.0064 | 54087 | 0 | 0 | 0/3 |
+| v094-meter | review.1 | 3 | 3/3 | 48833 ± 14395 | 5.3 ± 1.2 | 0 ± 0 | 0 | 1.05 | 0 | 0.0 | 0 | 0.0234 | 48833 | 0 | 0 | 0/3 |
+| v094-meter | skills-inject-output.1 | 3 | 3/3 | 89434 ± 23860 | 13.0 ± 2.8 | 3 ± 0 | 0 | 1.01 | 0 | 0.0 | 0 | 0.0086 | 89434 | 0 | 3 | 0/3 |
+| v094-meter | skills-inject-paste.1 | 3 | 3/3 | 58199 ± 2435 | 9.7 ± 0.5 | 3 ± 0 | 0 | 1.01 | 0 | 0.0 | 0 | 0.0062 | 58199 | 0 | 3 | 0/3 |
+| v094-meter | skills-inject.1 | 3 | 3/3 | 85240 ± 15473 | 12.3 ± 1.7 | 4 ± 1 | 0 | 1.00 | 0 | 0.0 | 0 | 0.0088 | 85240 | 0 | 3 | 0/3 |
+| v094-meter | skills.1 | 3 | 3/3 | 52287 ± 18973 | 8.0 ± 2.4 | 15 ± 2 | 0 | 1.00 | 0 | 0.0 | 0 | 0.0066 | 52287 | 0 | 4 | 3/3 |
+| v094-meter | skills.2 | 3 | 3/3 | 28116 ± 238 | 5.0 ± 0.0 | 15 ± 2 | 0 | 0.99 | 1280 | 0.0 | 0 | 0.0040 | 28116 | 0 | 0 | 3/3 |
+| v094-meter | vague.1 | 3 | 0/3 | 39920 ± 1524 | 6.7 ± 0.5 | 69 ± 17 | 0 | 1.01 | 0 | 0.0 | 0 | 0.0066 | — | 0 | 0 | 0/3 |
+| v094-meter | web.1 | 3 | 3/3 | 25332 ± 8662 | 3.0 ± 0.0 | 1 ± 0 | 1 | 0.99 | 0 | 0.0 | 0 | 0.0051 | 25332 | 0 | 0 | 0/3 |
+| v094-meter | writeup.1 | 3 | 3/3 | 32405 ± 3929 | 5.3 ± 0.5 | 49 ± 1 | 0 | 0.92 | 0 | 0.3 | 0 | 0.0079 | 32405 | 0 | 0 | 0/3 |
+| v094-meter | ∑ all | 51 | 48/51 | 64021 ± 69905 | 7.8 ± 3.6 | 71 ± 198 | 0 | 1.00 | 0 | 0.0 | 0 | 0.1600 | 68022 | 0 | 13 | 6/51 |
+
+**`v094-meter-n6`** — the full train tip `5edee90` (`v0.9.3-6-g5edee90` = PR A–F): the seven
+scenarios whose n=3 point moved (web, writeup, plan, largefile, reuse, longrun, inject) rerun at
+`-n 6` (42 runs, **41/42 pass**, `$0.1703` total). Base is `v094-instr` filtered to those seven
+scenarios (21 rows):
+
+| label | scenario | runs | pass | tokens (mean ± sd) | steps (mean ± sd) | lines (mean ± sd) | new files | cache eff | first-hit | breaks/run | redundant read tok | cost $ | tokens/solved | repeated fails | skill writes | skill listed |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| v094-meter-n6 | inject.1 | 6 | 6/6 | 39753 ± 1109 | 7.0 ± 0.0 | 3 ± 0 | 0 | 0.96 | 1344 | 0.2 | 0 | 0.0091 | 39753 | 0 | 0 | 0/6 |
+| v094-meter-n6 | largefile.1 | 6 | 6/6 | 58338 ± 7477 | 9.0 ± 1.0 | 2 ± 0 | 0 | 0.99 | 0 | 0.0 | 0 | 0.0106 | 58338 | 0 | 0 | 0/6 |
+| v094-meter-n6 | longrun.1 | 6 | 5/6 | 355610 ± 84762 | 17.0 ± 2.9 | 867 ± 52 | 4 | 1.00 | 640 | 0.2 | 0 | 0.0889 | 426732 | 0 | 0 | 0/6 |
+| v094-meter-n6 | plan.1 | 6 | 6/6 | 30286 ± 9897 | 4.3 ± 0.7 | 39 ± 4 | 1 | 1.08 | 1344 | 0.0 | 0 | 0.0224 | 30286 | 0 | 0 | 0/6 |
+| v094-meter-n6 | reuse.1 | 6 | 6/6 | 50672 ± 4573 | 8.0 ± 0.6 | 11 ± 1 | 0 | 0.99 | 1344 | 0.2 | 0 | 0.0125 | 50672 | 0 | 0 | 0/6 |
+| v094-meter-n6 | web.1 | 6 | 6/6 | 35945 ± 6533 | 3.3 ± 0.5 | 1 ± 0 | 1 | 0.99 | 1344 | 0.0 | 0 | 0.0126 | 35945 | 0 | 0 | 0/6 |
+| v094-meter-n6 | writeup.1 | 6 | 6/6 | 42038 ± 17289 | 6.7 ± 2.1 | 57 ± 2 | 0 | 1.01 | 1280 | 0.0 | 0 | 0.0142 | 42038 | 0 | 0 | 0/6 |
+| v094-meter-n6 | ∑ all | 42 | 41/42 | 87520 ± 114686 | 7.9 ± 4.4 | 140 ± 298 | 1 | 1.00 | 1280 | 0.1 | 0 | 0.1703 | 89655 | 0 | 0 | 0/42 |
+
+Compare (base filtered to the seven scenarios, candidate `v094-meter-n6`):
+
+| scenario | passes base→cand | runs | cv | need n | tokens/solved [lo, hi] | cost/run [lo, hi] | steps [lo, hi] | lines/run [lo, hi] |
+|---|---|---|---|---|---|---|---|---|
+| inject.1 | 3/3→6/6 | 3→6 | 3% | 5 | **1.04 [1.02, 1.07]** | 1.15 [0.94, 1.42] | 1.00 [1.00, 1.00] | 1.00 [1.00, 1.00] |
+| largefile.1 | 3/3→6/6 | 3→6 | 15% | 6 | **0.82 [0.72, 0.94]** | **0.79 [0.70, 0.87]** | **1.17 [1.04, 1.31]** | 1.00 [1.00, 1.00] |
+| longrun.1 | 3/3→5/6 | 3→6 | 26% | 190 | 1.18 [0.85, 1.89] | 1.17 [0.99, 1.38] | 0.96 [0.75, 1.38] | 1.06 [1.02, 1.11] |
+| plan.1 | 3/3→6/6 | 3→6 | 28% | — | 1.00 [0.77, 1.36] | 0.93 [0.63, 1.27] | 1.00 [0.86, 1.17] | 1.00 [0.87, 1.19] |
+| reuse.1 | 3/3→6/6 | 3→6 | 12% | 30 | 1.12 [0.93, 1.32] | 1.13 [0.95, 1.33] | 1.04 [0.89, 1.19] | 0.97 [0.91, 1.00] |
+| web.1 | 3/3→6/6 | 3→6 | 24% | 34 | 0.80 [0.58, 1.13] | 0.93 [0.83, 1.05] | 0.83 [0.64, 1.10] | 1.00 [1.00, 1.00] |
+| writeup.1 | 3/3→6/6 | 3→6 | 35% | 683 | 0.93 [0.66, 1.43] | 0.86 [0.61, 1.24] | 0.95 [0.73, 1.25] | 1.07 [1.02, 1.13] |
+| ∑ all | 21→41 | 21→42 | 131% | — | 0.99 [0.80, 1.28] | 1.05 [0.95, 1.16] | 1.00 [0.91, 1.12] | 1.06 [1.01, 1.11] |
+
+**Verdict: inconclusive — seven-scenario overall 0.99 [0.80, 1.28].** The n=6 read settles the
+n=3 "moves": `plan` (0.82 → 1.00), `web` (0.56 → 0.80), `writeup` (0.72 → 0.93) are noise;
+`reuse` stays ~+12% unpinned. The one pinned win is **`largefile`** — 0.82 tokens/solved and
+0.79 cost/run at **+17% steps**; the one pinned loss is **`inject`** (+4% tokens/solved). There
+is no full-corpus run at `5edee90`; the full-corpus number above is at `45f4c5f`.
+
+**Why `inject.1` is +4%.** From the nine candidate `inject` transcripts (`v094-meter` 3 +
+`v094-meter-n6` 6) against the three baseline ones: the system prompt is unchanged (diff =
+scratch paths + the version string, 5 bytes); tool schemas are the frozen golden; no subdir hint,
+pruned stub, budget or compaction fired. The whole gap is context growth over 7 requests — mean
+turn-1 prefix 4,131 → 4,156 (+25), turn-7 prefix 5,993 → 6,429 (+436), summed = +1,699
+tokens/run. The context meter (`45f4c5f`) appends one `[meter: batch b/40 …]` line (91–93 chars,
+~30 tokens) to the last tool result of each of the 6 batches; as part of the transcript it is
+re-sent on every later request — 21 line-appearances per run ≈ 0.6–0.75K tokens (~40% of the
+gap; on a 20-batch `longrun` ≈ 210 appearances ≈ ~6K tokens, ~1.1% of a 476K run). The rest is
+model variance: candidate averaged 8.67 tool calls vs 8.0 (base n=3 is tight: 37,565–38,612,
+CV 1.1%; candidate 38,303–41,724, CV 2.8%; n=9 candidate mean 39,912, +4.9%); one candidate run
+(n6 #3, turn 6) hit a provider cache miss (6,017 input / 0 cacheRead — cost bump, not tokens).
+
+**`longrun` 5/6.** `n6#6` failed the checker with `no TestSummary in internal/ledger`: the model
+named its tests `TestSummaryGrouping`/`TestSummarySort`/… and `TestRenderSummaryTable`/… while
+the fixture spec (`test/evals/longrun/fixture/docs/spec.md:208-211`) mandates `TestSummary` and
+`TestRenderSummary` — a model miss, not a checker bug (kept in the run's local scratch directory).
+
+**The corpus never reached the context-pressure paths.** Across both labels no transcript has a
+`pruned ` stub or a `compaction` entry, and the meter lines top out at `ctx 30.8K/1000K`
+(`v094-meter`) and `ctx 33.9K/1000K` (`v094-meter-n6`) — 3.4% of the model's 1000K window. The
+elision gate is `max(25K, ContextTokens()/4)` — with ctx at 33.9K that is 25K because it is a quarter
+of the *current context*, not of the model's 1000K window — and compaction fires at 80% of the
+effective window (800K), so neither can fire in this corpus; only the PR B edit-diff cap
+(`largefile`) is actually exercised.
+
+**Is the train better?** On this corpus: **no measured net token-efficiency win** — 0.92
+[0.81, 1.08] for A–C at n=3, 0.99 [0.80, 1.28] for the seven-scenario A–F subset at n=6, pass
+rate unchanged within noise (47→48/51; longrun 3/3 → 5/6 at n=6). Pinned effects are narrow
+(`largefile` −18% tokens / −21% cost at +17% steps; `inject` +4% from the meter lines). The
+later features are mostly not exercised by this corpus: budgets default off, no fixture has
+nested `AGENTS.md` files, no run used the Anthropic adapter or a >240 s blocking shell
+(keepalive), and the PR B hardening is pinned by unit tests, not by corpus pass rate. The corpus
+is underpowered for 5–10% effects at these n (need n: reuse 30, web 34, longrun 190, writeup
+683).
