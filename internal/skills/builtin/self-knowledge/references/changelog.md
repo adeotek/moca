@@ -1,9 +1,30 @@
 # Changelog
 
-## Unreleased
+## v0.9.4 (2026-12-19)
 
 ### Context and tool efficiency
 
+- **Per-batch runtime meter** (`context.meter`, default on; `internal/agent/meter.go`): the last
+  tool result of every non-empty batch gets `[meter: batch N/M · ctx … · in/out · $cost · elapsed]`
+  appended before persistence (codemode carries it as a JSON `meter` field); disabled with
+  `"context": { "meter": false }`.
+- **Opt-in run budgets** (`context.maxInputTokens`, `context.maxWallSeconds`, default 0/off):
+  reaching either between batches wraps the run up cleanly with a warning, a budget meter segment
+  and `Outcome.Budget`, and `-p` exits 3 (`/goal` pauses on it, ACP reports `max_turns`, the run-end
+  log says `budget`, and wall-clock values print in one unit system).
+- **Progressive subdirectory instructions** (`internal/agent/subdir_hints.go`): first touch of a
+  subdirectory in a trusted workdir appends one hash-deduped, 16K-capped
+  `AGENTS.override.md`/`AGENTS.md`/`CLAUDE.md` hint to the tool result (never the system prompt),
+  with symlink containment, home/root disable, bounded regular-file reads, `(cd …)`/quoted-path
+  shell parsing, resumed sessions seeded from their prior hints, and unseen ancestor directories
+  joined into one root-first notice.
+- **Anthropic prompt-cache keepalive** (`context.cacheKeepaliveSeconds`, default 240 s;
+  `internal/agent/keepalive.go`): a cost-bounded background refresh keeps an ephemeral cache warm
+  during long blocking shell/codemode calls (1-token request with the request's own thinking
+  parameters preserved; budget-mode thinking skipped; a refresh does not start once the last
+  request is older than the 5-minute cache TTL), cancelling an in-flight refresh on tool end and
+  stopping on a cache miss or HTTP 400/404/422; `cache_write` tokens count as warm for the next
+  request.
 - **Large edit diffs are capped for the model** (`internal/tools/edit.go`): the whole model-facing
   result stays within 8 000 bytes — the diff is truncated with the full diff spilled and a pointer
   note appended; `Result.Detail` (the TUI detail) is now capped at 30 000 bytes, and the
@@ -22,24 +43,20 @@
 - **Shell timeout and codemode clock** (`internal/tools/shell.go`): out-of-range timeouts name the
   value and that the unit is seconds, not milliseconds; a live codemode `tools.shell` call pauses
   the program's active clock while the command runs.
-- **Per-batch runtime meter** (`context.meter`, default on; `internal/agent/meter.go`): the last
-  tool result of every non-empty batch gets `[meter: batch N/M · ctx … · in/out · $cost · elapsed]`
-  appended before persistence (codemode carries it as a JSON `meter` field); disabled with
-  `"context": { "meter": false }`.
-- **Opt-in run budgets** (`context.maxInputTokens`, `context.maxWallSeconds`, default 0/off):
-  reaching either between batches wraps the run up cleanly with a warning, a budget meter segment
-  and `Outcome.Budget`, and `-p` exits 3 (`/goal` pauses on it, ACP reports `max_turns`, the run-end
-  log says `budget`, and wall-clock values print in one unit system).
-- **Progressive subdirectory instructions** (`internal/agent/subdir_hints.go`): first touch of a
-  subdirectory in a trusted workdir appends one hash-deduped, 16K-capped
-  `AGENTS.override.md`/`AGENTS.md`/`CLAUDE.md` hint to the tool result (never the system prompt),
-  with symlink containment, home/root disable, bounded regular-file reads, `(cd …)`/quoted-path
-  shell parsing, and resumed sessions seeded from their prior hints, and unseen ancestor directories joined into one root-first notice.
-- **Anthropic prompt-cache keepalive** (`context.cacheKeepaliveSeconds`, default 240 s; `internal/agent/keepalive.go`):
-  a cost-bounded background refresh keeps an ephemeral cache warm during long blocking shell/codemode
-  calls (1-token request with the request's own thinking parameters preserved; budget-mode thinking
-  skipped; a refresh does not start once the last request is older than the 5-minute cache TTL), cancelling an in-flight refresh on tool end and stopping on a cache miss or HTTP
-  400/404/422; `cache_write` tokens count as warm for the next request.
+
+### Eval instruments and the `longrun` scenario
+
+- **`longrun` scenario** (`test/evals/longrun`): the real-world multi-file Go CLI — a two-package
+  `ledger` module whose `docs/spec.md` specifies summary ranges, `--sort avg` and `--to`, graded
+  by `check.sh` against a reference implementation; added to the corpus (rev 34, sixteen
+  scenarios) and `--selftest`, 3/3 in the `v094-instr` baseline.
+- **`evalstats` context and timeout instruments**: `peakPrompt`, `meanPrompt`,
+  `batchesBeforeFirstEdit` (`-1` when no write/edit lands), `bigResults`/`bigResultChars`, and
+  `timeoutResults`/`rerunAfterTimeout` (shell-command timeouts and re-runs only).
+- **Baseline record** (`test/evals/BASELINE.md`): `v094-instr` (51 rows, 47/51), `v094-meter` and
+  `v094-meter-n6` — no measured net token-efficiency win (seven-scenario 0.99 [0.80, 1.28]);
+  `largefile` is the one pinned win (0.82 tokens/solved at +17% steps) and `inject` the one pinned
+  loss (+4%, the persisted `[meter: …]` lines replaying in the prefix).
 
 ## v0.9.3 (2026-12-17)
 
