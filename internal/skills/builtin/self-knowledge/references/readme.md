@@ -17,13 +17,13 @@ moca is a coding agent for the terminal, inspired by Claude Code, OpenCode and P
 - **Permission modes** — `ask` / `auto` / `plan` / `yolo`, per run or per project.
 - **Editor support** — `moca acp` speaks the Agent Client Protocol, so Zed, VS Code and Paseo can drive it.
 
-**46 s median agent-run** on Terminal-Bench 2.0, the fastest of the four agents measured · **10/12** on that 12-task subset at moca's best, **8/12** at the newest run — the number moves, and every run is in [BENCHMARKS.md](docs/BENCHMARKS.md) with the losses named.
+### Why not OpenCode or Pi?
+
+Accuracy on the same model is no longer the gap it was in moca's early betas: on the [2026-12-17 Terminal-Bench 2.0 comparison](https://github.com/adeotek/coding-agent-bench/blob/main/docs/bench-2026-12-17-codemode-comparison.md) (25 scoreable cells × 3 attempts on `opencode-go/deepseek-v4.1-flash`), **moca v0.9.2** solved **81.3%** (`codemode` off, 95% CI 66.7–93.3%) and **85.3%** (`codemode` on, 70.7–96.0%) against **OpenCode 2.5.1** (**84.0%**, 73.3–93.3%) and **Pi 1.10.0** (**78.7%**, 64.0–92.0%), all within 1.6–1.8 min median agent time — every pairwise CI crosses zero, so none of the three separates on solve rate or speed at this power.
+
+Each of the others still has real reasons to pick it: **OpenCode** emits 0.30× as many output tokens (the one token ratio that separated, 333 k total/solved vs moca's 374 k) alongside a wider feature surface; **Pi** was leanest per solved task (312 k tokens / $0.0135 vs moca's 374 k / $0.0145, within CI) with a plugin/extension model. And if you want subagents, hooks, LSP, voice or image tools, those are [explicit non-goals](#non-goals-v1-probably-forever) here. moca's case is the shape of the thing — one static binary with no runtime, eight tools whose schemas do not change under you, ~200 tokens of MCP no matter how many servers you have, skills that migrate unchanged, sessions you can read, and a codebase you can read in an afternoon — without giving up accuracy to get it. Earlier runs, losses included (plus the local `ollama/qwen4:35b-a3b` arm at 52.0% and 15.0 min median), are in [BENCHMARKS.md](docs/BENCHMARKS.md) and the [full report](https://github.com/adeotek/coding-agent-bench/blob/main/docs/bench-2026-12-17-codemode-comparison.md).
 
 **Live comparison:** [adeotek.github.io/coding-agent-bench](https://adeotek.github.io/coding-agent-bench/index.html) — moca against OpenCode, Pi and Hermes Agent on Terminal-Bench 2.0 with the same model: solve rate with 95% confidence intervals, tokens and cost per solved task, every run browsable.
-
-### Why not Claude Code, OpenCode or pi?
-
-If you are short of accuracy on hard tasks today, use one of them: on the same 12 tasks pi solved 11/12 where moca solved 6/12 (moca v0.5.1-beta; its own best since is 10/12), and Claude Code brings Anthropic's own model. moca's case is the shape of the thing — one static binary with no runtime, eight tools whose schemas do not change under you, ~200 tokens of MCP no matter how many servers you have, skills that migrate unchanged, sessions you can read — and a codebase you can read in an afternoon. If that is not what you are short of, the others are better at what they do, and [the numbers say so](docs/BENCHMARKS.md).
 
 ## Install
 
@@ -329,8 +329,13 @@ per scenario):
 | small read-only join | **1.25** [1.14, 1.38] — 25% dearer, established |
 
 Read that as the design constraint, not a footnote: a program pays for itself when it replaces many
-calls and costs more when it is larger than the work. That is why the switch stays opt-in and why the
-"faster" claim carries a workload.
+calls and costs more when it is larger than the work. On general tasks (the
+[2026-12-17 Terminal-Bench 2.0 comparison](https://github.com/adeotek/coding-agent-bench/blob/main/docs/bench-2026-12-17-codemode-comparison.md),
+25 scoreable cells × 3 attempts on `opencode-go/deepseek-v4.1-flash`), `codemode` on vs off showed no
+measurable difference in solve rate (85.3% vs 81.3%, 95% CI −1.3…+9.4, McNemar p = 0.50) or speed
+(1.8 vs 1.7 min median), with ~19% more total tokens on the pooled run (CI 0.95–1.42; output tokens
+1.13×, CI 1.04–1.28). That is why the switch stays opt-in and why the "faster" claim carries a
+workload.
 
 Known limits: the journal covers every mutating tool — `write`, `edit`, `shell`, `mcp` — in every
 mode, but it reconciles a crash after the fact rather than making a batch atomic; a shell call's
