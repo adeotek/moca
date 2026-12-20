@@ -394,7 +394,7 @@ Choose this branch if automatic routing (Design A) fails and Design B's mid-run 
 - [x] Step 1.4: `internal/agent/{codemode,start,resume,agent,changeset_journal}.go` + tests (`mixed-stage-surface/1`, journal refusal fix, 3×3 resume matrix)
 - [x] Step 1.5: TUI/ACP audit + `test/evals/acpc` mixed legs
 - [x] Step 1.6: Update `SPECS.md`, `codemode.md`, `AGENTS.md` counts
-- [ ] Step 1.7: All standing hermetic gates green (`vet`, `build`, `test`, `counts`, `acpc`, `tuigate`, `skillgate`, `contextgate`, `acpgate`, `goalgate`, `v4-*` selftests, Windows cross-build, `test/windows/win-test.ps1`)
+- [x] Step 1.7: All standing hermetic gates green (`vet`, `build`, `test`, `counts`, `acpc`, `tuigate`, `skillgate`, `contextgate`, `acpgate`, `goalgate`, `v4-*` selftests, Windows cross-build, `test/windows/win-test.ps1`)
 
 ### Phase 2 Results Summary (Fill After Run)
 
