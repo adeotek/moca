@@ -29,7 +29,9 @@ penalty-elimination bucket) and five everyday scenarios (`bugfix`, `feature`,
 `reuse`, `refactor`, `vague`, 10/arm each) — 380 funded sessions under a **$10**
 ceiling (expectedUSD 3; smoke projection ≈$1.71), one look, no top-ups. Its
 status is `approved-for-spend` (approved 2026-12-20 by the operator after the
-14/14 instrument smokes, $0.0451; the basis is in the note). Transport is
+14/14 instrument smokes, $0.0451; the basis is in the note). **Result: gate FAIL**
+— see `MIXED-RESULT.md` (bulk Hi 0.89, unpinned; triage Point 1.13; everyday
+parity, mechanism and zero vetoes pass; $3.5887 spent of $10). Transport is
 **Option I**: `run.sh --arm mixed --manifest manifest-mixed.json` delegates each
 session to the ACP driver (`test/evals/acpc/driver`,
 `moca acp --mode ask --approve`, answering real `session/request_permission`

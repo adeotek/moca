@@ -384,6 +384,7 @@ Choose this branch if automatic routing (Design A) fails and Design B's mid-run 
 | 2026-12-20 | Adopt Phase 1 (`codemode.mode: "mixed"`, stage-only) → Phase 2 empirical gate → Phase 3 fork | Recorded in §2–§6 |
 | 2026-12-20 | **Phase 2 transport: Option I** — the ACP driver (`test/evals/acpc/driver`, `moca --config <arm> acp --mode ask --approve`) answering every real `session/request_permission` with `allow-once` under its deny-by-default workdir-scope policy | Chosen and recorded before freezing `manifest-mixed.json`; both arms driven identically through the same driver, so the only variable is `codemode.mode`. Option II (`--mode yolo -p`) was rejected: it removes the interactive aggregate-consent path from the measurement |
 | 2026-12-20 | Approve `manifest-mixed.json` for spend: `opencode-go/deepseek-v4.1-flash`, ceiling **$10** (capped down from the $30 draft), n unchanged (380 Tier-1 sessions) | Approved by the operator after the 14/14 instrument smokes ($0.0451; mixed `v4-bulk` self-selected `codemode` with a multi-target commit, mixed `v4-triage` direct-only; projection ≈$1.71). Off arm runs before the mixed arm. Ceiling accounting is tag-scoped (`ledger_state tag|tagFunded`) so the finished v4 campaign's ledger spend is outside it. Tier 2 frontier pilot deferred — no frontier model named |
+| 2026-12-20 | **Phase 2 gate read (one look, §5.6): FAIL** — bulk Hi 0.89 (need < 0.85, unpinned need 78) and triage Point 1.13 (> 1.05) fail; everyday parity, mechanism (90.8 % use, 59 multi-target + verify) and zero vetoes PASS | 380/380 funded sessions, $3.5887 of $10, passes 182→179 (bulk 70→65, triage 70→70, everyday 42→44); details `test/evals/codemode-campaign/MIXED-RESULT.md`. Phase 3 fork (3B vs 3C) pending |
 | _TBD_ | Phase 3 fork choice (3A / 3B / 3C) after Phase 2 results | _Pending_ |
 
 ### Phase 1 Implementation Checklist
@@ -400,9 +401,17 @@ Choose this branch if automatic routing (Design A) fails and Design B's mid-run 
 
 | Model | Bucket / Scenario | `off` passes | `mixed` passes | Tokens/solved (`mixed ÷ off` [95% CI]) | Self-selection share (`codemode` used) | Multi-target commits | Gate |
 |---|---|---:|---:|---|---:|---:|---|
-| `deepseek-v4.1-flash` | `v4-bulk` | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
-| `deepseek-v4.1-flash` | `v4-triage` | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _n/a_ | _TBD_ |
-| `deepseek-v4.1-flash` | Everyday (5 scenarios) | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
-| _Frontier model TBD_ | `v4-bulk` | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
-| _Frontier model TBD_ | `v4-triage` | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _n/a_ | _TBD_ |
-| _Frontier model TBD_ | Everyday (5 scenarios) | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
+| `deepseek-v4.1-flash` | `v4-bulk` | 70/70 | 65/70 | 0.77 [0.67, 0.89] (unpinned, need 78) | 59/65 = 90.8 % | 59/65 = 90.8 % | **FAIL** — Hi 0.89 ≥ 0.85, unpinned |
+| `deepseek-v4.1-flash` | `v4-triage` | 70/70 | 70/70 | 1.13 [1.01, 1.28] (Point > 1.05) | 6/70 = 8.6 % (91.4 % direct-only) | _n/a_ | **FAIL** — Point 1.13 > 1.05 |
+| `deepseek-v4.1-flash` | Everyday (5 scenarios) | 42/50 | 44/50 | 0.87 [0.78, 0.95] (aggregate; leans on vague 2→4) | 0/44 = 0 % | _n/a_ | **PASS** (Hi 0.95 ≤ 1.05; passes 44 ≥ 41) |
+| _Frontier model TBD_ | — | not run | not run | Tier 2 pilot deferred (no frontier model named) | — | — | — |
+
+**Phase 2 gate: FAIL** — clauses 1 (`v4-bulk` saving: Hi 0.89, unpinned at n=70) and 2
+(`v4-triage` Point 1.13 despite 91.4 % direct-only) fail; clauses 3–5 pass (everyday parity,
+mechanism 90.8 % use + 59 multi-target commits with verification, zero vetoes). 380/380
+sessions, $3.5887 of the $10 ceiling, one look, no top-ups; aggregates and ledger archived in
+`test/evals/codemode-campaign/records/mixed-r1-*`, full write-up in
+`test/evals/codemode-campaign/MIXED-RESULT.md`. `evalstats` printed "Verdict: worse —
+tokens/solved Lo 0.68 with passes 182→179" (pass-rate alarm, reported as-is; the predeclared
+clause table governs). Phase 3 fork (3B vs 3C) pending operator — neither 3B trigger fires
+literally (no over-trigger on triage: 91.4 % direct-only; no ignoring bulk: 90.8 % used).
