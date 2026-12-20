@@ -389,7 +389,7 @@ Choose this branch if automatic routing (Design A) fails and Design B's mid-run 
 ### Phase 1 Implementation Checklist
 
 - [x] Step 1.1: `internal/config/codemode.go` + tests (`CodemodeMixed`)
-- [ ] Step 1.2: `internal/tools/codemode.go` + tests (`MixedSurface()`, stage-only schema/description/refusals)
+- [x] Step 1.2: `internal/tools/codemode.go` + tests (`MixedSurface()`, stage-only schema/description/refusals)
 - [ ] Step 1.3: `internal/agent/system-prompt-mixed.md` + `prompt.go` + tests
 - [ ] Step 1.4: `internal/agent/{codemode,start,resume,agent,changeset_journal}.go` + tests (`mixed-stage-surface/1`, journal refusal fix, 3×3 resume matrix)
 - [ ] Step 1.5: TUI/ACP audit + `test/evals/acpc` mixed legs

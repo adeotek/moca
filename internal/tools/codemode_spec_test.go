@@ -150,3 +150,178 @@ func TestCodemodeRunServesReadsBatchAndRefusesWebPrompts(t *testing.T) {
 		t.Fatalf("a guest failure must carry its class: %s", res.Content)
 	}
 }
+
+// The mixed surface's ninth tool is its own frozen declaration: the builtin
+// eight-tool golden stays untouched and this literal is the pin — name, the
+// description's bytes (512 cap), the exact schema with no lane field, and the
+// contract clauses the plan names.
+func TestMixedCodemodeSpecFrozen(t *testing.T) {
+	const wantName = "codemode"
+	const wantDescription = "Use for bulk/repetitive work on >5 files or cross-file filtering/aggregation; direct tools handle small edits, shell, web, mcp. " +
+		"Run JavaScript in the sandboxed stage-only QuickJS reactor; JSON return is the result. " +
+		"API: tools.read, tools.search, tools.ls, tools.stageWrite, tools.stageEdit, text(), log(). " +
+		"Await every host call; batch reads: tools.batchRead (1-16 serially), never Promise.all. " +
+		"Files land only after a successful return; one applies, several ask once and apply in order, no cross-file rollback."
+	const wantSchema = `{"type":"object","properties":{` +
+		`"program":{"type":"string","description":"JavaScript program body for bulk file reads, filtering, or staged edits"},` +
+		`"timeout_ms":{"type":"integer","description":"optional active deadline in milliseconds (1-30000, default 10000)"}},` +
+		`"required":["program"],"additionalProperties":false}`
+
+	spec := codemodeTool{stageOnly: true}.Spec()
+	if spec.Name != wantName {
+		t.Fatalf("name = %q, want %q", spec.Name, wantName)
+	}
+	if spec.Description != wantDescription {
+		t.Fatalf("the mixed codemode description changed; its bytes are frozen:\n got %q\nwant %q", spec.Description, wantDescription)
+	}
+	if n := len(spec.Description); n > 512 {
+		t.Fatalf("the mixed codemode description is %d bytes; the cap is 512", n)
+	}
+	if string(spec.Schema) != wantSchema {
+		t.Fatalf("the mixed codemode schema changed:\n got %s\nwant %s", spec.Schema, wantSchema)
+	}
+	if !json.Valid(spec.Schema) {
+		t.Fatalf("the mixed codemode schema is not valid JSON: %s", spec.Schema)
+	}
+	if strings.Contains(string(spec.Schema), `"lane"`) || strings.Contains(string(spec.Schema), "lane") {
+		t.Fatal("the mixed schema must not declare a lane property")
+	}
+	for _, clause := range []string{">5 files", "cross-file filtering/aggregation", "direct tools", "stage-only",
+		"Await every host call", "tools.batchRead", "never Promise.all", "1-16 serially",
+		"tools.read", "tools.search", "tools.ls", "tools.stageWrite", "tools.stageEdit", "text()", "log()",
+		"land only after a successful return", "several ask once and apply in order", "no cross-file rollback"} {
+		if !strings.Contains(spec.Description, clause) {
+			t.Errorf("the mixed description does not state %q", clause)
+		}
+	}
+	for _, liveCap := range []string{"tools.shell", "tools.mcp", "tools.web"} {
+		if strings.Contains(spec.Description, liveCap) {
+			t.Errorf("the mixed description advertises a live capability %q", liveCap)
+		}
+	}
+	// The zero value stays the mode-on declaration, byte for byte.
+	if on := (codemodeTool{}).Spec(); on.Description != codemodeDescription || string(on.Schema) != codemodeSchema {
+		t.Fatal("the zero value codemodeTool must stay the mode-on declaration")
+	}
+}
+
+// The mixed surface is the eight frozen builtins in their own order, then the
+// stage-only codemode tool as the ninth — nothing else moved.
+func TestMixedSurfaceHasNineToolsInOrder(t *testing.T) {
+	want := []string{"read", "write", "edit", "shell", "search", "ls", "web", "mcp", "codemode"}
+	mixed := NewRegistry(MixedSurface()...).Specs()
+	if len(mixed) != len(want) {
+		t.Fatalf("mixed surface has %d tools, want %d", len(mixed), len(want))
+	}
+	for i, name := range want {
+		if mixed[i].Name != name {
+			t.Fatalf("mixed[%d] = %q, want %q", i, mixed[i].Name, name)
+		}
+	}
+	builtin := NewRegistry(Builtins()...).Specs()
+	if len(builtin) != 8 {
+		t.Fatalf("Builtins() has %d tools, want 8", len(builtin))
+	}
+	for i := range builtin {
+		if mixed[i].Name != builtin[i].Name || mixed[i].Description != builtin[i].Description || string(mixed[i].Schema) != string(builtin[i].Schema) {
+			t.Fatalf("mixed[%d] %q is not byte-identical to the builtin", i, mixed[i].Name)
+		}
+	}
+	if mixed[8].Description != codemodeMixedDescription || string(mixed[8].Schema) != codemodeMixedSchema {
+		t.Fatalf("the ninth tool is not the stage-only declaration: %s", mixed[8].Schema)
+	}
+	if again := MixedSurface(); len(again) != 9 || len(Builtins()) != 8 {
+		t.Fatalf("MixedSurface = %d tools, Builtins = %d tools; want 9 and 8", len(again), len(Builtins()))
+	}
+}
+
+// Mixed mode's stage-only tool: `lane` is an unknown property, every live
+// capability refuses before any lane runs (naming the direct tool and leaving
+// a refused display block), and the stage-only API works and advances the
+// investigation state.
+func TestMixedCodemodeRefusesLaneAndLiveCapabilities(t *testing.T) {
+	mixed := codemodeTool{stageOnly: true}
+	env, root := testEnv(t)
+	env.CaptureCodemodeDisplay = true
+	reg := NewRegistry(mixed)
+	runMixed := func(program string) Result {
+		t.Helper()
+		in, err := json.Marshal(map[string]any{"program": program})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return reg.Run(context.Background(), env, llm.ToolCall{Name: "codemode", Input: in})
+	}
+
+	// Passing a lane fails the strict decode: the property does not exist.
+	res := reg.Run(context.Background(), env, llm.ToolCall{Name: "codemode",
+		Input: json.RawMessage(`{"program":"return 1","lane":"live"}`)})
+	if !res.IsError || !strings.Contains(res.Content, "invalid arguments") || !strings.Contains(res.Content, `unknown field "lane"`) {
+		t.Fatalf("a lane property must be refused as an unknown field: %s", res.Content)
+	}
+
+	// Every live capability refuses with a typed refusal naming the direct
+	// tool, before any lane ran; the display receipt records the refusal.
+	for _, tc := range []struct{ name, program, direct string }{
+		{"tools.shell", `return await tools.shell({command:"echo hi"});`, "use the direct shell tool instead"},
+		{"tools.mcp.call", `return await tools.mcp.call({server:"s",tool:"t",args:{}});`, "use the direct mcp tool instead"},
+		{"tools.mcp.search", `return await tools.mcp.search({server:"s",query:"q"});`, "use the direct mcp tool instead"},
+		{"tools.mcp.describe", `return await tools.mcp.describe({server:"s",tool:"t"});`, "use the direct mcp tool instead"},
+		{"tools.web.fetch", `return await tools.web.fetch({url:"https://example.com/x"});`, "use the direct web tool instead"},
+		{"tools.web.search", `return await tools.web.search({query:"q"});`, "use the direct web tool instead"},
+	} {
+		res := runMixed(tc.program)
+		if !res.IsError || !strings.Contains(res.Content, `"class":"refused"`) {
+			t.Fatalf("%s: want a typed refused class: %s", tc.name, res.Content)
+		}
+		if !strings.Contains(res.Content, tc.name+" is disabled in mixed mode") || !strings.Contains(res.Content, tc.direct) {
+			t.Fatalf("%s: the refusal must name the capability and the direct tool: %s", tc.name, res.Content)
+		}
+		d := res.CodemodeDisplay
+		if d == nil || len(d.Ops) != 1 {
+			t.Fatalf("%s: display record = %+v, want one refused block", tc.name, d)
+		}
+		if d.Ops[0].Outcome != effectRefused || !strings.Contains(d.Ops[0].Reply, tc.direct) {
+			t.Fatalf("%s: display op = %+v, want refused with the direct-tool reason", tc.name, d.Ops[0])
+		}
+	}
+	if len(env.Executed) != 0 {
+		t.Fatalf("a refused shell recorded executed evidence: %v", env.Executed)
+	}
+
+	// The stage-only API works: nested reads and search advance the
+	// investigation state, and staged edits and writes land after the return.
+	if err := os.WriteFile(filepath.Join(root, "a.go"), []byte("package a\nconst x = 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "a_test.go"), []byte("package a\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res = runMixed(`const r = await tools.read({path:"a_test.go"});` +
+		` await tools.search({pattern:"package"});` +
+		` const b = await tools.batchRead([{tool:"read",args:{path:"a.go"}},{tool:"ls",args:{path:"."}}]);` +
+		` await tools.stageEdit({path:"a.go", old_string:"const x = 1", new_string:"const x = 2"});` +
+		` return {lines: r.lines.length, batch: b.results.length};`)
+	if res.IsError {
+		t.Fatalf("the stage-only edit must work in mixed mode: %s", res.Content)
+	}
+	out := decodeStageResult(t, res)
+	if out.Version != 1 || len(out.Applied) != 1 {
+		t.Fatalf("applied = %+v, want the staged edit", out.Applied)
+	}
+	if b, err := os.ReadFile(filepath.Join(root, "a.go")); err != nil || string(b) != "package a\nconst x = 2\n" {
+		t.Fatalf("a.go = %q / %v, want the staged edit", b, err)
+	}
+	if res := runMixed(`return await tools.stageWrite({path:"new.txt", content:"hi\n"});`); res.IsError {
+		t.Fatalf("the stage-only write must work in mixed mode: %s", res.Content)
+	}
+	if b, err := os.ReadFile(filepath.Join(root, "new.txt")); err != nil || string(b) != "hi\n" {
+		t.Fatalf("new.txt = %q / %v, want the staged write", b, err)
+	}
+	if !env.TestSeen || !env.Searched {
+		t.Fatalf("investigation state = TestSeen:%v Searched:%v, want both true", env.TestSeen, env.Searched)
+	}
+	if err := env.Reads.Check(filepath.Join(root, "a.go")); err != nil {
+		t.Fatalf("the nested read was not recorded as a tracked read: %v", err)
+	}
+}

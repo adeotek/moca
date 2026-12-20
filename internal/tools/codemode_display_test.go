@@ -354,7 +354,7 @@ func TestCodemodeDisplayRecordsDispatcherRefusals(t *testing.T) {
 	}
 	lane := newStageLane(env, "live")
 	live := newLiveLane(env, "live")
-	dispatch := codemodeDispatcher(env, local, lane, live)
+	dispatch := codemodeDispatcher(env, local, lane, live, false)
 
 	env.Interrupt = func() string { return InterruptSteer }
 	_, cerr := dispatch(context.Background(), codemode.Call{Name: "shell", Args: json.RawMessage(`{"command":"rm x"}`)})

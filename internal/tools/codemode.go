@@ -2,8 +2,11 @@ package tools
 
 // The codemode tool: one JavaScript program, run in the sandboxed QuickJS
 // reactor, whose host calls are served through the session's own root. It is
-// declared only in mode "on" (§2, SPECS §4/§10) — the eight frozen builtins and
-// their golden are untouched.
+// declared in mode "on" as one of the two-tool exclusive surface — and in
+// mode "mixed" as a stage-only ninth tool on the ordinary eight-tool surface
+// (§2, SPECS §4/§10); stageOnly selects that variant, and its zero value is
+// the mode-on tool unchanged. The eight frozen builtins and their golden are
+// untouched.
 //
 // The engine (internal/codemode) owns the guest ABI, the call budget, the
 // output budget, the batch and the completion object; this file owns the
@@ -60,7 +63,29 @@ const codemodeSchema = `{"type":"object","properties":{` +
 	`"timeout_ms":{"type":"integer","description":"optional active deadline in milliseconds (1-30000, default 10000)"}},` +
 	`"required":["program"],"additionalProperties":false}`
 
-type codemodeTool struct{}
+// codemodeMixedDescription is frozen by TestMixedCodemodeSpecFrozen and must
+// stay under 512 UTF-8 bytes (§2): the mixed surface exposes a stage-only
+// ninth tool and pays for it on every turn of every session, so the text names
+// the routing boundary (bulk work uses it, direct tools own the rest) and the
+// whole stage-only guest API, and names none of the live capabilities.
+const codemodeMixedDescription = "Use for bulk/repetitive work on >5 files or cross-file filtering/aggregation; direct tools handle small edits, shell, web, mcp. " +
+	"Run JavaScript in the sandboxed stage-only QuickJS reactor; JSON return is the result. " +
+	"API: tools.read, tools.search, tools.ls, tools.stageWrite, tools.stageEdit, text(), log(). " +
+	"Await every host call; batch reads: tools.batchRead (1-16 serially), never Promise.all. " +
+	"Files land only after a successful return; one applies, several ask once and apply in order, no cross-file rollback."
+
+// codemodeMixedSchema is the mixed-mode input: no lane field exists, so the
+// schema itself says lane cannot be requested (additionalProperties:false) and
+// the strict decode in Run refuses one like any other unknown property.
+const codemodeMixedSchema = `{"type":"object","properties":{` +
+	`"program":{"type":"string","description":"JavaScript program body for bulk file reads, filtering, or staged edits"},` +
+	`"timeout_ms":{"type":"integer","description":"optional active deadline in milliseconds (1-30000, default 10000)"}},` +
+	`"required":["program"],"additionalProperties":false}`
+
+// codemodeTool is the outer codemode declaration. The zero value is the
+// mode-on tool (stage and live lanes); stageOnly is the mixed-mode ninth
+// tool: stage lane only, no live-only capability served.
+type codemodeTool struct{ stageOnly bool }
 
 // CodemodeSurface is the mode-on declaration, in order: the codemode tool
 // first, then the frozen web tool. Nothing else is declared in mode "on" —
@@ -68,7 +93,16 @@ type codemodeTool struct{}
 // pair (§2).
 func CodemodeSurface() []Tool { return []Tool{codemodeTool{}, webTool{}} }
 
-func (codemodeTool) Spec() llm.ToolSpec {
+// MixedSurface is the mixed-mode declaration: the eight frozen builtins in
+// their own order, then the stage-only codemode tool as the ninth (§2).
+func MixedSurface() []Tool {
+	return append(Builtins(), codemodeTool{stageOnly: true})
+}
+
+func (t codemodeTool) Spec() llm.ToolSpec {
+	if t.stageOnly {
+		return llm.ToolSpec{Name: "codemode", Description: codemodeMixedDescription, Schema: json.RawMessage(codemodeMixedSchema)}
+	}
 	return llm.ToolSpec{Name: "codemode", Description: codemodeDescription, Schema: json.RawMessage(codemodeSchema)}
 }
 
@@ -136,13 +170,24 @@ type codemodeError struct {
 	Value json.RawMessage `json:"value,omitempty"`
 }
 
-func (codemodeTool) Run(ctx context.Context, env *Env, input json.RawMessage) Result {
+func (t codemodeTool) Run(ctx context.Context, env *Env, input json.RawMessage) Result {
 	var a struct {
 		Program   string `json:"program"`
 		Lane      string `json:"lane"`
 		TimeoutMS *int   `json:"timeout_ms"`
 	}
-	if r := decode(input, &a); r != nil {
+	if t.stageOnly {
+		// Mixed mode has no lane: a struct without the field makes `lane` an
+		// unknown property, the same refusal the schema promises.
+		var m struct {
+			Program   string `json:"program"`
+			TimeoutMS *int   `json:"timeout_ms"`
+		}
+		if r := decode(input, &m); r != nil {
+			return *r
+		}
+		a.Program, a.TimeoutMS, a.Lane = m.Program, m.TimeoutMS, "stage"
+	} else if r := decode(input, &a); r != nil {
 		return *r
 	}
 	if strings.TrimSpace(a.Program) == "" {
@@ -209,7 +254,7 @@ func (codemodeTool) Run(ctx context.Context, env *Env, input json.RawMessage) Re
 		defer func() { env.Ask = ask }()
 	}
 	start := time.Now()
-	res, cerr := codemode.DefaultEngine().Execute(ctx, a.Program, codemodeDispatcher(env, local, lane, live), opts)
+	res, cerr := codemode.DefaultEngine().Execute(ctx, a.Program, codemodeDispatcher(env, local, lane, live, t.stageOnly), opts)
 	ms := time.Since(start).Milliseconds()
 	// A stopped program reports the stop as its cause: the engine latched it
 	// mid-program (res.Stop), or the run was cancelled and the engine's own
@@ -434,7 +479,7 @@ func codemodeDeny(context.Context, Question) Answer { return Deny }
 // mcp.search/mcp.describe read the proxy's index and mcp.call runs a remote
 // tool — all three live lane only. web.fetch/web.search reuse the direct web
 // tool's implementation and env, with the fail-closed asker above.
-func codemodeDispatcher(env *Env, local *codemode.Local, lane *stageLane, live *liveLane) codemode.DispatchFunc {
+func codemodeDispatcher(env *Env, local *codemode.Local, lane *stageLane, live *liveLane, stageOnly bool) codemode.DispatchFunc {
 	return func(ctx context.Context, call codemode.Call) (json.RawMessage, *codemode.CallError) {
 		// The display record's clock starts with the dispatch decision: a
 		// refusal that never reaches a lane still gets a block with its cost.
@@ -455,6 +500,14 @@ func codemodeDispatcher(env *Env, local *codemode.Local, lane *stageLane, live *
 		// package needs to import codemode.
 		if clk, ok := codemode.ClockFrom(ctx); ok {
 			ctx = WithActiveClock(ctx, clk)
+		}
+		// Mixed mode is the stage-only surface: a live capability is refused
+		// before any lane runs, naming the direct tool that serves it.
+		if stageOnly {
+			if msg, ok := mixedDisabled(call.Name); ok {
+				env.recordDispatchRefusal(call, "host", msg, time.Since(began))
+				return nil, &codemode.CallError{Class: "refused", Message: msg}
+			}
 		}
 		switch call.Name {
 		case "read":
@@ -515,13 +568,32 @@ func codemodeDispatcher(env *Env, local *codemode.Local, lane *stageLane, live *
 			env.recordDispatchAnswer("web", call, v, cerr, time.Since(began))
 			return v, cerr
 		}
+		api := "tools.read, tools.search, tools.ls, tools.batchRead, tools.stageWrite, tools.stageEdit, tools.shell, tools.mcp.search, tools.mcp.describe, tools.mcp.call, tools.web.search and tools.web.fetch"
+		if stageOnly {
+			api = "tools.read, tools.search, tools.ls, tools.stageWrite, tools.stageEdit, tools.batchRead, text() and log()"
+		}
 		cerr := &codemode.CallError{Class: "invalid_args", Message: fmt.Sprintf(
-			"%q is not served in this build; the script API is tools.read, tools.search, tools.ls, tools.batchRead, tools.stageWrite, tools.stageEdit, tools.shell, tools.mcp.search, tools.mcp.describe, tools.mcp.call, tools.web.search and tools.web.fetch", call.Name)}
+			"%q is not served in this build; the script API is %s", call.Name, api)}
 		// The unknown-name refusal also happens before any lane; the block
 		// names the capability the guest asked for and keeps the reason.
 		env.recordDispatchRefusal(call, "host", cerr.Message, time.Since(began))
 		return nil, cerr
 	}
+}
+
+// mixedDisabled maps a live-only capability to the refusal the stage-only
+// mixed surface returns for it: the message names the direct tool that serves
+// the need, because in mixed mode that tool is declared right beside codemode.
+func mixedDisabled(name string) (string, bool) {
+	switch name {
+	case "shell":
+		return "tools.shell is disabled in mixed mode; use the direct shell tool instead", true
+	case "mcp.call", "mcp.search", "mcp.describe":
+		return "tools." + name + " is disabled in mixed mode; use the direct mcp tool instead", true
+	case "web.fetch", "web.search":
+		return "tools." + name + " is disabled in mixed mode; use the direct web tool instead", true
+	}
+	return "", false
 }
 
 // The live lane's effect outcomes (§4.2, P3a). timeout and cancelled are
