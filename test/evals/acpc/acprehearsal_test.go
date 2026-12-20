@@ -17,6 +17,10 @@
 // exactly one permission answer (both values reach the program, both rows are
 // completed), an out-of-scope write is denied and lands nothing, a wedged turn
 // hits its deadline and the child is reaped, and a bare start/close reaps too.
+// The mixed arm declares the eight builtins plus the stage-only codemode tool
+// as the ninth, keeps the direct edit card ordinary, stages a three-file
+// batch through one aggregate approval, and refuses tools.shell naming the
+// direct shell tool.
 package acpc
 
 import (
@@ -109,6 +113,19 @@ func shell(cmd string) string {
 func writeTool(path, content string) string {
 	args, _ := json.Marshal(fmt.Sprintf(`{"path":%q,"content":%q}`, path, content))
 	return fmt.Sprintf("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_0\",\"function\":{\"name\":\"write\",\"arguments\":%s}}]}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n", args)
+}
+
+// readTool is one direct `read` tool call for path.
+func readTool(path string) string {
+	args, _ := json.Marshal(fmt.Sprintf(`{"path":%q}`, path))
+	return fmt.Sprintf("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_0\",\"function\":{\"name\":\"read\",\"arguments\":%s}}]}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n", args)
+}
+
+// editTool is one direct `edit` tool call on path replacing oldString with
+// newString.
+func editTool(path, oldString, newString string) string {
+	args, _ := json.Marshal(fmt.Sprintf(`{"path":%q,"old_string":%q,"new_string":%q}`, path, oldString, newString))
+	return fmt.Sprintf("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_0\",\"function\":{\"name\":\"edit\",\"arguments\":%s}}]}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n", args)
 }
 
 // codemodeCall is one `codemode` tool call carrying a whole program.
@@ -227,7 +244,14 @@ func (sb *sandbox) setProvider(t *testing.T, baseURL string) {
 // scripted provider as its model.
 func (sb *sandbox) setCodemode(t *testing.T, baseURL string) {
 	t.Helper()
-	body := fmt.Sprintf(`{"model":"fake/m","codemode":{"mode":"on"},"providers":{"fake":{"baseUrl":%q,"protocol":"openai-completions","auth":"api_key","apiKey":"env:ACPC_KEY","models":{"m":{"contextWindow":65536}}}}}`+"\n", baseURL)
+	sb.setCodemodeMode(t, baseURL, "on")
+}
+
+// setCodemodeMode rewrites the sandbox config with codemode.mode set to mode
+// ("on" or "mixed") and the scripted provider as its model.
+func (sb *sandbox) setCodemodeMode(t *testing.T, baseURL, mode string) {
+	t.Helper()
+	body := fmt.Sprintf(`{"model":"fake/m","codemode":{"mode":%q},"providers":{"fake":{"baseUrl":%q,"protocol":"openai-completions","auth":"api_key","apiKey":"env:ACPC_KEY","models":{"m":{"contextWindow":65536}}}}}`+"\n", mode, baseURL)
 	if err := os.WriteFile(sb.cfg, []byte(body), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -479,6 +503,8 @@ func rewindToToolUse(t *testing.T, path, name string) (string, int) {
 	return "", 0
 }
 
+// permissionsWith filters the client's observed permission requests by the
+// option they recorded ("" for a cancelled denial).
 func permissionsWith(c *Client, option string) []map[string]any {
 	var out []map[string]any
 	for _, p := range c.Permissions() {
@@ -487,6 +513,24 @@ func permissionsWith(c *Client, option string) []map[string]any {
 		}
 	}
 	return out
+}
+
+// cellText concatenates every text block of the ACP tool cells the client
+// observed: what the editor card actually showed for each tool call.
+func cellText(c *Client) string {
+	var sb strings.Builder
+	for _, cell := range c.Cells() {
+		content, _ := cell["content"].([]any)
+		for _, item := range content {
+			m, _ := item.(map[string]any)
+			inner, _ := m["content"].(map[string]any)
+			if tx, _ := inner["text"].(string); tx != "" {
+				sb.WriteString(tx)
+				sb.WriteString("\n")
+			}
+		}
+	}
+	return sb.String()
 }
 
 // runPython runs a fixture tool from the repo and returns combined output.
@@ -694,6 +738,239 @@ func TestACPRehearsal(t *testing.T) {
 		}
 		if len(descs[0]) > 768 {
 			t.Fatalf("the codemode description is %d bytes, the cap is 768", len(descs[0]))
+		}
+	})
+
+	t.Run("mixed-declares", func(t *testing.T) {
+		// The mixed arm declares the eight frozen builtins in registry order
+		// plus the stage-only codemode tool as the ninth, on the wire, with
+		// the lane-less ninth schema and the mixed prompt.
+		llm := provider(t, text("ok"))
+		sb := newSandbox(t, "", llm.URL)
+		sb.setCodemodeMode(t, llm.URL, "mixed")
+		c := startClient(t, sb, 30*time.Second, denyAll, "")
+		sid := newSession(t, c, sb.work)
+		if got := c.StopReason(prompt(t, c, sid, "hello")); got != "end_turn" {
+			t.Fatalf("mixed stopReason = %q, want end_turn (stderr %q)", got, c.Stderr())
+		}
+		if err := c.Close(); err != nil {
+			t.Fatalf("close: %v (stderr %q)", err, c.Stderr())
+		}
+		bodies := llm.requests()
+		if len(bodies) == 0 {
+			t.Fatal("the mixed arm made no provider request")
+		}
+		names, descs := declaredTools(t, bodies[0])
+		want := make([]string, 0, 9)
+		for _, spec := range tools.Builtins() {
+			want = append(want, spec.Spec().Name)
+		}
+		want = append(want, "codemode")
+		if strings.Join(names, ",") != strings.Join(want, ",") {
+			t.Fatalf("mixed declaration = %v, want %v", names, want)
+		}
+		for i, spec := range tools.Builtins() {
+			if descs[i] != spec.Spec().Description {
+				t.Fatalf("mixed builtin %d (%s) description moved", i, spec.Spec().Name)
+			}
+		}
+		if got := descs[8]; got != tools.MixedSurface()[8].Spec().Description {
+			t.Fatalf("the ninth description is not the frozen mixed one:\n got %q\nwant %q", got, tools.MixedSurface()[8].Spec().Description)
+		}
+		if len(descs[8]) > 512 {
+			t.Fatalf("the mixed codemode description is %d bytes, the cap is 512", len(descs[8]))
+		}
+		if descs[8] == tools.CodemodeSurface()[0].Spec().Description {
+			t.Fatal("mixed declares the exclusive codemode description, not the stage-only one")
+		}
+		// The ninth schema is the lane-less stage-only one.
+		rawTools, _ := bodies[0]["tools"].([]any)
+		if len(rawTools) != 9 {
+			t.Fatalf("request tools = %d, want 9", len(rawTools))
+		}
+		fn, _ := rawTools[8].(map[string]any)["function"].(map[string]any)
+		params, _ := fn["parameters"].(map[string]any)
+		props, _ := params["properties"].(map[string]any)
+		for _, key := range []string{"program", "timeout_ms"} {
+			if _, ok := props[key]; !ok {
+				t.Fatalf("the ninth schema has no %s property: %v", key, params)
+			}
+		}
+		if _, ok := props["lane"]; ok {
+			t.Fatalf("the mixed schema must not declare a lane property: %v", params)
+		}
+		// The mixed prompt reached the model on the same wire.
+		msgs, _ := bodies[0]["messages"].([]any)
+		if len(msgs) == 0 {
+			t.Fatal("no messages in the first request")
+		}
+		sys, _ := msgs[0].(map[string]any)["content"].(string)
+		for _, want := range []string{"Tool routing", "more than five files", "tools.batchRead"} {
+			if !strings.Contains(sys, want) {
+				t.Fatalf("the mixed system prompt lacks %q", want)
+			}
+		}
+	})
+
+	t.Run("mixed-direct-edit", func(t *testing.T) {
+		// A direct edit is an ordinary declared builtin in mixed mode: read
+		// (the tracked-read rule), then edit through the guarded write path,
+		// no codemode program and no staging question.
+		llm := provider(t, readTool("note.txt"), editTool("note.txt", "old line", "new line"), text("edited"))
+		sb := newSandbox(t, "", llm.URL)
+		note := filepath.Join(sb.work, "note.txt")
+		if err := os.WriteFile(note, []byte("old line\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		sb.setCodemodeMode(t, llm.URL, "mixed")
+		c := startClient(t, sb, 30*time.Second, inScope(sb.work, repo), "")
+		sid := newSession(t, c, sb.work)
+		resp := prompt(t, c, sid, "Edit note.txt directly.")
+		if got := c.StopReason(resp); got != "end_turn" {
+			t.Fatalf("stopReason = %q, want end_turn (text %q, stderr %q)", got, c.AssistantText(), c.Stderr())
+		}
+		if b, err := os.ReadFile(note); err != nil || string(b) != "new line\n" {
+			t.Fatalf("note.txt = %q / %v, want the direct edit applied", b, err)
+		}
+		if err := c.Close(); err != nil {
+			t.Fatalf("close: %v (stderr %q)", err, c.Stderr())
+		}
+		if perms := c.Permissions(); len(perms) != 0 {
+			t.Fatalf("a direct in-scope edit asked %v, want none", perms)
+		}
+		bodies := llm.requests()
+		if len(bodies) < 3 {
+			t.Fatalf("the provider saw %d requests, want at least 3 (read, edit, text)", len(bodies))
+		}
+		got := toolResults(bodies[2])
+		if !strings.Contains(got, "note.txt") || strings.Contains(got, `"version":1`) || strings.Contains(got, `"class"`) {
+			t.Fatalf("the direct edit result is not the ordinary one: %q", got)
+		}
+		// The ACP card for a direct tool stays the ordinary diff card, never
+		// the codemode receipt.
+		cells, err := json.Marshal(c.Cells())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(cells), `"type":"diff"`) || !strings.Contains(string(cells), "note.txt") {
+			t.Fatalf("a direct edit's ACP card is not the ordinary diff: %s", cells)
+		}
+		if strings.Contains(cellText(c), "program return") {
+			t.Fatalf("a direct edit rendered a codemode receipt: %q", cellText(c))
+		}
+	})
+
+	t.Run("mixed-batch-allow", func(t *testing.T) {
+		// A three-file stage in a mixed-mode program is one aggregate
+		// question: exactly one permission listing every path, allow-once,
+		// and all three postimages land.
+		program := `await tools.stageWrite({path:"batch-a.txt", content:"alpha\n"});` +
+			` await tools.stageWrite({path:"batch-b.txt", content:"beta\n"});` +
+			` await tools.stageWrite({path:"batch-c.txt", content:"gamma\n"});` +
+			` return "staged three";`
+		llm := provider(t, codemodeCall(program), text("batch applied"))
+		sb := newSandbox(t, "", llm.URL)
+		sb.setCodemodeMode(t, llm.URL, "mixed")
+		c := startClient(t, sb, 30*time.Second, inScope(sb.work, repo), "")
+		sid := newSession(t, c, sb.work)
+		resp := prompt(t, c, sid, "Stage three files in one codemode program.")
+		if got := c.StopReason(resp); got != "end_turn" {
+			t.Fatalf("stopReason = %q, want end_turn (text %q, stderr %q)", got, c.AssistantText(), c.Stderr())
+		}
+		perms := c.Permissions()
+		if len(perms) != 1 {
+			t.Fatalf("permissions = %v, want exactly one aggregate question", perms)
+		}
+		title, _ := perms[0]["title"].(string)
+		detail, _ := perms[0]["detail"].(string)
+		for _, name := range []string{"batch-a.txt", "batch-b.txt", "batch-c.txt"} {
+			if !strings.Contains(title, name) && !strings.Contains(detail, name) {
+				t.Fatalf("the permission does not list %s: title %q detail %q", name, title, detail)
+			}
+		}
+		if opt, _ := perms[0]["option"].(string); opt != "allow-once" {
+			t.Fatalf("decision = %q, want allow-once", opt)
+		}
+		if err := c.Close(); err != nil {
+			t.Fatalf("close: %v (stderr %q)", err, c.Stderr())
+		}
+		for name, want := range map[string]string{
+			"batch-a.txt": "alpha\n", "batch-b.txt": "beta\n", "batch-c.txt": "gamma\n",
+		} {
+			if b, err := os.ReadFile(filepath.Join(sb.work, name)); err != nil || string(b) != want {
+				t.Fatalf("%s = %q / %v, want %q", name, b, err, want)
+			}
+		}
+		bodies := llm.requests()
+		if len(bodies) < 2 {
+			t.Fatalf("the provider saw %d requests, want at least 2", len(bodies))
+		}
+		got := toolResults(bodies[1])
+		for _, want := range []string{`"batch"`, `"outcome":"applied"`, `"staged":3`, `"applied":3`, `"atomic":false`} {
+			if !strings.Contains(got, want) {
+				t.Fatalf("the tool result lacks %s: %q", want, got)
+			}
+		}
+		if strings.Contains(got, `"class"`) {
+			t.Fatalf("the mixed batch failed: %q", got)
+		}
+		// The ACP codemode card activated in mixed mode: the host-observed
+		// receipt carrying the staged rows and the program's return, never the
+		// raw envelope.
+		card := cellText(c)
+		for _, want := range []string{"batch-a.txt", "batch-b.txt", "batch-c.txt", "program return"} {
+			if !strings.Contains(card, want) {
+				t.Fatalf("the mixed ACP codemode card lacks %q:\n%s", want, card)
+			}
+		}
+		if strings.Contains(card, `"version":1`) {
+			t.Fatalf("the ACP card is the raw envelope, not the receipt:\n%s", card)
+		}
+	})
+
+	t.Run("mixed-shell-refused", func(t *testing.T) {
+		// A stage-only mixed program cannot run commands: tools.shell is
+		// refused before any lane, naming the direct shell tool; nothing is
+		// asked, run or written.
+		program := `return await tools.shell({command:"rm victim.txt"});`
+		llm := provider(t, codemodeCall(program), text("refused as expected"))
+		sb := newSandbox(t, "", llm.URL)
+		victim := filepath.Join(sb.work, "victim.txt")
+		if err := os.WriteFile(victim, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		sb.setCodemodeMode(t, llm.URL, "mixed")
+		c := startClient(t, sb, 30*time.Second, denyAll, "")
+		sid := newSession(t, c, sb.work)
+		before := treeDigest(t, sb.work)
+		resp := prompt(t, c, sid, "Run a command from a mixed codemode program.")
+		if got := c.StopReason(resp); got != "end_turn" {
+			t.Fatalf("stopReason = %q, want end_turn (text %q, stderr %q)", got, c.AssistantText(), c.Stderr())
+		}
+		if _, err := os.Stat(victim); err != nil {
+			t.Fatalf("the refused shell still removed the victim: %v", err)
+		}
+		if after := treeDigest(t, sb.work); after != before {
+			t.Fatal("a refused mixed shell changed the workdir")
+		}
+		if perms := c.Permissions(); len(perms) != 0 {
+			t.Fatalf("a refused mixed shell asked %v, want nothing", perms)
+		}
+		if err := c.Close(); err != nil {
+			t.Fatalf("close: %v (stderr %q)", err, c.Stderr())
+		}
+		bodies := llm.requests()
+		if len(bodies) < 2 {
+			t.Fatalf("the provider saw %d requests, want at least 2", len(bodies))
+		}
+		got := toolResults(bodies[1])
+		for _, want := range []string{`"class":"refused"`, "tools.shell is disabled in mixed mode; use the direct shell tool instead"} {
+			if !strings.Contains(got, want) {
+				t.Fatalf("the tool result lacks %s: %q", want, got)
+			}
+		}
+		if strings.Contains(got, `"outcome":"completed"`) {
+			t.Fatalf("a refused shell left a completed effect: %q", got)
 		}
 	})
 
