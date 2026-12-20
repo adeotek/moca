@@ -382,8 +382,8 @@ Choose this branch if automatic routing (Design A) fails and Design B's mid-run 
 | 2026-12-20 | Reject direct promotion of current `codemode` as default tool #9 | Recorded in §2 |
 | 2026-12-20 | Reject removing `search`/`ls` and merging `codemode` into `shell` | Recorded in §2 |
 | 2026-12-20 | Adopt Phase 1 (`codemode.mode: "mixed"`, stage-only) → Phase 2 empirical gate → Phase 3 fork | Recorded in §2–§6 |
-| _TBD_ | Choose Phase 2 transport for multi-target staging (Option I ACP `allow-once` vs Option II trusted `yolo`) | _Pending_ |
-| _TBD_ | Approve `manifest-mixed.json` spend ceiling (`status: approved-for-spend`) | _Pending_ |
+| 2026-12-20 | **Phase 2 transport: Option I** — the ACP driver (`test/evals/acpc/driver`, `moca --config <arm> acp --mode ask --approve`) answering every real `session/request_permission` with `allow-once` under its deny-by-default workdir-scope policy | Chosen and recorded before freezing `manifest-mixed.json`; both arms driven identically through the same driver, so the only variable is `codemode.mode`. Option II (`--mode yolo -p`) was rejected: it removes the interactive aggregate-consent path from the measurement |
+| 2026-12-20 | Approve `manifest-mixed.json` for spend: `opencode-go/deepseek-v4.1-flash`, ceiling **$10** (capped down from the $30 draft), n unchanged (380 Tier-1 sessions) | Approved by the operator after the 14/14 instrument smokes ($0.0451; mixed `v4-bulk` self-selected `codemode` with a multi-target commit, mixed `v4-triage` direct-only; projection ≈$1.71). Off arm runs before the mixed arm. Ceiling accounting is tag-scoped (`ledger_state tag|tagFunded`) so the finished v4 campaign's ledger spend is outside it. Tier 2 frontier pilot deferred — no frontier model named |
 | _TBD_ | Phase 3 fork choice (3A / 3B / 3C) after Phase 2 results | _Pending_ |
 
 ### Phase 1 Implementation Checklist
