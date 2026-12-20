@@ -56,11 +56,11 @@ type Header struct {
 	// changed symlink layout would make the probe lie) — M7.
 	SelfManagedSkills bool `json:"selfManagedSkills,omitempty"`
 	// CodemodeSurface is the frozen codemode surface this session started
-	// with ("exclusive-surface/1" once the mode is on; absent for off, and
-	// absent in every header this build writes). Resume compares it with the
-	// current build's surface before opening the registry, so a session whose
-	// stored prompt promised tools this build does not declare is refused
-	// rather than silently degraded (§10.6).
+	// with ("exclusive-surface/1" for mode on, "mixed-stage-surface/1" for
+	// mode mixed; absent for off). Resume compares it with the current build's
+	// surface before opening the registry, so a session whose stored prompt
+	// promised tools this build does not declare is refused rather than
+	// silently degraded (§10.6).
 	CodemodeSurface string `json:"codemodeSurface,omitempty"`
 	// SpillDir is the session-scoped overflow directory admitted to the jail.
 	// It is chosen before the header and reused on resume; old headers have

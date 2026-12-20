@@ -164,9 +164,14 @@ type Agent struct {
 	model   provider.Model
 	adapter provider.Adapter
 	effort  llm.Effort
-	// codemode is the session's frozen mode: mode on declares the two-tool
-	// surface and binds results to the changeset journal; off is untouched.
+	// codemode is the session's frozen exclusive mode: mode on declares the
+	// two-tool surface and is the prompt-variant selector. Off and mixed leave
+	// it false.
 	codemode bool
+	// codemodeMode is the process's resolved switch ("off", "on", "mixed") for
+	// the checks that treat both codemode modes alike (journal, barrier,
+	// fsync, surface) — see hasCodemode.
+	codemodeMode string
 	// rescueEffort and rescueMaxTokens override the effort and the output ceiling
 	// for exactly one turn: the retry after a truncated reply runs at low at most
 	// (rescueLevel) with a raised ceiling (rescueBudget), so the thought or the
@@ -276,11 +281,12 @@ func New(o Options) (*Agent, error) {
 		a.subdirHints.seedPrior(o.Prior)
 	}
 	a.lastTurnAt = lastPriorTurnAt(o.Prior)
-	a.codemode = o.Config.CodemodeMode() == config.CodemodeOn
+	a.codemodeMode = o.Config.CodemodeMode()
+	a.codemode = a.codemodeMode == config.CodemodeOn
 	// The codemode programs and the outer batch check their admission barrier
 	// (§4.2) against this session's steering queue. Off never consults it, so
 	// off scheduling is untouched.
-	if a.codemode && a.opts.Env != nil {
+	if a.hasCodemode() && a.opts.Env != nil {
 		a.opts.Env.Interrupt = a.interrupt
 	}
 	// One Agent is one session: the "allow for this session" set lives in
@@ -692,7 +698,7 @@ func (a *Agent) result(call llm.ToolCall, r tools.Result) error {
 func (a *Agent) resultWithJournal(call llm.ToolCall, r tools.Result, j *session.Journal) error {
 	e := session.Entry{Type: session.TypeToolResult,
 		ToolResult: &llm.ToolResult{CallID: call.ID, Content: r.Content, IsError: r.IsError}}
-	if j != nil || a.codemode {
+	if j != nil || a.codemode || (call.Name == "codemode" && a.hasCodemode()) {
 		a.mu.Lock()
 		var err error
 		if j != nil && j.Started() {
@@ -731,7 +737,7 @@ func (a *Agent) abort(reason string) {
 	// the fix is paired with the exact use it answers, never with the
 	// first entry that happens to carry the id.
 	for _, p := range session.RepairPairs(entries, reason) {
-		e, err := a.appendEntry(p.Result, a.codemode)
+		e, err := a.appendEntry(p.Result, a.hasCodemode())
 		if err != nil || e.ToolResult == nil {
 			continue
 		}
@@ -1036,12 +1042,12 @@ func (a *Agent) run(ctx context.Context, prompt string, o RunOpts) (Outcome, err
 				a.abort(session.AbortedByUser)
 				return Outcome{}, ctx.Err()
 			}
-			if a.codemode {
+			if a.hasCodemode() {
 				// The admission barrier (§4.2) also guards the outer batch: a
 				// message queued while an earlier sibling ran means no later
-				// sibling starts. The skipped call still gets exactly one
-				// factual result — never silence — and the queued text follows
-				// every result of this batch.
+				// sibling starts in on and mixed alike. The skipped call still
+				// gets exactly one factual result — never silence — and the
+				// queued text follows every result of this batch.
 				if cause := a.interrupt(); cause != "" {
 					a.emit(ToolStart{Call: call})
 					if err := a.result(call, tools.InterruptedResult(cause)); err != nil {

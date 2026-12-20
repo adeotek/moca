@@ -1,14 +1,18 @@
 package agent
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/adeotek/moca/internal/config"
+	"github.com/adeotek/moca/internal/llm"
 	"github.com/adeotek/moca/internal/session"
-
 	"github.com/adeotek/moca/internal/tools"
 )
 
@@ -219,5 +223,395 @@ func TestResumeAcceptsMatchingCodemodeSurface(t *testing.T) {
 	}
 	if b.opts.System != a.opts.System {
 		t.Fatal("a same-surface resume must reuse the stored prompt verbatim")
+	}
+}
+
+// mode "mixed" declares the eight frozen builtins plus the stage-only codemode
+// tool as the ninth, freezes "mixed-stage-surface/1", registers the MCP proxy
+// directly (Env.MCP stays nil), and keeps self-managed skills active when
+// configured and trusted.
+func TestMixedStartDeclaresNineToolsAndHeader(t *testing.T) {
+	s := newScript(t, textTurn("ok"))
+	a, _, _ := startWith(t, s, 40,
+		`"codemode":{"mode":"mixed"},"skills":{"selfManaged":true},"mcp":{"servers":{"never":{"command":"sh","args":["-c","exit 0"],"description":"docs lookup"}}}`, "",
+		func(o *StartOptions) { o.Trusted = true })
+	defer a.Session().Close()
+	want := []string{"read", "write", "edit", "shell", "search", "ls", "web", "mcp", "codemode"}
+	specs := a.opts.Tools.Specs()
+	if len(specs) != len(want) {
+		t.Fatalf("mode mixed declared %d tools, want %d: %v", len(specs), len(want), specs)
+	}
+	for i, n := range want {
+		if specs[i].Name != n {
+			t.Fatalf("mixed[%d] = %q, want %q (builtins order, codemode last)", i, specs[i].Name, n)
+		}
+	}
+	builtin := tools.Builtins()
+	for i := range builtin {
+		bs := builtin[i].Spec()
+		if specs[i].Description != bs.Description || string(specs[i].Schema) != string(bs.Schema) {
+			t.Fatalf("mixed[%d] %q is not byte-identical to the frozen builtin", i, specs[i].Name)
+		}
+	}
+	if !strings.Contains(specs[8].Description, ">5 files") {
+		t.Fatalf("the ninth tool is not the stage-only mixed declaration: %.120s", specs[8].Description)
+	}
+	if a.opts.Env.MCP != nil {
+		t.Fatal("mixed mode must register the MCP proxy as a direct tool, not inject it for a codemode live lane")
+	}
+	// The proxy replaced the frozen stub: a search reaches the manager rather
+	// than answering "no MCP servers configured".
+	res := a.opts.Tools.Run(context.Background(), a.opts.Env,
+		llm.ToolCall{Name: "mcp", Input: json.RawMessage(`{"action":"search","query":"x"}`)})
+	if !res.IsError || strings.Contains(res.Content, "no MCP servers configured") {
+		t.Fatalf("the registered mcp tool must be the proxy: %+v", res)
+	}
+	if a.opts.Env.SkillGuard == nil || a.opts.Env.SkillDir == "" {
+		t.Fatal("mixed mode must keep the self-managed skills guard when configured and trusted")
+	}
+	if !strings.Contains(a.opts.System, "Tool routing") {
+		t.Fatal("mixed mode must render the mixed prompt variant")
+	}
+	b, err := os.ReadFile(a.Session().Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var line struct {
+		Session session.Header `json:"session"`
+	}
+	if err := json.Unmarshal([]byte(strings.SplitN(string(b), "\n", 2)[0]), &line); err != nil {
+		t.Fatal(err)
+	}
+	if line.Session.CodemodeSurface != codemodeSurfaceMixedV1 {
+		t.Fatalf("header codemodeSurface = %q, want %q", line.Session.CodemodeSurface, codemodeSurfaceMixedV1)
+	}
+	if !line.Session.SelfManagedSkills {
+		t.Fatal("a mixed header must record the self-managed skills block")
+	}
+}
+
+// The 3×3 resume matrix: header surface off / on / mixed against a process
+// mode off / on / mixed. Only the diagonal resumes; every off-diagonal pair
+// refuses without editing the session file. An unknown surface revision is
+// refused in all three modes and a donor-keyed header in mixed too.
+func TestResumeMixedSurfaceMatrix(t *testing.T) {
+	modes := []string{config.CodemodeOff, config.CodemodeOn, config.CodemodeMixed}
+	surface := map[string]string{
+		config.CodemodeOff:   "",
+		config.CodemodeOn:    codemodeSurfaceV1,
+		config.CodemodeMixed: codemodeSurfaceMixedV1,
+	}
+	wantTools := map[string]int{config.CodemodeOff: 8, config.CodemodeOn: 2, config.CodemodeMixed: 9}
+	for _, headerMode := range modes {
+		for _, procMode := range modes {
+			t.Run("header_"+headerMode+"_in_"+procMode, func(t *testing.T) {
+				s := newScript(t, textTurn("ok"), textTurn("second"))
+				extra := ""
+				if headerMode != config.CodemodeOff {
+					extra = `"codemode":{"mode":"` + headerMode + `"}`
+				}
+				a, work, _ := startWith(t, s, 40, extra, "")
+				path, cfg := a.Session().Path(), a.opts.Config
+				if err := a.Session().Close(); err != nil {
+					t.Fatal(err)
+				}
+				before, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				m := procMode
+				cfg.Codemode.Mode = &m
+				b, err := Resume(StartOptions{Config: cfg, Workdir: work, HTTP: s.srv.Client()}, path)
+				if headerMode == procMode {
+					if err != nil {
+						t.Fatalf("matching surface (%s) must resume: %v", procMode, err)
+					}
+					defer b.Session().Close()
+					if got := len(b.opts.Tools.Specs()); got != wantTools[procMode] {
+						t.Fatalf("resumed run declared %d tools, want %d for mode %s", got, wantTools[procMode], procMode)
+					}
+					if b.opts.System != a.opts.System {
+						t.Fatal("a same-surface resume must reuse the stored prompt verbatim")
+					}
+					return
+				}
+				if err == nil {
+					t.Fatalf("off-diagonal resume (header %s, mode %s) must refuse", headerMode, procMode)
+				}
+				if !strings.Contains(err.Error(), "start a new session") {
+					t.Fatalf("refusal must offer the new-session remedy: %v", err)
+				}
+				if headerMode == config.CodemodeOff {
+					if !strings.Contains(err.Error(), `started with codemode.mode "off"`) ||
+						!strings.Contains(err.Error(), `Resume it with codemode.mode "off"`) {
+						t.Fatalf("off-header refusal must name the frozen off mode and the remedy: %v", err)
+					}
+				} else {
+					if !strings.Contains(err.Error(), fmt.Sprintf("froze codemode surface %q", surface[headerMode])) ||
+						!strings.Contains(err.Error(), fmt.Sprintf("Resume it with codemode.mode %q", headerMode)) {
+						t.Fatalf("mismatched surface refusal must name the frozen surface and the matching mode %q: %v", headerMode, err)
+					}
+				}
+				after, rerr := os.ReadFile(path)
+				if rerr != nil {
+					t.Fatal(rerr)
+				}
+				if string(before) != string(after) {
+					t.Fatal("a refused resume must not change the session file")
+				}
+			})
+		}
+	}
+
+	// An unknown surface revision refuses in every process mode.
+	dir := t.TempDir()
+	w, err := session.Create(dir, session.Header{Workdir: dir, CodemodeSurface: "mixed-stage-surface/2"}, "future-mixed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := w.Path()
+	w.Close()
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range modes {
+		_, err := Resume(StartOptions{Config: codemodeConfig(mode), Workdir: dir}, path)
+		if err == nil || !strings.Contains(err.Error(), `froze codemode surface "mixed-stage-surface/2"`) || !strings.Contains(err.Error(), "does not know") {
+			t.Fatalf("mode %s must refuse an unknown mixed surface revision: %v", mode, err)
+		}
+		after, rerr := os.ReadFile(path)
+		if rerr != nil {
+			t.Fatal(rerr)
+		}
+		if string(before) != string(after) {
+			t.Fatalf("mode %s: a refused resume changed the session file", mode)
+		}
+	}
+
+	// A donor-keyed header refuses in mixed mode too.
+	dir2 := t.TempDir()
+	w2, err := session.Create(dir2, session.Header{Workdir: dir2}, "donor-mixed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path2 := w2.Path()
+	w2.Close()
+	rewriteHeaderLine(t, path2, `"codemode":{}`)
+	before2, err := os.ReadFile(path2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = Resume(StartOptions{Config: codemodeConfig(config.CodemodeMixed), Workdir: dir2}, path2)
+	if err == nil || !strings.Contains(err.Error(), "donor-marked codemode session") {
+		t.Fatalf("mixed mode must refuse a donor header: %v", err)
+	}
+	after2, rerr := os.ReadFile(path2)
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	if string(before2) != string(after2) {
+		t.Fatal("a refused mixed resume of a donor header changed the session file")
+	}
+}
+
+// Mixed mode's journaling follows the mode-on contract for codemode calls
+// while keeping the direct rules: read-only direct calls open no sidecar, a
+// direct write whose journal cannot be opened refuses through journalRefusal
+// before dispatch, and a codemode call opens and journals its staged batch and
+// retires cleanly after the durable result.
+func TestMixedJournalBehavior(t *testing.T) {
+	// A read-only direct call leaves no journal or lock sidecar.
+	s := newScript(t, toolTurn([2]string{"read", `{"path":"a.txt"}`}), textTurn("done"))
+	a, work, _ := startWith(t, s, 40, `"codemode":{"mode":"mixed"}`, "")
+	defer a.Session().Close()
+	if a.codemode || !a.hasCodemode() {
+		t.Fatalf("mixed agent flags: codemode=%v hasCodemode=%v, want false/true", a.codemode, a.hasCodemode())
+	}
+	if err := os.WriteFile(filepath.Join(work, "a.txt"), []byte("alpha\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Run(context.Background(), "look"); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{session.ChangesetJournalPath(a.Session().Path()), session.ChangesetLockPath(a.Session().Path())} {
+		if _, err := os.Stat(p); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("a mixed read-only session grew %s: %v", p, err)
+		}
+	}
+
+	// A direct write with the journal held refuses via journalRefusal before
+	// dispatch and writes nothing.
+	s2 := newScript(t)
+	b, work2, _ := startWith(t, s2, 10, `"codemode":{"mode":"mixed"}`, "")
+	defer b.Session().Close()
+	m, err := b.append(session.Entry{Type: session.TypeMessage, Message: &llm.Message{Role: llm.RoleAssistant}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := llm.ToolCall{ID: "call_0", Name: "write", Input: json.RawMessage(`{"path":"new.txt","content":"x\n"}`)}
+	use, err := b.append(session.Entry{Type: session.TypeToolUse, ToolUse: &session.ToolUse{MessageID: m.ID, Call: call}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries, err := session.ReadFile(b.Session().Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	held, err := session.OpenChangesetJournal(b.Session().Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Begin claims the exclusive lock and materializes the sidecar: an idle
+	// handle (no journal file yet) claims nothing.
+	if err := held.Begin(use.ID, session.ToolUseOrdinal(entries, use.ID),
+		[]session.JournalTarget{{Op: "create", Path: "held.txt", Absent: true, Bytes: 1, SHA256: hexDigest("x")}}, "write"); err != nil {
+		t.Fatal(err)
+	}
+	r, j := b.runTool(context.Background(), call, use)
+	_ = held.Close()
+	if j != nil {
+		t.Fatal("a refused direct write returned a journal handle")
+	}
+	if !r.IsError || !strings.Contains(r.Content, "refused: the changeset journal could not be opened with verified exclusive ownership") ||
+		!strings.Contains(r.Content, "the write call was not dispatched") || !strings.Contains(r.Content, "another moca process") {
+		t.Fatalf("a held journal must refuse the direct write: %q", r.Content)
+	}
+	if _, err := os.Stat(filepath.Join(work2, "new.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a refused write created its target: %v", err)
+	}
+
+	// A codemode call opens a journal, lands its staged batch, and retires the
+	// sidecar after the durable result.
+	s3 := newScript(t)
+	c, work3, _ := startWith(t, s3, 10, `"codemode":{"mode":"mixed"}`, "")
+	defer c.Session().Close()
+	m3, err := c.append(session.Entry{Type: session.TypeMessage, Message: &llm.Message{Role: llm.RoleAssistant}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	call3 := llm.ToolCall{ID: "call_0", Name: "codemode", Input: json.RawMessage(`{"program":"await tools.stageWrite({path:\"staged.txt\", content:\"hi\\n\"}); return 1;"}`)}
+	use3, err := c.append(session.Entry{Type: session.TypeToolUse, ToolUse: &session.ToolUse{MessageID: m3.ID, Call: call3}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r3, j3 := c.runTool(context.Background(), call3, use3)
+	if r3.IsError {
+		t.Fatalf("the mixed codemode call failed: %s", r3.Content)
+	}
+	if j3 == nil || !j3.Started() {
+		t.Fatalf("the mixed codemode call must open and start a journal: %+v", r3)
+	}
+	if recs := j3.Records(); len(recs) == 0 || recs[0].Type != "begin" || recs[0].Tool != "codemode" {
+		t.Fatalf("begin record = %+v, want tool codemode", recs)
+	}
+	if bts, err := os.ReadFile(filepath.Join(work3, "staged.txt")); err != nil || string(bts) != "hi\n" {
+		t.Fatalf("staged.txt = %q / %v, want the staged write landed", bts, err)
+	}
+	if err := c.resultWithJournal(call3, r3, j3); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{session.ChangesetJournalPath(c.Session().Path()), session.ChangesetLockPath(c.Session().Path())} {
+		if _, err := os.Stat(p); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("a durable result must retire %s: %v", p, err)
+		}
+	}
+
+	// A codemode call whose journal cannot be opened still reaches the tool:
+	// the stage lane refuses its batch cleanly (typed refused), never the
+	// outer journalRefusal that would have answered in off mode.
+	s4 := newScript(t)
+	d, work4, _ := startWith(t, s4, 10, `"codemode":{"mode":"mixed"}`, "")
+	defer d.Session().Close()
+	m4, err := d.append(session.Entry{Type: session.TypeMessage, Message: &llm.Message{Role: llm.RoleAssistant}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	call4 := llm.ToolCall{ID: "call_0", Name: "codemode", Input: json.RawMessage(`{"program":"await tools.stageWrite({path:\"blocked.txt\", content:\"x\"}); return 1;"}`)}
+	use4, err := d.append(session.Entry{Type: session.TypeToolUse, ToolUse: &session.ToolUse{MessageID: m4.ID, Call: call4}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries4, err := session.ReadFile(d.Session().Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	held4, err := session.OpenChangesetJournal(d.Session().Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := held4.Begin(use4.ID, session.ToolUseOrdinal(entries4, use4.ID),
+		[]session.JournalTarget{{Op: "create", Path: "held4.txt", Absent: true, Bytes: 1, SHA256: hexDigest("x")}}, "codemode"); err != nil {
+		t.Fatal(err)
+	}
+	r4, j4 := d.runTool(context.Background(), call4, use4)
+	_ = held4.Close()
+	if j4 != nil {
+		t.Fatal("a codemode call with a held journal must not yield a journal handle")
+	}
+	if !r4.IsError || !strings.Contains(r4.Content, `"class":"refused"`) || !strings.Contains(r4.Content, "the crash journal is unavailable") || !strings.Contains(r4.Content, "nothing was written") {
+		t.Fatalf("the codemode tool itself must refuse its staging: %q", r4.Content)
+	}
+	if strings.Contains(r4.Content, "not dispatched") {
+		t.Fatalf("a codemode journal failure must not be the outer journalRefusal: %q", r4.Content)
+	}
+	if _, err := os.Stat(filepath.Join(work4, "blocked.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a journal-refused staging wrote its target: %v", err)
+	}
+}
+
+// Mixed mode installs the admission barrier: a steer queued when the codemode
+// call starts stops the program before any staged change lands, and the later
+// sibling is skipped with one factual result.
+func TestMixedSteerStopsCodemodeProgram(t *testing.T) {
+	s := newScript(t,
+		toolTurn([2]string{"codemode", `{"program":"await tools.stageWrite({path:\"staged.txt\", content:\"x\"}); return 1;"}`},
+			[2]string{"codemode", `{"program":"return 2;"}`}),
+		textTurn("done"))
+	var a *Agent
+	steer := &steerOnce{text: "hold on"}
+	a, work, _ := startWith(t, s, 10, `"codemode":{"mode":"mixed"}`, "", func(o *StartOptions) {
+		o.Emit = func(e Event) {
+			if _, ok := e.(ToolStart); ok {
+				steer.fire(a)
+			}
+		}
+	})
+	defer a.Session().Close()
+	if a.opts.Env.Interrupt == nil {
+		t.Fatal("mixed mode must install the admission barrier on Env")
+	}
+	out, err := a.Run(context.Background(), "run two programs")
+	if err != nil || out.Text != "done" {
+		t.Fatalf("run = %+v, %v", out, err)
+	}
+	if _, err := os.Stat(filepath.Join(work, "staged.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the stopped program staged a file: %v", err)
+	}
+	_, ids, users := transcriptShape(t, a.Session().Path())
+	if len(ids) != 2 {
+		t.Fatalf("tool results = %v, want one per sibling", ids)
+	}
+	if n := countText(users, steer.text); n != 1 {
+		t.Fatalf("steering text appears %d times, want once: %v", n, users)
+	}
+	entries, err := session.ReadFile(a.Session().Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var results []string
+	for _, e := range entries {
+		if e.Type == session.TypeToolResult && e.ToolResult != nil {
+			results = append(results, e.ToolResult.Content)
+		}
+	}
+	if len(results) != 2 {
+		t.Fatalf("results = %d, want 2", len(results))
+	}
+	if !strings.Contains(results[0], `"stop":"steer"`) || !strings.Contains(results[0], `"status":"stopped"`) {
+		t.Fatalf("the admitted codemode call's result must be its stop: %q", results[0])
+	}
+	if !strings.HasPrefix(results[1], "not executed:") {
+		t.Fatalf("the skipped sibling must get a factual result, not silence: %q", results[1])
 	}
 }

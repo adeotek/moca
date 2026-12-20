@@ -70,18 +70,19 @@ func Resume(o StartOptions, path string) (*Agent, error) {
 			filepath.Base(path), strings.Join(keys, ", "), codemodeSurfaceV1)
 	}
 	// The frozen surface must match the mode this process runs, in both
-	// directions, and an unknown revision is refused in both (§2).
+	// directions, and an unknown revision is refused in every mode (§2).
 	mode := o.Config.CodemodeMode()
+	want := expectedSurface(mode)
 	switch {
-	case h.CodemodeSurface != "" && h.CodemodeSurface != codemodeSurfaceV1:
-		return nil, fmt.Errorf("%s: session froze codemode surface %q; this build declares %q. Restore the build that wrote it or start a new session",
-			filepath.Base(path), h.CodemodeSurface, codemodeSurfaceV1)
-	case h.CodemodeSurface != "" && mode != config.CodemodeOn:
-		return nil, fmt.Errorf("%s: session froze codemode surface %q; this build is mode \"off\" and declares no codemode tool. Resume it with codemode.mode \"on\" or start a new session",
-			filepath.Base(path), h.CodemodeSurface)
-	case h.CodemodeSurface == "" && mode == config.CodemodeOn:
-		return nil, fmt.Errorf("%s: this session started with codemode.mode \"off\" (its header freezes no surface), and this build runs mode \"on\" declaring only [codemode, web]. Resume it with codemode.mode \"off\" or start a new session",
-			filepath.Base(path))
+	case h.CodemodeSurface != "" && h.CodemodeSurface != codemodeSurfaceV1 && h.CodemodeSurface != codemodeSurfaceMixedV1:
+		return nil, fmt.Errorf("%s: session froze codemode surface %q, which this build does not know (it declares %q for codemode.mode %q); restore the build that wrote it or start a new session",
+			filepath.Base(path), h.CodemodeSurface, want, mode)
+	case h.CodemodeSurface == "" && mode != config.CodemodeOff:
+		return nil, fmt.Errorf("%s: this session started with codemode.mode \"off\" (its header freezes no surface), and this build runs codemode.mode %q declaring %q. Resume it with codemode.mode \"off\" or start a new session",
+			filepath.Base(path), mode, want)
+	case h.CodemodeSurface != want:
+		return nil, fmt.Errorf("%s: session froze codemode surface %q; this build runs codemode.mode %q and declares %q. Resume it with codemode.mode %q or start a new session",
+			filepath.Base(path), h.CodemodeSurface, mode, want, modeForSurface(h.CodemodeSurface))
 	}
 	stored, storedEffort := h.Model, llm.Effort(h.Effort)
 	for _, e := range head {
@@ -153,10 +154,10 @@ func Resume(o StartOptions, path string) (*Agent, error) {
 	// appends no entry and changes no record. A platform (or a live
 	// peer) that cannot give verified exclusive ownership refuses the resume
 	// — never an unlocked reconciliation.
-	if mode == config.CodemodeOn {
+	if mode == config.CodemodeOn || mode == config.CodemodeMixed {
 		if perr := session.ProbeJournalOwnership(path); perr != nil {
 			w.Close()
-			return nil, &StartError{fmt.Errorf("%s: codemode mode is on, so resume needs verified exclusive changeset-journal ownership: %w", filepath.Base(path), perr)}
+			return nil, &StartError{fmt.Errorf("%s: codemode mode is %q, so resume needs verified exclusive changeset-journal ownership: %w", filepath.Base(path), mode, perr)}
 		}
 	}
 	// Journal reconciliation runs before generic Repair in every mode, under

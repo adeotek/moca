@@ -145,9 +145,12 @@ func mcpIndexRead(call llm.ToolCall) bool {
 // action=search/describe index reads) opens nothing and takes no lock. In off
 // mode a mutating call whose journal cannot be opened with
 // verified exclusive ownership refuses before dispatch — never an unjournaled
-// effect. In on mode the outer tool is codemode and the journal is required
-// for the whole call: a stage or effect that cannot record itself refuses
-// before writing or running.
+// effect. Mode on's outer tool is codemode and the journal is required for
+// the whole call: a stage or effect that cannot record itself refuses before
+// writing or running. Mixed mode carries both families: direct read-only calls
+// keep the unjournaled fast path, direct mutating calls journal and refuse via
+// journalRefusal, and the outer codemode call journals like mode on — it is
+// never routed by IsMutatingTool, which lists only the direct mutators.
 func (a *Agent) withSubdirHint(call llm.ToolCall, res tools.Result) tools.Result {
 	if a.subdirHints != nil && a.opts.Env != nil && a.opts.Env.Trusted && !res.IsError {
 		if hint := a.subdirHints.Check(call); hint != "" {
@@ -162,12 +165,17 @@ func (a *Agent) runTool(ctx context.Context, call llm.ToolCall, use session.Entr
 		stop := a.startKeepalive(ctx)
 		defer stop()
 	}
-	if (!a.codemode || call.Name != "codemode") && (!tools.IsMutatingTool(call.Name) || mcpIndexRead(call)) {
+	// The codemode outer call is journaled in on and mixed alike, explicitly:
+	// IsMutatingTool lists only the direct mutators, so without this the
+	// mixed-mode codemode call would short-circuit unjournaled and the stage
+	// lane would land files with no crash journal at all.
+	codemodeCall := call.Name == "codemode" && a.hasCodemode()
+	if !codemodeCall && (!tools.IsMutatingTool(call.Name) || mcpIndexRead(call)) {
 		return a.withSubdirHint(call, a.opts.Tools.Run(ctx, a.opts.Env, call)), nil
 	}
 	j, ordinal, jerr := a.openCallJournal(use)
 	if jerr != nil {
-		if !a.codemode {
+		if !codemodeCall {
 			return journalRefusal(call.Name, jerr), nil
 		}
 		slog.Warn("changeset journal unavailable; the codemode call will refuse its batch/effects", "err", jerr)

@@ -441,8 +441,12 @@ func build(o StartOptions, st *setup, w *session.Writer, system, model string, e
 	m := o.mode()
 	// Mode on declares the codemode surface (§2): exactly the two outer tools,
 	// no builtin, no MCP proxy, and no self-managed-skills contract — that
-	// feature is a write path this surface does not have.
-	codemodeOn := cfg.CodemodeMode() == config.CodemodeOn
+	// feature is a write path this surface does not have. Mixed adds the
+	// stage-only ninth tool over the ordinary eight and keeps direct
+	// write/edit, so self-managed skills stay available.
+	mode := cfg.CodemodeMode()
+	codemodeOn := mode == config.CodemodeOn
+	hasCodemode := codemodeOn || mode == config.CodemodeMixed
 	// ConfigFile keeps the session allow away from the file that holds the
 	// permission policy; the ask-write approval resolves it when it asks.
 	env := &tools.Env{
@@ -532,9 +536,12 @@ func build(o StartOptions, st *setup, w *session.Writer, system, model string, e
 	}
 	var reg *tools.Registry
 	var mgr *mcp.Manager
-	if codemodeOn {
+	switch mode {
+	case config.CodemodeOn:
 		reg = tools.NewRegistry(tools.CodemodeSurface()...)
-	} else {
+	case config.CodemodeMixed:
+		reg = tools.NewRegistry(tools.MixedSurface()...)
+	default:
 		reg = tools.NewRegistry(tools.Builtins()...)
 	}
 	// With servers configured, the frozen `mcp` stub is replaced by the lazy
@@ -547,7 +554,7 @@ func build(o StartOptions, st *setup, w *session.Writer, system, model string, e
 		ix, _ := mcp.LoadIndex(filepath.Join(config.DataDir(), "mcp-index.json"))
 		mgr = mcp.NewManager(cfg.MCP.Servers, time.Duration(cfg.MCP.IdleTimeout)*time.Second, ix, mcp.Options{BaseEnv: os.Environ()})
 		proxy := mcp.NewTool(mgr, cfg.MCP.Servers)
-		if codemodeOn {
+		if mode == config.CodemodeOn {
 			env.MCP = proxy
 		} else {
 			reg.Register(proxy)
@@ -559,13 +566,13 @@ func build(o StartOptions, st *setup, w *session.Writer, system, model string, e
 	if err != nil {
 		return nil, err
 	}
-	if codemodeOn && prior == nil && w.Created() {
-		// Mode on needs a real, verified exclusive journal lock before it
-		// writes anything. A deferred session has no materialized transcript
-		// yet; its first Begin performs the same check before the first
-		// change (and refuses if it cannot).
+	if hasCodemode && prior == nil && w.Created() {
+		// A codemode surface (on or mixed) needs a real, verified exclusive
+		// journal lock before it writes anything. A deferred session has no
+		// materialized transcript yet; its first Begin performs the same check
+		// before the first change (and refuses if it cannot).
 		if perr := session.ProbeJournalOwnership(w.Path()); perr != nil {
-			return nil, &StartError{fmt.Errorf("codemode mode is on, so this session needs verified exclusive changeset-journal ownership: %w", perr)}
+			return nil, &StartError{fmt.Errorf("codemode mode is %q, so this session needs verified exclusive changeset-journal ownership: %w", mode, perr)}
 		}
 	}
 	// The mode and plan never cross: plan rides only on default (a plan
@@ -743,20 +750,22 @@ func Start(o StartOptions) (*Agent, error) {
 	verify, verifySrc := DetectVerify(jail.Root())
 	// The block is added only when a validating guard will be installed for
 	// the same dir (C5): block present ⇒ guard installed.
-	codemodeOn := codemodeEnabled(cfg)
+	mode := cfg.CodemodeMode()
+	exclusiveOn := mode == config.CodemodeOn
 	// The self-managed block is a write contract and mode on declares no write
-	// tool, so it never reaches the on prompt. The MCP roster does: the live
-	// codemode lane reaches the same servers through tools.mcp.call, and the
-	// roster is how the model learns their names.
+	// tool, so it never reaches the on prompt; mixed keeps direct write/edit
+	// and with them the block. The MCP roster does: the live codemode lane
+	// reaches the same servers through tools.mcp.call, and the roster is how
+	// the model learns their names.
 	var selfManaged *SelfManagedInput
-	if st.smOn && !codemodeOn {
+	if st.smOn && !exclusiveOn {
 		selfManaged = &SelfManagedInput{Dir: st.skillDir}
 	}
 	system := BuildSystemPrompt(PromptInput{Workdir: jail.Root(), OS: osName, Arch: arch, Verify: verify, VerifySource: verifySrc,
 		Date: time.Now().Format("2006-01-02"), Git: GitState(jail.Root()), Version: config.Version,
 		ConfigDir: config.ConfigDir(), PromptsDir: config.PromptsDir(), SkillsDir: filepath.Join(config.ConfigDir(), "skills"),
 		RTK: toolOnPath("rtk"), Skills: st.skills, Servers: servers, Instructions: instr, SelfManaged: selfManaged,
-		CodemodeMode: cfg.CodemodeMode()})
+		CodemodeMode: mode})
 
 	session.Prune(filepath.Join(config.DataDir(), "snapshot"), cfg.RetentionDays())
 	pruneOverflow(cfg.RetentionDays())
@@ -772,7 +781,7 @@ func Start(o StartOptions) (*Agent, error) {
 	h := session.Header{
 		Workdir: jail.Root(), Provider: m.Provider, Model: cfg.Model, Effort: string(effort),
 		MocaVersion: config.Version, SystemPrompt: system, Yolo: o.mode() == ModeYolo, Mode: string(o.mode()),
-		SelfManagedSkills: selfManaged != nil, SpillDir: st.spillDir, CodemodeSurface: codemodeSurface(codemodeOn)}
+		SelfManagedSkills: selfManaged != nil, SpillDir: st.spillDir, CodemodeSurface: expectedSurface(mode)}
 	var w *session.Writer
 	if o.DeferSession {
 		w, err = session.CreateLazy(filepath.Join(config.DataDir(), "sessions"), h, slug)

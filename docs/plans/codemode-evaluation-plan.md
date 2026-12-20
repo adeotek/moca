@@ -391,7 +391,7 @@ Choose this branch if automatic routing (Design A) fails and Design B's mid-run 
 - [x] Step 1.1: `internal/config/codemode.go` + tests (`CodemodeMixed`)
 - [x] Step 1.2: `internal/tools/codemode.go` + tests (`MixedSurface()`, stage-only schema/description/refusals)
 - [x] Step 1.3: `internal/agent/system-prompt-mixed.md` + `prompt.go` + tests
-- [ ] Step 1.4: `internal/agent/{codemode,start,resume,agent,changeset_journal}.go` + tests (`mixed-stage-surface/1`, journal refusal fix, 3×3 resume matrix)
+- [x] Step 1.4: `internal/agent/{codemode,start,resume,agent,changeset_journal}.go` + tests (`mixed-stage-surface/1`, journal refusal fix, 3×3 resume matrix)
 - [ ] Step 1.5: TUI/ACP audit + `test/evals/acpc` mixed legs
 - [ ] Step 1.6: Update `SPECS.md`, `codemode.md`, `AGENTS.md` counts
 - [ ] Step 1.7: All standing hermetic gates green (`vet`, `build`, `test`, `counts`, `acpc`, `tuigate`, `skillgate`, `contextgate`, `acpgate`, `goalgate`, `v4-*` selftests, Windows cross-build, `test/windows/win-test.ps1`)
