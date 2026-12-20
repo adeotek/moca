@@ -1,0 +1,14 @@
+{
+  // codemode Phase 2 campaign, MIXED arm. Same model, provider and permissions
+  // as the OFF arm — the only difference between the arms is the codemode
+  // switch: the ordinary eight-tool surface plus the stage-only `codemode` tool
+  // as the ninth (`mixed-stage-surface/1`), so an observed difference cannot be
+  // a model or permission difference.
+  "model": "opencode-go/deepseek-v4.1-flash",
+  "providers": { "opencode-go": { "apiKey": "env:OPENCODE_API_KEY" } },
+  "codemode": { "mode": "mixed" },
+  // Same rule as the OFF arm: the bulk prompt requires `python3 verify.py`; the
+  // default allowlist names `python`, not `python3`, and a headless ask run has
+  // no approver.
+  "permissions": { "allow": ["python3 *"] }
+}

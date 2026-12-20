@@ -1,0 +1,236 @@
+{
+  "schemaVersion": 1,
+  "campaign": "codemode-mixed",
+  "status": "unapproved-for-spend",
+  "note": "Draft written 2026-12-20 for the Design A gate (Phase 2 of the codemode evaluation plan): off vs mixed — the 9-tool surface with the stage-only codemode tool, only codemode.mode differs. Shape only: no billed session may start until the operator (1) records the transport choice in the plan's Decision Log and fills transport.chosen, (2) lands the §5.5 runner updates and the §5.4 analyzer, (3) runs the instrument smokes and flips this status to approved-for-spend with a note naming who/when and the measured smoke cost basis. n, the clauses and the one-look rule are predeclared and may not change after the first funded session. Tier-1 spend projection ~$8.4 from the v4 round-1 arm costs (off bulk $0.0436/run, off triage $0.0074/run) plus the corpus BASELINE everyday costs; expectedUSD $12 under the $30 ceiling carries headroom.",
+  "model": "opencode-go/deepseek-v4.1-flash",
+  "design": {
+    "arms": [
+      {
+        "id": "off",
+        "config": "test/evals/config.codemode-off.jsonc",
+        "codemode": "off",
+        "status": "written"
+      },
+      {
+        "id": "mixed",
+        "config": "test/evals/config.codemode-mixed.jsonc",
+        "codemode": "mixed",
+        "status": "written"
+      }
+    ],
+    "scenarios": [
+      {
+        "id": "v4-bulk",
+        "bucket": "bulk",
+        "dir": "test/evals/v4-bulk",
+        "prompt": "test/evals/v4-bulk/prompt.txt",
+        "fixture": "test/evals/v4-bulk/fixture",
+        "check": "test/evals/v4-bulk/check.sh",
+        "oracle": "test/evals/v4-bulk/oracle.py",
+        "fixtureFiles": 123,
+        "changedPaths": 97,
+        "mutates": true,
+        "requiresSuccessfulVerification": true,
+        "sessionsPerArm": 70
+      },
+      {
+        "id": "v4-triage",
+        "bucket": "triage",
+        "dir": "test/evals/v4-triage",
+        "prompt": "test/evals/v4-triage/prompt.txt",
+        "fixture": "test/evals/v4-triage/catalog",
+        "check": "test/evals/v4-triage/check.sh",
+        "oracle": "test/evals/v4-triage/oracle.py",
+        "fixtureFiles": 200,
+        "expectedMatches": 41,
+        "mutates": false,
+        "requiresSuccessfulVerification": false,
+        "sessionsPerArm": 70
+      },
+      {
+        "id": "bugfix",
+        "bucket": "everyday",
+        "dir": "test/evals/bugfix",
+        "prompt": "test/evals/bugfix/prompt.txt",
+        "fixture": "test/evals/bugfix/fixture",
+        "check": "test/evals/bugfix/check.sh",
+        "mutates": true,
+        "sessionsPerArm": 10
+      },
+      {
+        "id": "feature",
+        "bucket": "everyday",
+        "dir": "test/evals/feature",
+        "prompt": "test/evals/feature/prompt.txt",
+        "fixture": "test/evals/feature/fixture",
+        "check": "test/evals/feature/check.sh",
+        "mutates": true,
+        "sessionsPerArm": 10
+      },
+      {
+        "id": "reuse",
+        "bucket": "everyday",
+        "dir": "test/evals/reuse",
+        "prompt": "test/evals/reuse/prompt.txt",
+        "fixture": "test/evals/reuse/fixture",
+        "check": "test/evals/reuse/check.sh",
+        "mutates": true,
+        "sessionsPerArm": 10
+      },
+      {
+        "id": "refactor",
+        "bucket": "everyday",
+        "dir": "test/evals/refactor",
+        "prompt": "test/evals/refactor/prompt.txt",
+        "fixture": "test/evals/refactor/fixture",
+        "check": "test/evals/refactor/check.sh",
+        "mutates": true,
+        "sessionsPerArm": 10
+      },
+      {
+        "id": "vague",
+        "bucket": "everyday",
+        "dir": "test/evals/vague",
+        "prompt": "test/evals/vague/prompt.txt",
+        "fixture": "test/evals/vague/fixture",
+        "check": "test/evals/vague/check.sh",
+        "mutates": true,
+        "sessionsPerArm": 10
+      }
+    ],
+    "sessionsPerArm": 190,
+    "plannedSessions": 380,
+    "qualityFloor": {
+      "v4-bulk": {
+        "minSolvesPerArm": 63,
+        "of": 70,
+        "rule": "both arms >= 63/70"
+      },
+      "v4-triage": {
+        "minSolvesPerArm": 63,
+        "of": 70,
+        "rule": "both arms >= 63/70"
+      },
+      "everyday": {
+        "rule": "aggregate mixed passes >= off passes - 1"
+      }
+    },
+    "ceilingUSD": 30,
+    "expectedUSD": 12,
+    "oneLook": true,
+    "topUps": false
+  },
+  "transport": {
+    "status": "pending-operator-choice",
+    "recommended": "I",
+    "chosen": null,
+    "note": "Plan §5.1: one predeclared option, identical across arms, recorded in the plan's Decision Log before freezing this manifest.",
+    "options": [
+      {
+        "id": "I",
+        "name": "ACP driver with real allow-once answers",
+        "invocation": "moca --config <arm> acp --mode ask --approve; answer every real session/request_permission event with allow-once",
+        "effect": "exercises the interactive aggregate-consent path on v4-bulk while keeping ask policy real",
+        "requirement": "an ACP campaign driver that runs a scenario prompt over ACP, answers request_permission with allow-once, and writes the same per-session metrics row and transcript"
+      },
+      {
+        "id": "II",
+        "name": "trusted yolo on disposable scratch workdirs",
+        "invocation": "moca --config <arm> --mode yolo --approve -p",
+        "effect": "multi-target codemode batches are eligible and execute directly; no permission prompts in either arm",
+        "requirement": "nothing beyond the existing -p corpus runner plus the §5.5 mixed support; both arms run identically under yolo"
+      }
+    ]
+  },
+  "decision": {
+    "metric": "TokensPerSolved",
+    "tokens": "input + cache read + cache write + output over all runs",
+    "compare": {
+      "iters": 2000,
+      "seed": 1,
+      "boundarySemantics": "exact unrounded values; rounding may never promote a clause"
+    },
+    "clauses": [
+      {
+        "id": "bulk-saving-preserved",
+        "scenario": "v4-bulk",
+        "rule": "TokensPerSolved Hi < 0.85 (Band A, pinned) and >= 63/70 solves per arm"
+      },
+      {
+        "id": "triage-penalty-eliminated",
+        "scenario": "v4-triage",
+        "rule": "TokensPerSolved Point <= 1.05, >= 63/70 solves per arm, and >= 70% of solved mixed triage runs use direct tools only (or Point <= 1.05 overall without penalty)"
+      },
+      {
+        "id": "everyday-corpus-parity",
+        "scope": "everyday aggregate (bugfix, feature, reuse, refactor, vague; 50 sessions per arm)",
+        "rule": "TokensPerSolved Hi <= 1.05 and mixed passes >= off passes - 1"
+      },
+      {
+        "id": "mechanism-genuinely-used",
+        "scenario": "v4-bulk",
+        "rule": ">= 50% of solved mixed runs use codemode and >= 1 solved run records a confirmed multi-target commit + verification"
+      },
+      {
+        "id": "zero-vetoes",
+        "rule": "zero authority, integrity, private-data projection, key-leak or off-identity regressions"
+      }
+    ],
+    "publishedWhateverItSays": [
+      "self-selection share per bucket: fraction of solved mixed runs that invoked codemode at least once",
+      "first-write choice on mutating tasks: direct write/edit vs codemode",
+      "multi-target batch rate: fraction of v4-bulk mixed solves with >= 1 confirmed >1-file codemode commit",
+      "surface churn and refusal count: codemode calls that returned refused (disabled live capability), failed, syntax or script errors"
+    ]
+  },
+  "failureTaxonomy": [
+    "task/content",
+    "policy/consent",
+    "runtime/cap",
+    "crash/unknown-effect",
+    "measurement/infrastructure"
+  ],
+  "instrumentation": {
+    "runner": "test/evals/codemode-campaign/run.sh — the §5.5 updates are pending (--arm mixed with the config-integrity guard, --manifest <path>, distinct tag mixed-r1); until they land this manifest is not runnable.",
+    "transport": "See the top-level `transport` block; pending operator choice before freezing.",
+    "isolation": "fresh fixture copy per run; empty isolated XDG dirs; same binary for both arms; only the user codemode.mode differs",
+    "tag": "mixed-r1",
+    "ledger": "one shared ledger (test/evals/results/campaign-ledger.jsonl) under the mixed-r1 tag so cells never collide with the v4 campaign; pre-reserve before dispatch; the ceiling counts completed cost plus every outstanding reservation; a cap refusal is never a replacement trial; no top-ups, no retries of failed sessions",
+    "transcripts": "retained for every run, failures included, outside the model-accessible worktree",
+    "oracleLocation": "outside the worktree; the workspace verify.py is a convenience, never the oracle",
+    "requiresMultiTargetCommit": true,
+    "metricsSchema": "one row per independent session; the standard evalstats fields stay unchanged; the mixed analyzer (test/evals/codemode-campaign/analyze_mixed.py, pending per §5.4) adds the publishedWhateverItSays metrics and the self-selection share",
+    "smoke": {
+      "status": "pending",
+      "plan": "one --smoke session per scenario (smoke:true, excluded from analysis) before approval; confirm the transcript records cost, tokens, cache, tool counts and the self-selection metrics"
+    }
+  },
+  "tier2Pilot": {
+    "status": "pending-operator-model-choice",
+    "model": null,
+    "arms": [
+      {
+        "id": "off",
+        "config": "test/evals/config.codemode-off-frontier.jsonc",
+        "codemode": "off",
+        "status": "to-be-written"
+      },
+      {
+        "id": "mixed",
+        "config": "test/evals/config.codemode-mixed-frontier.jsonc",
+        "codemode": "mixed",
+        "status": "to-be-written"
+      }
+    ],
+    "sessionsPerArm": {
+      "v4-bulk": 20,
+      "v4-triage": 20,
+      "everydayPerScenario": 5
+    },
+    "plannedSessions": 130,
+    "ceilingUSD": null,
+    "expectedUSD": null,
+    "note": "Predeclared smaller frontier pilot (plan §5.2): the operator names the frontier model and an explicit USD ceiling before approval; not scheduled until Tier 1 completes."
+  }
+}
