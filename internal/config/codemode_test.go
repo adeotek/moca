@@ -25,10 +25,11 @@ func TestCodemodeDefaultsToOff(t *testing.T) {
 	}
 }
 
-func TestCodemodeModeParsesBothValues(t *testing.T) {
+func TestCodemodeModeParsesAllValues(t *testing.T) {
 	for _, tc := range []struct{ src, want string }{
 		{`{"codemode":{"mode":"off"}}`, CodemodeOff},
 		{`{"codemode":{"mode":"on"}}`, CodemodeOn},
+		{`{"codemode":{"mode":"mixed"}}`, CodemodeMixed},
 	} {
 		c, err := Parse([]byte(tc.src))
 		if err != nil {
@@ -41,12 +42,14 @@ func TestCodemodeModeParsesBothValues(t *testing.T) {
 }
 
 func TestCodemodeModeRejectsOtherValues(t *testing.T) {
-	_, err := Parse([]byte(`{"codemode":{"mode":"always"}}`))
-	if err == nil {
-		t.Fatal("mode \"always\" must be rejected")
-	}
-	if !strings.Contains(err.Error(), `codemode.mode must be "off" or "on"`) {
-		t.Fatalf("wrong error: %v", err)
+	for _, bad := range []string{"always", "true", "auto", "both"} {
+		_, err := Parse([]byte(`{"codemode":{"mode":"` + bad + `"}}`))
+		if err == nil {
+			t.Fatalf("mode %q must be rejected", bad)
+		}
+		if !strings.Contains(err.Error(), `codemode.mode must be "off", "on", or "mixed"`) {
+			t.Fatalf("mode %q: wrong error: %v", bad, err)
+		}
 	}
 }
 

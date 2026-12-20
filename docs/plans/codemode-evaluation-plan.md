@@ -157,6 +157,7 @@ Execute steps **1.1 → 1.7** in order. Run targeted tests after each step, then
      - `config.CodemodeMixed` → `mixedPromptTemplate`
      - otherwise (`""` / `config.CodemodeOff`) → `promptTemplate` (byte-identical to pre-change `off`!).
    - Verify `SplitSystemPrompt` continues to split the head from the `# Environment` tail identically in all three modes.
+   - Add `mixedPromptTemplate` to `TestPromptTemplateSlots`'s template list in `internal/agent/prompt_test.go` (it iterates a hard-coded `{promptTemplate, codemodePromptTemplate, envTemplate}` slice) and add `TestMixedPromptIsItsOwnVariant` alongside `TestCodemodePromptIsItsOwnVariant`.
 
 **Verify:** `go test ./internal/agent -run 'TestOffPromptIsByteIdentical|TestSplitSystemPrompt|TestMixedPrompt' -race -count=1`
 
@@ -187,7 +188,9 @@ Execute steps **1.1 → 1.7** in order. Run targeted tests after each step, then
 | `resultWithJournal` fsync (`agent.go` ~L695) | Fsync only when `j != nil` | Fsync always (`j != nil \|\| a.codemode`) | Fsync when `j != nil \|\| call.Name == "codemode"` (keeps direct read-only calls fast/unsynced!) |
 | `abort` fsync (`agent.go` ~L734) | `false` | `true` | `a.hasCodemode()` |
 
-**Exact bug to avoid in `internal/agent/changeset_journal.go`:**
+**Call sites that must stay exclusive-`on`:** `a.codemode` is the prompt-variant selector, not a "has codemode" flag. Four sites choose between an off-flavor and an on-flavor prompt text and must keep the **off** flavor in `mixed` (direct `write`/`edit` exist there): `internal/agent/execplan.go` `execPrompt(..., a.codemode)` (`edit tool` vs `tools.stageEdit in a codemode program`), `internal/agent/goal.go` `planExtra(e, a.codemode)` (`planEnvelope` vs `planEnvelopeCodemode`), `internal/agent/plan.go` `planNudgeText()` (`planNudge` vs `planNudgeCodemode`), and `internal/agent/prompt.go`'s skills / self-managed / MCP-roster text. Add `a.hasCodemode()` (or a `codemodeMode` field) for the journal, barrier, fsync and surface checks; leave `a.codemode` meaning **exclusive `on` only** — do not mass-flip every `a.codemode` reference.
+
+**Exact bug to avoid in `internal/agent/changeset_journal.go` — TWO guard lines, not one:**
 Currently lines 165–175 read:
 ```go
 if (!a.codemode || call.Name != "codemode") && (!tools.IsMutatingTool(call.Name) || mcpIndexRead(call)) {
@@ -201,7 +204,8 @@ if jerr != nil {
     slog.Warn("changeset journal unavailable; the codemode call will refuse its batch/effects", "err", jerr)
 }
 ```
-In `mixed` mode, change `if !a.codemode` on line 170 to **`if call.Name != "codemode"`**. Otherwise, a direct `write`/`edit`/`shell`/`mcp` call in `mixed` mode whose journal failed to open would skip `journalRefusal`!
+1. **Line 165 (the larger defect):** in `mixed` mode `a.codemode` is `false`, and `tools.IsMutatingTool` (`internal/tools/directjournal.go`) lists only `write`/`edit`/`shell`/`mcp` — so a `codemode` call short-circuits onto the **unjournaled** branch. `Env.Journal` stays nil and `Env.JournalRequired` stays false; `stageLane.beginJournal` (`internal/tools/stage.go`) then returns nil and intents no-op, so staged files land with **no crash journal at all**. Route the codemode call into the journal path explicitly for both `on` and `mixed` (e.g. `isCodemodeCall := call.Name == "codemode" && a.hasCodemode(); if !isCodemodeCall && (!tools.IsMutatingTool(call.Name) || mcpIndexRead(call)) { ... }`) — do not merely widen `IsMutatingTool` without re-reading its doc contract.
+2. **Line 170:** change `if !a.codemode` to **`if call.Name != "codemode"`**. Otherwise, a direct `write`/`edit`/`shell`/`mcp` call in `mixed` mode whose journal failed to open would skip `journalRefusal`!
 
 **Resume surface matching (`internal/agent/resume.go`):**
 Define helper `expectedSurface(mode string) string`:
@@ -241,7 +245,7 @@ Inspect `internal/tui/` and `internal/acp/` for any assumptions tied to `config.
 ### Step 1.6 — Documentation & Count Pins
 
 Update in the same PR (per `AGENTS.md` and `SPECS.md` §16):
-1. `docs/specs/codemode.md`: document `codemode.mode: "mixed"`, surface `"mixed-stage-surface/1"`, stage-only API, dual write-path safety note (decision E2: aggregate consent applies to the codemode lane, not direct `write`/`edit`), and link this plan.
+1. `docs/specs/codemode.md`: document `codemode.mode: "mixed"`, surface `"mixed-stage-surface/1"`, stage-only API, dual write-path safety note (decision E2: aggregate consent applies to the codemode lane, not direct `write`/`edit`). Describe the mode in place — **do not link this plan file**: `docs/plans/*` is deleted once implemented, so a plan path in a permanent doc is a dead link (name the plan by title, never a path).
 2. `docs/specs/SPECS.md`: update §4 (`codemode.mode` legal values `"off" | "on" | "mixed"`), §14 (three prompt templates), and §15 (test/package counts).
 3. `AGENTS.md`: update Go-file count if any `.go` file was added.
 
@@ -265,9 +269,10 @@ bash test/tuigate/run.sh
 bash test/skillgate/run.sh
 bash test/contextgate/run.sh
 bash test/acpgate/run.sh
+bash test/goalgate/run.sh
 ```
 
-Also verify cross-compilation (`make release` or `GOOS=windows GOARCH=amd64 go build ./...`).
+Also verify cross-compilation (`make release` or `GOOS=windows GOARCH=amd64 go build ./...`) and the Windows gate (`pwsh -File test/windows/win-test.ps1`).
 
 ---
 
@@ -383,13 +388,13 @@ Choose this branch if automatic routing (Design A) fails and Design B's mid-run 
 
 ### Phase 1 Implementation Checklist
 
-- [ ] Step 1.1: `internal/config/codemode.go` + tests (`CodemodeMixed`)
+- [x] Step 1.1: `internal/config/codemode.go` + tests (`CodemodeMixed`)
 - [ ] Step 1.2: `internal/tools/codemode.go` + tests (`MixedSurface()`, stage-only schema/description/refusals)
 - [ ] Step 1.3: `internal/agent/system-prompt-mixed.md` + `prompt.go` + tests
 - [ ] Step 1.4: `internal/agent/{codemode,start,resume,agent,changeset_journal}.go` + tests (`mixed-stage-surface/1`, journal refusal fix, 3×3 resume matrix)
 - [ ] Step 1.5: TUI/ACP audit + `test/evals/acpc` mixed legs
 - [ ] Step 1.6: Update `SPECS.md`, `codemode.md`, `AGENTS.md` counts
-- [ ] Step 1.7: All standing hermetic gates green (`vet`, `build`, `test`, `counts`, `acpc`, `tuigate`, `skillgate`, `contextgate`, `acpgate`, `v4-*` selftests, Windows cross-build)
+- [ ] Step 1.7: All standing hermetic gates green (`vet`, `build`, `test`, `counts`, `acpc`, `tuigate`, `skillgate`, `contextgate`, `acpgate`, `goalgate`, `v4-*` selftests, Windows cross-build, `test/windows/win-test.ps1`)
 
 ### Phase 2 Results Summary (Fill After Run)
 
