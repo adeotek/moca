@@ -1,19 +1,22 @@
 # codemode — the exclusive JavaScript surface
 
-codemode is **experimental in v0.9.0**: an opt-in, user-level mode in which a run declares one
-`codemode` tool instead of the eight built-ins and the model works by writing one JavaScript program
-per call. It is off by default, only the user's own config can enable it, and the measured result is
-bulk-only — it saves tokens where one program replaces many calls and costs tokens where the program
-is larger than the work. `docs/specs/SPECS.md` remains the normative contract for the whole product;
-this document is the codemode detail behind §4 of that contract — surface, guest ABI, consent,
-journal, steering, MCP, containment, measurement and Windows verification — and does not override it.
+codemode is **experimental in v0.9.0**: an opt-in, user-level switch with three values (`off`, `on`
+and `mixed`). Mode `on` declares one `codemode` tool instead of the eight built-ins and the model
+works by writing one JavaScript program per call; mode `mixed` keeps the eight built-in tools and
+adds a stage-only `codemode` tool as the ninth. It is off by default, only the user's own config can
+change it, and the measured result is bulk-only — it saves tokens where one program replaces many
+calls and costs tokens where the program is larger than the work. `docs/specs/SPECS.md` remains the
+normative contract for the whole product; this document is the codemode detail behind §4 of that
+contract — surface, guest ABI, consent, journal, steering, MCP, containment, measurement and
+Windows verification — and does not override it.
 
 ## Status and scope
 
 - `off` is the default and preserves the ordinary product byte for byte: the eight tools, their
   order and schemas, the system prompt, the header encoding and old-session resume.
-- `on` is a whole-surface replacement chosen at process start. There is no per-task switch, no
-  mixed registry and no runtime toggle; changing the surface means starting a new moca process.
+- `on` is a whole-surface replacement chosen at process start; `mixed` is the ordinary eight-tool
+  surface plus a stage-only ninth `codemode` tool. Both are chosen at process start. There is no
+  per-task switch and no runtime toggle; changing the surface means starting a new moca process.
 - The mode is not an OS sandbox for the host side. The reactor bounds the interpreter; a live
   program's shell command or MCP call runs with the ordinary tool's authority, policy and approvals.
 - The campaign's finding is part of the contract: codemode is for bulk work, and no general
@@ -22,16 +25,18 @@ journal, steering, MCP, containment, measurement and Windows verification — an
 ## The surface
 
 `codemode.mode` is the only key: `{"codemode":{"mode":"on"}}`. An absent block or key means `off`,
-and `off` and `on` are the only accepted strings. Decode is strict — an unknown key inside the block
-is a config error with the file's original line and column, and an invalid value names both legal
-strings. There is no project key: the project layer has no codemode field, so a `codemode` key in
-`.moca/config.jsonc` is rejected with a tailored error instead of a bare unknown-field message. A
-mode change needs a new process: `--mode` and `/mode` select permissions, never the tool surface.
+and `off`, `on` and `mixed` are the only accepted strings. Decode is strict — an unknown key inside
+the block is a config error with the file's original line and column, and an invalid value names
+all three legal strings. There is no project key: the project layer has no codemode field, so a
+`codemode` key in `.moca/config.jsonc` is rejected with a tailored error instead of a bare
+unknown-field message. A mode change needs a new process: `--mode` and `/mode` select permissions,
+never the tool surface.
 
 | mode | declared tools, in order | system prompt | session header |
 |---|---|---|---|
 | `off` (default) | `read, write, edit, shell, search, ls, web, mcp` | the original template, byte-identical to the pre-codemode golden | no codemode key |
 | `on` | `codemode, web` | `internal/agent/system-prompt-codemode.md` | `"codemodeSurface":"exclusive-surface/1"` |
+| `mixed` | `read, write, edit, shell, search, ls, web, mcp, codemode` | `internal/agent/system-prompt-mixed.md` (the off template plus one routing block) | `"codemodeSurface":"mixed-stage-surface/1"` |
 
 Both the registry's specs and its dispatch allowlist are the outer set, so the surface is not merely
 a prompt: a hidden built-in named directly refuses as an unknown tool without dispatch. Mode `on`
@@ -44,13 +49,44 @@ and its schema is common to both arms rather than free on the wire. The self-man
 contract is not installed in mode `on`; its block is absent from the prompt and the eight frozen
 schemas are untouched.
 
+**Mixed mode (`mixed-stage-surface/1`).** `mixed` declares the eight frozen builtins in their own
+order plus the stage-only codemode tool as the ninth (`tools.MixedSurface`; the first eight specs
+byte-identical to `Builtins()`). Its `codemode` tool has its own frozen literal
+(`TestMixedCodemodeSpecFrozen`): a **≤ 512-byte** description (510 today) that states the routing
+boundary — direct tools for 1–5 files, single edits, commands, web lookups and MCP calls; `codemode`
+only for bulk or repetitive work across more than five files or cross-file filtering/aggregation —
+the stage-only API, the synchronous contract and the staging semantics, and names no live
+capability. Its schema is `{program, timeout_ms?}` with no `lane` field
+(`additionalProperties:false`): a strict decode refuses `lane` as an unknown property. The tool
+always runs in the `stage` lane; `tools.shell`, `tools.mcp.call`/`search`/`describe` and
+`tools.web.fetch`/`search` refuse before any lane — typed `refused`, naming the direct tool that
+serves the need (`use the direct shell tool instead`) — and the stage-only API is `tools.read`,
+`tools.search`, `tools.ls`, `tools.batchRead`, `tools.stageWrite`, `tools.stageEdit`, `text()` and
+`log()`. The lazy MCP manager is still built but the proxy is **registered as the direct `mcp`
+tool** (`Env.MCP` stays nil — no live lane exists in mixed); the self-managed-skills block and guard
+**are** installed, because direct `write`/`edit` exist; and the MCP roster reads `use the mcp tool`.
+**Dual write paths — decision E2 signed explicitly (2026-12-20):** a mixed session has two write
+paths — the ordinary direct `write`/`edit` per-call policy and the codemode lane's aggregate
+consent and journal. "One question for the whole batch" applies to the codemode lane only, never
+to the session: the two paths are journaled alike (direct mutating calls under their own per-call
+journal, the codemode outer call with `JournalRequired`), a held journal refuses whichever call
+needs it, and direct `write`/`edit` keep their ordinary per-call policy unchanged.
+
 **Prompt.** The system prompt is built once per run and stored in the session. Mode `on` selects its
 own embedded template, which keeps the read-before-write, verification, untrusted-data and command
 rules; states the guest API and the stage/live split in the tool description's terms; and
-mentions MCP only through `tools.mcp.call`, never a direct `mcp` tool; the read-only discovery methods are named in the tool description instead. The
-skills roster remains, and so does the MCP server roster — the live lane reaches those
-servers through `tools.mcp.call`, so the names are what the model needs to search and
-describe them; the self-managed-skills block does not (mode `on` declares no write tool).
+mentions MCP only through `tools.mcp.call`, never a direct `mcp` tool; the read-only discovery
+methods are named in the tool description instead. Mode `mixed` selects
+`internal/agent/system-prompt-mixed.md`, the off template byte for byte plus one routing block
+(default to the direct tools for 1–5 files, single edits, commands, web lookups and MCP calls;
+`codemode` only for bulk or repetitive work across more than five files or cross-file
+filtering/aggregation; the stage-only API awaited serially, never `Promise.all`, returning only the
+synthesized result; multi-target staging asks one approval with no cross-file rollback and refuses
+in headless ask/auto, where singleton stages or direct edits apply). Both render through the same
+`{{token}}` replacer. The skills roster remains, and so does the MCP server roster — the live lane
+reaches those servers through `tools.mcp.call`, so the names are what the model needs to search and
+describe them (mixed names the direct `mcp` tool as usual); the self-managed-skills block belongs to
+`off` and `mixed` (mode `on` declares no write tool; mixed declares direct `write`/`edit`). The
 environment block is still the tail, and `agent.SplitSystemPrompt` still lets the anthropic adapter
 cache the head and leave the tail uncached. No remote MCP tool schema enters the prompt or the
 provider tool definitions; discovery is a runtime result.
@@ -60,24 +96,31 @@ provider tool definitions; discovery is a runtime result.
 is awaited, many reads go in one `tools.batchRead` and never in `Promise.all` — and it names the
 whole wired surface: read/search/ls/batchRead, stageWrite/stageEdit, shell, mcp.search/describe/call,
 web.search/fetch, `text` and `log`. The input schema is `{program, lane?, timeout_ms?}`, with
-`additionalProperties:false`.
+`additionalProperties:false`. In `mixed` the ninth tool carries its own frozen literal capped at
+**512 UTF-8 bytes** (510 today) over the stage-only API only (`TestMixedCodemodeSpecFrozen`), and
+its input schema `{program, timeout_ms?}` has no `lane` field.
 
-**Resume binding.** A mode-on session freezes `exclusive-surface/1` in its header, separate from the
-permission mode. Before `prepare`, registry construction, credential resolution, model discovery,
-`session.Open` or any repair write, resume compares the stored surface with the mode this process
-runs. Both mismatch directions are refused (an off session by an on build and an on session by an
-off build), an unknown revision is refused in both, and malformed or conflicting surface metadata is
-refused. A donor-enabled session is identified from the **raw** header — the typed decode would drop
-the keys — and any of `codemode`, `codemodeNetwork`, `codemodeExposure` or `codemodeEdits` marks a
-surface this build does not implement; it is refused as incompatible, not treated as `off`. Every
-refusal names both remedies (restore the build that wrote the session, or start a new one) and writes
-nothing into the file. Same-surface resume reuses the stored prompt verbatim but applies the current trust,
-permission and limits. The surface identifier is never reused for an incompatible build.
+**Resume binding.** A mode-on session freezes `exclusive-surface/1` in its header and a mode-mixed
+session freezes `mixed-stage-surface/1`, separate from the permission mode; off writes no surface
+key. Before `prepare`, registry construction, credential resolution, model discovery, `session.Open`
+or any repair write, resume compares the stored surface with the mode this process runs
+(`expectedSurface`). Only the matching mode resumes — the full **3×3** matrix of header surface
+(off/on/mixed) against process mode (off/on/mixed) succeeds on the diagonal and refuses every
+off-diagonal pair (`TestResumeMixedSurfaceMatrix`); an unknown revision is refused in every mode,
+and malformed or conflicting surface metadata is refused. A donor-enabled session is identified
+from the **raw** header — the typed decode would drop the keys — and any of `codemode`,
+`codemodeNetwork`, `codemodeExposure` or `codemodeEdits` marks a surface this build does not
+implement; it is refused as incompatible in every mode, not treated as `off`. Every refusal names
+both remedies (resume with the matching `codemode.mode`, or start a new session) and writes nothing
+into the file. Same-surface resume reuses the stored prompt verbatim but applies the current trust,
+permission and limits. The surface identifier is never reused for an incompatible mode.
 
 **Headless consequence.** With `mode: on`, an `-p` run in ask or auto cannot perform a multi-file
 change: a batch needs one aggregate approval and headless has no approver, so it refuses rather than
 degrading. Single-file writes and edits still work, and a trusted yolo batch still runs. The refusal
 names the singleton path and both escapes — run interactively, or trust the workspace and use yolo.
+In `mixed` the same applies to the codemode lane's multi-file batch; direct `write`/`edit` remain
+available under their ordinary policy.
 
 ## Guest API
 
@@ -90,7 +133,9 @@ The outer tool takes one program and its lane:
 `program` is the whole script (UTF-8, at most 64 KiB), `lane` is `stage` (default) or `live`, and
 `timeout_ms` is an optional active deadline, clamped to 1–30 s (default 10 s) — the request sets the
 deadline inside that band, it is not a ceiling on the configured value. No other field
-is accepted. A program is evaluated **once**, never restarted from source; there is no replay, no
+is accepted. In `mixed` the tool takes no `lane`: its schema is `{program, timeout_ms?}` and the
+program always runs in the `stage` lane — a `lane` property is refused as an unknown field. A
+program is evaluated **once**, never restarted from source; there is no replay, no
 second interpreter and no speculative execution. One execution slot exists per process: a second
 concurrent program is refused as `busy` rather than queued.
 A live `tools.shell` call pauses the active clock while the command runs; the command's own
@@ -157,6 +202,14 @@ a command and it does not land a file until the program returns. A lane refusal 
 batch: nothing was staged, and a program that catches it and keeps reading is not non-committable
 for that reason alone.
 
+**Mixed mode is the stage-only surface.** Its codemode tool has no `lane` field and runs every
+program in `stage`; `tools.shell`, `tools.mcp.search`, `tools.mcp.describe`, `tools.mcp.call`,
+`tools.web.search` and `tools.web.fetch` all refuse before any lane runs — typed `refused`,
+`cause: "host"`, the message naming the direct tool that serves the need (`tools.shell is disabled
+in mixed mode; use the direct shell tool instead`, `… the direct mcp tool instead`, `… the direct
+web tool instead`). The listed stage API stays: `tools.read`, `tools.search`, `tools.ls`,
+`tools.batchRead`, `tools.stageWrite`, `tools.stageEdit`, `text()` and `log()`.
+
 ### Result and bounds
 
 The program's JSON-serializable return value is the tool result. A success is
@@ -221,6 +274,14 @@ durations, outcomes and paths — never a command, MCP arguments, URL query or u
 contents, state values, error bodies or a diff.
 
 ## Consent and safety
+
+**Dual write paths in mixed mode (decision E2).** A `mixed` session declares the ordinary direct
+`write`/`edit` tools beside the codemode lane, so it has two write paths: a direct call keeps its
+own ordinary policy (the tracked-read rule, the outside-root question, plan confinement, the
+skill/config guards and its own per-call journal), while the aggregate consent and batch journal
+below govern the codemode lane only. "One question for the whole batch" is not a session property:
+it applies only when a codemode program's staged set is submitted, and neither path can spend the
+other's consent.
 
 **Stage resolution.** Every target is resolved under the live file policy before anything is opened.
 An existing target needs a successful tracked read of the same version in this program; a nested
@@ -338,8 +399,8 @@ must never be described as one. On read, a torn final line is dropped and the fi
 complete prefix; a complete-but-unterminated last line gets its newline. A newline-terminated record
 that does not parse is corruption, not a torn append: recovery refuses with `ErrJournalCorrupt`,
 preserves every byte and reports the offset, so valid records after the damaged one are never
-discarded. A read-only result in `off` still uses the ordinary unsynced append; only a journaled call
-syncs before its evidence is retired.
+discarded. A read-only direct result in `off` or `mixed` still uses the ordinary unsynced append; only a
+journaled call syncs before its evidence is retired.
 
 **Ownership.** A non-blocking exclusive `flock.TryLock` (a `LockFileEx` byte-range lock on Windows)
 is taken, and a **second descriptor must then be refused the same lock**. A platform whose lock is a
@@ -351,11 +412,11 @@ unfinished batch exists and must be reconciled first.
 The fail-closed rule: a mutating call that cannot prove exclusive ownership refuses **before its
 effect** — a direct `write`/`edit` says nothing was written, a `shell` says the command was not
 dispatched, an `mcp` call says nothing was made — and an on-mode program refuses its batch or effect
-rather than run unrecorded. The refusal names the sidecar and the remedy. Mode `on` also probes
-ownership at start and before a resume's repair, so an unsupported platform refuses the mode rather
-than discovering the problem after the first write. A deferred TUI session has no materialized
-transcript when it starts, so that start-time probe is skipped; its first `Begin` performs the same
-verified-ownership check and refuses before any change if it fails.
+rather than run unrecorded. The refusal names the sidecar and the remedy. Mode `on` and mode
+`mixed` also probe ownership at start and before a resume's repair, so an unsupported platform
+refuses the mode rather than discovering the problem after the first write. A deferred TUI session
+has no materialized transcript when it starts, so that start-time probe is skipped; its first
+`Begin` performs the same verified-ownership check and refuses before any change if it fails.
 
 **Identity.** A journal record names one occurrence by the session header entry, the persisted outer
 `tool_use` entry id and its ordinal, and an increasing inner sequence bound in `Registry.Run`. It
@@ -395,7 +456,9 @@ with no effect intent proves nothing was dispatched and says so for its tool (`n
 dispatched`, `no MCP call was dispatched`, or the generic form).
 
 **Coverage.** The journal is always on for every mutating direct tool — `write`, `edit`, `shell` and
-`mcp` — in every mode, and for codemode's own file and live lanes. A direct `write`/`edit` records a
+`mcp` — in every mode, and for codemode's own file and live lanes; the outer codemode call itself is
+journaled in mode `on` and mode `mixed` alike (the mixed call is routed explicitly, never through
+`IsMutatingTool`, which lists only the direct mutators). A direct `write`/`edit` records a
 one-target manifest exactly like a singleton staged apply; a direct `shell`/`mcp` records a
 content-free intent before dispatch and the host's outcome after. Read-only tools (`read`, `search`,
 `ls`, `web`) journal nothing: there is no effect to reconcile. Opening is lazy at the first mutating
@@ -412,7 +475,8 @@ deletion; neither may drop a recoverable journal.
 
 ## Steering and cancellation
 
-`Env.Interrupt` is the run's admission barrier. The agent installs it for a mode-on run; it reads
+`Env.Interrupt` is the run's admission barrier. The agent installs it for a mode-on or mode-mixed
+run; it reads
 the steering queue under the same mutex the TUI appends with and never drains it. The engine
 consults it through `codemode.Options.Admit` at **every capability frame and every `batchRead`
 element**, and latches the first cause: a guest that catches the refusal and asks again is refused
@@ -442,7 +506,8 @@ will not be retried`, or `a queued user message arrived before this call was dis
 work was started; the message is delivered after this batch's results`. The queued user text is
 delivered once by the ordinary steering path, after every tool-use/result pair of the batch, never
 between a call and its result and never mid-program. Off scheduling is untouched: the barrier is
-installed only in mode `on`, and the outer-sibling gate is on-only.
+installed only in mode `on` and mode `mixed` (never `off`), and the outer-sibling gate is
+`hasCodemode`-aware (`TestMixedSteerStopsCodemodeProgram`).
 
 ## MCP
 
@@ -717,11 +782,20 @@ lock defect; all are why a cross-build is not verification.
 - **2026-12-03 — receipt naming (design).** The `begin` record carries the owning outer tool, and the receipt
   names a direct `shell`, `mcp`, `write` or `edit` by its own name; codemode calls and journals
   written before the field keep the `live program` / `file batch` wording.
+- **2026-12-20 — mixed mode: the stage-only ninth tool (operator).** `codemode.mode: "mixed"` is
+  the third value: the eight frozen builtins in order plus a stage-only `codemode` tool as the
+  ninth, frozen as `mixed-stage-surface/1` with its own ≤ 512-byte description and lane-less
+  `{program, timeout_ms?}` schema. It declares direct `write`/`edit` beside the lane, so it
+  registers the MCP proxy directly (`Env.MCP` nil), keeps the self-managed-skills block and guard,
+  and installs the admission barrier, journal and ownership probe (`hasCodemode`). Decision **E2**
+  is signed explicitly: a mixed session has two write paths; the aggregate consent and the journal
+  govern the codemode lane only, and "one question for the whole batch" is not a session property.
 
 ## Known limitations
 
-- **No mixed or adaptive mode.** `off` and `on` are the only values; a session cannot declare both
-  surfaces and the model cannot choose per task. Adaptive exposure is future work.
+- **No adaptive exposure.** `mixed` still needs the user switch at process start; a session cannot
+  let the model choose per task, and a mode change (including to `mixed`) needs a new process.
+  Adaptive exposure is future work.
 - **No asynchronous programs.** One program is one synchronous evaluation; `await` is valid but
   there are no promises, no overlap and no yield/resume ABI.
 - **No cross-program guest state.** Each program starts with an empty guest; there is no persistent
@@ -773,16 +847,16 @@ The decisions the next campaign needs, with their proposed answers:
 | id | decision | proposed answer |
 |---|---|---|
 | **E1** | Build A first as an arm; build B only if A's self-selection share fails. | yes |
-| **E2** | In a mixed session the eight direct tools stay fully functional; the aggregate consent and the journal govern the codemode lane only. | yes, but sign it explicitly: it dilutes a v4 safety property, and SPECS must say a mixed session has two write paths and that "one question for the whole batch" applies to codemode's lane, not the session. |
+| **E2** | In a mixed session the eight direct tools stay fully functional; the aggregate consent and the journal govern the codemode lane only. | **signed and shipped** (2026-12-20): `codemode.mode "mixed"` is landed; the two write paths and the lane-only consent are stated in The surface and Consent and safety. |
 | **E3** | If B is built, escalation is one-way (direct → codemode, never back), fires at most once per session (one cache reset), and its triggers are predeclared. | yes |
 | **E4** | Predeclare the A campaign: 70 runs per arm per scenario on both fixtures, same model and checkers, bands on the upper bound, a 63/70 floor, one look. | yes |
 | **E5** | A ships only if triage tokens/solved is ≤ 1.05 (parity, not the measured 1.25 penalty), bulk is ≤ 0.85 (Band A preserved), and the model's share of direct-tool triage solves is ≥ 0.7. | yes; failing any condition, A does not ship |
 
-A mixed session would need a third mode value and a new prompt template; off stays byte-for-byte and
-`mixed` would behave like `off` for the donor-key refusals and like `on` for the journal and the
-stage lane. Its measurement must publish the self-selection share — of the runs that solved, the
-fraction that used codemode at least once — plus surface churn and first-write choice, whatever
-they say. B's triggers, if it is built, would be evaluated after a completed tool batch: at least
+A mixed session shipped on 2026-12-20 with the third mode value and its prompt template; off stays
+byte-for-byte, and `mixed` keeps off's donor-key refusals and carries the journal and stage lane
+like `on`. Its measurement is still to be run: the next campaign must publish the self-selection
+share — of the runs that solved, the fraction that used codemode at least once — plus surface
+churn and first-write choice, whatever they say. B's triggers, if it is built, would be evaluated after a completed tool batch: at least
 eight successful direct calls of one kind, or a `search`/`ls` result of 40 or more, or at least six
 `edit`/`write` calls to paths sharing a directory prefix; promotion would be seam-tested and pinned
 to exactly one cache reset.
@@ -814,9 +888,13 @@ Every change on this line runs the standing battery:
 - the six cross-builds (`linux`, `darwin`, `windows` × `amd64`, `arm64`) and the natively executed
   Windows job above;
 - `TestSchemasFrozen` for the eight built-ins, `TestCodemodeSpecFrozen` (the description's 768-byte
-  cap and frozen literal), `TestCodemodeSurfaceIsTheTwoToolPair`,
-  `TestOnStartDeclaresTheCodemodeSurface`, `TestOffPromptIsByteIdentical`, and the resume pins for
-  matching, mismatched and donor-keyed surfaces;
+  cap and frozen literal), `TestMixedCodemodeSpecFrozen` (the mixed description's 512-byte cap,
+  lane-less schema and stage-only API), `TestCodemodeSurfaceIsTheTwoToolPair`,
+  `TestMixedSurfaceHasNineToolsInOrder`, `TestMixedCodemodeRefusesLaneAndLiveCapabilities`,
+  `TestOnStartDeclaresTheCodemodeSurface`, `TestMixedStartDeclaresNineToolsAndHeader`,
+  `TestOffPromptIsByteIdentical`, `TestMixedPromptIsItsOwnVariant`, the resume pins for matching,
+  mismatched, mixed and donor-keyed surfaces (`TestResumeMixedSurfaceMatrix`), and the mixed
+  journal/steer pins (`TestMixedJournalBehavior`, `TestMixedSteerStopsCodemodeProgram`);
 - the count pins: `AGENTS.md`'s Go-file count and `internal/` package count, SPECS §15's test and
   package counts, and — after any pass that adds or removes a test — `go test -tags counts
   ./cmd/moca -run TestSpecsTestCount -v` for the `=== RUN` count. This document adds no Go file and
@@ -824,8 +902,9 @@ Every change on this line runs the standing battery:
 
 Hermetic gates, no key and no network, with a build first:
 
-- `bash test/evals/acpc/run.sh` — **17 legs** driving the built `moca acp` over stdio against a
-  scripted provider: `bulk-off-solves`, `triage-off-solves`, `on-declares`, `on-runs`,
+- `bash test/evals/acpc/run.sh` — **21 legs** driving the built `moca acp` over stdio against a
+  scripted provider: `bulk-off-solves`, `triage-off-solves`, `on-declares`, `mixed-declares`,
+  `mixed-direct-edit`, `mixed-batch-allow`, `mixed-shell-refused`, `on-runs`,
   `on-stages-and-applies`, `on-stage-rollback`, `on-batch-allow`, `on-batch-deny`,
   `on-journal-resume`, `on-live-shell`, `on-steer-cancels`, `on-live-mcp`, `on-live-mcp-search`,
   `deny`, `out-of-scope`, `deadline`, `cleanup`.

@@ -51,7 +51,7 @@ mise run <task>                             # the make targets, as mise tasks
 ## Conventions & gotchas
 
 - Config decode is **strict**: unknown keys are rejected. Adding a config key means defaults + validation + a SPECS update.
-- The system prompt is built once per run and stored in the session; never rebuilt. Two embedded templates: the fixed text in `internal/agent/system-prompt.md`, the environment block — the prompt's tail — in `internal/agent/system-prompt-env.md`; `{{token}}` slots are rendered at start, and `agent.SplitSystemPrompt` lets anthropic cache the head and leave the tail uncached (SPECS §14).
+- The system prompt is built once per run and stored in the session; never rebuilt. Three embedded fixed-text templates — `internal/agent/system-prompt.md` (off), `system-prompt-codemode.md` (on: the exclusive two-tool surface), `system-prompt-mixed.md` (mixed: the off text plus a stage-only `codemode` routing block) — plus the environment block, the prompt's tail, in `internal/agent/system-prompt-env.md`; `{{token}}` slots are rendered at start, and `agent.SplitSystemPrompt` lets anthropic cache the head and leave the tail uncached (SPECS §14).
 - `config.Standardize` (JSONC) preserves byte offsets so decode errors keep original `line:col`; `internal/config/testdata/example.jsonc` is the byte-exact SPECS §4 fixture.
 - Secrets: config `apiKey` must be an `env:VAR` reference (literals rejected). `.env` and `*.key` are gitignored — never commit them.
 - Thinking blocks/signatures are model-bound; cross-provider transforms happen in the agent before each request (see SPECS §14).
@@ -61,7 +61,7 @@ mise run <task>                             # the make targets, as mise tasks
 
 ## Docs
 
-- `codemode` (SPECS §4) is **experimental** in v0.9.0: opt-in, user-level switch, bulk workloads only — measured 0.74 tokens/solved on a 97-file change and 1.25 on a small read-only join (campaign record in `test/evals/codemode-campaign/ROUND1.md`, `ROUND2.md`, `ROUND3-JOURNAL.md`). Never document it as a general speed win.
+- `codemode` (SPECS §4) is **experimental** in v0.9.0: opt-in, user-level switch (`off` / `on` / `mixed`), bulk workloads only — measured 0.74 tokens/solved on a 97-file change and 1.25 on a small read-only join (campaign record in `test/evals/codemode-campaign/ROUND1.md`, `ROUND2.md`, `ROUND3-JOURNAL.md`). Never document it as a general speed win.
 - `docs/specs/external-tools.md` — rtk/graphify allowlist rules and the cross-tool skills/prompts ecosystem.
 - `docs/specs/oauth-verification.md` — the binding OAuth policy gate (anthropic: API key only; openai: subscription login).
 - SPECS.md and CHANGELOG.md still cite `docs/reviews/` review docs from the v0.1–v0.5 era, the 2026-11-16 full review, the 2026-12-17 core review and the 2026-12-19 context-efficiency/keepalive passes — all deleted (the directory is gone); don't chase them (the findings live in SPECS §15 and CHANGELOG).
