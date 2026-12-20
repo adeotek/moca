@@ -4,10 +4,19 @@
 # cannot be recorded is not allowed to start. No top-ups, no retries of failed
 # sessions (a failure is data), and no changing the plan after results.
 #
-#   bash run.sh --arm on|off [--runs N] [--scenario NAME]... [--tag NAME] [--smoke]
+#   bash run.sh --arm on|off|mixed [--manifest PATH] [--runs N] [--scenario NAME]...
+#               [--tag NAME] [--smoke]
 #
-# --tag namespaces the cells (default: campaign), so a later measurement can use
-# fresh cell ids instead of colliding with, or overwriting, a recorded campaign.
+# --manifest selects the campaign manifest (default: manifest.json next to this
+# script); manifest-mixed.json carries its own tag default (instrumentation.tag)
+# and per-scenario n. Its transport block decides the transport: chosen "I"
+# drives every session through test/evals/run.sh --transport acp (the ACP
+# driver, real allow-once answers); a manifest without a transport block keeps
+# the legacy -p runner.
+#
+# --tag namespaces the cells (default: the manifest's instrumentation.tag, else
+# campaign), so a later measurement can use fresh cell ids instead of colliding
+# with, or overwriting, a recorded campaign.
 #
 # --smoke records one session per scenario with smoke:true (excluded from
 # analysis) and does not require the manifest's approval flag: it exists to prove
@@ -31,10 +40,11 @@ results="$evals/results"
 ledger="$results/campaign-ledger.jsonl"
 mkdir -p "$results"
 
-arm=""; runs=""; smoke=0; selftest=0; scenarios=()
+arm=""; runs=""; tag=""; smoke=0; selftest=0; scenarios=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --arm) arm=${2:?}; shift 2 ;;
+    --manifest) manifest=${2:?}; shift 2 ;;
     --runs) runs=${2:?}; shift 2 ;;
     --scenario) scenarios+=("${2:?}"); shift 2 ;;
     --tag) tag=${2:?}; shift 2 ;;
@@ -43,8 +53,7 @@ while [ $# -gt 0 ]; do
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
-tag=${tag:-campaign}
-[ "$arm" = on ] || [ "$arm" = off ] || { echo "usage: run.sh --arm on|off [--runs N] [--scenario NAME]... [--smoke]" >&2; exit 2; }
+[ "$arm" = on ] || [ "$arm" = off ] || [ "$arm" = mixed ] || { echo "usage: run.sh --arm on|off|mixed [--manifest PATH] [--runs N] [--scenario NAME]... [--tag NAME] [--smoke]" >&2; exit 2; }
 
 # The arm is a config, and the config is checked before anything is billed: an
 # arm that silently runs off (or on the wrong model) would turn the campaign into
@@ -54,33 +63,70 @@ variant="codemode-$arm"
 cfg="$evals/config.$variant.jsonc"
 [ -f "$cfg" ] || { echo "refusing: $cfg does not exist (the arm config is the arm)" >&2; exit 7; }
 grep -q 'opencode-go/deepseek-v4\.1-flash' "$cfg" || { echo "refusing: $cfg does not pin opencode-go/deepseek-v4.1-flash" >&2; exit 7; }
-if [ "$arm" = on ]; then
-  python3 - "$cfg" <<'PY' || { echo "refusing: the on arm's config does not set codemode.mode to \"on\"" >&2; exit 7; }
+if [ "$arm" = on ] || [ "$arm" = mixed ]; then
+  python3 - "$cfg" "$arm" <<'PY' || { echo "refusing: the $arm arm's config does not set codemode.mode to \"$arm\"" >&2; exit 7; }
 import json,re,sys
 t=open(sys.argv[1]).read()
 t=re.sub(r'^\s*//.*$','',t,flags=re.M)
-sys.exit(0 if json.loads(t).get("codemode",{}).get("mode")=="on" else 1)
+sys.exit(0 if json.loads(t).get("codemode",{}).get("mode")==sys.argv[2] else 1)
 PY
 fi
 
 # The plan comes from the manifest, never from the command line's convenience.
-read -r status per_arm expected ceiling nscen <<EOF
+[ -f "$manifest" ] || { echo "refusing: manifest $manifest not found" >&2; exit 2; }
+read -r status expected ceiling planned default_tag route <<EOF
 $(python3 - "$manifest" <<'PY'
 import json,sys
 m=json.load(open(sys.argv[1]))
 d=m["design"]
-print(m["status"], d["sessionsPerArmPerScenario"], d["expectedUSD"], d["ceilingUSD"], len(d["scenarios"]))
+planned=d.get("plannedSessions") or 0
+tag=(m.get("instrumentation") or {}).get("tag") or "campaign"
+t=m.get("transport")
+if t is None:
+    route="legacy"
+elif t.get("chosen"):
+    route="chosen:" + str(t["chosen"])
+else:
+    route="unchosen"
+print(m["status"], d["expectedUSD"], d["ceilingUSD"], planned, tag, route)
 PY
 )
 EOF
+[ -n "$tag" ] || tag=$default_tag
 
-if [ "$smoke" -eq 0 ] && [ "$status" != "approved-for-spend" ]; then
+# The transport is the manifest's, never the command line's. A manifest without
+# a transport block keeps the legacy -p runner; Option I drives every session
+# through the ACP driver (real allow-once answers) via run.sh --transport acp.
+transport_flag=()
+case "$route" in
+  legacy) ;;
+  chosen:I) transport_flag=(--transport acp) ;;
+  chosen:*) echo "refusing: manifest transport.chosen is '${route#chosen:}' — only Option I (ACP allow-once) is implemented" >&2; exit 9 ;;
+  unchosen) echo "refusing: the manifest records no transport choice (transport.chosen is empty) — record it in the plan's Decision Log and freeze the manifest first" >&2; exit 9 ;;
+  *) echo "refusing: unrecognized transport route '$route'" >&2; exit 9 ;;
+esac
+
+if [ "$smoke" -eq 0 ] && [ "$selftest" -eq 0 ] && [ "$status" != "approved-for-spend" ]; then
   echo "refusing: manifest status is '$status' — no billed session may start" >&2
   exit 3
 fi
-[ -n "$runs" ] || runs=$per_arm
 [ ${#scenarios[@]} -gt 0 ] || mapfile -t scenarios < <(python3 -c 'import json,sys;print("\n".join(s["id"] for s in json.load(open(sys.argv[1]))["design"]["scenarios"]))' "$manifest")
 [ ${#scenarios[@]} -gt 0 ] || { echo "no scenarios" >&2; exit 2; }
+
+# sessions_for <scenario>: the manifest's planned n per arm for that scenario —
+# a per-scenario sessionsPerArm when present (manifest-mixed.json), else the
+# legacy manifest's single sessionsPerArmPerScenario.
+sessions_for() {
+  python3 - "$manifest" "$1" <<'PY'
+import json,sys
+m=json.load(open(sys.argv[1]))
+d=m["design"]
+for s in d["scenarios"]:
+    if s["id"] == sys.argv[2]:
+        print(s.get("sessionsPerArm") or d.get("sessionsPerArmPerScenario") or "")
+        sys.exit(0)
+PY
+}
 
 # ── Ledger accounting ────────────────────────────────────────────────────────
 # One cell identity everywhere: (tag, arm, scenario, run, smoke, seq). The tag
@@ -94,16 +140,20 @@ fi
 # completed cost PLUS every outstanding reservation (a reserve line with no
 # result line for the same identity). A crash between a reservation and its
 # result therefore cannot make the next start blind to a session that billed.
-ledger_state() { # $1 = all|funded ; prints "<completed> <outstanding>"
-  python3 - "$ledger" "$1" <<'PY'
+# It is also the campaign's own budget: the scoped totals (tag, tagFunded) cover
+# only this campaign's rows, so completed spend from an earlier campaign in the
+# shared ledger — the finished v4 campaign shares this file — cannot eat it.
+ledger_state() { # $1 = all|funded|tag|tagFunded ; prints "<completed> <outstanding>"
+  python3 - "$ledger" "$1" "${tag:-campaign}" <<'PY'
 import json, os, sys
-ledger, scope = sys.argv[1], sys.argv[2]
+ledger, scope, tag = sys.argv[1], sys.argv[2], sys.argv[3]
 done, outstanding = {}, {}
 if os.path.exists(ledger):
     for line in open(ledger):
         try: r = json.loads(line)
         except Exception: continue
-        if scope == "funded" and r.get("smoke"): continue
+        if scope in ("tag", "tagFunded") and (r.get("tag") or "campaign") != tag: continue
+        if scope in ("funded", "tagFunded") and r.get("smoke"): continue
         key = (r.get("tag") or "campaign", r.get("arm"), r.get("scenario"),
                int(r.get("run") or 0), bool(r.get("smoke")), int(r.get("seq") or 0))
         if r.get("kind") == "result": done[key] = float(r.get("cost") or 0)
@@ -117,10 +167,10 @@ PY
 # the floor; the worst completed cost or the largest outstanding reservation
 # raises it, so a runaway cannot hide behind a stale estimate.
 reserve() {
-  python3 - "$ledger" "$expected" "$per_arm" "$nscen" <<'PY'
+  python3 - "$ledger" "$expected" "$planned" <<'PY'
 import json, os, sys
-ledger, expected, per_arm, nscen = sys.argv[1], float(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
-base = expected / (per_arm * nscen * 2) if per_arm * nscen else 0.10
+ledger, expected, planned = sys.argv[1], float(sys.argv[2]), int(sys.argv[3])
+base = expected / planned if planned else 0.10
 worst = 0.0
 if os.path.exists(ledger):
     for line in open(ledger):
@@ -209,7 +259,7 @@ claim() { # estimate smokeflag
   local next=$seq
   [ "$smokeflag" = true ] && next=$((seq + 1))
   local done out
-  read -r done out <<<"$(ledger_state all)"
+  read -r done out <<<"$(ledger_state tag)"
   if ! python3 -c 'import sys; sys.exit(0 if float(sys.argv[1])+float(sys.argv[2])+float(sys.argv[3])<=float(sys.argv[4]) else 1)' \
        "$done" "$out" "$est" "$ceiling"; then
     flock -u 9; exec 9>&-
@@ -256,6 +306,29 @@ if need_batch and batches == 0:
 PY
 }
 
+# arm_surface refuses a mixed-arm run whose transcript does not carry the mixed
+# surface in its session header: the config guard proves the config says mixed,
+# this proves the run really started on mixed-stage-surface/1. An arm that
+# silently ran off (or on) would make the campaign a comparison of off with
+# itself — the mixed analogue of arm_live, which cannot be used as-is because a
+# mixed run legitimately solves through the direct tools alone.
+arm_surface() { # label scen
+  local t="$results/$1/$2.1-1.jsonl"
+  [ -f "$t" ] || { echo "no transcript at $t to prove the mixed surface" >&2; return 1; }
+  python3 - "$t" <<'PY'
+import json, sys
+try:
+    first = json.loads(open(sys.argv[1]).readline())
+except Exception as e:
+    print(f"unreadable session header: {e}", file=sys.stderr)
+    sys.exit(1)
+surf = (first.get("session") or {}).get("codemodeSurface")
+if surf != "mixed-stage-surface/1":
+    print(f"transcript surface is {surf!r}, want 'mixed-stage-surface/1'", file=sys.stderr)
+    sys.exit(1)
+PY
+}
+
 # ── Ledger self-test (hermetic, no spend) ────────────────────────────────────
 #   bash run.sh --arm on --self-test
 # Proves the properties the ceiling's correctness rests on: an outstanding
@@ -285,42 +358,46 @@ if [ "$selftest" -eq 1 ]; then
   check "$spent" "0.050000" "completed cost"
   check "$out" "0.000000" "closed reservations are not outstanding"
   tag=other
-  check "$(claim_state 0.10)" "ok 0.050000 0.000000 0" "a claim under another tag"
+  check "$(claim_state 0.10)" "ok 0.000000 0.000000 0" "a claim under another tag sees its own (empty) campaign"
   check "$(ledger_state all)" "0.050000 0.100000" "two tags are two sessions"
+  check "$(ledger_state tag)" "0.000000 0.100000" "the other tag's own scope holds its reservation"
   check "$(ledger_state funded)" "0.050000 0.100000" "the open funded cell is outstanding"
   tag=selftest
+  check "$(ledger_state tag)" "0.050000 0.000000" "this campaign's scope excludes another tag's reservation"
   # Three successive completed smokes: each is its own billing identity, and
   # the completed sum is the full 0.15 of smoke money — the previous selftest
   # reserved two without completing either, so a stale-seq bug that reused
   # identities stayed invisible.
   i=1
-  check "$(claim_state 0.05 true)" "ok 0.050000 0.100000 1" "the first smoke"
+  check "$(claim_state 0.05 true)" "ok 0.050000 0.000000 1" "the first smoke"
   echo '{"pass":true,"cost":0.05}' > "$tmp/row.jsonl"
   record_row "$tmp/row.jsonl" on x 1 true selftest 1 >/dev/null
-  check "$(claim_state 0.05 true)" "ok 0.100000 0.100000 2" "a second smoke takes the next identity"
+  check "$(claim_state 0.05 true)" "ok 0.100000 0.000000 2" "a second smoke takes the next identity"
   echo '{"pass":true,"cost":0.05}' > "$tmp/row.jsonl"
   record_row "$tmp/row.jsonl" on x 1 true selftest 2 >/dev/null
-  check "$(claim_state 0.05 true)" "ok 0.150000 0.100000 3" "a third smoke takes the next identity"
+  check "$(claim_state 0.05 true)" "ok 0.150000 0.000000 3" "a third smoke takes the next identity"
   echo '{"pass":true,"cost":0.05}' > "$tmp/row.jsonl"
   record_row "$tmp/row.jsonl" on x 1 true selftest 3 >/dev/null
   check "$(cell_state selftest on x 1 true)" "result 3" "the completed cell keeps its maximum sequence"
   check "$(ledger_state all)" "0.200000 0.100000" "all three completed smokes are counted"
   check "$(ledger_state funded)" "0.050000 0.100000" "smoke sessions are outside the funded total"
   i=2
-  check "$(claim_state 0.70)" "ok 0.200000 0.100000 0" "a claim inside the ceiling"
+  check "$(claim_state 0.70)" "ok 0.200000 0.000000 0" "a claim inside the ceiling"
   i=3
   if claim 0.20 false >/dev/null; then
     echo "FAIL: the ceiling accepted an over-budget claim" >&2; exit 1
   fi
   check "$(ledger_state all)" "0.200000 0.800000" "a refused claim leaves no reservation"
-  echo "ok: ledger accounting (one cell identity, atomic claim, tag and smoke identity, completed + outstanding under the ceiling)"
+  check "$(ledger_state tag)" "0.200000 0.700000" "the tag scope counts only this campaign and keeps the open reservation"
+  echo "ok: ledger accounting (one cell identity, atomic claim, tag and smoke identity, campaign-scoped ceiling, completed + outstanding under the ceiling)"
   exit 0
 fi
 
 for scen in "${scenarios[@]}"; do
   [ -f "$evals/$scen/prompt.txt" ] || { echo "refusing: $scen has no prompt.txt" >&2; exit 4; }
   [ -f "$evals/$scen/check.sh" ] || { echo "refusing: $scen has no check.sh" >&2; exit 4; }
-  n=$runs
+  n=${runs:-$(sessions_for "$scen")}
+  [ -n "$n" ] || { echo "refusing: $scen has no planned sessions in $manifest" >&2; exit 4; }
   [ "$smoke" -eq 1 ] && n=1
   for ((i=1; i<=n; i++)); do
     label="$tag-$arm-$scen-$i$([ "$smoke" -eq 1 ] && echo '-smoke')"
@@ -346,6 +423,11 @@ for scen in "${scenarios[@]}"; do
               echo "quarantine: $label's row exists but it did not run on — not recorded; inspect $row, delete it to rebill" >&2
               exit 8; }
           fi
+          if [ "$arm" = mixed ]; then
+            arm_surface "$label" "$scen" || {
+              echo "quarantine: $label's row exists but it did not run on the mixed surface — not recorded; inspect $row, delete it to rebill" >&2
+              exit 8; }
+          fi
           record_row "$row" "$arm" "$scen" "$i" "$smokeflag" "$tag" "$held_seq" || {
             echo "refusing: $label's row could not be reconciled" >&2; exit 6; }
           continue
@@ -359,7 +441,7 @@ for scen in "${scenarios[@]}"; do
         exit 6 ;;
     esac
     echo "== $label (reserve \$$est, ledger: spent $done + reserved $out)"
-    if ! bash "$evals/run.sh" -n 1 -l "$label" -c "$variant" "$scen"; then
+    if ! bash "$evals/run.sh" -n 1 -l "$label" -c "$variant" ${transport_flag[@]+"${transport_flag[@]}"} "$scen"; then
       echo "session $label exited non-zero — recorded as a failure, not retried" >&2
     fi
     [ -f "$row" ] || { echo "refusing to continue: $label produced no results row" >&2; exit 6; }
@@ -373,10 +455,15 @@ for scen in "${scenarios[@]}"; do
         echo "quarantine: $label did not run on — its reservation stays outstanding and its row is kept for inspection (no rebill, no automatic retry)" >&2
         exit 8; }
     fi
+    if [ "$arm" = mixed ]; then
+      arm_surface "$label" "$scen" || {
+        echo "quarantine: $label did not run on the mixed surface — its reservation stays outstanding and its row is kept for inspection (no rebill, no automatic retry)" >&2
+        exit 8; }
+    fi
     record_row "$row" "$arm" "$scen" "$i" "$smokeflag" "$tag" "$seq" || {
       echo "refusing: $label's result could not be recorded" >&2; exit 6; }
   done
 done
 
-read -r funded _ <<<"$(ledger_state funded)"
+read -r funded _ <<<"$(ledger_state tagFunded)"
 echo "done: spent $funded of $ceiling (smoke sessions excluded; estimates, not a provider cap)"
