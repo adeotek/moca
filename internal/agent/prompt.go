@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/adeotek/moca/internal/config"
 	"github.com/adeotek/moca/internal/skills"
 )
 
@@ -31,11 +32,12 @@ type PromptInput struct {
 	// SelfManaged carries the self-managed skills policy (nil = the feature
 	// is off for this session, and the prompt carries nothing about it).
 	SelfManaged *SelfManagedInput
-	// Codemode selects the mode-on prompt variant: the codemode tool is the
-	// only file tool, so the fixed text describes its guest API and names no
-	// write or shell capability (§2). False renders the off template, byte for
-	// byte (TestOffPromptIsByteIdentical).
-	Codemode bool
+	// CodemodeMode selects the prompt variant: config.CodemodeOn renders the
+	// exclusive-surface template (codemode is the only file tool), "mixed"
+	// renders the direct eight-tool template plus the stage-only codemode
+	// routing block, and "" / config.CodemodeOff renders the off template,
+	// byte for byte (TestOffPromptIsByteIdentical).
+	CodemodeMode string
 }
 
 // SelfManagedInput carries the self-managed skills policy into the system
@@ -82,6 +84,16 @@ var embeddedEnvTemplate string
 //go:embed system-prompt-codemode.md
 var embeddedCodemodeTemplate string
 
+// The mode-mixed variant of the fixed text (§2): the ordinary direct-tool
+// prompt plus the stage-only codemode routing block — read/edit/shell stay
+// declared, and the block names the bulk-only boundary. It renders through
+// the same {{token}} replacer and always ends with the environment block, so
+// SplitSystemPrompt's head/tail split is the same contract in all three
+// modes. {{rtk}} stays: shell is declared in this mode.
+//
+//go:embed system-prompt-mixed.md
+var embeddedMixedTemplate string
+
 // promptTemplate trims the file's trailing newline: the markdown file ends
 // with one (editors, diffs), the prompt text must not.
 var promptTemplate = strings.TrimRight(embeddedTemplate, "\n")
@@ -89,6 +101,8 @@ var promptTemplate = strings.TrimRight(embeddedTemplate, "\n")
 var envTemplate = strings.TrimRight(embeddedEnvTemplate, "\n")
 
 var codemodePromptTemplate = strings.TrimRight(embeddedCodemodeTemplate, "\n")
+
+var mixedPromptTemplate = strings.TrimRight(embeddedMixedTemplate, "\n")
 
 // renderPrompt resolves every {{token}} in one NewReplacer pass over one of
 // the two embedded templates (the fixed text and the environment block) —
@@ -133,13 +147,19 @@ func BuildSystemPrompt(in PromptInput) string {
 	add := func(s string) { sections = append(sections, strings.TrimSpace(s)) }
 
 	fixed := promptTemplate
-	if in.Codemode {
+	switch in.CodemodeMode {
+	case config.CodemodeOn:
 		fixed = codemodePromptTemplate
+	case config.CodemodeMixed:
+		fixed = mixedPromptTemplate
 	}
 	add(renderPrompt(fixed, in, verify, rtk))
+	// Only mode on replaces the direct surface: mixed keeps read/write/edit/
+	// shell and mcp declared, so its appended sections use the off wording.
+	exclusiveOn := in.CodemodeMode == config.CodemodeOn
 	if len(in.Skills) > 0 {
 		var b strings.Builder
-		if in.Codemode {
+		if exclusiveOn {
 			b.WriteString("# Skills\nLoad a skill's instructions with a codemode program that reads its path (tools.read) when the task matches.\n")
 		} else {
 			b.WriteString("# Skills\nLoad a skill's instructions with read on its path when the task matches.\n")
@@ -164,8 +184,8 @@ func BuildSystemPrompt(in PromptInput) string {
 		add(b.String())
 	}
 	// The self-managed block is a write contract: mode on declares no write
-	// tool, so the block (and its guard) belongs to off only.
-	if in.SelfManaged != nil && !in.Codemode {
+	// tool, so the block (and its guard) belongs to off and mixed only.
+	if in.SelfManaged != nil && !exclusiveOn {
 		var b strings.Builder
 		b.WriteString(selfManagedProbe(in.SelfManaged.Dir))
 		b.WriteString("- Write one only when something durable came up: a rule the user stated, a practice this\n" +
@@ -186,7 +206,7 @@ func BuildSystemPrompt(in PromptInput) string {
 	// advertising a tool this surface does not declare.
 	if len(in.Servers) > 0 {
 		var b strings.Builder
-		if in.Codemode {
+		if exclusiveOn {
 			b.WriteString("# MCP servers (call them inside a live codemode program)\n")
 		} else {
 			b.WriteString("# MCP servers (use the mcp tool)\n")
