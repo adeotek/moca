@@ -973,9 +973,9 @@ func runRestartProbe(t *testing.T, f *fixture) restartObs {
 	// The resume replays the transcript as a queue of prints: wait for the
 	// replay's LAST row, its final answer and the composer anchor, so the
 	// print queue is drained before the screen is judged.
-	if out, ok := p.waitFor("▸ #4 "+editRow, 30*time.Second); !ok {
+	if out, ok := p.waitFor("▸ #4 edit gate-read.txt", 30*time.Second); !ok {
 		saveArtifacts(t, f.base, p, out)
-		t.Fatalf("the replayed transcript never reached its last row (`▸ #4 %s`):\n%s", editRow, tail(out, 12))
+		t.Fatalf("the replayed transcript never reached its last row (`▸ #4 edit gate-read.txt`):\n%s", tail(out, 12))
 	}
 	if out, ok := p.waitFor(mainAnswer, 30*time.Second); !ok {
 		saveArtifacts(t, f.base, p, out)
@@ -1335,7 +1335,7 @@ func negativeControls(t *testing.T, nav navObs, help helpObs, typing typingObs, 
 
 	// 10. The replay lost its last row.
 	noRow := restart
-	noRow.rows = strings.Replace(restart.rows, "▸ #4 "+editRow, "▸ #4 edit-missing", 1)
+	noRow.rows = strings.Replace(restart.rows, "▸ #4 edit gate-read.txt", "▸ #4 edit-missing", 1)
 	requireClause(t, "replayed row missing", "restart/row", checkRestart(noRow))
 
 	// I1: the key-list close reset the pager search.

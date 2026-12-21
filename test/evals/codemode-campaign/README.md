@@ -6,6 +6,15 @@ records who, when and the measured basis). Rounds 1–3 have run — `ROUND1.md`
 (`test/evals/run.sh`, `-p`, no approver); the ACP driver is rehearsed separately
 under `test/evals/acpc`. The two arm configs are `test/evals/config.codemode-{off,on}.jsonc`.
 
+> **Removed (2026-12, Phase 3B):** `codemode` was removed from the binary — the
+> engine, the ninth tool and the `codemode.mode` config key are gone, and the
+> eight frozen tools are the whole surface. This directory, `MIXED-RESULT.md`,
+> `MIXED-R2-RESULT.md`, `records/*` and the `config.codemode-*.jsonc` arm configs
+> are kept unchanged as the historical record; the runner's `--self-test` is an
+> inline fixture (no manifest, no arm config), and the always-on changeset
+> journal for direct `write`/`edit`/`shell`/`mcp` survives the removal
+> (`docs/specs/SPECS.md` §4).
+
 ```
 python3 test/evals/codemode-campaign/validate.py
 ```
@@ -100,7 +109,7 @@ changed threshold:
 python3 test/evals/codemode-campaign/validate.py --manifest test/evals/codemode-campaign/manifest-mixed-r2.json
 python3 test/evals/codemode-campaign/validate.py --selftest
 python3 test/evals/codemode-campaign/analyze_mixed.py --selftest
-bash test/evals/codemode-campaign/run.sh --arm off --manifest test/evals/codemode-campaign/manifest-mixed-r2.json --self-test
+bash test/evals/codemode-campaign/run.sh --arm off --self-test   # inline fixture, no manifest
 ```
 
 Smoke acceptance (`--smoke` records one session per scenario per arm, 14

@@ -279,11 +279,11 @@ Do **not** ship Part 2 changes blind. Measure each sub-part against the clean Pa
 ## 8. Tracking Checklist
 
 ### Part 1 — Remove `codemode` (keep journal & Windows containment)
-- [ ] **1.1** Extract `openRegularFile` (`internal/tools/open_{unix,other}.go` + FIFO test), `sumHex`, `settleShell`, and `Effect*` constants; drop `internal/codemode` imports from direct tools
-- [ ] **1.2** Delete `internal/codemode/**`, `.github/workflows/reactor.yml`, `internal/tools/{codemode*,stage*}.go`; `go mod tidy` (drop `wazero`); strip live-only hooks in `tool.go`/`mcp`/`permissions`/`provider`
-- [ ] **1.3** Remove config (`codemode.mode` + friendly hint), `--codemode`, `/codemode`, TUI codemode item/pager, ACP codemode card, agent modes/toggles & prompt variants; implement Phase 3B resume policy + direct shell/MCP journal regression tests
-- [ ] **1.4** Update `test/tuigate/`, `test/evals/acpc/`, and campaign README + synthetic `run.sh --self-test`
-- [ ] **1.5** Delete `docs/specs/codemode.md` & clean refs; update `SPECS.md`, `README.md`, `AGENTS.md`, `BENCHMARKS.md`, `CHANGELOG.md`, mirrors, counts; run full Part 1 verification battery
+- [x] **1.1** Extract `openRegularFile` (`internal/tools/open_{unix,other}.go` + FIFO test), `sumHex`, `settleShell`, and `Effect*` constants; drop `internal/codemode` imports from direct tools
+- [x] **1.2** Delete `internal/codemode/**`, `.github/workflows/reactor.yml`, `internal/tools/{codemode*,stage*}.go`; `go mod tidy` (drop `wazero`); strip live-only hooks in `tool.go`/`mcp`/`permissions`/`provider`
+- [x] **1.3** Remove config (`codemode.mode` + friendly hint), `--codemode`, `/codemode`, TUI codemode item/pager, ACP codemode card, agent modes/toggles & prompt variants; implement Phase 3B resume policy + direct shell/MCP journal regression tests
+- [x] **1.4** Update `test/tuigate/`, `test/evals/acpc/`, and campaign README + synthetic `run.sh --self-test`
+- [x] **1.5** Delete `docs/specs/codemode.md` & clean refs; update `SPECS.md`, `README.md`, `AGENTS.md`, `BENCHMARKS.md`, `CHANGELOG.md`, mirrors, counts; run full Part 1 verification battery
 
 ### Part 2A — 8-Tool & Harness Hardening (zero schema change)
 - [ ] **2A.1** Multi-language `isTestPath` + `findTestFile`; allow `edit` after test read + source file read; apply guard consistently in `write.go`

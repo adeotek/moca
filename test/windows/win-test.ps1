@@ -1,7 +1,7 @@
 # A manual Windows check of the changeset journal's file locking and process
 # containment: it builds the branch under test, drives it against a scratch
 # project, and prints a per-check result table plus a final verdict (exit 1 on
-# any failure). The specification it verifies is docs/specs/codemode.md; the CI
+# any failure). The specification it verifies is docs/specs/SPECS.md §4/§10; the CI
 # job for the same code is the `windows` job in .github/workflows/ci.yml.
 #
 # Why this exists as a script and not prose: each check below is one a Linux

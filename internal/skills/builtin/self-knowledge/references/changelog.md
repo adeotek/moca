@@ -1,5 +1,57 @@
 # Changelog
 
+## Unreleased
+
+### codemode removed — the 8-tool core restored
+
+- **The codemode engine is gone.** `internal/codemode/**` (the QuickJS-NG reactor, its build
+  script and ABI), `internal/tools/{codemode*,stage*}.go`, `.github/workflows/reactor.yml` and the
+  `wazero` dependency are deleted. The helpers the direct tools still need moved into
+  `internal/tools` first: `openRegularFile` (the FIFO-safe Unix open plus its FIFO test),
+  `settleShell`, and the `Effect*` outcome constants, so `read`/`write`/`edit` keep their
+  non-blocking open and the direct journal keeps its vocabulary.
+- **The always-on changeset journal stays.** Every mutating direct tool call — `write`, `edit`,
+  `shell`, `mcp` — is still journaled in every mode (content-free intents before the effect,
+  host outcomes after, crash reconciliation on resume), with the Windows byte-range lock and
+  job-object containment unchanged. The journal's `begin` record keeps its `tool` field
+  (`write`/`edit`/`shell`/`mcp`); a journal written before the field existed keeps the legacy
+  `file batch`/`live program` wording.
+- **Config: the `codemode` key is retired with a hint.** `internal/config/codemode.go` and
+  `project_codemode.go` are gone; strict decoding of a user or project config that still
+  carries `"codemode"` answers `codemode has been removed; remove the "codemode" block from the
+  config` (`TestCodemodeKeyHint`), naming the block instead of leaving a bare unknown-field
+  error. The sample config drops the block and the `shell/codemode` wording.
+- **CLI, TUI and ACP surfaces removed.** `--codemode` is a usage error again; `/codemode` is
+  gone from the TUI command list and the `/` dropdown; the codemode item/pager/replay receipt
+  rendering and `CaptureCodemodeDisplay` are removed, so a historical `codemode` call in a
+  replayed transcript renders as an ordinary tool row with its stored content; the ACP
+  codemode card and its display capture are removed (a historical codemode session replays its
+  stored result).
+- **Prompt variants removed.** `system-prompt-codemode.md` and `system-prompt-mixed.md` are
+  deleted; the two remaining embedded templates are `system-prompt.md` and the environment
+  block `system-prompt-env.md`. The built off prompt is still pinned byte-identical by
+  `TestOffPromptIsByteIdentical` (golden unchanged) and `TestPromptTemplateSlots` covers both
+  templates' slots; `PromptInput.CodemodeMode` and the mode-aware skill/MCP wording are gone.
+- **Resume policy for legacy codemode sessions (Phase 3B).** `Resume` accepts a header with no
+  `codemodeSurface` (or `""`) — pre-upgrade 8-tool sessions, including Branch 3C transcripts
+  whose decoded `codemode_toggle` entries are metadata only and ignored — and refuses
+  `exclusive-surface/1`, `mixed-stage-surface/1`, any unknown revision and any donor raw header
+  key (`codemode`/`codemodeNetwork`/`codemodeExposure`/`codemodeEdits`,
+  `session.RawHeaderCodemodeKeys`) before `prepare`, the registry, credentials or any repair
+  write, and without reconciling the session's journal. Pinned by
+  `internal/agent/resume_surface_test.go`; `internal/session` keeps decode-only tolerance for
+  `Header.CodemodeSurface` and `TypeCodemodeToggle`.
+- **Gates and fixtures.** `test/tuigate` now drives the ordinary 8-tool TUI through four legs
+  (`nav`, `help`, `typing`, `restart`) plus negative controls that each trip their own clause;
+  `test/evals/acpc` keeps the bulk/triage off arms and gains an `off-declares` leg asserting the
+  eight frozen builtins and their descriptions on the wire (seven legs). The campaign record
+  under `test/evals/codemode-campaign/` and the `config.codemode-*.jsonc` arm configs stay
+  immutable as history; `run.sh --self-test` is an inline fixture (no manifest, no arm config).
+- **Docs.** `docs/specs/codemode.md` is deleted; `docs/specs/SPECS.md` (§2, §3, §3.5, §4, §9.5,
+  §10, §10.5, §12, §13, §14, §15), `README.md`, `AGENTS.md` and `docs/BENCHMARKS.md` are updated,
+  the three self-knowledge mirrors re-copied byte-exactly, and the counts re-measured
+  (537 Go files, 17 `internal/` packages, 23 Go packages, 2162 tests).
+
 ## v0.9.5 (2026-12-19)
 
 ### Codemode ACP card

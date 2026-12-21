@@ -69,6 +69,11 @@ done
 [ "$arm" = on ] || [ "$arm" = off ] || [ "$arm" = mixed ] || { echo "usage: run.sh --arm on|off|mixed [--manifest PATH] [--tier 1|2] [--runs N] [--scenario NAME]... [--tag NAME] [--smoke]" >&2; exit 2; }
 case "$tier" in 1|2) ;; *) echo "--tier must be 1 or 2, got '$tier'" >&2; exit 2 ;; esac
 
+# --self-test builds its own inline fixture and exits before any billed
+# path: it reads no manifest and no arm config, because the historical
+# codemode arm configs carry the removed codemode.mode key and stay
+# immutable as record.
+if [ "$selftest" -eq 0 ]; then
 # The manifest is read first: the selected tier supplies status, model,
 # expected/ceiling/planned sessions and the default tag; the selected arm's
 # config path and -c variant come from that tier's arm entry. Nothing is
@@ -214,6 +219,7 @@ if [ "$smoke" -eq 0 ] && [ "$selftest" -eq 0 ] && [ "$status" != "approved-for-s
 fi
 [ ${#scenarios[@]} -gt 0 ] || mapfile -t scenarios < <(python3 -c 'import json,sys;print("\n".join(s["id"] for s in json.load(open(sys.argv[1]))["design"]["scenarios"]))' "$manifest")
 [ ${#scenarios[@]} -gt 0 ] || { echo "no scenarios" >&2; exit 2; }
+fi
 
 # sessions_for <scenario>: the selected tier's planned n per arm for that
 # scenario — Tier 1 reads the scenario's sessionsPerArm (else the legacy
@@ -447,7 +453,7 @@ PY
 }
 
 # ── Ledger self-test (hermetic, no spend) ────────────────────────────────────
-#   bash run.sh --arm on --self-test
+#   bash run.sh --arm off --self-test   (inline fixture: no manifest, no arm config)
 # Proves the properties the ceiling's correctness rests on: an outstanding
 # reservation counts as money, a recorded result closes it, a second launcher for
 # the same cell is held without a second reservation, two tags are two sessions,
