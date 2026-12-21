@@ -4,6 +4,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -68,6 +69,14 @@ func TestParseArgs(t *testing.T) {
 	if m, _ := o.ResolveMode(yoloCfg); m != "yolo" {
 		t.Fatal("no flag → config yolo decides")
 	}
+	o, err = parseArgs([]string{"--codemode", "-p", "x"}, nil)
+	if err != nil || !o.Codemode || !o.OneShot {
+		t.Fatalf("--codemode: %+v %v", o, err)
+	}
+	o, _ = parseArgs([]string{"-p", "x"}, nil)
+	if o.Codemode {
+		t.Fatal("--codemode must default off")
+	}
 	if _, err := parseArgs([]string{"--effort", "med", "-p", "x"}, nil); err == nil {
 		t.Fatal("bad effort is a usage error")
 	}
@@ -84,7 +93,7 @@ func TestHelpListsSurface(t *testing.T) {
 		if code != 0 {
 			t.Fatalf("%s: exit %d stderr %q", arg, code, errb.String())
 		}
-		for _, want := range []string{"moca -p", "--model", "--effort", "--approve", "--mode", "ask | auto | yolo | plan", "--resume", "--continue",
+		for _, want := range []string{"moca -p", "--model", "--effort", "--approve", "--codemode", "--mode", "ask | auto | yolo | plan", "--resume", "--continue",
 			"moca login", "moca logout", "moca update", "moca acp", "moca mcp import", "moca mcp index", "moca --version", "MOCA_LOG"} {
 			if !strings.Contains(out.String(), want) {
 				t.Errorf("%s: usage missing %q", arg, want)
@@ -202,6 +211,71 @@ func TestOneShotStreamsToStdout(t *testing.T) {
 	}
 	if !strings.Contains(errb.String(), "tokens 6/4") || !strings.Contains(errb.String(), "$") {
 		t.Fatalf("exit summary missing: %q", errb.String())
+	}
+}
+
+// --codemode on a one-shot run declares the stage-only ninth tool while the
+// session keeps the off prompt and header (no codemodeSurface key) and records
+// the codemode_toggle entry for resume.
+func TestOneShotCodemodeFlagDeclaresTheNinthTool(t *testing.T) {
+	isolate(t)
+	var calls atomic.Int32
+	names := make(chan []string, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		var req struct {
+			Tools []struct {
+				Function struct {
+					Name string `json:"name"`
+				} `json:"function"`
+			} `json:"tools"`
+		}
+		_ = json.Unmarshal(b, &req)
+		w.Header().Set("Content-Type", "text/event-stream")
+		if calls.Add(1) == 1 {
+			got := make([]string, 0, len(req.Tools))
+			for _, tl := range req.Tools {
+				got = append(got, tl.Function.Name)
+			}
+			names <- got
+			io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"ls\",\"arguments\":\"{}\"}}]}}]}\n\n"+
+				"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n"+
+				"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}\n\ndata: [DONE]\n\n")
+			return
+		}
+		io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n"+
+			"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}\n\ndata: [DONE]\n\n")
+	}))
+	defer srv.Close()
+	t.Setenv("MOCA_T_KEY", "k")
+	cfg := writeCfg(t, `{"model":"loc/m","providers":{"loc":{"baseUrl":"`+srv.URL+`","protocol":"openai-completions","auth":"api_key","apiKey":"env:MOCA_T_KEY","models":{"m":{"contextWindow":32768}}}}}`)
+	var out, errb bytes.Buffer
+	if code := run(context.Background(), []string{"--config", cfg, "--codemode", "-p", "look"}, nil, &out, &errb); code != 0 {
+		t.Fatalf("exit %d stderr %q", code, errb.String())
+	}
+	got := <-names
+	want := []string{"read", "write", "edit", "shell", "search", "ls", "web", "mcp", "codemode"}
+	if len(got) != len(want) {
+		t.Fatalf("declared %d tools, want %d: %v", len(got), len(want), got)
+	}
+	for i, n := range want {
+		if got[i] != n {
+			t.Fatalf("declared[%d] = %q, want %q", i, got[i], n)
+		}
+	}
+	sessions, _ := filepath.Glob(filepath.Join(os.Getenv("XDG_DATA_HOME"), "moca", "sessions", "*.jsonl"))
+	if len(sessions) != 1 {
+		t.Fatalf("session files: %v", sessions)
+	}
+	b, err := os.ReadFile(sessions[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first := strings.SplitN(string(b), "\n", 2)[0]; strings.Contains(first, "codemodeSurface") {
+		t.Fatalf("a toggled off session must not freeze a codemode surface in the header: %s", first)
+	}
+	if !strings.Contains(string(b), `"codemode_toggle"`) {
+		t.Fatal("the session must record the codemode_toggle entry")
 	}
 }
 

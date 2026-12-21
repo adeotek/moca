@@ -267,7 +267,7 @@ func (w *Writer) appendEntry(e Entry, sync bool) (Entry, error) {
 // a goal snapshot appended before its first objective message does not
 // materialize a deferred session either (§8).
 func preConversation(t string) bool {
-	return t == TypeModelChange || t == TypePermissionMode || t == TypeGoal
+	return t == TypeModelChange || t == TypePermissionMode || t == TypeGoal || t == TypeCodemodeToggle
 }
 
 // materialize creates the session file (and its lock) and writes the header

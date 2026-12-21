@@ -32,6 +32,8 @@ usage:
     --approve | --no-approve   project trust for this run (-p default: --no-approve)
     --effort <level>           override effort for this session (off|minimal|low|medium|high|xhigh|max)
     --config <path>            config file (dev/test)
+    --codemode                 start with the stage-only codemode tool toggled on
+                               (codemode.mode off only; the TUI's /codemode toggles it in-session)
     --continue                 latest session in this workdir
     --mode <m>                 permission mode for this run: ask | auto | yolo | plan
                                (plan = the plan scope: write an implementation plan to docs/plans/; write/edit reach nothing else)
@@ -72,6 +74,7 @@ type Options struct {
 	Effort     string
 	Approve    *bool
 	Mode       *string
+	Codemode   bool
 	Execute    string // plan file to execute (implies a one-shot run)
 	Resume     string
 	Continue   bool
@@ -128,6 +131,7 @@ func parseArgs(args []string, stdin io.Reader) (Options, error) {
 	approve := fs.Bool("approve", false, "trust project resources for this run")
 	noApprove := fs.Bool("no-approve", false, "skip project resources for this run")
 	mode := fs.String("mode", "", "permission mode for this run: ask | auto | yolo | plan")
+	fs.BoolVar(&o.Codemode, "codemode", false, "start with the stage-only codemode tool toggled on")
 	fs.StringVar(&o.Resume, "resume", "", "resume session id8 | last")
 	fs.BoolVar(&o.Continue, "continue", false, "resume latest session in this workdir")
 	fs.BoolVar(&o.Version, "version", false, "print version")

@@ -1171,6 +1171,45 @@ func (m *model) refuseBusy() tea.Cmd {
 	return m.println("a ! command is still running — wait for it to finish")
 }
 
+// runCodemode is /codemode: toggle the stage-only codemode ninth tool for
+// this session (between runs; optional on|off). Only a session whose
+// codemode.mode is off can toggle — config on/mixed already controls the
+// surface. The frozen system prompt does not change; the declared tool list
+// does, so the next request forfeits the prompt cache.
+func (m *model) runCodemode(args string) tea.Cmd {
+	if cmd, refused := m.refuseRunning(); refused {
+		return cmd
+	}
+	on, fixed := m.agent.Codemode()
+	if fixed {
+		return m.printlnContent(fmt.Sprintf("codemode is controlled by codemode.mode %q in the config — /codemode only toggles the stage-only tool on an off session", m.start.Config.CodemodeMode()))
+	}
+	arg := strings.ToLower(strings.TrimSpace(args))
+	want := !on
+	switch arg {
+	case "":
+	case "on":
+		want = true
+	case "off":
+		want = false
+	default:
+		return m.println("usage: /codemode [on|off]  — toggle the stage-only codemode tool for this session")
+	}
+	if want == on {
+		if on {
+			return m.printlnContent("codemode is already on — the stage-only ninth tool is active")
+		}
+		return m.printlnContent("codemode is already off — the eight direct tools")
+	}
+	if err := m.agent.SetCodemode(want); err != nil {
+		return m.printlnError("error: " + err.Error())
+	}
+	if want {
+		return m.printlnContent("codemode on — stage-only ninth tool active (bulk multi-file work); the tool list changed, so the prompt cache is forfeited on the next request")
+	}
+	return m.printlnContent("codemode off — back to the eight direct tools")
+}
+
 func (m *model) runCommand(c Parsed) tea.Cmd {
 	switch c.Name {
 	case "resume":
@@ -1304,6 +1343,8 @@ func (m *model) runCommand(c Parsed) tea.Cmd {
 		}
 		m.agent.SetPlan(!m.agent.Plan()) // PlanChanged prints + refreshes
 		return nil
+	case "codemode":
+		return m.runCodemode(c.Args)
 	case "goal":
 		return m.runGoal(c.Args)
 	case "remember":

@@ -33,6 +33,11 @@ const (
 	// request, and its Model names what produced it. It never carries
 	// reviewer text into the conversation.
 	TypeGoalReview = "goal_review"
+	// TypeCodemodeToggle records the session's runtime stage-only codemode
+	// toggle (/codemode, --codemode): metadata only, like model_change and
+	// permission_mode — it never touches the frozen system prompt or header
+	// surface, and the latest entry is the state resume restores (§4).
+	TypeCodemodeToggle = "codemode_toggle"
 )
 
 const (
@@ -72,6 +77,24 @@ type PermissionMode struct {
 	Yolo bool   `json:"yolo"`
 	Plan bool   `json:"plan,omitempty"`
 	Mode string `json:"mode,omitempty"` // empty = the legacy yolo flag only
+}
+
+// CodemodeToggle is a runtime toggle of the stage-only codemode ninth tool on
+// a codemode.mode "off" session (§4): the off surface's frozen prompt and
+// header stay untouched and only the declared tool set changes.
+type CodemodeToggle struct {
+	On bool `json:"on"`
+}
+
+// LatestCodemodeToggle returns the last codemode_toggle entry's state (ok is
+// false when the session never recorded one).
+func LatestCodemodeToggle(entries []Entry) (on, ok bool) {
+	for _, e := range entries {
+		if e.Type == TypeCodemodeToggle && e.CodemodeToggle != nil {
+			on, ok = e.CodemodeToggle.On, true
+		}
+	}
+	return on, ok
 }
 
 type ToolUse struct {
@@ -226,6 +249,9 @@ type Entry struct {
 	Elision        *Elision        `json:"elision,omitempty"`
 	Trim           *Trim           `json:"trim,omitempty"`
 	Goal           *Goal           `json:"goal,omitempty"`
+	// CodemodeToggle records a runtime stage-only codemode toggle (§4):
+	// metadata only, never wire content.
+	CodemodeToggle *CodemodeToggle `json:"codemodeToggle,omitempty"`
 	// GoalID ties a user message to a goal (v0.8.0): metadata only, never
 	// wire content. The goal envelopes a request renders for the entry are
 	// selected from GoalID + Nudge; the objective itself comes from the

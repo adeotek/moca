@@ -10,6 +10,7 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 
+	"github.com/adeotek/moca/internal/config"
 	"github.com/adeotek/moca/internal/skills"
 )
 
@@ -605,5 +606,53 @@ func TestHelpTextEndsWithTheKeyBindings(t *testing.T) {
 	})
 	if got := ansi.Strip(styled); got != plain {
 		t.Fatalf("styled /help must strip back to the plain listing:\n%q\n---\n%q", got, plain)
+	}
+}
+
+// /codemode toggles the stage-only ninth tool on an off session between
+// runs, refuses mid-run or with a bad argument, explains itself when
+// codemode.mode fixes the surface, and is discoverable in /help.
+func TestCodemodeCommandTogglesTheStageOnlyTool(t *testing.T) {
+	m := newAgentModel(t)
+	if out := drained(m, tuiCmd(t, m, "/codemode")); !strings.Contains(out, "codemode on") {
+		t.Fatalf("/codemode must report on: %q", out)
+	}
+	if on, fixed := m.agent.Codemode(); !on || fixed {
+		t.Fatalf("state after /codemode = %v/%v, want on, not fixed", on, fixed)
+	}
+	if out := drained(m, tuiCmd(t, m, "/codemode on")); !strings.Contains(out, "already on") {
+		t.Fatalf("idempotent /codemode on: %q", out)
+	}
+	m.running = true
+	if out := drained(m, tuiCmd(t, m, "/codemode off")); !strings.Contains(out, "finish or interrupt the run first") {
+		t.Fatalf("a mid-run /codemode must refuse, not toggle: %q", out)
+	}
+	if on, _ := m.agent.Codemode(); !on {
+		t.Fatal("a refused /codemode must not change the state")
+	}
+	m.running = false
+	if out := drained(m, tuiCmd(t, m, "/codemode off")); !strings.Contains(out, "codemode off") {
+		t.Fatalf("off: %q", out)
+	}
+	if out := drained(m, tuiCmd(t, m, "/codemode maybe")); !strings.Contains(out, "usage: /codemode") {
+		t.Fatalf("bad argument must print usage: %q", out)
+	}
+	if on, _ := m.agent.Codemode(); on {
+		t.Fatal("state must stay off after a bad argument")
+	}
+	if !strings.Contains(helpText(nil, nil, m.keyMaps()), "/codemode") {
+		t.Fatal("/help must list the /codemode command")
+	}
+	// codemode.mode on/mixed fixes the surface: /codemode explains, never toggles.
+	base := newAgentModel(t)
+	so := base.start
+	fixed := config.CodemodeMixed
+	so.Config.Codemode.Mode = &fixed
+	m2 := newAgentModelCfg(t, so, base.opts.ConfigPath)
+	if out := drained(m2, tuiCmd(t, m2, "/codemode")); !strings.Contains(out, "controlled by codemode.mode") {
+		t.Fatalf("fixed config message: %q", out)
+	}
+	if on, isFixed := m2.agent.Codemode(); on || !isFixed {
+		t.Fatalf("fixed config state = %v/%v", on, isFixed)
 	}
 }

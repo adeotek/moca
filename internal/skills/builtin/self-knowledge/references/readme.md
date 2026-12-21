@@ -270,7 +270,7 @@ Sessions are append-only files under `~/.local/share/moca/sessions/`, keyed by w
 | `o` / `↑↓` `enter` / `s` / `a` / `d` | approval picker: allow once / move+confirm / allow for this session (memory only, never written) / allow always (saved into the project's `.moca/config.jsonc`) / deny (letters and arrows only after a 700 ms pause, arrows+enter only with an empty draft) |
 | `↑`/`↓` · `tab` · `esc` | in the `/` dropdown: pick · complete · dismiss |
 
-**Slash commands**: `/model` · `/clear-models-cache` · `/effort` · `/mode` · `/hard` · `/plan` · `/goal` · `/execute` · `/clear` · `/resume` · `/sessions` · `/compact` · `/cost` · `/undo` · `/copy` · `/show <n>` · `/remember <text>` · `/login` · `/logout` · `/help` · `/exit (quit)` (`/q`/`/quit`). Typing `/` opens a rounded dropdown card of every command, loaded template (`prompt:`) and skill (`skill:`) as you type (`/q` and `/quit` match `exit (quit)`) — `↑`/`↓` pick, `tab` completes, `enter` on an exact name or alias runs it, and the command echoes into the transcript like your messages before its output. `/help` opens as a searchable alt-screen overlay (like `ctrl+/`) and leaves nothing in the scrollback once closed. Modal pickers (`/model`, `/resume`, `/sessions`, `/mode`) support live multi-token type-to-filter search (`esc` clears the filter first, then cancels).
+**Slash commands**: `/model` · `/clear-models-cache` · `/effort` · `/mode` · `/hard` · `/plan` · `/codemode` · `/goal` · `/execute` · `/clear` · `/resume` · `/sessions` · `/compact` · `/cost` · `/undo` · `/copy` · `/show <n>` · `/remember <text>` · `/login` · `/logout` · `/help` · `/exit (quit)` (`/q`/`/quit`). Typing `/` opens a rounded dropdown card of every command, loaded template (`prompt:`) and skill (`skill:`) as you type (`/q` and `/quit` match `exit (quit)`) — `↑`/`↓` pick, `tab` completes, `enter` on an exact name or alias runs it, and the command echoes into the transcript like your messages before its output. `/help` opens as a searchable alt-screen overlay (like `ctrl+/`) and leaves nothing in the scrollback once closed. Modal pickers (`/model`, `/resume`, `/sessions`, `/mode`) support live multi-token type-to-filter search (`esc` clears the filter first, then cancels).
 
 Prompt templates (`~/.config/moca/prompts/<name>.md` becomes `/name`) and skills (every skill you add is invokable as `/name`; an agent-recorded `auto` note is listed but never a command) join the same dropdown. **`/create-command`** is a built-in skill (nothing is dropped into your config dir): run it and the agent writes or updates the command for you — personal commands in `~/.config/moca/prompts/` (moca asks you to approve a write outside the workdir — once or for the session, never persistently) or project ones in `.moca/prompts/`. New commands and skills are usable the moment the run that wrote them finishes — no restart.
 
@@ -284,6 +284,15 @@ Prompt templates (`~/.config/moca/prompts/<name>.md` becomes `/name`) and skills
 
 Off by default. `"codemode": { "mode": "on" }` in the user config (user-level only — a project's
 `.moca/config.jsonc` cannot enable it, and a session saved with it cannot be resumed without it).
+
+**The ninth tool on demand.** `"mode": "mixed"` keeps the eight ordinary tools and adds a
+stage-only `codemode` tool as the ninth — but the measured campaign against it failed its
+predeclared gate (below), so it is not promoted. On an `off` session type `/codemode` in the TUI
+(or start with `--codemode`) to toggle the same stage-only ninth tool for the current session:
+`/codemode on|off` also works, the frozen system prompt and saved header stay the `off` ones (the
+tool's own description says when to use it), the declared tool list changes (one prompt-cache
+reset), and resuming replays the last toggle. `codemode.mode` `on`/`mixed` still pin their own
+surfaces at process start and refuse the toggle.
 
 The model sees exactly two tools: `codemode` and `web`. Everything else — `read`, `search`, `ls`,
 `shell`, `mcp` and the staged `tools.stageWrite`/`tools.stageEdit` methods — is reachable only from
@@ -329,7 +338,13 @@ per scenario):
 | small read-only join | **1.25** [1.14, 1.38] — 25% dearer, established |
 
 Read that as the design constraint, not a footnote: a program pays for itself when it replaces many
-calls and costs more when it is larger than the work. On general tasks (the
+calls and costs more when it is larger than the work. A second predeclared campaign measured the
+fixed `mixed` surface (the ninth tool always present) against `off` over 380 sessions ($3.59):
+self-selection worked — 91% of solved bulk runs used it and 91% of triage solves did not — but bulk
+landed at 0.77 [0.67, 0.89], missing the pinned `Hi < 0.85` bar, and triage paid 1.13
+[1.01, 1.28] even when it never called the tool. The gate failed, which is why the ninth tool is an
+explicit `/codemode` toggle instead of a default (`test/evals/codemode-campaign/MIXED-RESULT.md`).
+On general tasks (the
 [2026-12-17 Terminal-Bench 2.0 comparison](https://github.com/adeotek/coding-agent-bench/blob/main/docs/bench-2026-12-17-codemode-comparison.md),
 25 scoreable cells × 3 attempts on `opencode-go/deepseek-v4.1-flash`), `codemode` on vs off showed no
 measurable difference in solve rate (85.3% vs 81.3%, 95% CI −1.3…+9.4, McNemar p = 0.50) or speed

@@ -235,6 +235,53 @@ func TestMixedSurfaceHasNineToolsInOrder(t *testing.T) {
 	}
 }
 
+// StageOnlyCodemode is the single ninth-tool declaration: MixedSurface
+// appends exactly it and the /codemode toggle registers the same bytes, so
+// the two paths to the stage-only tool cannot drift.
+func TestStageOnlyCodemodeIsTheMixedNinth(t *testing.T) {
+	ninth := StageOnlyCodemode().Spec()
+	mixed := MixedSurface()[8].Spec()
+	if ninth.Name != "codemode" || ninth.Description != mixed.Description || string(ninth.Schema) != string(mixed.Schema) {
+		t.Fatalf("StageOnlyCodemode differs from MixedSurface()[8]: %+v vs %+v", ninth, mixed)
+	}
+	if !strings.Contains(ninth.Description, ">5 files") {
+		t.Fatalf("not the stage-only description: %.100s", ninth.Description)
+	}
+}
+
+// Unregister removes a tool's order slot too: toggling codemode off returns
+// the exact eight-tool off surface, and dispatching the removed name is the
+// ordinary unknown-tool error.
+func TestRegistryUnregisterRestoresTheOffSurface(t *testing.T) {
+	r := NewRegistry(Builtins()...)
+	r.Register(StageOnlyCodemode())
+	if got := r.Specs(); len(got) != 9 || got[8].Name != "codemode" {
+		t.Fatalf("registered stage-only tool: %d specs", len(got))
+	}
+	r.Unregister("codemode")
+	got := r.Specs()
+	want := []string{"read", "write", "edit", "shell", "search", "ls", "web", "mcp"}
+	if len(got) != len(want) {
+		t.Fatalf("after Unregister: %d tools, want %d", len(got), len(want))
+	}
+	for i, n := range want {
+		if got[i].Name != n {
+			t.Fatalf("after Unregister [%d] = %q, want %q", i, got[i].Name, n)
+		}
+	}
+	res := r.Run(context.Background(), &Env{}, llm.ToolCall{Name: "codemode", Input: json.RawMessage(`{"program":"return 1"}`)})
+	if !res.IsError || !strings.Contains(res.Content, `unknown tool "codemode"`) {
+		t.Fatalf("removed tool still dispatches: %+v", res)
+	}
+	r.Unregister("nope") // unknown name: a no-op
+	// Re-registering after Unregister appends at the end again (the order slot
+	// is not remembered).
+	r.Register(StageOnlyCodemode())
+	if specs := r.Specs(); len(specs) != 9 || specs[8].Name != "codemode" {
+		t.Fatalf("re-registered tool order: %v", specs)
+	}
+}
+
 // Mixed mode's stage-only tool: `lane` is an unknown property, every live
 // capability refuses before any lane runs (naming the direct tool and leaving
 // a refused display block), and the stage-only API works and advances the

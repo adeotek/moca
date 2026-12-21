@@ -615,3 +615,186 @@ func TestMixedSteerStopsCodemodeProgram(t *testing.T) {
 		t.Fatalf("the skipped sibling must get a factual result, not silence: %q", results[1])
 	}
 }
+
+// The runtime toggle (Branch 3C): --codemode starts a codemode.mode off
+// session with the stage-only ninth tool active while the frozen off prompt
+// and header surface stay off, and a codemode_toggle entry records the state
+// for resume (§4).
+func TestCodemodeToggleStartKeepsTheOffPromptAndAddsTheNinthTool(t *testing.T) {
+	s := newScript(t, textTurn("ok"))
+	a, _, _ := startWith(t, s, 40, "", "", func(o *StartOptions) { o.Codemode = true })
+	defer a.Session().Close()
+	want := []string{"read", "write", "edit", "shell", "search", "ls", "web", "mcp", "codemode"}
+	specs := a.opts.Tools.Specs()
+	if len(specs) != len(want) {
+		t.Fatalf("toggled start declared %d tools, want %d: %v", len(specs), len(want), specs)
+	}
+	for i, n := range want {
+		if specs[i].Name != n {
+			t.Fatalf("toggled[%d] = %q, want %q", i, specs[i].Name, n)
+		}
+	}
+	if strings.Contains(a.opts.System, "codemode") || strings.Contains(a.opts.System, "Tool routing") {
+		t.Fatalf("a toggled off session must keep the frozen off prompt: %.200s", a.opts.System)
+	}
+	if a.codemode || !a.hasCodemode() {
+		t.Fatalf("toggled flags: codemode=%v hasCodemode=%v, want false/true", a.codemode, a.hasCodemode())
+	}
+	if on, fixed := a.Codemode(); !on || fixed {
+		t.Fatalf("Codemode() = %v/%v, want on and not fixed", on, fixed)
+	}
+	if a.opts.Env.Interrupt == nil {
+		t.Fatal("the toggled session must wire the admission barrier")
+	}
+	b, err := os.ReadFile(a.Session().Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(strings.SplitN(string(b), "\n", 2)[0], "codemodeSurface") {
+		t.Fatal("a toggled off-config session must not freeze a codemode surface in the header")
+	}
+	entries, err := session.ReadFile(a.Session().Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if on, ok := session.LatestCodemodeToggle(entries); !ok || !on {
+		t.Fatalf("LatestCodemodeToggle = %v/%v, want the --codemode entry on", on, ok)
+	}
+}
+
+// /codemode toggles between runs: the declared tools flip between the eight
+// builtins and the nine-tool mixed declaration, the codemode mechanics
+// (journal, barrier) follow, and a real stage-only program lands its file.
+func TestSetCodemodeTogglesToolsAndRunsAStageProgram(t *testing.T) {
+	s := newScript(t,
+		toolTurn([2]string{"codemode", `{"program":"await tools.stageWrite({path:\"toggled.txt\", content:\"hi\\n\"}); return 1;"}`}),
+		textTurn("done"))
+	a, work, _ := startWith(t, s, 40, "", "")
+	defer a.Session().Close()
+	if on, fixed := a.Codemode(); on || fixed {
+		t.Fatalf("off start: Codemode() = %v/%v, want off and not fixed", on, fixed)
+	}
+	if err := a.SetCodemode(true); err != nil {
+		t.Fatal(err)
+	}
+	if on, fixed := a.Codemode(); !on || fixed {
+		t.Fatalf("after SetCodemode(true): Codemode() = %v/%v", on, fixed)
+	}
+	if specs := a.opts.Tools.Specs(); len(specs) != 9 || specs[8].Name != "codemode" {
+		t.Fatalf("toggled-on specs: %v", specs)
+	}
+	if !a.hasCodemode() || a.opts.Env.Interrupt == nil {
+		t.Fatal("the toggled session must wire the codemode mechanics")
+	}
+	out, err := a.Run(context.Background(), "stage it")
+	if err != nil || out.Text != "done" {
+		t.Fatalf("run: %+v %v", out, err)
+	}
+	if b, err := os.ReadFile(filepath.Join(work, "toggled.txt")); err != nil || string(b) != "hi\n" {
+		t.Fatalf("toggled.txt = %q / %v, want the staged write landed", b, err)
+	}
+	if err := a.SetCodemode(false); err != nil {
+		t.Fatal(err)
+	}
+	if specs := a.opts.Tools.Specs(); len(specs) != 8 || specs[0].Name != "read" || specs[7].Name != "mcp" {
+		t.Fatalf("toggled-off specs: %v", specs)
+	}
+	if a.hasCodemode() || a.opts.Env.Interrupt != nil {
+		t.Fatal("toggling off must clear the codemode mechanics")
+	}
+	entries, err := session.ReadFile(a.Session().Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if on, ok := session.LatestCodemodeToggle(entries); !ok || on {
+		t.Fatalf("LatestCodemodeToggle = %v/%v, want the last entry off", on, ok)
+	}
+}
+
+// Resume restores the toggle from the session's latest codemode_toggle entry;
+// the --codemode flag forces it on and records the change, and a config mode
+// (on/mixed) fixes the surface and refuses the runtime toggle.
+func TestCodemodeToggleResumesAndConfigModesRefuse(t *testing.T) {
+	// --codemode start -> resume without the flag restores the toggle on and
+	// keeps the stored off prompt verbatim.
+	s := newScript(t, textTurn("ok"))
+	a, work, _ := startWith(t, s, 40, "", "", func(o *StartOptions) { o.Codemode = true })
+	path, cfg, system := a.Session().Path(), a.opts.Config, a.opts.System
+	if err := a.Session().Close(); err != nil {
+		t.Fatal(err)
+	}
+	b, err := Resume(StartOptions{Config: cfg, Workdir: work, HTTP: s.srv.Client()}, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Session().Close()
+	if on, fixed := b.Codemode(); !on || fixed {
+		t.Fatalf("resumed toggle = %v/%v, want on and not fixed", on, fixed)
+	}
+	if specs := b.opts.Tools.Specs(); len(specs) != 9 || specs[8].Name != "codemode" {
+		t.Fatalf("resumed tool list: %v", specs)
+	}
+	if b.opts.System != system {
+		t.Fatal("resume must keep the stored off prompt verbatim")
+	}
+
+	// A mid-session toggle (no flag) resumes on.
+	s2 := newScript(t, textTurn("ok"))
+	c, work2, _ := startWith(t, s2, 40, "", "")
+	cpath, ccfg := c.Session().Path(), c.opts.Config
+	if err := c.SetCodemode(true); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Session().Close(); err != nil {
+		t.Fatal(err)
+	}
+	d, err := Resume(StartOptions{Config: ccfg, Workdir: work2, HTTP: s2.srv.Client()}, cpath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Session().Close()
+	if on, _ := d.Codemode(); !on {
+		t.Fatal("a mid-session toggle must resume on")
+	}
+
+	// An off session resumed with --codemode is forced on and records it.
+	s3 := newScript(t, textTurn("ok"))
+	e, work3, _ := startWith(t, s3, 40, "", "")
+	epath, ecfg := e.Session().Path(), e.opts.Config
+	if err := e.Session().Close(); err != nil {
+		t.Fatal(err)
+	}
+	f, err := Resume(StartOptions{Config: ecfg, Workdir: work3, HTTP: s3.srv.Client(), Codemode: true}, epath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Session().Close()
+	if on, _ := f.Codemode(); !on {
+		t.Fatal("--codemode on resume must force the toggle on")
+	}
+	entries, err := session.ReadFile(epath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if on, ok := session.LatestCodemodeToggle(entries); !ok || !on {
+		t.Fatal("the forced flag must be recorded for the next resume")
+	}
+
+	// Config on/mixed: the surface is fixed; SetCodemode refuses and changes
+	// nothing.
+	for _, mode := range []string{config.CodemodeOn, config.CodemodeMixed} {
+		sm := newScript(t, textTurn("ok"))
+		g, _, _ := startWith(t, sm, 40, `"codemode":{"mode":"`+mode+`"}`, "")
+		if _, fixed := g.Codemode(); !fixed {
+			t.Fatalf("mode %s: Codemode() must report fixed", mode)
+		}
+		before := len(g.opts.Tools.Specs())
+		if err := g.SetCodemode(false); err == nil || !strings.Contains(err.Error(), "codemode.mode") {
+			t.Fatalf("mode %s: SetCodemode must refuse: %v", mode, err)
+		}
+		if after := len(g.opts.Tools.Specs()); after != before {
+			t.Fatalf("mode %s: a refused toggle changed the tool list %d -> %d", mode, before, after)
+		}
+		g.Session().Close()
+	}
+}

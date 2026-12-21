@@ -675,6 +675,23 @@ func (r *Registry) Register(t Tool) {
 	r.tools[name] = t
 }
 
+// Unregister drops a tool from the registry (its order slot included); an
+// unknown name is a no-op. The codemode toggle uses it to take the stage-only
+// ninth tool back out without rebuilding the registry (which also carries the
+// MCP proxy on an off session).
+func (r *Registry) Unregister(name string) {
+	if _, ok := r.tools[name]; !ok {
+		return
+	}
+	delete(r.tools, name)
+	for i, n := range r.order {
+		if n == name {
+			r.order = append(r.order[:i], r.order[i+1:]...)
+			break
+		}
+	}
+}
+
 func (r *Registry) Specs() []llm.ToolSpec {
 	out := make([]llm.ToolSpec, len(r.order))
 	for i, n := range r.order {

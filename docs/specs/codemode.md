@@ -15,8 +15,11 @@ Windows verification — and does not override it.
 - `off` is the default and preserves the ordinary product byte for byte: the eight tools, their
   order and schemas, the system prompt, the header encoding and old-session resume.
 - `on` is a whole-surface replacement chosen at process start; `mixed` is the ordinary eight-tool
-  surface plus a stage-only ninth `codemode` tool. Both are chosen at process start. There is no
-  per-task switch and no runtime toggle; changing the surface means starting a new moca process.
+  surface plus a stage-only ninth `codemode` tool, also chosen at process start. Changing
+  `codemode.mode` means starting a new moca process. On an `off` session the stage-only ninth tool
+  can be toggled at runtime — `/codemode [on|off]` in the TUI or `--codemode` at start (Branch 3C,
+  2026-12-20) — without touching the frozen off prompt or header surface; see "In-session toggle
+  (Branch 3C)".
 - The mode is not an OS sandbox for the host side. The reactor bounds the interpreter; a live
   program's shell command or MCP call runs with the ordinary tool's authority, policy and approvals.
 - The campaign's finding is part of the contract: codemode is for bulk work, and no general
@@ -121,6 +124,34 @@ degrading. Single-file writes and edits still work, and a trusted yolo batch sti
 names the singleton path and both escapes — run interactively, or trust the workspace and use yolo.
 In `mixed` the same applies to the codemode lane's multi-file batch; direct `write`/`edit` remain
 available under their ordinary policy.
+
+## In-session toggle (Branch 3C, 2026-12-20)
+
+Phase 2 measured the fixed `mixed` surface and failed its predeclared gate (Measurement, "The
+mixed-mode campaign"), so the product answer is Branch 3C: the eight frozen tools remain the
+default and the stage-only ninth tool is a per-session user switch on an `off` configuration.
+
+- **Controls.** `/codemode [on|off]` in the TUI (no argument toggles; between runs, refused while a
+  run or `!` is in progress) and `--codemode` on `moca`, `moca -p` and `moca execute` (starts the
+  session toggled on). `codemode.mode` on/mixed keeps owning its own surface; `/codemode` there
+  prints which config mode controls it and `SetCodemode` refuses.
+- **What changes.** Toggling on registers `tools.StageOnlyCodemode()` (byte-identical to
+  `MixedSurface()[8]`) on the eight-tool registry — nine declared tools, builtin order, codemode
+  last — sets the session's mechanics to the mixed lane (changeset journal, admission barrier,
+  fsync rule, stage-only dispatch) and clears them on the way back (`Registry.Unregister`).
+- **What does not change.** The frozen system prompt stays the `off` template byte for byte and the
+  session header freezes no `codemodeSurface` key: the mode-on/mixed prompt variants belong to the
+  config modes. The ninth tool's own frozen ≤ 512-byte description carries the routing boundary and
+  the stage-only API. The declared tool list changes, so the next request is one prompt-cache reset
+  (the TUI says so after toggling).
+- **Resume.** Each toggle appends a metadata-only `codemode_toggle` pre-conversation entry
+  (`{on}`); resume restores the latest entry's state (`session.LatestCodemodeToggle`), `--codemode`
+  on resume forces it on and records the change, and `--codemode` on a fresh start records the
+  initial `on`. The 3×3 surface matrix is unchanged. Toggling on a created session probes verified
+  exclusive journal ownership like a mixed start; a deferred session checks on its first codemode
+  Begin.
+- **Scope.** The toggle is a TUI/`-p`/`execute` control; ACP sessions still choose their surface
+  with `codemode.mode`.
 
 ## Guest API
 
@@ -668,6 +699,23 @@ flat, and every task was solved. Nothing here argues for weakening the journal, 
 licenses the claim that fsync is free — the price is smaller than the noise measured in. Total spend
 on this line was **$9.6721 of $30** ($6.6604 campaign + $3.0116 measurement).
 
+**The mixed-mode campaign (Phase 2, 2026-12-20).** A second predeclared campaign compared `off`
+against `mixed` (the fixed nine-tool stage-only surface; `manifest-mixed.json`, 70 runs/arm on
+`v4-bulk` and `v4-triage`, 10/arm on five everyday scenarios, 380 sessions, one look, $10 ceiling,
+Option I ACP transport answering real `session/request_permission` with `allow-once`). **380/380,
+361 passes, $3.5887.** Gate disposition: `v4-bulk` tokens/solved 0.77 [0.67, 0.89] — Hi 0.89 ≥ 0.85
+and unpinned (need 78 vs 70) — **FAIL**; `v4-triage` Point 1.13 [1.01, 1.28] > 1.05 despite 91.4 % of
+solved runs using direct tools only — **FAIL**; everyday aggregate 0.87 [0.78, 0.95] with passes
+42→44 (leans on `vague` 2→4) — PASS; mechanism PASS (90.8 % of solved mixed bulk runs used
+`codemode`, 59/65 recorded a confirmed multi-target commit followed by `verify.py`); zero vetoes PASS
+(0 leak hits; all 190 off transcripts carry no surface and no codemode call; all 190 mixed
+transcripts carry `mixed-stage-surface/1`). Self-selection worked (bulk 90.8 %, triage 8.6 %,
+everyday 0 %) — the failures were the strict bulk bound and a +13 % triage tax paid even by
+direct-only runs, i.e. the always-present ninth schema/prompt. The gate therefore failed and the
+Phase 3 fork chose Branch 3C (the in-session toggle above); full write-up
+`test/evals/codemode-campaign/MIXED-RESULT.md`, aggregates and ledger under
+`test/evals/codemode-campaign/records/mixed-r1-*`.
+
 ## Windows verification
 
 The file-locking and containment contracts were verified on a native Windows host (v0.8.5-37,
@@ -854,9 +902,10 @@ The decisions the next campaign needs, with their proposed answers:
 
 A mixed session shipped on 2026-12-20 with the third mode value and its prompt template; off stays
 byte-for-byte, and `mixed` keeps off's donor-key refusals and carries the journal and stage lane
-like `on`. Its measurement is still to be run: the next campaign must publish the self-selection
-share — of the runs that solved, the fraction that used codemode at least once — plus surface
-churn and first-write choice, whatever they say. B's triggers, if it is built, would be evaluated after a completed tool batch: at least
+like `on`. Its measurement ran on 2026-12-20 and failed the predeclared gate (Measurement, "The
+mixed-mode campaign"; self-selection share, surface churn and first-write choice are in
+`test/evals/codemode-campaign/MIXED-RESULT.md`), so Branch 3C shipped the user-invoked toggle
+instead ("In-session toggle (Branch 3C)"). B's triggers, if it is built, would be evaluated after a completed tool batch: at least
 eight successful direct calls of one kind, or a `search`/`ls` result of 40 or more, or at least six
 `edit`/`write` calls to paths sharing a directory prefix; promotion would be seam-tested and pinned
 to exactly one cache reset.
@@ -921,8 +970,8 @@ Hermetic gates, no key and no network, with a build first:
   from), separate from the 17-leg codemode rehearsal.
 
 The campaign records under `test/evals/codemode-campaign/` — `README.md`, `WORKORDER.md`,
-`ROUND1.md`, `ROUND2.md`, `ROUND3-JOURNAL.md`, `manifest.json`, `records/` — are evidence, not
-gates. They were written before and after the runs they describe and are retained unchanged; the
+`ROUND1.md`, `ROUND2.md`, `ROUND3-JOURNAL.md`, `MIXED-RESULT.md`, `manifest.json`,
+`manifest-mixed.json`, `analyze_mixed.py`, `records/` — are evidence, not gates. They were written before and after the runs they describe and are retained unchanged; the
 validator checks the frozen manifest shape only and never approves spend.
 
 ## History

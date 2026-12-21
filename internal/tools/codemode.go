@@ -96,8 +96,13 @@ func CodemodeSurface() []Tool { return []Tool{codemodeTool{}, webTool{}} }
 // MixedSurface is the mixed-mode declaration: the eight frozen builtins in
 // their own order, then the stage-only codemode tool as the ninth (§2).
 func MixedSurface() []Tool {
-	return append(Builtins(), codemodeTool{stageOnly: true})
+	return append(Builtins(), StageOnlyCodemode())
 }
+
+// StageOnlyCodemode is the ninth tool MixedSurface appends and the runtime
+// /codemode toggle registers on an otherwise off registry: the stage-only
+// codemode declaration, byte-identical to MixedSurface()[8].
+func StageOnlyCodemode() Tool { return codemodeTool{stageOnly: true} }
 
 func (t codemodeTool) Spec() llm.ToolSpec {
 	if t.stageOnly {

@@ -1,6 +1,12 @@
 package agent
 
-import "github.com/adeotek/moca/internal/config"
+import (
+	"fmt"
+
+	"github.com/adeotek/moca/internal/config"
+	"github.com/adeotek/moca/internal/session"
+	"github.com/adeotek/moca/internal/tools"
+)
 
 // codemodeSurfaceV1 is the frozen surface a mode-on session records in its
 // header (§2). It is separate from Header.Mode (which is the permission mode)
@@ -45,4 +51,51 @@ func modeForSurface(s string) string {
 // selector stays a.codemode (exclusive on only).
 func (a *Agent) hasCodemode() bool {
 	return a.codemodeMode == config.CodemodeOn || a.codemodeMode == config.CodemodeMixed
+}
+
+// Codemode reports the session's runtime stage-only codemode toggle and
+// whether codemode.mode in the config controls the surface instead (on or
+// mixed). On is meaningful only when fixed is false: on an off session it is
+// the /codemode toggle state.
+func (a *Agent) Codemode() (on, fixed bool) {
+	return a.codemodeToggle, a.opts.Config.CodemodeMode() != config.CodemodeOff
+}
+
+// SetCodemode toggles the stage-only codemode ninth tool between runs on a
+// codemode.mode "off" session (§4). It never changes the frozen system prompt
+// or the header surface: the tool's own description carries the routing
+// boundary, the declared tool list changes (one prompt-cache reset), and a
+// codemode_toggle entry records the state resume restores. Toggling on needs
+// the same verified exclusive changeset-journal ownership a mixed start
+// probes; a session whose file does not exist yet (deferred) checks on its
+// first codemode Begin instead.
+func (a *Agent) SetCodemode(on bool) error {
+	if mode := a.opts.Config.CodemodeMode(); mode != config.CodemodeOff {
+		return fmt.Errorf("codemode is controlled by codemode.mode %q in the config", mode)
+	}
+	if on == a.codemodeToggle {
+		return nil
+	}
+	if on {
+		if a.opts.Session != nil && a.opts.Session.Created() {
+			if err := session.ProbeJournalOwnership(a.opts.Session.Path()); err != nil {
+				return fmt.Errorf("codemode needs verified exclusive changeset-journal ownership: %w", err)
+			}
+		}
+		a.opts.Tools.Register(tools.StageOnlyCodemode())
+		a.codemodeMode = config.CodemodeMixed
+		a.codemodeToggle = true
+		if a.opts.Env != nil {
+			a.opts.Env.Interrupt = a.interrupt
+		}
+	} else {
+		a.opts.Tools.Unregister("codemode")
+		a.codemodeMode = config.CodemodeOff
+		a.codemodeToggle = false
+		if a.opts.Env != nil {
+			a.opts.Env.Interrupt = nil
+		}
+	}
+	a.append(session.Entry{Type: session.TypeCodemodeToggle, CodemodeToggle: &session.CodemodeToggle{On: on}})
+	return nil
 }

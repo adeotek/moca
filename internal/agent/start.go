@@ -41,6 +41,10 @@ type StartOptions struct {
 	Trusted bool
 	Mode    PermMode // default | auto | yolo (the plan's Defaults first, then this)
 	Plan    bool
+	// Codemode starts the session with the stage-only codemode ninth tool
+	// toggled on (--codemode). Ignored when codemode.mode is on or mixed:
+	// those modes already control the surface.
+	Codemode bool
 	// DeferSession keeps the session file off the disk until the first
 	// prompt arrives (§8): the interactive TUI sets it, so opening moca and
 	// quitting — or only switching model/mode — leaves no empty session to
@@ -446,7 +450,13 @@ func build(o StartOptions, st *setup, w *session.Writer, system, model string, e
 	// write/edit, so self-managed skills stay available.
 	mode := cfg.CodemodeMode()
 	codemodeOn := mode == config.CodemodeOn
-	hasCodemode := codemodeOn || mode == config.CodemodeMixed
+	// The runtime toggle (/codemode, --codemode) only exists on an off
+	// config: it adds the stage-only ninth tool while the frozen off prompt
+	// and the header surface stay untouched. The latest codemode_toggle entry
+	// is the resumed state; the flag forces it on and records a fresh entry.
+	priorToggle, priorToggleSet := session.LatestCodemodeToggle(prior)
+	toggleOn := mode == config.CodemodeOff && ((priorToggleSet && priorToggle) || o.Codemode)
+	hasCodemode := codemodeOn || mode == config.CodemodeMixed || toggleOn
 	// ConfigFile keeps the session allow away from the file that holds the
 	// permission policy; the ask-write approval resolves it when it asks.
 	env := &tools.Env{
@@ -536,10 +546,10 @@ func build(o StartOptions, st *setup, w *session.Writer, system, model string, e
 	}
 	var reg *tools.Registry
 	var mgr *mcp.Manager
-	switch mode {
-	case config.CodemodeOn:
+	switch {
+	case mode == config.CodemodeOn:
 		reg = tools.NewRegistry(tools.CodemodeSurface()...)
-	case config.CodemodeMixed:
+	case mode == config.CodemodeMixed || toggleOn:
 		reg = tools.NewRegistry(tools.MixedSurface()...)
 	default:
 		reg = tools.NewRegistry(tools.Builtins()...)
@@ -566,13 +576,25 @@ func build(o StartOptions, st *setup, w *session.Writer, system, model string, e
 	if err != nil {
 		return nil, err
 	}
+	if toggleOn {
+		// Config off + toggle on: the mechanics run as mixed (journal, barrier,
+		// fsync, stage lane) while the prompt and header stay off (§4).
+		a.codemodeMode = config.CodemodeMixed
+		a.codemodeToggle = true
+		if a.opts.Env != nil {
+			a.opts.Env.Interrupt = a.interrupt
+		}
+		if o.Codemode && !(priorToggleSet && priorToggle) {
+			a.append(session.Entry{Type: session.TypeCodemodeToggle, CodemodeToggle: &session.CodemodeToggle{On: true}})
+		}
+	}
 	if hasCodemode && prior == nil && w.Created() {
-		// A codemode surface (on or mixed) needs a real, verified exclusive
-		// journal lock before it writes anything. A deferred session has no
-		// materialized transcript yet; its first Begin performs the same check
-		// before the first change (and refuses if it cannot).
+		// A codemode surface (on, mixed, or the runtime toggle) needs a real,
+		// verified exclusive journal lock before it writes anything. A deferred
+		// session has no materialized transcript yet; its first Begin performs
+		// the same check before the first change (and refuses if it cannot).
 		if perr := session.ProbeJournalOwnership(w.Path()); perr != nil {
-			return nil, &StartError{fmt.Errorf("codemode mode is %q, so this session needs verified exclusive changeset-journal ownership: %w", mode, perr)}
+			return nil, &StartError{fmt.Errorf("codemode is active (codemode.mode %q, toggle %v), so this session needs verified exclusive changeset-journal ownership: %w", mode, toggleOn, perr)}
 		}
 	}
 	// The mode and plan never cross: plan rides only on default (a plan

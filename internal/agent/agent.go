@@ -170,8 +170,14 @@ type Agent struct {
 	codemode bool
 	// codemodeMode is the process's resolved switch ("off", "on", "mixed") for
 	// the checks that treat both codemode modes alike (journal, barrier,
-	// fsync, surface) — see hasCodemode.
+	// fsync, surface) — see hasCodemode. A config-off session toggled on
+	// reports "mixed" here: the mechanics follow the stage-only mixed lane
+	// while the frozen off prompt and header surface stay untouched.
 	codemodeMode string
+	// codemodeToggle is the runtime stage-only codemode toggle on a
+	// codemode.mode "off" session (/codemode, --codemode): true while the
+	// ninth tool is registered.
+	codemodeToggle bool
 	// rescueEffort and rescueMaxTokens override the effort and the output ceiling
 	// for exactly one turn: the retry after a truncated reply runs at low at most
 	// (rescueLevel) with a raised ceiling (rescueBudget), so the thought or the

@@ -84,6 +84,19 @@ func Resume(o StartOptions, path string) (*Agent, error) {
 		return nil, fmt.Errorf("%s: session froze codemode surface %q; this build runs codemode.mode %q and declares %q. Resume it with codemode.mode %q or start a new session",
 			filepath.Base(path), h.CodemodeSurface, mode, want, modeForSurface(h.CodemodeSurface))
 	}
+	// The runtime codemode toggle is restored from the transcript (latest
+	// codemode_toggle entry) and the --codemode flag forces it on. The header
+	// surface stays the config's frozen one: an off-prompt session resumes
+	// under codemode.mode off whether or not its toggle is on (§4).
+	toggleOn := false
+	if mode == config.CodemodeOff {
+		if on, ok := session.LatestCodemodeToggle(head); ok {
+			toggleOn = on
+		}
+		if o.Codemode {
+			toggleOn = true
+		}
+	}
 	stored, storedEffort := h.Model, llm.Effort(h.Effort)
 	for _, e := range head {
 		if e.Type == session.TypeModelChange {
@@ -154,10 +167,10 @@ func Resume(o StartOptions, path string) (*Agent, error) {
 	// appends no entry and changes no record. A platform (or a live
 	// peer) that cannot give verified exclusive ownership refuses the resume
 	// — never an unlocked reconciliation.
-	if mode == config.CodemodeOn || mode == config.CodemodeMixed {
+	if mode == config.CodemodeOn || mode == config.CodemodeMixed || toggleOn {
 		if perr := session.ProbeJournalOwnership(path); perr != nil {
 			w.Close()
-			return nil, &StartError{fmt.Errorf("%s: codemode mode is %q, so resume needs verified exclusive changeset-journal ownership: %w", filepath.Base(path), mode, perr)}
+			return nil, &StartError{fmt.Errorf("%s: codemode is active (codemode.mode %q, toggle %v), so resume needs verified exclusive changeset-journal ownership: %w", filepath.Base(path), mode, toggleOn, perr)}
 		}
 	}
 	// Journal reconciliation runs before generic Repair in every mode, under
