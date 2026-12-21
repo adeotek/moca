@@ -296,9 +296,9 @@ func TestTrimPartialLineTruncatesNonEntryJSONTails(t *testing.T) {
 	}
 }
 
-// preConversation metadata: a codemode toggle before the first prompt is
+// Legacy decode tolerance: a codemode_toggle entry before the first prompt is
 // buffered like a model/mode switch — it does not materialize a deferred
-// session — and LatestCodemodeToggle reads the newest entry in order.
+// session — and reads back intact in order. No writer emits one any more.
 func TestCodemodeToggleEntryIsPreConversationMetadata(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "sessions")
 	w, err := CreateLazy(dir, Header{Workdir: "/w", Model: "a/b"}, "tog")
@@ -331,14 +331,8 @@ func TestCodemodeToggleEntryIsPreConversationMetadata(t *testing.T) {
 	if len(got) != 4 || got[0].Type != TypeSession || got[1].Type != TypeCodemodeToggle || got[2].ID != msg.ID || got[3].Type != TypeCodemodeToggle {
 		t.Fatalf("entries: %+v", got)
 	}
-	if on, ok := LatestCodemodeToggle(got); !ok || on {
-		t.Fatalf("LatestCodemodeToggle = %v/%v, want the latest (off) toggle", on, ok)
-	}
-	if on, ok := LatestCodemodeToggle(got[:2]); !ok || !on {
-		t.Fatalf("LatestCodemodeToggle over the prefix = %v/%v, want on", on, ok)
-	}
-	if _, ok := LatestCodemodeToggle(nil); ok {
-		t.Fatal("no entries must report ok=false")
+	if got[1].CodemodeToggle == nil || !got[1].CodemodeToggle.On || got[3].CodemodeToggle == nil || got[3].CodemodeToggle.On {
+		t.Fatalf("toggle payloads: %+v / %+v", got[1].CodemodeToggle, got[3].CodemodeToggle)
 	}
 }
 

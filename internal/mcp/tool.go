@@ -69,32 +69,41 @@ func errResult(format string, a ...any) tools.Result {
 	return tools.Result{Content: fmt.Sprintf(format, a...), IsError: true}
 }
 
-// mcpCallFact maps an error from the manager's Call to the host fact a nested
-// caller needs. A failure before the request was sent (a start failure, a
-// not-sent write, a rejected expired session) is not_started; a sent request
-// stopped on its deadline, cancelled, or lost with a dead transport may have
-// executed and is outcome_unknown; a server that answered with its own JSON-RPC
-// error completed the invocation (with an error result); anything else is
-// ambiguous, never assumed not to have run.
-func mcpCallFact(err error) tools.MCPFact {
+// mcpFact is one MCP invocation's journal outcome: the host fact the
+// model-facing text cannot carry. Outcome is one of the four tools.Effect*
+// constants and Cause is set only for outcome_unknown ("timeout", "cancelled",
+// "transport" or "host").
+type mcpFact struct {
+	Outcome string
+	Cause   string
+}
+
+// mcpCallFact maps an error from the manager's Call to the journal's effect
+// outcome. A failure before the request was sent (a start failure, a not-sent
+// write, a rejected expired session) is not_started; a sent request stopped on
+// its deadline, cancelled, or lost with a dead transport may have executed and
+// is outcome_unknown; a server that answered with its own JSON-RPC error
+// completed the invocation (with an error result); anything else is ambiguous,
+// never assumed not to have run.
+func mcpCallFact(err error) mcpFact {
 	var ns *notStartedError
 	var te *callTimeoutError
 	var rpc *rpcError
 	switch {
 	case errors.As(err, &ns), errors.Is(err, errNotSent), errors.Is(err, errSessionExpired):
-		return tools.MCPFact{Outcome: tools.EffectNotStarted}
+		return mcpFact{Outcome: tools.EffectNotStarted}
 	case errors.As(err, &te):
-		return tools.MCPFact{Outcome: tools.EffectUnknown, Cause: "timeout"}
+		return mcpFact{Outcome: tools.EffectUnknown, Cause: "timeout"}
 	case errors.Is(err, context.DeadlineExceeded):
-		return tools.MCPFact{Outcome: tools.EffectUnknown, Cause: "timeout"}
+		return mcpFact{Outcome: tools.EffectUnknown, Cause: "timeout"}
 	case errors.Is(err, context.Canceled):
-		return tools.MCPFact{Outcome: tools.EffectUnknown, Cause: "cancelled"}
+		return mcpFact{Outcome: tools.EffectUnknown, Cause: "cancelled"}
 	case errors.Is(err, errTransportDead):
-		return tools.MCPFact{Outcome: tools.EffectUnknown, Cause: "transport"}
+		return mcpFact{Outcome: tools.EffectUnknown, Cause: "transport"}
 	case errors.As(err, &rpc):
-		return tools.MCPFact{Outcome: tools.EffectCompleted}
+		return mcpFact{Outcome: tools.EffectCompleted}
 	}
-	return tools.MCPFact{Outcome: tools.EffectUnknown, Cause: "host"}
+	return mcpFact{Outcome: tools.EffectUnknown, Cause: "host"}
 }
 
 // mcpMaxOutput is the model-facing cap of a call result; the rest spills
@@ -161,11 +170,7 @@ func (p *ProxyTool) Run(ctx context.Context, env *tools.Env, input json.RawMessa
 			a.Server, t.Name, t.Description, isTrue(t.Annotations.ReadOnlyHint), isTrue(t.Annotations.DestructiveHint), schema),
 			Summary: "describe " + a.Server + "/" + a.Tool}
 	case "call":
-		// The codemode live lane listens for the host fact the model-facing
-		// text cannot carry: did the invocation reach the server? A direct
-		// call has no sink, so this changes nothing for it.
-		fact := tools.MCPFact{Outcome: tools.EffectNotStarted}
-		defer func() { tools.ReportMCPFact(ctx, fact) }()
+		fact := mcpFact{Outcome: tools.EffectNotStarted}
 		if a.Server == "" || a.Tool == "" {
 			return errResult("action=call needs server and tool")
 		}
@@ -192,11 +197,9 @@ func (p *ProxyTool) Run(ctx context.Context, env *tools.Env, input json.RawMessa
 			}
 		}
 		// A direct MCP call is an external, unverifiable effect (P6b): it gets
-		// the same content-free journal intent before dispatch and outcome
-		// after that a live-lane call gets. An index read (search/describe)
-		// is not an effect and never reaches this branch. The live lane has
-		// already journaled around its proxy call, so it clears Journal on the
-		// copy it passes and the two never record the same effect twice.
+		// a content-free journal intent before dispatch and the host's outcome
+		// after. An index read (search/describe) is not an effect and never
+		// reaches this branch.
 		var effect *tools.JournalEffect
 		if env.Journal != nil || env.JournalRequired {
 			if env.Journal == nil {
@@ -225,10 +228,6 @@ func (p *ProxyTool) Run(ctx context.Context, env *tools.Env, input json.RawMessa
 				}
 			}()
 		}
-		if err := tools.MCPBeforeDispatch(ctx); err != nil {
-			fact.Outcome = tools.EffectRefused
-			return errResult("%v", err)
-		}
 		res, _, err := p.m.Call(ctx, a.Server, a.Tool, a.Args)
 		if err != nil {
 			fact = mcpCallFact(err)
@@ -253,52 +252,4 @@ func (p *ProxyTool) Run(ctx context.Context, env *tools.Env, input json.RawMessa
 		return tools.Result{Content: out, IsError: res.IsError, Summary: a.Server + "/" + a.Tool}
 	}
 	return errResult("action must be search, describe or call")
-}
-
-// SearchIndex answers the codemode guest's tools.mcp.search through the same
-// index read action=search performs: no approval question belongs to an index
-// read, and a cold start is the manager's own ensure→start handshake (which
-// pauses the active clock itself through tools.PauseActiveClock).
-func (p *ProxyTool) SearchIndex(ctx context.Context, server, query string) ([]tools.MCPHit, error) {
-	hits, _, err := p.m.Search(ctx, query, server)
-	if err != nil {
-		return nil, mcpIndexError(err)
-	}
-	out := make([]tools.MCPHit, 0, len(hits))
-	for _, h := range hits {
-		out = append(out, tools.MCPHit{Server: h.Server, Tool: h.Tool, Description: h.Description})
-	}
-	return out, nil
-}
-
-// DescribeIndex answers tools.mcp.describe through the same manager lookup
-// action=describe performs.
-func (p *ProxyTool) DescribeIndex(ctx context.Context, server, tool string) (tools.MCPToolInfo, error) {
-	t, err := p.m.Describe(ctx, server, tool)
-	if err != nil {
-		return tools.MCPToolInfo{}, mcpIndexError(err)
-	}
-	schema := t.InputSchema
-	if len(schema) > 0 && !json.Valid(schema) {
-		schema = nil
-	}
-	return tools.MCPToolInfo{Server: server, Tool: t.Name, Description: t.Description, InputSchema: schema}, nil
-}
-
-// mcpIndexError types an index read's failure for the codemode lane: the two
-// lookup misses are the guest's invalid arguments, the run's own context keeps
-// its cause, and everything else (a start failure, a transport error) is the
-// host's. The manager's text is carried unchanged.
-func mcpIndexError(err error) error {
-	var us *unknownServerError
-	var ut *unknownToolError
-	switch {
-	case errors.As(err, &us), errors.As(err, &ut):
-		return &tools.MCPIndexError{Class: "invalid_args", Message: err.Error()}
-	case errors.Is(err, context.Canceled):
-		return &tools.MCPIndexError{Class: "cancelled", Message: err.Error()}
-	case errors.Is(err, context.DeadlineExceeded):
-		return &tools.MCPIndexError{Class: "timeout", Message: err.Error()}
-	}
-	return &tools.MCPIndexError{Class: "host", Message: err.Error()}
 }

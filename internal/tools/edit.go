@@ -9,7 +9,6 @@ import (
 	"os"
 	"strings"
 
-	"github.com/adeotek/moca/internal/codemode"
 	"github.com/adeotek/moca/internal/llm"
 )
 
@@ -59,7 +58,7 @@ func (editTool) Run(ctx context.Context, env *Env, input json.RawMessage) Result
 	if err := env.Reads.Check(abs); err != nil {
 		return errorf("%v", err)
 	}
-	f, err := codemode.OpenRegularFile(abs)
+	f, err := openRegularFile(abs)
 	if err != nil {
 		return errorf("%v (edit changes existing files; use write to create one)", err)
 	}

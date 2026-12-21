@@ -150,11 +150,6 @@ func TestToolArgSummary(t *testing.T) {
 		{"search", `{"pattern":"TODO","path":"src"}`, "TODO in src"},
 		{"mcp", `{"action":"call","server":"gh","tool":"issues"}`, "gh/issues"},
 		{"edit", `not json`, ""},
-		// The codemode activity row names the program's lane and size; the
-		// default lane is stage, and a trailing newline is not a line.
-		{"codemode", `{"program":"a\nb\n","lane":"live"}`, "program (live lane, 2 lines)"},
-		{"codemode", `{"program":"return 1"}`, "program (stage lane, 1 line)"},
-		{"codemode", `{"lane":"live"}`, "program (live lane)"},
 	}
 	for _, c := range cases {
 		if got := toolArgSummary(llm.ToolCall{Name: c.name, Input: []byte(c.in)}); got != c.want {
@@ -925,18 +920,18 @@ func TestPagerShowsPendingApproval(t *testing.T) {
 	}
 }
 
-// pagerNavModel holds the three real item shapes `[`/`]` must cross: a live
-// codemode receipt (#1), a thinking block (#2) and a direct edit diff (#3).
+// pagerNavModel holds the three real item shapes `[`/`]` must cross: a shell
+// result (#1), a thinking block (#2) and a direct edit diff (#3).
 func pagerNavModel() *model {
 	m := newTestModel()
-	m.items.AddTool(codemodeCall(), tools.Result{CodemodeDisplay: codemodePagerRecord(), Content: envelopeJSON(`"value":null,"text":["done"],"log":["l1"],"calls":2,"ms":28}`)}, m.width)
+	m.items.AddTool(llm.ToolCall{Name: "shell"}, tools.Result{Summary: "echo hi [exit 0]", Detail: "hello\n"})
 	m.items.AddThinking("the reasoning", 0)
-	m.items.AddTool(llm.ToolCall{Name: "edit"}, tools.Result{Summary: "a.go [+2 −2]", Detail: "--- a/a.go\n+++ b/a.go\n@@ -1 +1 @@\n-old\n+new\n"}, m.width)
+	m.items.AddTool(llm.ToolCall{Name: "edit"}, tools.Result{Summary: "a.go [+2 −2]", Detail: "--- a/a.go\n+++ b/a.go\n@@ -1 +1 @@\n-old\n+new\n"})
 	return m
 }
 
 const (
-	navCodemodeTitle = "#1 · codemode · live · partial · 28ms"
+	navShellTitle    = "#1 · shell echo hi [exit 0]"
 	navThinkingTitle = "#2 · thinking 1 line"
 	navEditTitle     = "#3 · edit a.go [+2 −2]"
 )
@@ -951,9 +946,9 @@ func pagerTitle(m *model) string {
 
 // In the pager, `[` is the older item and `]` the newer one: the neighbours are
 // resolved through the numbered Items at keypress time, so /show, ctrl+o and
-// alt+t all land on a list they can walk — including back onto the codemode
-// receipt's Task-2 receipt body. A boundary, a single item, an unnumbered
-// approval pager and an active search are no-ops with the view intact.
+// alt+t all land on a list they can walk — including back onto the first
+// item's stored body. A boundary, a single item, an unnumbered approval pager
+// and an active search are no-ops with the view intact.
 func TestPagerAdjacentItems(t *testing.T) {
 	m := pagerNavModel()
 	m.input.SetBuffer("/show 2")
@@ -964,12 +959,11 @@ func TestPagerAdjacentItems(t *testing.T) {
 		t.Fatalf("/show 2 opens the thinking item: %q", pagerTitle(m))
 	}
 	m.Update(key("["))
-	if got := pagerTitle(m); got != navCodemodeTitle {
-		t.Fatalf("[ walks back to the codemode item: %q", got)
+	if got := pagerTitle(m); got != navShellTitle {
+		t.Fatalf("[ walks back to the first item: %q", got)
 	}
-	if body := m.pager.vp.GetContent(); !strings.Contains(body, "command: go test ./... 2>&1 | tail -5") ||
-		!strings.Contains(body, "program return:") {
-		t.Fatalf("the codemode receipt body is the Task-2 one:\n%s", body)
+	if body := m.pager.vp.GetContent(); !strings.Contains(body, "hello") {
+		t.Fatalf("the first item pages its stored body:\n%s", body)
 	}
 	m.Update(key("]"))
 	if got := pagerTitle(m); got != navThinkingTitle {
@@ -1003,16 +997,16 @@ func TestPagerAdjacentItems(t *testing.T) {
 		t.Fatalf("alt+t opens the thinking item: %q", got)
 	}
 	m.Update(key("["))
-	if got := pagerTitle(m); got != navCodemodeTitle {
-		t.Fatalf("alt+t then [ reaches the codemode item: %q", got)
+	if got := pagerTitle(m); got != navShellTitle {
+		t.Fatalf("alt+t then [ reaches the first item: %q", got)
 	}
 	m.Update(key("["))
-	if got := pagerTitle(m); got != navCodemodeTitle {
+	if got := pagerTitle(m); got != navShellTitle {
 		t.Fatalf("[ on the first item is a no-op: %q", got)
 	}
 
 	// An item appended while the pager is open becomes reachable.
-	m.items.AddTool(llm.ToolCall{Name: "read"}, tools.Result{Summary: "b.go", Detail: "package b\n"}, m.width)
+	m.items.AddTool(llm.ToolCall{Name: "read"}, tools.Result{Summary: "b.go", Detail: "package b\n"})
 	m.Update(key("]"))
 	m.Update(key("]"))
 	m.Update(key("]"))
@@ -1416,141 +1410,26 @@ func TestReplayRepairedCrashKeepsEachUseOnItsOwnResult(t *testing.T) {
 	}
 }
 
-// A replayed codemode item shows the stored receipt's facts plus the not-saved
-// notice, and its row says the same thing (V3-12, V4-2).
-func TestReplayCodemodeReceipt(t *testing.T) {
-	envelope := envelopeJSON(`"value":{"n":1},"text":["done"],"calls":2,"ms":28,`) +
-		`"applied":[{"path":"config.go","bytes":120,"sha256":"ab","created":false}]}`
+// A historical codemode call replays as a generic tool row: its stored
+// content is the body and the row names the call alone — no receipt facts are
+// reconstructed.
+func TestReplayLegacyCodemodeRendersAsGenericRow(t *testing.T) {
+	env := `{"version":1,"text":["done"],"calls":2,"ms":28,"value":null}`
 	calls := []llm.ToolCall{{ID: "cm1", Name: "codemode", Input: []byte(`{"program":"return 1","lane":"stage"}`)}}
-	msgs := replayMessages(calls, []llm.ToolResult{{CallID: "cm1", Content: envelope}})
+	msgs := replayMessages(calls, []llm.ToolResult{{CallID: "cm1", Content: env}})
 	m := newTestModel()
 	out, _ := simulate(m, m.replay(msgs, 3, nil))
 	out = ansi.Strip(out)
-	if !strings.Contains(out, "▸ #1 codemode · receipt only (2 calls, 28ms)") {
+	if !strings.Contains(out, "▸ #1 codemode") || strings.Contains(out, "receipt only") {
 		t.Fatalf("replay row: %q", out)
 	}
 	it, ok := m.items.Get(1)
-	if !ok || it.Display != nil || it.Failed {
-		t.Fatalf("a replayed call has no live record or outer status: %+v", it)
+	if !ok || it.Body != env {
+		t.Fatalf("the stored content is the body: %+v", it)
 	}
-	for _, want := range []string{"status: ok", "calls: 2", "elapsed: 28ms", "applied: config.go", "Full command details were not saved."} {
-		if !strings.Contains(it.Body, want) {
-			t.Errorf("receipt body lacks %q:\n%s", want, it.Body)
-		}
-	}
-	// The pager pages the receipt, not the raw envelope JSON.
 	m.openPager(it)
-	if got := m.pager.vp.GetContent(); got != it.Body {
-		t.Fatalf("pager body = receipt body:\n%s", got)
-	}
-}
-
-// A missing, malformed or older receipt says so instead of inventing facts.
-func TestReplayCodemodeReceiptUnavailable(t *testing.T) {
-	calls := []llm.ToolCall{{ID: "cm1", Name: "codemode", Input: []byte(`{"program":"x","lane":"live"}`)}}
-	for _, c := range []struct {
-		name    string
-		results []llm.ToolResult
-	}{
-		{"missing", nil},
-		{"malformed", []llm.ToolResult{{CallID: "cm1", Content: `{"version":1,`}}},
-		{"older", []llm.ToolResult{{CallID: "cm1", Content: `{"status":"error","message":"boom"}`}}},
-		{"older version", []llm.ToolResult{{CallID: "cm1", Content: fmt.Sprintf(`{"version":%d,"status":"failed","message":"boom"}`, tools.CodemodeEnvelopeVersion-1)}}},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			m := newTestModel()
-			out, _ := simulate(m, m.replay(replayMessages(calls, c.results), 3, nil))
-			if !strings.Contains(ansi.Strip(out), "codemode · receipt only (details unavailable)") {
-				t.Fatalf("row: %q", ansi.Strip(out))
-			}
-			if it, _ := m.items.Get(1); it.Body != "details unavailable" {
-				t.Fatalf("body: %q", it.Body)
-			}
-		})
-	}
-}
-
-// An envelope whose effect ledger carries an outcome_unknown replays as the
-// ambiguity it is: the status is never a bare ok, the content-free ledger row
-// names the op and the cause with the "may have run" sentence, and the
-// one-line tail carries it too (a collapsed item shows only that row).
-func TestReplayCodemodeReceiptUnknownEffect(t *testing.T) {
-	envelope := envelopeJSON(`"value":null,"text":[],"calls":1,"ms":42,`) +
-		`"effects":[{"seq":1,"op":"shell","outcome":"outcome_unknown","cause":"timeout"}]}`
-	calls := []llm.ToolCall{{ID: "cm1", Name: "codemode", Input: []byte(`{"program":"x","lane":"live"}`)}}
-	m := newTestModel()
-	mlsgs := replayMessages(calls, []llm.ToolResult{{CallID: "cm1", Content: envelope}})
-	out, _ := simulate(m, m.replay(mlsgs, 3, nil))
-	it, ok := m.items.Get(1)
-	if !ok {
-		t.Fatal("no replayed item")
-	}
-	for _, want := range []string{
-		"status: ok (1 effect outcome unknown)",
-		"effects:",
-		"effect 1: shell outcome unknown (cause timeout)",
-		"it may have run",
-	} {
-		if !strings.Contains(it.Body, want) {
-			t.Errorf("receipt body lacks %q:\n%s", want, it.Body)
-		}
-	}
-	if strings.Contains(it.Body, "status: ok\n") {
-		t.Errorf("the status line is a bare ok over an unknown effect:\n%s", it.Body)
-	}
-	if !strings.Contains(ansi.Strip(out), "1 effect unknown") {
-		t.Errorf("the replayed row must carry the ambiguity: %q", ansi.Strip(out))
-	}
-}
-
-// A crash-recovered call's stored content is the journal's plain-text receipt,
-// not an envelope. It is the only durable fact about that call and it carries
-// the safety sentence, so the replay pages it — a versioned-but-unreadable
-// payload stays "details unavailable", prose does not.
-func TestReplayCodemodeRecoveredReceipt(t *testing.T) {
-	const receipt = "moca restarted before this call's result was recorded. Its command left a journal: " +
-		"0 completed, 0 refused, 0 not started, 1 outcome unknown.\n" +
-		"- outcome unknown: shell (effect 1, cause timeout) — it may have run; check its effects before continuing\n" +
-		"No command was re-executed or retried: an unknown outcome is not evidence that a command did not run."
-	calls := []llm.ToolCall{{ID: "cm1", Name: "codemode", Input: []byte(`{"program":"x","lane":"live"}`)}}
-	m := newTestModel()
-	mlsgs := replayMessages(calls, []llm.ToolResult{{CallID: "cm1", Content: receipt}})
-	out, _ := simulate(m, m.replay(mlsgs, 3, nil))
-	it, ok := m.items.Get(1)
-	if !ok {
-		t.Fatal("no replayed item")
-	}
-	if !strings.HasPrefix(it.Body, "recovered receipt:") || !strings.Contains(it.Body, "it may have run") {
-		t.Fatalf("the recovered receipt must keep its warning:\n%s", it.Body)
-	}
-	if strings.Contains(it.Body, "details unavailable") {
-		t.Fatalf("a plain receipt is not unreadable:\n%s", it.Body)
-	}
-	if !strings.Contains(ansi.Strip(out), "codemode · receipt only (recovered)") {
-		t.Fatalf("row: %q", ansi.Strip(out))
-	}
-}
-
-// Plain prose is not a crash receipt. A call refused before the guest ran (an
-// invalid argument list) answers with a plain error string, and a recovered
-// panic answers with one too: neither may be paged as `recovered receipt:`,
-// which claims moca restarted and left a journal. They keep the unavailable
-// wording; only the recovery path's own opening sentence is paged as written.
-func TestReplayCodemodePlainErrorIsNotARecoveredReceipt(t *testing.T) {
-	for _, content := range []string{
-		`invalid arguments for codemode: json: cannot unmarshal string into Go value of type codemode.Input`,
-		`internal error in codemode: runtime error: index out of range — this is a moca bug, not your input`,
-		`{"version":1,"status":"failed"`,
-	} {
-		if isPlainReceipt(content) {
-			t.Fatalf("isPlainReceipt(%q) = true", content)
-		}
-		if got := codemodeReceiptBody(content); got != "details unavailable" {
-			t.Fatalf("codemodeReceiptBody(%q) = %q, want the unavailable wording", content, got)
-		}
-		if got := codemodeReceiptRow(content); got != "· receipt only (details unavailable)" {
-			t.Fatalf("codemodeReceiptRow(%q) = %q", content, got)
-		}
+	if got := m.pager.vp.GetContent(); got != env {
+		t.Fatalf("pager body = stored content:\n%s", got)
 	}
 }
 
@@ -1704,7 +1583,7 @@ func probeComposerRow(t *testing.T, id, k string) {
 		}
 	case "pagerThinking":
 		m.items.AddThinking("one", 0)
-		m.items.AddTool(llm.ToolCall{Name: "read"}, tools.Result{Summary: "x"}, m.width)
+		m.items.AddTool(llm.ToolCall{Name: "read"}, tools.Result{Summary: "x"})
 		m.Update(keyFrom(t, k))
 		if m.pager == nil || m.pager.n != 1 {
 			t.Fatalf("%s must open the latest thinking block", k)

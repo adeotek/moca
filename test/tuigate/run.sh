@@ -1,15 +1,13 @@
 #!/usr/bin/env bash
 # TUI gate — drives the built moca TUI in tmux against a scripted provider and
-# asserts the codemode activity, navigation, help, restart and codemode-off
-# contracts end to end (the codemode activity/navigation/help plan, Task 6 —
-# its implementation plan is deleted per the repo rule; `git log -- docs/plans/`
-# keeps it). Hermetic: no key, no rtk on the child's PATH, no network beyond
+# asserts the ordinary 8-tool activity, navigation, help, typing and restart
+# contracts end to end. Hermetic: no key, no rtk on the child's PATH, no network beyond
 # loopback; its tmux calls use a private server (own socket, empty config), so
 # the developer's tmux configuration never applies. Requires tmux (a clear
 # prerequisite failure, never a skip).
 #
 #   make build && bash test/tuigate/run.sh              # every leg
-#   bash test/tuigate/run.sh capture                    # one leg, by name — its probes only
+#   bash test/tuigate/run.sh nav                        # one leg, by name — its probes only
 #   bash test/tuigate/run.sh negative                   # the negative controls
 #
 # The test's own PASS line is required: `go test -run` alone exits 0 when it
@@ -56,8 +54,7 @@ esac
 [ -x "$MOCA" ] || { echo "build moca first: make build (looked for $MOCA)"; exit 2; }
 # A stale binary silently gates the wrong tree: compare bin/moca with the
 # sources, the embedded assets (system prompts, the sample config, the builtin
-# skills, the codemode runtime) and the module files. *_test.go and testdata
-# never enter the binary.
+# skills) and the module files. *_test.go and testdata never enter the binary.
 for d in "$REPO/cmd" "$REPO/internal"; do
   [ -d "$d" ] || { echo "stale-binary check failed: $d is missing" >&2; exit 2; }
 done
@@ -101,8 +98,8 @@ mkdir -p "$GATE_DIR" || { echo "cannot create GATE_DIR: $GATE_DIR" >&2; exit 2; 
 
 LEG="${1:-}"
 case "$LEG" in
-  ""|capture|nav|help|restart|off|negative) ;;
-  *) echo "unknown leg: $LEG (want capture, nav, help, restart, off or negative)" >&2; exit 2 ;;
+  ""|nav|help|typing|restart|negative) ;;
+  *) echo "unknown leg: $LEG (want nav, help, typing, restart or negative)" >&2; exit 2 ;;
 esac
 if [ -n "$LEG" ]; then
   PATTERN="TestTuigate/$LEG"

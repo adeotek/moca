@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/adeotek/moca/internal/session"
-	"github.com/adeotek/moca/internal/tools"
 	"github.com/adeotek/moca/test/wire"
 )
 
@@ -58,22 +57,6 @@ func TestMeterOffSwitch(t *testing.T) {
 		if e.Type == session.TypeToolResult && e.ToolResult != nil && strings.Contains(e.ToolResult.Content, "[meter:") {
 			t.Fatalf("meter off attached a line: %q", e.ToolResult.Content)
 		}
-	}
-}
-
-func TestMeterCodemodePreservesJSON(t *testing.T) {
-	line := "[meter: batch 1/40 · ctx 1.0K/1.0K 100%]"
-	res := tools.AppendNotice(tools.Result{Content: `{"version":1,"value":7}`}, "codemode", "meter", line)
-	var obj map[string]any
-	if err := json.Unmarshal([]byte(res.Content), &obj); err != nil {
-		t.Fatalf("codemode result is no longer valid JSON: %v (%s)", err, res.Content)
-	}
-	if obj["meter"] != line || obj["value"] != float64(7) {
-		t.Fatalf("codemode meter object = %v", obj)
-	}
-	plain := tools.AppendNotice(tools.Result{Content: "ok"}, "ls", "meter", line)
-	if plain.Content != "ok\n"+line {
-		t.Fatalf("plain append = %q", plain.Content)
 	}
 }
 

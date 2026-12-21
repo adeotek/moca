@@ -65,7 +65,7 @@ func (a *Agent) keepaliveWait(d time.Duration) <-chan time.Time {
 }
 
 // startKeepalive refreshes the provider's prompt cache every interval while a
-// blocking shell/codemode call runs. The returned stop aborts the refresher
+// blocking shell call runs. The returned stop aborts the refresher
 // and waits for it; it is always safe to call.
 func (a *Agent) startKeepalive(ctx context.Context) func() {
 	noop := func() {}

@@ -12,7 +12,6 @@ import (
 	"os"
 	"strings"
 
-	"github.com/adeotek/moca/internal/codemode"
 	"github.com/adeotek/moca/internal/llm"
 )
 
@@ -31,7 +30,7 @@ type readTool struct{}
 // the guarded write path (ignore files, a database WAL header, a postimage
 // check) use it so a planted FIFO cannot wedge the tool call.
 func readRegularPrefix(path string, limit int64) ([]byte, error) {
-	f, err := codemode.OpenRegularFile(path)
+	f, err := openRegularFile(path)
 	if err != nil {
 		return nil, err
 	}
@@ -96,7 +95,7 @@ func (readTool) Run(_ context.Context, env *Env, input json.RawMessage) Result {
 		return errorf("%s is %d bytes; too large to read in one call (limit %d MB) — use shell (head/tail) or search",
 			a.Path, fi.Size(), readMaxFileSize>>20)
 	}
-	f, err := codemode.OpenRegularFile(abs)
+	f, err := openRegularFile(abs)
 	if err != nil {
 		return errorf("%v", err)
 	}

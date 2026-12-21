@@ -2,13 +2,12 @@ package tools
 
 // Direct-tool journaling (P6b): every mutating direct call — write, edit,
 // shell, mcp — is journaled in every mode, while a read-only call opens
-// nothing. write/edit record a one-target manifest exactly like a singleton
-// staged apply (begin before the effect, a content-free intent before the
-// commit, a record after the postimage verifies); shell/mcp record a
-// content-free effect intent before dispatch and the host's outcome after.
-// JournalRequired is the agent's per-call switch for a session that could not
-// prove verified exclusive ownership: the call then refuses before its effect
-// instead of running unjournaled.
+// nothing. write/edit record a one-target manifest (begin before the effect,
+// a content-free intent before the commit, a record after the postimage
+// verifies); shell/mcp record a content-free effect intent before dispatch and
+// the host's outcome after. JournalRequired is the agent's per-call switch for
+// a session that could not prove verified exclusive ownership: the call then
+// refuses before its effect instead of running unjournaled.
 
 import (
 	"bytes"
@@ -20,8 +19,6 @@ import (
 	"io/fs"
 	"path/filepath"
 	"strings"
-
-	"github.com/adeotek/moca/internal/codemode"
 )
 
 // IsMutatingTool reports whether a direct tool call can change state outside
@@ -47,13 +44,19 @@ func journalDisplay(env *Env, abs string) string {
 	return filepath.ToSlash(abs)
 }
 
+// sumHex is a whole image's digest for the journal.
+func sumHex(b []byte) string {
+	h := sha256.Sum256(b)
+	return hex.EncodeToString(h[:])
+}
+
 // fileDigest returns the whole-image digest of the existing file at path, or
 // absent=true when there is nothing there. It streams, so a large preimage
 // costs memory only in the hash.
 func fileDigest(path string) (digest string, absent bool, err error) {
 	// Non-blocking open: a FIFO planted at the target must not hang the write
 	// before its regular-file check runs (H-16 class).
-	f, err := codemode.OpenRegularFile(path)
+	f, err := openRegularFile(path)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return "", true, nil

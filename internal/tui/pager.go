@@ -9,8 +9,7 @@ import (
 	"charm.land/bubbles/v2/viewport"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
-
-	"github.com/adeotek/moca/internal/tools"
+	"github.com/charmbracelet/x/ansi"
 )
 
 // pagerModel is the alt-screen view of one item's body (ctrl+o / /show n).
@@ -46,35 +45,14 @@ type pagerModel struct {
 	synced bool
 }
 
-// newPager opens one item's body. A live codemode item resolves its record
-// here and now — the body is built only when the pager opens, never at capture
-// time — so /show and ctrl+o open the identical body from the identical item.
-// Every body is sanitized once before it reaches the viewport (V4-10).
+// newPager opens one item's body. Every body is sanitized once before it
+// reaches the viewport (V4-10).
 //
 // The header carries the item number exactly once: an ordinary item line
 // already reads "mark #N text" (items.go), so the prefix is stripped here and
-// the number redrawn in the header's own form (V4-9); a codemode title is
-// composed with its number by codemodeHeader.
+// the number redrawn in the header's own form (V4-9).
 func newPager(it Item, w, h int, accent string) *pagerModel {
 	title, body := itemTitle(it), it.Body
-	if it.Display != nil {
-		title = codemodeHeader(it.N, it.Display, it.Failed)
-		body = codemodeBody(it.Display)
-		// A call that dispatched operations and then failed carries its
-		// reason only in the envelope, so the receipt leads with it.
-		if facts := tools.CodemodeFailureFacts(it.Body); facts != "" {
-			if body != "" {
-				facts += "\n\n" + body
-			}
-			body = facts
-		}
-		if ret := tools.CodemodeProgramReturn(it.Body); ret != "" {
-			if body != "" {
-				body += "\n"
-			}
-			body += ret
-		}
-	}
 	body = Sanitize(body)
 	// Reasoning and tool output are long prose lines: the shared body viewport
 	// wraps them instead of cutting them off at the right edge (and carries the
@@ -459,4 +437,19 @@ func (p *pagerModel) view(pending bool) string {
 	suffix := p.suffix(pending, width)
 	title := truncEllipsis(p.title, max(1, width-lipgloss.Width(suffix)))
 	return title + dim.Render(suffix) + "\n" + p.vp.View()
+}
+
+// truncEllipsis shortens s to at most cells terminal cells, ending with an
+// ellipsis when anything was cut.
+func truncEllipsis(s string, cells int) string {
+	if cells <= 0 {
+		return ""
+	}
+	if ansi.StringWidth(s) <= cells {
+		return s
+	}
+	if cells == 1 {
+		return "…"
+	}
+	return ansi.Truncate(s, cells-1, "") + "…"
 }

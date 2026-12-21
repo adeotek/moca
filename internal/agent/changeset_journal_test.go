@@ -23,13 +23,6 @@ import (
 	"github.com/adeotek/moca/internal/tools"
 )
 
-// startCodemode starts a mode-on session against the scripted provider.
-func startCodemode(t *testing.T, s *scriptServer) *Agent {
-	t.Helper()
-	a, _, _ := startWith(t, s, 10, `"codemode":{"mode":"on"}`, "")
-	return a
-}
-
 func journalTargetsFor() []session.JournalTarget {
 	return []session.JournalTarget{
 		{Op: "create", Path: "a.txt", Absent: true, Bytes: 4, SHA256: strings.Repeat("a", 64)},
@@ -48,7 +41,7 @@ func crashOnUse(t *testing.T, a *Agent, steps func(*session.Journal)) (string, s
 		t.Fatal(err)
 	}
 	u, err := a.append(session.Entry{Type: session.TypeToolUse,
-		ToolUse: &session.ToolUse{MessageID: m.ID, Call: llm.ToolCall{ID: "call_0", Name: "codemode"}}})
+		ToolUse: &session.ToolUse{MessageID: m.ID, Call: llm.ToolCall{ID: "call_0", Name: "write"}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -62,7 +55,7 @@ func crashOnUse(t *testing.T, a *Agent, steps func(*session.Journal)) (string, s
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := j.Begin(u.ID, session.ToolUseOrdinal(entries, u.ID), journalTargetsFor(), "codemode"); err != nil {
+	if err := j.Begin(u.ID, session.ToolUseOrdinal(entries, u.ID), journalTargetsFor(), ""); err != nil {
 		t.Fatal(err)
 	}
 	if steps != nil {
@@ -72,11 +65,6 @@ func crashOnUse(t *testing.T, a *Agent, steps func(*session.Journal)) (string, s
 		t.Fatal(err)
 	}
 	return path, u.ID
-}
-
-func resumeCodemode(t *testing.T, a *Agent, s *scriptServer, path string) (*Agent, error) {
-	t.Helper()
-	return Resume(StartOptions{Config: a.opts.Config, Workdir: session.WorkdirOf(path), HTTP: s.srv.Client()}, path)
 }
 
 func toolResultsFor(t *testing.T, path, callID string) []session.Entry {
@@ -96,17 +84,18 @@ func toolResultsFor(t *testing.T, path, callID string) []session.Entry {
 
 // A crash after begin and before any write is not "untouched": every row is
 // not started, one factual result is appended, nothing is re-executed, and a
-// second resume appends nothing more.
+// second resume appends nothing more. A journal written before the tool field
+// existed (tool "") keeps the legacy wording.
 func TestResumeJournalsABeginOnlyBatchAsNotStarted(t *testing.T) {
 	s := newScript(t)
-	a := startCodemode(t, s)
+	a := startOff(t, s)
 	note := filepath.Join(a.Workdir(), "note.txt")
 	if err := os.WriteFile(note, []byte("old\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	path, _ := crashOnUse(t, a, nil)
 
-	b, err := resumeCodemode(t, a, s, path)
+	b, err := resumeOff(t, a, s, path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,7 +121,7 @@ func TestResumeJournalsABeginOnlyBatchAsNotStarted(t *testing.T) {
 	}
 	// Repeated resume: one result, not two.
 	b.Session().Close()
-	c, err := resumeCodemode(t, a, s, path)
+	c, err := resumeOff(t, a, s, path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -146,7 +135,7 @@ func TestResumeJournalsABeginOnlyBatchAsNotStarted(t *testing.T) {
 // following targets are not started, and recovery writes nothing.
 func TestResumeJournalsALostRecordAsUnknown(t *testing.T) {
 	s := newScript(t)
-	a := startCodemode(t, s)
+	a := startOff(t, s)
 	path, _ := crashOnUse(t, a, func(j *session.Journal) {
 		_ = j.Intent(session.JournalTarget{Op: "create", Path: "a.txt", Absent: true})
 		_ = j.Landed(journalTargetsFor()[0])
@@ -157,7 +146,7 @@ func TestResumeJournalsALostRecordAsUnknown(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(a.Workdir(), "a.txt"), []byte("aaaa"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	b, err := resumeCodemode(t, a, s, path)
+	b, err := resumeOff(t, a, s, path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -181,7 +170,7 @@ func TestResumeJournalsALostRecordAsUnknown(t *testing.T) {
 // result on the same occurrence.
 func TestResumeKeepsACommittedResultOnce(t *testing.T) {
 	s := newScript(t)
-	a := startCodemode(t, s)
+	a := startOff(t, s)
 	path, _ := crashOnUse(t, a, func(j *session.Journal) {
 		_ = j.Intent(session.JournalTarget{Op: "create", Path: "a.txt", Absent: true})
 		_ = j.Landed(journalTargetsFor()[0])
@@ -195,7 +184,7 @@ func TestResumeKeepsACommittedResultOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	w.Close()
-	b, err := resumeCodemode(t, a, s, path)
+	b, err := resumeOff(t, a, s, path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -218,7 +207,7 @@ func crashOnLiveUse(t *testing.T, a *Agent, steps func(*session.Journal)) (strin
 		t.Fatal(err)
 	}
 	u, err := a.append(session.Entry{Type: session.TypeToolUse,
-		ToolUse: &session.ToolUse{MessageID: m.ID, Call: llm.ToolCall{ID: "call_0", Name: "codemode"}}})
+		ToolUse: &session.ToolUse{MessageID: m.ID, Call: llm.ToolCall{ID: "call_0", Name: "shell"}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -232,7 +221,7 @@ func crashOnLiveUse(t *testing.T, a *Agent, steps func(*session.Journal)) (strin
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := j.BeginLive(u.ID, session.ToolUseOrdinal(entries, u.ID), "codemode"); err != nil {
+	if err := j.BeginLive(u.ID, session.ToolUseOrdinal(entries, u.ID), ""); err != nil {
 		t.Fatal(err)
 	}
 	if steps != nil {
@@ -248,13 +237,13 @@ func crashOnLiveUse(t *testing.T, a *Agent, steps func(*session.Journal)) (strin
 // factual result that says so and never re-executes it.
 func TestResumeJournalsALiveEffectAsUnknown(t *testing.T) {
 	s := newScript(t)
-	a := startCodemode(t, s)
+	a := startOff(t, s)
 	path, _ := crashOnLiveUse(t, a, func(j *session.Journal) {
 		_ = j.EffectIntent(session.JournalEffect{Seq: 1, Op: "shell"})
 		_ = j.EffectOutcome(session.JournalEffect{Seq: 1, Op: "shell"}, "completed", "")
 		_ = j.EffectIntent(session.JournalEffect{Seq: 2, Op: "shell"})
 	})
-	b, err := resumeCodemode(t, a, s, path)
+	b, err := resumeOff(t, a, s, path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -277,7 +266,7 @@ func TestResumeJournalsALiveEffectAsUnknown(t *testing.T) {
 	}
 	// Repeated resume stays idempotent: still one receipt.
 	b.Session().Close()
-	c, err := resumeCodemode(t, a, s, path)
+	c, err := resumeOff(t, a, s, path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -291,19 +280,19 @@ func TestResumeJournalsALiveEffectAsUnknown(t *testing.T) {
 // and no sidecar appears.
 func TestResumeWithoutAJournalIsClean(t *testing.T) {
 	s := newScript(t)
-	a := startCodemode(t, s)
-	// The start-time ownership probe leaves no sidecar behind.
+	a := startOff(t, s)
+	// Start leaves no sidecar behind.
 	if _, err := os.Stat(session.ChangesetLockPath(a.Session().Path())); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("a read-only on session grew a lock sidecar: %v", err)
+		t.Fatalf("a fresh session grew a lock sidecar: %v", err)
 	}
 	m, _ := a.append(session.Entry{Type: session.TypeMessage, Message: &llm.Message{Role: llm.RoleAssistant}})
 	if _, err := a.append(session.Entry{Type: session.TypeToolUse, ToolUse: &session.ToolUse{MessageID: m.ID,
-		Call: llm.ToolCall{ID: "call_0", Name: "codemode"}}}); err != nil {
+		Call: llm.ToolCall{ID: "call_0", Name: "write"}}}); err != nil {
 		t.Fatal(err)
 	}
 	path := a.Session().Path()
 	a.Session().Close()
-	b, err := resumeCodemode(t, a, s, path)
+	b, err := resumeOff(t, a, s, path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -321,7 +310,7 @@ func TestResumeWithoutAJournalIsClean(t *testing.T) {
 // refuses before repairing, and appends nothing.
 func TestResumeRefusesAHeldJournal(t *testing.T) {
 	s := newScript(t)
-	a := startCodemode(t, s)
+	a := startOff(t, s)
 	path, _ := crashOnUse(t, a, nil)
 	j, err := session.OpenChangesetJournal(path)
 	if err != nil {
@@ -329,7 +318,7 @@ func TestResumeRefusesAHeldJournal(t *testing.T) {
 	}
 	defer j.Close()
 	before, _ := session.ReadFile(path)
-	_, err = resumeCodemode(t, a, s, path)
+	_, err = resumeOff(t, a, s, path)
 	if !errors.Is(err, session.ErrJournalHeld) {
 		t.Fatalf("resume = %v, want ErrJournalHeld", err)
 	}
@@ -343,10 +332,10 @@ func TestResumeRefusesAHeldJournal(t *testing.T) {
 // not hide the unanswered second one.
 func TestResumeRepairsByOccurrence(t *testing.T) {
 	s := newScript(t)
-	a := startCodemode(t, s)
+	a := startOff(t, s)
 	m1, _ := a.append(session.Entry{Type: session.TypeMessage, Message: &llm.Message{Role: llm.RoleAssistant}})
 	if _, err := a.append(session.Entry{Type: session.TypeToolUse, ToolUse: &session.ToolUse{MessageID: m1.ID,
-		Call: llm.ToolCall{ID: "call_0", Name: "codemode"}}}); err != nil {
+		Call: llm.ToolCall{ID: "call_0", Name: "write"}}}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := a.append(session.Entry{Type: session.TypeToolResult, ToolResult: &llm.ToolResult{CallID: "call_0", Content: "first answer"}}); err != nil {
@@ -354,12 +343,12 @@ func TestResumeRepairsByOccurrence(t *testing.T) {
 	}
 	m2, _ := a.append(session.Entry{Type: session.TypeMessage, Message: &llm.Message{Role: llm.RoleAssistant}})
 	if _, err := a.append(session.Entry{Type: session.TypeToolUse, ToolUse: &session.ToolUse{MessageID: m2.ID,
-		Call: llm.ToolCall{ID: "call_0", Name: "codemode"}}}); err != nil {
+		Call: llm.ToolCall{ID: "call_0", Name: "write"}}}); err != nil {
 		t.Fatal(err)
 	}
 	path := a.Session().Path()
 	a.Session().Close()
-	b, err := resumeCodemode(t, a, s, path)
+	b, err := resumeOff(t, a, s, path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -373,24 +362,24 @@ func TestResumeRepairsByOccurrence(t *testing.T) {
 	}
 }
 
-// The live path uses the fsynced append: the result entry is on disk and the
-// journal is retired only afterwards.
-func TestOnModeResultIsSyncedThenRetired(t *testing.T) {
+// The journaled path uses the fsynced append: the result entry is on disk and
+// the journal is retired only afterwards.
+func TestJournaledResultIsSyncedThenRetired(t *testing.T) {
 	s := newScript(t)
-	a := startCodemode(t, s)
+	a := startOff(t, s)
 	m, _ := a.append(session.Entry{Type: session.TypeMessage, Message: &llm.Message{Role: llm.RoleAssistant}})
 	u, _ := a.append(session.Entry{Type: session.TypeToolUse, ToolUse: &session.ToolUse{MessageID: m.ID,
-		Call: llm.ToolCall{ID: "call_0", Name: "codemode"}}})
+		Call: llm.ToolCall{ID: "call_0", Name: "write"}}})
 	path := a.Session().Path()
 	entries, _ := session.ReadFile(path)
 	j, err := session.OpenChangesetJournal(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := j.Begin(u.ID, session.ToolUseOrdinal(entries, u.ID), journalTargetsFor(), "codemode"); err != nil {
+	if err := j.Begin(u.ID, session.ToolUseOrdinal(entries, u.ID), journalTargetsFor(), "write"); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.resultWithJournal(llm.ToolCall{ID: "call_0", Name: "codemode"}, tools.Result{Content: "done"}, j); err != nil {
+	if err := a.resultWithJournal(llm.ToolCall{ID: "call_0", Name: "write"}, tools.Result{Content: "done"}, j); err != nil {
 		t.Fatal(err)
 	}
 	got := toolResultsFor(t, path, "call_0")
@@ -402,13 +391,13 @@ func TestOnModeResultIsSyncedThenRetired(t *testing.T) {
 	}
 }
 
-// P6b: the journal covers every mutating direct tool in every mode. These
-// tests drive the off surface — write, edit, shell and mcp — through the same
-// second-process resume the mode-on tests use, with the crash windows a killed
-// process can leave: after begin (not started), after the effect (unknown),
-// and after the record (confirmed). A torn final line is tolerated in each.
+// P6b: the journal covers every mutating direct tool. These tests drive
+// write, edit, shell and mcp through the second-process resume, with the crash
+// windows a killed process can leave: after begin (not started), after the
+// effect (unknown), and after the record (confirmed). A torn final line is
+// tolerated in each.
 
-// startOff starts a mode-off session against the scripted provider.
+// startOff starts an ordinary 8-tool session against the scripted provider.
 func startOff(t *testing.T, s *scriptServer) *Agent {
 	t.Helper()
 	a, _, _ := startWith(t, s, 10, "", "")
@@ -693,7 +682,7 @@ func TestRecoveredBatchWarningNamesTheInterruptedCall(t *testing.T) {
 			"recovered an interrupted write: 0 confirmed landed, 0 unknown, 0 not started — no write was retried"},
 		{"edit", session.JournalUse{Tool: "edit"},
 			"recovered an interrupted edit: 0 confirmed landed, 0 unknown, 0 not started — no write was retried"},
-		{"codemode", session.JournalUse{Tool: "codemode", Live: true},
+		{"unknown-tool (legacy)", session.JournalUse{Tool: "codemode", Live: true},
 			"recovered an interrupted live program: 0 commands completed, 0 refused, 0 not started, 0 outcome unknown — no command was retried"},
 		{"legacy-live", session.JournalUse{Live: true},
 			"recovered an interrupted live program: 0 commands completed, 0 refused, 0 not started, 0 outcome unknown — no command was retried"},
@@ -711,7 +700,7 @@ func TestRecoveredBatchWarningNamesTheInterruptedCall(t *testing.T) {
 
 // The begin record's tool comes from the outer call name Agent.runTool was
 // given, never from the ops: a direct write and a direct shell each name
-// themselves, so a crash of either cannot be reported as a codemode construct.
+// themselves so a crash receipt names the call the user made.
 func TestRunToolJournalNamesTheOuterCall(t *testing.T) {
 	cases := []struct{ name, args string }{
 		{"write", `{"path":"b.txt","content":"beta\n"}`},
@@ -750,7 +739,7 @@ func TestRunToolJournalNamesTheOuterCall(t *testing.T) {
 }
 
 // A resume of a crashed direct shell call emits the named notice, not the
-// codemode-era "live program" line.
+// legacy "live program" line.
 func TestResumeWarnsWithTheDirectCallName(t *testing.T) {
 	s := newScript(t)
 	a := startOff(t, s)
@@ -1000,11 +989,11 @@ func TestMCPIndexReadsAreNotJournaled(t *testing.T) {
 	}
 }
 
-// L-11 (2): in codemode, a direct read-only `web` call must take the fast path
-// without opening a changeset journal or creating lock/journal sidecars.
-func TestCodemodeDirectWebCallSkipsJournal(t *testing.T) {
+// L-11 (2): a direct read-only `web` call must take the fast path without
+// opening a changeset journal or creating lock/journal sidecars.
+func TestDirectWebCallSkipsJournal(t *testing.T) {
 	s := newScript(t)
-	a := startCodemode(t, s)
+	a := startOff(t, s)
 	defer a.Session().Close()
 	m, err := a.append(session.Entry{Type: session.TypeMessage, Message: &llm.Message{Role: llm.RoleAssistant}})
 	if err != nil {
@@ -1018,12 +1007,12 @@ func TestCodemodeDirectWebCallSkipsJournal(t *testing.T) {
 	_, j := a.runTool(context.Background(), call, use)
 	if j != nil {
 		_ = j.Close()
-		t.Fatal("direct web call in codemode must not open a changeset journal")
+		t.Fatal("direct web call must not open a changeset journal")
 	}
 	path := a.Session().Path()
 	for _, p := range []string{session.ChangesetJournalPath(path), session.ChangesetLockPath(path)} {
 		if _, err := os.Stat(p); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("direct web call in codemode created sidecar %s: %v", p, err)
+			t.Fatalf("direct web call created sidecar %s: %v", p, err)
 		}
 	}
 }

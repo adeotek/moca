@@ -139,11 +139,7 @@ type Config struct {
 	// joins the MCP servers (§4, §10.5).
 	Permissions PermissionsConfig `json:"permissions"`
 	Skills      SkillsConfig      `json:"skills"`
-	// Codemode is the code-mode switch (§4, internal/config/codemode.go):
-	// user-level only, "off" when absent. There is no project key and no
-	// runtime toggle — a change needs a new moca process.
-	Codemode CodemodeConfig `json:"codemode,omitempty"`
-	Project  *ProjectConfig `json:"-"`
+	Project     *ProjectConfig    `json:"-"`
 }
 
 // SkillsConfig is the self-managed project skills switch (SPECS §4/§12). In
@@ -540,7 +536,7 @@ type ContextConfig struct {
 	MaxInputTokens int `json:"maxInputTokens"`
 	MaxWallSeconds int `json:"maxWallSeconds"`
 	// CacheKeepaliveSeconds refreshes an Anthropic ephemeral cache during a
-	// long blocking shell/codemode call: nil = 240 s, 0 disables, valid 0..299.
+	// long blocking shell call: nil = 240 s, 0 disables, valid 0..299.
 	CacheKeepaliveSeconds *int `json:"cacheKeepaliveSeconds"`
 }
 
@@ -689,7 +685,7 @@ func Parse(data []byte) (Config, error) {
 	dec := json.NewDecoder(bytes.NewReader(std))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&c); err != nil {
-		return Config{}, removedYolo(std, withPosition(data, err))
+		return Config{}, removedCodemode(removedYolo(std, withPosition(data, err)))
 	}
 	// T-7: Decode reads one value and stops — `{...} {...}` or `{...} junk`
 	// used to parse as the first object with the rest silently dropped.
@@ -701,6 +697,16 @@ func Parse(data []byte) (Config, error) {
 		return Config{}, err
 	}
 	return c, nil
+}
+
+// removedCodemode completes strict decode's error for the top-level
+// `codemode` key the removal retired: "unknown field" alone does not say why
+// the block is gone or what to do about it.
+func removedCodemode(err error) error {
+	if !strings.HasSuffix(err.Error(), `unknown field "codemode"`) {
+		return err
+	}
+	return fmt.Errorf(`%w: codemode has been removed; remove the "codemode" block from the config`, err)
 }
 
 // removedYolo completes strict decode's error for the top-level `yolo` key
@@ -734,9 +740,8 @@ func withPosition(src []byte, err error) error {
 	if off < 0 {
 		// Decoder.DisallowUnknownFields reports a plain error with no offset.
 		// The field name is still in the message, so point at its first
-		// occurrence: the codemode block's contract promises line:col for an
-		// unknown key, and a search for the key is the only handle the
-		// decoder leaves.
+		// occurrence: every unknown key's error carries line:col, and a
+		// search for the key is the only handle the decoder leaves.
 		if field := unknownField(err); field != "" {
 			if i := bytes.Index(src, []byte(`"`+field+`"`)); i >= 0 {
 				off = int64(i)
@@ -786,9 +791,6 @@ func SplitModel(q string) (string, string, error) {
 // id is checked by provider.Registry (it owns the catalog).
 func (c Config) Validate() error {
 	if err := c.Permissions.validate("permissions"); err != nil {
-		return err
-	}
-	if err := c.Codemode.validate("codemode"); err != nil {
 		return err
 	}
 	for _, e := range []struct{ key, val string }{{"modelEffort", c.ModelEffort}, {"modelHardEffort", c.ModelHardEffort}} {

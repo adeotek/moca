@@ -16,6 +16,23 @@ import (
 	"testing"
 )
 
+// writeAndRead creates a file at root/name with content and reads it through
+// the read tool, so a later edit is allowed and the tracker holds its stamp.
+func writeAndRead(t *testing.T, env *Env, root, name, content string) string {
+	t.Helper()
+	p := filepath.Join(root, name)
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if r := run(t, readTool{}, env, map[string]any{"path": name}); r.IsError {
+		t.Fatalf("read %s: %s", name, r.Content)
+	}
+	return p
+}
+
 // recordingJournal is a structural tools.Journal that records the phases and
 // the manifest, and can fail one phase on demand.
 type recordingJournal struct {

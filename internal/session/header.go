@@ -8,11 +8,11 @@ import (
 )
 
 // donorCodemodeKeys are the header keys a codemode-enabled build writes into
-// a session's first line. main's Header struct has none of them, so a typed
-// decode silently drops them — and resume would then run a session whose
-// stored system prompt still promises the tools that build declared. Reading
-// the header raw and refusing is the typed fix: the file is not corrupted, it
-// is from a build this one cannot honor.
+// a session's first line. Header has none of them, so a typed decode silently
+// drops them — and resume would then run a session whose stored system prompt
+// still promises the tools that build declared. Reading the header raw and
+// refusing is the typed fix: the file is not corrupted, it is from a build
+// this one cannot honor.
 var donorCodemodeKeys = []string{"codemode", "codemodeNetwork", "codemodeExposure", "codemodeEdits"}
 
 // maxHeaderLine is the largest first line a session reader accepts. The header

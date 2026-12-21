@@ -8,8 +8,6 @@ import (
 	"io/fs"
 	"sync"
 	"time"
-
-	"github.com/adeotek/moca/internal/codemode"
 )
 
 type stamp struct {
@@ -29,7 +27,7 @@ type ReadTracker struct {
 func NewReadTracker() *ReadTracker { return &ReadTracker{m: map[string]stamp{}} }
 
 func stampOf(abs string) (stamp, error) {
-	f, err := codemode.OpenRegularFile(abs)
+	f, err := openRegularFile(abs)
 	if err != nil {
 		return stamp{}, err
 	}
@@ -60,8 +58,8 @@ func (t *ReadTracker) Record(abs string) error {
 }
 
 // RecordStamp records a read whose bytes and identity came from one admitted
-// descriptor (the nested codemode read): no pathname reopen and no second
-// open, so what is stamped is what was actually read.
+// descriptor (read.go): no pathname reopen and no second open, so what is
+// stamped is what was actually read.
 func (t *ReadTracker) RecordStamp(abs string, mod time.Time, size int64, sum [32]byte) {
 	t.mu.Lock()
 	t.m[abs] = stamp{mod: mod, size: size, sum: sum}

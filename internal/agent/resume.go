@@ -13,6 +13,13 @@ import (
 	"github.com/adeotek/moca/internal/session"
 )
 
+// The retired codemode surfaces a legacy session header may carry. Decode
+// tolerance only: resume refuses them (codemode has been removed).
+const (
+	legacySurfaceExclusive = "exclusive-surface/1"
+	legacySurfaceMixed     = "mixed-stage-surface/1"
+)
+
 // Resumed reports a session opened by --resume/--continue: the TUI prints it
 // once so the user knows the scrollback continues from a file.
 type Resumed struct {
@@ -54,48 +61,31 @@ func Resume(o StartOptions, path string) (*Agent, error) {
 		}
 		return nil, fmt.Errorf("session workdir %s is not available: %w", h.Workdir, err)
 	}
-	// Surface mismatch is refused before prepare opens a registry or writes a
-	// repair entry (§10.6): a session this build cannot honor must not be
-	// "successfully" resumed into a run whose stored prompt promises a surface
-	// it does not declare. The typed decode below drops the donor keys, so the
-	// raw header is the only place they are visible.
+	// Legacy codemode sessions are refused before prepare opens a registry or
+	// writes a repair entry (§10.6, Phase 3B policy): a session whose stored
+	// prompt promised a surface this build no longer declares must not be
+	// "successfully" resumed into an 8-tool run. The typed decode drops the
+	// donor keys, so the raw header is the only place they are visible.
 	raw, err := session.ReadRawHeader(path)
 	if err != nil {
 		return nil, err
 	}
-	// A donor-marked header is incompatible with both modes: its stored prompt
-	// describes a surface neither this build's off nor its on defines.
 	if keys := session.RawHeaderCodemodeKeys(raw); len(keys) > 0 {
-		return nil, fmt.Errorf("%s: a donor-marked codemode session (header keys: %s); this build declares codemode surface %q, which cannot read that donor header. Resume it with the build that wrote it or start a new session",
-			filepath.Base(path), strings.Join(keys, ", "), codemodeSurfaceV1)
+		return nil, fmt.Errorf("%s: a donor-marked codemode session (header keys: %s); this build has no codemode surface, so it cannot read that donor header. Resume it with the build that wrote it or start a new session",
+			filepath.Base(path), strings.Join(keys, ", "))
 	}
-	// The frozen surface must match the mode this process runs, in both
-	// directions, and an unknown revision is refused in every mode (§2).
-	mode := o.Config.CodemodeMode()
-	want := expectedSurface(mode)
-	switch {
-	case h.CodemodeSurface != "" && h.CodemodeSurface != codemodeSurfaceV1 && h.CodemodeSurface != codemodeSurfaceMixedV1:
-		return nil, fmt.Errorf("%s: session froze codemode surface %q, which this build does not know (it declares %q for codemode.mode %q); restore the build that wrote it or start a new session",
-			filepath.Base(path), h.CodemodeSurface, want, mode)
-	case h.CodemodeSurface == "" && mode != config.CodemodeOff:
-		return nil, fmt.Errorf("%s: this session started with codemode.mode \"off\" (its header freezes no surface), and this build runs codemode.mode %q declaring %q. Resume it with codemode.mode \"off\" or start a new session",
-			filepath.Base(path), mode, want)
-	case h.CodemodeSurface != want:
-		return nil, fmt.Errorf("%s: session froze codemode surface %q; this build runs codemode.mode %q and declares %q. Resume it with codemode.mode %q or start a new session",
-			filepath.Base(path), h.CodemodeSurface, mode, want, modeForSurface(h.CodemodeSurface))
-	}
-	// The runtime codemode toggle is restored from the transcript (latest
-	// codemode_toggle entry) and the --codemode flag forces it on. The header
-	// surface stays the config's frozen one: an off-prompt session resumes
-	// under codemode.mode off whether or not its toggle is on (§4).
-	toggleOn := false
-	if mode == config.CodemodeOff {
-		if on, ok := session.LatestCodemodeToggle(head); ok {
-			toggleOn = on
-		}
-		if o.Codemode {
-			toggleOn = true
-		}
+	// Accept "" only: pre-upgrade 8-tool sessions (including Branch 3C
+	// transcripts carrying ignored codemode_toggle entries) resume normally.
+	// The retired surfaces and any unknown revision are refused outright.
+	switch h.CodemodeSurface {
+	case "":
+		// the ordinary 8-tool surface
+	case legacySurfaceExclusive, legacySurfaceMixed:
+		return nil, fmt.Errorf("%s: session froze the retired codemode surface %q; codemode has been removed, so this session cannot be resumed. Resume it with the build that wrote it or start a new session",
+			filepath.Base(path), h.CodemodeSurface)
+	default:
+		return nil, fmt.Errorf("%s: session froze codemode surface %q, which this build does not know (codemode has been removed); restore the build that wrote it or start a new session",
+			filepath.Base(path), h.CodemodeSurface)
 	}
 	stored, storedEffort := h.Model, llm.Effort(h.Effort)
 	for _, e := range head {
@@ -157,21 +147,6 @@ func Resume(o StartOptions, path string) (*Agent, error) {
 			return nil, &StartError{err}
 		}
 		return nil, err
-	}
-	// The ownership probe takes the real journal lock, and a live session's
-	// tool call needs that same lock: it runs only after session.Open (which
-	// refuses a transcript another process holds), so a second --resume can
-	// never contend with a running session's Begin. session.Open makes the
-	// tail whole (it drops a torn final line and terminates the file with a
-	// newline), so a refusal here can leave that repair behind — but it
-	// appends no entry and changes no record. A platform (or a live
-	// peer) that cannot give verified exclusive ownership refuses the resume
-	// — never an unlocked reconciliation.
-	if mode == config.CodemodeOn || mode == config.CodemodeMixed || toggleOn {
-		if perr := session.ProbeJournalOwnership(path); perr != nil {
-			w.Close()
-			return nil, &StartError{fmt.Errorf("%s: codemode is active (codemode.mode %q, toggle %v), so resume needs verified exclusive changeset-journal ownership: %w", filepath.Base(path), mode, toggleOn, perr)}
-		}
 	}
 	// Journal reconciliation runs before generic Repair in every mode, under
 	// the same ownership: an unanswered use with journal evidence gets ONE

@@ -422,8 +422,7 @@ func providerOf(env *Env) string {
 }
 
 // webSearchResults performs one search and returns the typed hits, or a ready
-// model-facing error. The direct tool renders the hits; the codemode guest
-// adapter returns them as data — one implementation, two renderings.
+// model-facing error. The direct web tool renders the hits.
 func webSearchResults(ctx context.Context, env *Env, query string, max *int) ([]webResult, *Result) {
 	q := strings.TrimSpace(query)
 	if q == "" {

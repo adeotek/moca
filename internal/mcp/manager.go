@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/adeotek/moca/internal/config"
-	"github.com/adeotek/moca/internal/tools"
 )
 
 // defaultHTTPTimeout bounds a whole HTTP MCP request (connect + body). The
@@ -104,8 +103,7 @@ func (m *Manager) Servers() []string {
 }
 
 // unknownServerError is a lookup of a server that is not configured. Its text
-// is exactly the message the proxy has always shown; the type only lets the
-// codemode index surface classify it as invalid_args without parsing prose.
+// is exactly the message the proxy has always shown.
 type unknownServerError struct {
 	name       string
 	configured []string
@@ -147,15 +145,7 @@ func (m *Manager) ensure(ctx context.Context, name string, st *state) error {
 	hctx, cancel := context.WithTimeout(ctx, m.o.HandshakeTimeout)
 	defer cancel()
 	t0 := time.Now()
-	// The cold start handshake is one of exactly two waits §3 lets suspend the
-	// codemode active budget (V6-04): the clock is stopped for start +
-	// initialize + tools/list only — after the warm return above, so a cache
-	// hit never pauses, and after the server lock was taken, so lock
-	// contention runs on the budget like every other non-wait. Outside a
-	// codemode program there is no clock in the context and this is a no-op.
-	resume := tools.PauseActiveClock(ctx)
 	err := m.start(hctx, name, st)
-	resume()
 	if err == nil {
 		slog.Info("mcp server ready", "server", name, "tools", len(st.tools), "duration", time.Since(t0).Round(time.Millisecond))
 	} else if ctx.Err() == nil {

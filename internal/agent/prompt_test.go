@@ -6,7 +6,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/adeotek/moca/internal/config"
 	"github.com/adeotek/moca/internal/skills"
 )
 
@@ -200,7 +199,7 @@ func TestPromptTemplateSlots(t *testing.T) {
 		"{{config_dir}}", "{{prompts_dir}}", "{{skills_dir}}"}
 	re := regexp.MustCompile(`\{\{[a-z_-]+\}\}`)
 	used := map[string]bool{}
-	for _, templ := range []string{promptTemplate, codemodePromptTemplate, mixedPromptTemplate, envTemplate} {
+	for _, templ := range []string{promptTemplate, envTemplate} {
 		for _, tok := range re.FindAllString(templ, -1) {
 			used[tok] = true
 		}
@@ -260,9 +259,9 @@ func offPromptFixture() PromptInput {
 	}
 }
 
-// TestOffPromptIsByteIdentical: adding the mode-on variant must not move a
-// byte of the off prompt (§2). The golden was captured from the pre-variant
-// tree for offPromptFixture.
+// TestOffPromptIsByteIdentical pins the whole built prompt (every appended
+// section, not only the fixed text) against a checked-in golden, so any
+// prompt edit lands as a reviewed golden diff.
 func TestOffPromptIsByteIdentical(t *testing.T) {
 	want, err := os.ReadFile("testdata/system-prompt-off.golden")
 	if err != nil {
@@ -271,116 +270,6 @@ func TestOffPromptIsByteIdentical(t *testing.T) {
 	got := BuildSystemPrompt(offPromptFixture())
 	if got != string(want) {
 		t.Fatalf("the off prompt changed; it must stay byte-identical (§2).\n--- got %d bytes ---\n%s", len(got), got)
-	}
-}
-
-// TestCodemodePromptIsItsOwnVariant: same inputs, on mode. The fixed text is
-// the codemode template (the off bytes must not leak in), it describes the
-// guest API the tool declares, it never presents read/edit/shell/write as
-// available tools, and the environment block stays the tail so
-// SplitSystemPrompt still splits.
-func TestCodemodePromptIsItsOwnVariant(t *testing.T) {
-	in := offPromptFixture()
-	in.CodemodeMode = config.CodemodeOn
-	on := BuildSystemPrompt(in)
-	if on == BuildSystemPrompt(offPromptFixture()) {
-		t.Fatal("mode on rendered the off prompt")
-	}
-	if strings.Contains(on, "{{") {
-		t.Fatalf("the on prompt leaves a raw slot:\n%s", on)
-	}
-	for _, want := range []string{"codemode", "await tools.read", "tools.batchRead", "tools.stageWrite", "tools.stageEdit",
-		"asks one approval question", "no cross-file atomicity", "outcome_unknown", "tools.web.search", "tools.web.fetch",
-		"tools.mcp.call", "tools.mcp.search", "tools.mcp.describe"} {
-		if !strings.Contains(on, want) {
-			t.Errorf("the on prompt does not state %q", want)
-		}
-	}
-	// Never presented as tools of this session.
-	for _, bad := range []string{"use the read tool", "with the read tool", "use edit", "the edit tool", "the shell tool", "use shell", "the write tool", "use write"} {
-		if strings.Contains(on, bad) {
-			t.Errorf("the on prompt names an absent tool: %q", bad)
-		}
-	}
-	// The self-managed block and the MCP roster are write/MCP contracts the
-	// on surface cannot honor; neither may appear.
-	if strings.Contains(on, "Project skills you maintain") || strings.Contains(on, "use the mcp tool") {
-		t.Fatalf("the on prompt advertises a capability mode on does not declare:\n%s", on)
-	}
-	head, tail := SplitSystemPrompt(on)
-	if !strings.HasPrefix(tail, envHeading) || !strings.Contains(tail, "/w") {
-		t.Fatalf("the environment block must stay the tail: head=%q tail=%q", head, tail)
-	}
-	if strings.Contains(head, envHeading) {
-		t.Fatal("the environment heading leaked into the head")
-	}
-}
-
-// TestMixedPromptIsItsOwnVariant: mixed mode keeps the ordinary direct-tool
-// prompt — read/edit/shell/write rules intact — and adds the codemode routing
-// block for bulk work, never the exclusive on-variant's frame, and the
-// environment block stays the tail so SplitSystemPrompt still splits.
-func TestMixedPromptIsItsOwnVariant(t *testing.T) {
-	in := offPromptFixture()
-	in.CodemodeMode = config.CodemodeMixed
-	mixed := BuildSystemPrompt(in)
-	if mixed == BuildSystemPrompt(offPromptFixture()) {
-		t.Fatal("mixed rendered the off prompt")
-	}
-	onIn := offPromptFixture()
-	onIn.CodemodeMode = config.CodemodeOn
-	if mixed == BuildSystemPrompt(onIn) {
-		t.Fatal("mixed rendered the mode-on prompt")
-	}
-	if strings.Contains(mixed, "{{") {
-		t.Fatalf("the mixed prompt leaves a raw slot:\n%s", mixed)
-	}
-	for _, want := range []string{
-		// routing boundary: direct tools first, codemode bulk file edits only
-		"direct tools", "1–5 files", "more than five files", "bulk or repetitive", "read-only lookups/searches",
-		// stage-only API and synchronicity
-		"tools.read", "tools.search", "tools.ls", "tools.batchRead", "tools.stageWrite", "tools.stageEdit", "text()", "log()",
-		"->{hits:[{path}]}", "->{entries:[{name,type}]}", "1-64 serially", "r.content", "await every call serially", "never `Promise.all`", "return only the synthesized result",
-		"256 host calls / 128 staged files",
-		// staging semantics
-		"one approval", "no cross-file rollback", "headless ask/auto",
-		// direct-tool rules survive
-		"read/search/ls for files, not shell cat/grep/find/ls", "`shell` is stateless", "Stateful files",
-		"rtk-prefixed", "make test",
-	} {
-		if !strings.Contains(mixed, want) {
-			t.Errorf("the mixed prompt does not state %q", want)
-		}
-	}
-	// The live-only capabilities are not presented as available inside
-	// codemode — the routing block names the stage-only API only — and the
-	// old bulk-read/filtering promise that drew triage runs into codemode is gone.
-	if strings.Contains(mixed, "filtering/aggregation") {
-		t.Error("the mixed prompt still promises cross-file filtering/aggregation")
-	}
-	for _, bad := range []string{"tools.shell", "tools.mcp.call", "tools.mcp.search", "tools.mcp.describe", "tools.web.fetch", "tools.web.search", "live codemode program"} {
-		if strings.Contains(mixed, bad) {
-			t.Errorf("the mixed prompt advertises a live codemode capability: %q", bad)
-		}
-	}
-	// The appended sections use the off-surface wording: direct read/write/mcp
-	// exist in mixed mode, so the self-managed block is present and the MCP
-	// roster names the mcp tool.
-	if !strings.Contains(mixed, "Load a skill's instructions with read on its path") {
-		t.Error("mixed skills section must name direct read")
-	}
-	if !strings.Contains(mixed, "# Project skills you maintain") {
-		t.Error("mixed prompt must carry the self-managed block (direct write/edit exist)")
-	}
-	if !strings.Contains(mixed, "# MCP servers (use the mcp tool)") {
-		t.Error("mixed prompt must name the mcp tool in the roster")
-	}
-	head, tail := SplitSystemPrompt(mixed)
-	if !strings.HasPrefix(tail, envHeading) || !strings.Contains(tail, "/w") {
-		t.Fatalf("the environment block must stay the tail: head=%q tail=%q", head, tail)
-	}
-	if strings.Contains(head, envHeading) {
-		t.Fatal("the environment heading leaked into the head")
 	}
 }
 

@@ -14,7 +14,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"log/slog"
 
 	"github.com/adeotek/moca/internal/llm"
 	"github.com/adeotek/moca/internal/session"
@@ -25,9 +24,8 @@ import (
 // outer tool_use entry id and ordinal — never the provider call id, which a
 // provider may reuse on two turns — so a record always names the exact
 // occurrence it belongs to. tool is that occurrence's own registry name
-// ('write', 'edit', 'shell', 'mcp', 'codemode'): the journal records it so a
-// crash receipt names the call the user made, never a codemode construct
-// inferred from the ops.
+// ('write', 'edit', 'shell', 'mcp'): the journal records it so a crash receipt
+// names the call the user made.
 type toolsJournal struct {
 	j       *session.Journal
 	entryID string
@@ -142,43 +140,29 @@ func mcpIndexRead(call llm.ToolCall) bool {
 // runTool dispatches one outer call with its journal wired in. Every mutating
 // direct call — write, edit, shell, mcp — is journaled in every mode; a
 // read-only direct call (read, search, ls, web, and the mcp tool's
-// action=search/describe index reads) opens nothing and takes no lock. In off
-// mode a mutating call whose journal cannot be opened with
-// verified exclusive ownership refuses before dispatch — never an unjournaled
-// effect. Mode on's outer tool is codemode and the journal is required for
-// the whole call: a stage or effect that cannot record itself refuses before
-// writing or running. Mixed mode carries both families: direct read-only calls
-// keep the unjournaled fast path, direct mutating calls journal and refuse via
-// journalRefusal, and the outer codemode call journals like mode on — it is
-// never routed by IsMutatingTool, which lists only the direct mutators.
+// action=search/describe index reads) opens nothing and takes no lock. A
+// mutating call whose journal cannot be opened with verified exclusive
+// ownership refuses before dispatch — never an unjournaled effect.
 func (a *Agent) withSubdirHint(call llm.ToolCall, res tools.Result) tools.Result {
 	if a.subdirHints != nil && a.opts.Env != nil && a.opts.Env.Trusted && !res.IsError {
 		if hint := a.subdirHints.Check(call); hint != "" {
-			res = tools.AppendNotice(res, call.Name, "subdirHint", hint)
+			res = tools.AppendNotice(res, hint)
 		}
 	}
 	return res
 }
 
 func (a *Agent) runTool(ctx context.Context, call llm.ToolCall, use session.Entry) (tools.Result, *session.Journal) {
-	if call.Name == "shell" || call.Name == "codemode" {
+	if call.Name == "shell" {
 		stop := a.startKeepalive(ctx)
 		defer stop()
 	}
-	// The codemode outer call is journaled in on and mixed alike, explicitly:
-	// IsMutatingTool lists only the direct mutators, so without this the
-	// mixed-mode codemode call would short-circuit unjournaled and the stage
-	// lane would land files with no crash journal at all.
-	codemodeCall := call.Name == "codemode" && a.hasCodemode()
-	if !codemodeCall && (!tools.IsMutatingTool(call.Name) || mcpIndexRead(call)) {
+	if !tools.IsMutatingTool(call.Name) || mcpIndexRead(call) {
 		return a.withSubdirHint(call, a.opts.Tools.Run(ctx, a.opts.Env, call)), nil
 	}
 	j, ordinal, jerr := a.openCallJournal(use)
 	if jerr != nil {
-		if !codemodeCall {
-			return journalRefusal(call.Name, jerr), nil
-		}
-		slog.Warn("changeset journal unavailable; the codemode call will refuse its batch/effects", "err", jerr)
+		return journalRefusal(call.Name, jerr), nil
 	}
 	// The host identity of an admitted effect is the persisted outer
 	// occurrence — the session header entry the journal binds to, the tool_use
