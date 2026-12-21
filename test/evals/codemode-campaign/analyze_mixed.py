@@ -14,13 +14,18 @@ transcripts, without touching the evalstats schema:
   4. multi-target batch rate — fraction of solved `mixed` `v4-bulk` runs with at
      least one confirmed multi-target (>1 file) `codemode` commit;
   5. surface churn         — counts of `codemode` calls whose result was refused
-     (a disabled live capability), failed/syntax/script or stopped.
+     (a disabled live capability), failed (carrying its failure class, with
+     `limit` counted separately), or stopped, plus the failed / calls rate.
+
+Smoke rows (labels ending `-smoke`) are skipped by default; --include-smoke
+includes them for the Phase 2 §6.2 smoke gate.
 
 Rows are read from the campaign runner's per-session label files
 `<results>/<tag>-<arm>-<scenario>-<run>.jsonl`; the session transcript for each
 row is `<results>/<label>/<scenario>-<run>.jsonl`. Smoke labels are skipped.
 
     python3 test/evals/codemode-campaign/analyze_mixed.py --tag mixed-r1
+    python3 test/evals/codemode-campaign/analyze_mixed.py --tag mixed-r2 --include-smoke
     python3 test/evals/codemode-campaign/analyze_mixed.py --tag mixed-r1 --json
     python3 test/evals/codemode-campaign/analyze_mixed.py --selftest
 """
@@ -87,10 +92,10 @@ def read_envelope(content):
 
 
 def codemode_result(content):
-    """Classify one codemode result: kind, applied files, multi-target flag."""
+    """Classify one codemode result: kind, failure class, applied files, multi-target flag."""
     env = read_envelope(content)
     if env is None:
-        return {"kind": "failed", "applied": 0, "multi_target": False}
+        return {"kind": "failed", "class": "", "applied": 0, "multi_target": False}
     applied = 0
     if isinstance(env.get("applied"), list):
         applied = len(env["applied"])
@@ -101,6 +106,7 @@ def codemode_result(content):
         except (TypeError, ValueError):
             pass
     status = env.get("status")
+    cls = ""
     if status:
         cls = str(env.get("class") or "")
         if cls == "refused" or status == "refused":
@@ -109,11 +115,11 @@ def codemode_result(content):
             kind = "stopped"
         else:
             # failed, unserializable and any other typed failure are one churn
-            # bucket in the plan's §5.4 metric.
+            # bucket; the class is carried so `limit` is counted separately.
             kind = "failed"
     else:
         kind = "success"
-    return {"kind": kind, "applied": applied, "multi_target": applied > 1}
+    return {"kind": kind, "class": cls, "applied": applied, "multi_target": applied > 1}
 
 
 def summarize_calls(calls):
@@ -122,6 +128,7 @@ def summarize_calls(calls):
     codemode_calls = 0
     multi_target = False
     churn = collections.Counter()
+    failure_classes = collections.Counter()
     first_write = "none"
     for c in calls:
         if c["name"] in ("write", "edit"):
@@ -135,6 +142,8 @@ def summarize_calls(calls):
         res = codemode_result(c["result"])
         if res["kind"] != "success":
             churn[res["kind"]] += 1
+            if res["class"]:
+                failure_classes[res["class"]] += 1
         if res["applied"] >= 1 and first_write == "none":
             first_write = "codemode"
         if res["multi_target"]:
@@ -145,11 +154,12 @@ def summarize_calls(calls):
         "first_write": first_write,
         "multi_target": multi_target,
         "churn": {k: int(churn.get(k, 0)) for k in CHURN_KINDS},
+        "classes": {k: int(v) for k, v in sorted(failure_classes.items())},
     }
 
 
-def collect(results_dir, tag):
-    """Read every non-smoke row for the tag, with its transcript summary."""
+def collect(results_dir, tag, include_smoke=False):
+    """Read every row for the tag (smoke rows only with include_smoke), with its transcript summary."""
     results_dir = pathlib.Path(results_dir)
     runs = []
     prefix = tag + "-"
@@ -159,12 +169,15 @@ def collect(results_dir, tag):
         if not stem.startswith(prefix):
             continue
         rest = stem[len(prefix):]
+        is_smoke = rest.endswith("-smoke")
+        if is_smoke:
+            if not include_smoke:
+                continue  # smoke labels are skipped unless --include-smoke
+            rest = rest[:-len("-smoke")]
         m = label_re.match(rest)
         if not m:
-            continue  # ledger, smoke labels (…-smoke) and unrelated files
+            continue  # ledger and unrelated files
         arm, scen, run = m.group(1), m.group(2), int(m.group(3))
-        if scen.endswith("-smoke"):
-            continue
         try:
             lines = p.read_text().splitlines()
         except OSError:
@@ -190,22 +203,25 @@ def collect(results_dir, tag):
                 "run": int(row.get("run", run)),
                 "pass": bool(row.get("pass")),
                 "cost": float(row.get("cost") or 0.0),
+                "smoke": is_smoke,
                 "stats": stats,
             })
     return runs
 
 
-def analyze(results_dir, tag):
-    runs = collect(results_dir, tag)
+def analyze(results_dir, tag, include_smoke=False):
+    runs = collect(results_dir, tag, include_smoke=include_smoke)
     out = {
         "tag": tag,
+        "include_smoke": include_smoke,
         "runs": len(runs),
         "buckets": {},
         "mixed": {
             "self_selection": {},
             "first_write_choice": {},
             "multi_target_batch_rate": {"numerator": 0, "denominator": 0, "rate": None},
-            "churn": {"calls": 0, "refused": 0, "failed": 0, "stopped": 0},
+            "churn": {"calls": 0, "refused": 0, "failed": 0, "stopped": 0, "limit": 0},
+            "failure_classes": {},
             "missing_transcripts": 0,
         },
     }
@@ -247,6 +263,7 @@ def analyze(results_dir, tag):
             "rate": round(num / len(solved_bulk), 4),
         }
     total = out["mixed"]["churn"]
+    classes = collections.Counter()
     for r in mixed:
         s = r["stats"]
         if s.get("missing"):
@@ -255,11 +272,16 @@ def analyze(results_dir, tag):
         total["calls"] += int(s.get("codemode_calls", 0))
         for k in CHURN_KINDS:
             total[k] += int((s.get("churn") or {}).get(k, 0))
+        for name, count in (s.get("classes") or {}).items():
+            classes[name] += int(count)
+    out["mixed"]["failure_classes"] = {k: int(v) for k, v in sorted(classes.items())}
+    total["limit"] = int(classes.get("limit", 0))
     return out
 
 
 def render(summary):
-    lines = [f"tag {summary['tag']} — {summary['runs']} session row(s)"]
+    suffix = " (smoke included)" if summary.get("include_smoke") else ""
+    lines = [f"tag {summary['tag']} — runs: {summary['runs']} session row(s){suffix}"]
     lines.append("")
     lines.append("%-8s %-6s %6s %7s %10s" % ("bucket", "arm", "runs", "solved", "spendUSD"))
     for b in ("bulk", "triage", "everyday", "other"):
@@ -289,8 +311,14 @@ def render(summary):
     else:
         lines.append("multi-target batch rate (solved mixed v4-bulk): (no solved mixed v4-bulk runs)")
     ch = m["churn"]
+    calls = ch["calls"]
+    rate = "%d/%d (%.2f%%)" % (ch["failed"], calls, 100.0 * ch["failed"] / calls) if calls else "0/0 (n/a)"
     lines.append("surface churn (all mixed runs): codemode calls %d — refused %d, failed %d, stopped %d"
-                 % (ch["calls"], ch["refused"], ch["failed"], ch["stopped"]))
+                 % (calls, ch["refused"], ch["failed"], ch["stopped"]))
+    lines.append("failed / calls: %s; limit-class failures: %d" % (rate, ch.get("limit", 0)))
+    fc = m.get("failure_classes") or {}
+    if fc:
+        lines.append("failure classes: " + ", ".join(f"{k}={fc[k]}" for k in sorted(fc)))
     if m["missing_transcripts"]:
         lines.append("note: %d row(s) had no transcript on disk" % m["missing_transcripts"])
     return "\n".join(lines)
@@ -322,14 +350,17 @@ def selftest():
     applied1 = dict(ok, applied=[{"path": "a.go"}])
     refused = {"version": 1, "status": "failed", "class": "refused", "message": "tools.shell is disabled in mixed mode", "calls": 1, "ms": 1}
     failed = {"version": 1, "status": "failed", "class": "syntax", "message": "SyntaxError: unexpected token", "calls": 1, "ms": 1}
+    limit = {"version": 1, "status": "failed", "class": "limit", "message": "more than 256 host calls", "calls": 1, "ms": 1}
     with tempfile.TemporaryDirectory() as td:
         results = pathlib.Path(td)
         tag = "mixed-r1"
         # 1: mixed bulk, solved, read-only codemode then a 2-file apply → codemode
-        #    first write, multi-target; then a refused and a failed call (churn).
+        #    first write, multi-target; then a refused, a syntax failure and a
+        #    limit-class failure (churn + failure classes).
         _write_transcript(results / f"{tag}-mixed-v4-bulk-1" / "v4-bulk.1-1.jsonl", [
             ("codemode", json.dumps(ok)), ("codemode", json.dumps(applied2)),
-            ("codemode", json.dumps(refused)), ("codemode", json.dumps(failed))])
+            ("codemode", json.dumps(refused)), ("codemode", json.dumps(failed)),
+            ("codemode", json.dumps(limit))])
         _write_row(results, f"{tag}-mixed-v4-bulk-1", "v4-bulk.1", 1, True, 0.05)
         # 2: mixed bulk, solved, direct edit first then a 1-file codemode apply.
         _write_transcript(results / f"{tag}-mixed-v4-bulk-2" / "v4-bulk.1-2.jsonl", [
@@ -352,7 +383,9 @@ def selftest():
         # 7: off bulk, solved, direct write.
         _write_transcript(results / f"{tag}-off-v4-bulk-1" / "v4-bulk.1-1.jsonl", [("write", "ok")])
         _write_row(results, f"{tag}-off-v4-bulk-1", "v4-bulk.1", 1, True, 0.06)
-        # 8: smoke label (must be ignored).
+        # 8: smoke label + transcript (excluded by default, read with --include-smoke).
+        _write_transcript(results / f"{tag}-mixed-v4-bulk-1-smoke" / "v4-bulk.1-1.jsonl", [
+            ("codemode", json.dumps(ok))])
         _write_row(results, f"{tag}-mixed-v4-bulk-1-smoke", "v4-bulk.1", 1, True, 0.001)
 
         s = analyze(results, tag)
@@ -366,7 +399,8 @@ def selftest():
             "sel_triage": (0, 1),
             "fw_direct": 3, "fw_codemode": 1, "fw_none": 0,
             "mt": (1, 3),
-            "calls": 7, "refused": 1, "failed": 1, "stopped": 0,
+            "calls": 8, "refused": 1, "failed": 2, "stopped": 0, "limit": 1,
+            "classes": {"limit": 1, "refused": 1, "syntax": 1},
         }
         bad = []
 
@@ -387,13 +421,25 @@ def selftest():
         mb = s["mixed"]["multi_target_batch_rate"]
         ck((mb["numerator"], mb["denominator"]) == want["mt"], f"multi-target {mb}")
         ch = s["mixed"]["churn"]
-        ck((ch["calls"], ch["refused"], ch["failed"], ch["stopped"]) ==
-           (want["calls"], want["refused"], want["failed"], want["stopped"]), f"churn {ch}")
+        ck((ch["calls"], ch["refused"], ch["failed"], ch["stopped"], ch["limit"]) ==
+           (want["calls"], want["refused"], want["failed"], want["stopped"], want["limit"]), f"churn {ch}")
+        ck(s["mixed"]["failure_classes"] == want["classes"], f"failure classes {s['mixed']['failure_classes']}")
+        rendered = render(s)
+        for frag in ("runs: 7", "failed / calls: 2/8 (25.00%)", "limit-class failures: 1", "failure classes:"):
+            ck(frag in rendered, f"render misses {frag!r}")
+        si = analyze(results, tag, include_smoke=True)
+        ck(si["include_smoke"] is True, "include_smoke flag")
+        ck(si["runs"] == 8, f"include-smoke runs {si['runs']} != 8")
+        ck(si["buckets"].get("bulk", {}).get("mixed") == {"runs": 5, "solved": 4, "spend": 0.131},
+           f"include-smoke bulk mixed {si['buckets'].get('bulk', {}).get('mixed')}")
+        ck(si["mixed"]["churn"]["calls"] == 9, f"include-smoke calls {si['mixed']['churn']['calls']} != 9")
+        ck(si["mixed"]["churn"]["limit"] == 1, "include-smoke limit count")
+        ck("runs: 8" in render(si) and "(smoke included)" in render(si), "include-smoke render")
         if bad:
             for x in bad:
                 print("FAIL selftest:", x, file=sys.stderr)
             return 1
-        print("ok: analyze_mixed selftest (self-selection, first-write, multi-target, churn, smoke excluded)")
+        print("ok: analyze_mixed selftest (self-selection, first-write, multi-target, churn, failure classes/limit, smoke default-excluded + --include-smoke)")
         print("PASS")
         return 0
 
@@ -404,11 +450,13 @@ def main():
                     help="the results directory holding <label>.jsonl rows and <label>/ transcripts")
     ap.add_argument("--tag", default="mixed-r1", help="campaign tag / label prefix (default: mixed-r1)")
     ap.add_argument("--json", action="store_true", help="print the summary as JSON")
+    ap.add_argument("--include-smoke", action="store_true",
+                    help="include smoke labels/rows (for the §6.2 smoke gate; skipped by default)")
     ap.add_argument("--selftest", action="store_true", help="run the hermetic synthetic selftest")
     a = ap.parse_args()
     if a.selftest:
         return selftest()
-    s = analyze(a.results, a.tag)
+    s = analyze(a.results, a.tag, include_smoke=a.include_smoke)
     if a.json:
         print(json.dumps(s, indent=2, sort_keys=True))
     else:

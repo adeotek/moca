@@ -49,3 +49,79 @@ bash test/evals/codemode-campaign/run.sh --arm mixed --manifest test/evals/codem
 bash test/evals/codemode-campaign/run.sh --arm mixed --manifest test/evals/codemode-campaign/manifest-mixed.json --smoke
 python3 test/evals/codemode-campaign/analyze_mixed.py --tag mixed-r1   # §5.4 metrics; --selftest is hermetic
 ```
+
+## `manifest-mixed-r2.json` — Phase 2 final gate (unapproved, tag `mixed-r2`)
+
+`manifest-mixed-r2.json` is the predeclared final gate after the Phase 1 fixes.
+Its status is **`unapproved-for-spend`**: it flips to `approved-for-spend` only
+after the 14-session smoke acceptance and the operator's explicit spend
+approval, recorded in its `note`.
+
+- **Tier 1** (the gate): `off` vs `mixed`, `v4-bulk` 98/arm, `v4-triage` 98/arm,
+  everyday 5 scenarios × 10/arm (50/arm) = **246/arm, 492 funded sessions**;
+  expected ~$5 under a **$10** ceiling; one look, no top-ups, no reruns; model
+  `opencode-go/deepseek-v4.1-flash`; Option I ACP driver; arms `off` then
+  `mixed`; smoke spend recorded under `mixed-r2` and excluded from the funded
+  ceiling. The five predeclared clauses live in `decision.clauses` (98/arm
+  floors 88/98, `Hi < 0.85` pinned for bulk, triage `Point <= 1.05` + ≥70 %
+  direct-only, everyday `Hi <= 1.05`, mechanism ≥50 % + multi-target commit,
+  zero vetoes).
+- **Tier 2** (optional, **non-gating**): `tier2Pilot` is
+  `pending-operator-model-choice` with `model`/`expectedUSD`/`ceilingUSD` null,
+  `tag: mixed-r2-tier2`, 20/arm bulk, 20/arm triage, 5/arm per everyday
+  scenario = 65/arm, 130 sessions. The operator names the frontier model and
+  ceiling (and the two `config.codemode-*-frontier.jsonc` configs — identical to
+  the Tier-1 arm configs except the model — are written) before its status can
+  become `approved-for-spend`. It is never part of the Tier-1 verdict.
+
+Smoke acceptance passed on 2026-12-21 on the final clean batch (`14/14` exit 0,
+rows `smoke:true`; mixed `v4-bulk` `pass:true` with 2 codemode calls, 0 failed /
+0 limit, 97 applied targets and `r.content`; analyzer `runs: 14`,
+`failed / calls` 0/2, 0 limit-class). The smoke exposed and fixed two instrument
+defects (missing `smoke:true` row flag, then under-specified `tools.ls`/
+`tools.search` return keys in the mixed description/prompt); those re-smokes
+stay recorded under `mixed-r2` in the ledger, outside the funded ceiling. The
+manifest remains `unapproved-for-spend` pending the operator's spend approval.
+
+The runner reads the selected tier's block (`--tier 1|2`, default 1): the arm's
+config path and `-c` variant, the tier's model guard (the config's `model` must
+equal the tier's model exactly) and its `expectedUSD`/`ceilingUSD`/tag. Tier 2
+runs refuse while `tier2Pilot.status` is not `approved-for-spend`. The validator
+checks the r2 shape and references and runs a hermetic selftest that rejects a
+changed threshold:
+
+```
+python3 test/evals/codemode-campaign/validate.py --manifest test/evals/codemode-campaign/manifest-mixed-r2.json
+python3 test/evals/codemode-campaign/validate.py --selftest
+python3 test/evals/codemode-campaign/analyze_mixed.py --selftest
+bash test/evals/codemode-campaign/run.sh --arm off --manifest test/evals/codemode-campaign/manifest-mixed-r2.json --self-test
+```
+
+Smoke acceptance (`--smoke` records one session per scenario per arm, 14
+sessions total, under `mixed-r2`, `smoke:true`, excluded from the funded
+ceiling; run off then mixed):
+
+```
+bash test/evals/codemode-campaign/run.sh --arm off   --manifest test/evals/codemode-campaign/manifest-mixed-r2.json --smoke
+bash test/evals/codemode-campaign/run.sh --arm mixed --manifest test/evals/codemode-campaign/manifest-mixed-r2.json --smoke
+python3 test/evals/codemode-campaign/analyze_mixed.py --tag mixed-r2 --include-smoke
+```
+
+Acceptance: 14/14 exit 0; mixed `v4-bulk` `pass:true` with an oracle-pass and a
+confirmed multi-target commit; the transcript used `r.content` rather than
+`lines.map(...).join('\n')`; the analyzer reports `runs: 14`, `failed / calls`
+below 10 %, zero `limit`-class failures, and at least one solved mixed bulk run
+with a multi-target commit. The funded run (off, then mixed) starts only after
+the operator flips the manifest to `approved-for-spend`:
+
+```
+bash test/evals/codemode-campaign/run.sh --arm off   --manifest test/evals/codemode-campaign/manifest-mixed-r2.json
+bash test/evals/codemode-campaign/run.sh --arm mixed --manifest test/evals/codemode-campaign/manifest-mixed-r2.json
+python3 test/evals/codemode-campaign/analyze_mixed.py --tag mixed-r2
+```
+
+`analyze_mixed.py` reports the mixed-specific metrics plus each failed
+codemode call's failure class, with `limit` counted separately and the
+`failed / calls` rate printed beside the churn counts; smoke labels are skipped
+unless `--include-smoke` is passed. Tier 2, if approved, runs the same way with
+`--tier 2` and is recorded separately; it never changes the Tier-1 result.

@@ -157,12 +157,12 @@ func TestCodemodeRunServesReadsBatchAndRefusesWebPrompts(t *testing.T) {
 // contract clauses the plan names.
 func TestMixedCodemodeSpecFrozen(t *testing.T) {
 	const wantName = "codemode"
-	const wantDescription = "Use for bulk/repetitive file edits >5 files only; direct tools for lookups/searches, small edits, shell, web, mcp. " +
-		"Run JavaScript in the stage-only QuickJS reactor; JSON return is the result, text() emits text. " +
-		"API: tools.read({path,offset?,limit?}) (r.content); tools.search({pattern,path?,glob?,files_only?}); tools.ls({path?,hidden?}); " +
+	const wantDescription = "Use for bulk/repetitive file edits >5 files; direct tools for lookups/small edits/shell/web/mcp. " +
+		"Run JS in the stage-only reactor; JSON return is the result. " +
+		"API: tools.read({path,offset?,limit?}) (r.content); tools.search({pattern,path?,glob?,files_only?})->{hits:[{path,line,text}]}; tools.ls({path?,hidden?})->{entries:[{name,type}]}; " +
 		"tools.batchRead({requests:[{tool,args}]}) 1-64 serially; tools.stageWrite({path,content}); " +
-		"tools.stageEdit({path,old_string,new_string,replace_all?}); log(). " +
-		"Await every host call serially (never Promise.all); max 256 calls / 128 staged files. " +
+		"tools.stageEdit({path,old_string,new_string,replace_all?}); text(), log(). " +
+		"Await every host call (never Promise.all); max 256 calls / 128 staged files. " +
 		"Files land only after a successful return; one applies, several ask once and apply in order, no cross-file rollback."
 	const wantSchema = `{"type":"object","properties":{` +
 		`"program":{"type":"string","description":"JavaScript program body for bulk file reads, filtering, or staged edits"},` +
@@ -190,7 +190,7 @@ func TestMixedCodemodeSpecFrozen(t *testing.T) {
 	}
 	for _, clause := range []string{">5 files", "direct tools", "stage-only",
 		"Await every host call", "tools.batchRead", "never Promise.all", "1-64 serially",
-		"{path", "{requests", "r.content", "256", "128",
+		"{path", "{requests", "r.content", "->{hits:[{path,line,text}]}", "->{entries:[{name,type}]}", "256", "128",
 		"tools.read", "tools.search", "tools.ls", "tools.stageWrite", "tools.stageEdit", "text()", "log()",
 		"land only after a successful return", "several ask once and apply in order", "no cross-file rollback"} {
 		if !strings.Contains(spec.Description, clause) {

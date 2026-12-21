@@ -707,9 +707,9 @@ test ! -e docs/specs/codemode.md
 - [x] Step 1.4: gates + counts pins + self-knowledge mirrors
 
 ### Phase 2 — `mixed-r2` gate (Tier 1 gates; Tier 2 informative)
-- [ ] `manifest-mixed-r2.json` (`unapproved-for-spend`; `tier2Pilot` block) + `run.sh` manifest/`--tier`-driven config & model + `validate.py --manifest` (492 Tier-1 sessions: 98/98/50 per arm, $10, one look)
-- [ ] `analyze_mixed.py --include-smoke` + failure-class/limit counters + selftest
-- [ ] smoke acceptance via `--include-smoke` (14/14, mixed bulk oracle pass + multi-target commit, failure <10%, 0 limit)
+- [x] `manifest-mixed-r2.json` (`unapproved-for-spend`; `tier2Pilot` block) + `run.sh` manifest/`--tier`-driven config & model + `validate.py --manifest` (492 Tier-1 sessions: 98/98/50 per arm, $10, one look)
+- [x] `analyze_mixed.py --include-smoke` + failure-class/limit counters + selftest
+- [x] smoke acceptance via `--include-smoke` (14/14, mixed bulk oracle pass + multi-target commit, failure <10%, 0 limit)
 - [ ] operator spend approval → off then mixed → `records/mixed-r2-*` + `MIXED-R2-RESULT.md`
 - [ ] Tier 1 all 5 clauses **PASS → 3A** / any fail **FAIL → 3B** (Tier 2 never changes it)
 

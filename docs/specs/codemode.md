@@ -55,11 +55,12 @@ schemas are untouched.
 **Mixed mode (`mixed-stage-surface/1`).** `mixed` declares the eight frozen builtins in their own
 order plus the stage-only codemode tool as the ninth (`tools.MixedSurface`; the first eight specs
 byte-identical to `Builtins()`). Its `codemode` tool has its own frozen literal
-(`TestMixedCodemodeSpecFrozen`): a **≤ 700-byte** description (699 today) that states the routing
+(`TestMixedCodemodeSpecFrozen`): a **≤ 700-byte** description (697 today) that states the routing
 boundary — direct tools for read-only lookups/searches, small edits (1–5 files), commands, web and
 MCP; `codemode` only for bulk or repetitive file edits across more than five files — the stage-only
-API, the exact argument shapes, the read `content` field, the 1–64 batch and the 256/128 caps, the
-synchronous contract and the staging semantics, and names no live capability. Its schema is `{program, timeout_ms?}` with no `lane` field
+API, the exact argument shapes and return keys (`{hits:[{path,line,text}]}`, `{entries:[{name,type}]}`), the read `content` field, the
+1–64 batch and the 256/128 caps, the synchronous contract and the staging semantics, and names no
+live capability. Its schema is `{program, timeout_ms?}` with no `lane` field
 (`additionalProperties:false`): a strict decode refuses `lane` as an unknown property. The tool
 always runs in the `stage` lane; `tools.shell`, `tools.mcp.call`/`search`/`describe` and
 `tools.web.fetch`/`search` refuse before any lane — typed `refused`, naming the direct tool that
@@ -80,7 +81,7 @@ own embedded template, which keeps the read-before-write, verification, untruste
 rules; states the guest API and the stage/live split in the tool description's terms; and
 mentions MCP only through `tools.mcp.call`, never a direct `mcp` tool; the read-only discovery
 methods are named in the tool description instead. Mode `mixed` selects
-`internal/agent/system-prompt-mixed.md`, the off template plus one three-line routing block (901
+`internal/agent/system-prompt-mixed.md`, the off template plus one three-line routing block (897
 bytes): the direct tools for read-only lookups/searches, small edits (1–5 files), commands, web and
 MCP; `codemode` only for bulk or repetitive file edits across more than five files; inside
 `codemode` only the stage API with named-field object arguments, `r.content`, the 1–64 serial
@@ -102,7 +103,7 @@ is awaited, many reads go in one `tools.batchRead` and never in `Promise.all` �
 whole wired surface: read/search/ls/batchRead, stageWrite/stageEdit, shell, mcp.search/describe/call,
 web.search/fetch, `text` and `log`. The input schema is `{program, lane?, timeout_ms?}`, with
 `additionalProperties:false`. In `mixed` the ninth tool carries its own frozen literal capped at
-**700 UTF-8 bytes** (699 today) over the stage-only API only (`TestMixedCodemodeSpecFrozen`), and
+**700 UTF-8 bytes** (697 today) over the stage-only API only (`TestMixedCodemodeSpecFrozen`), and
 its input schema `{program, timeout_ms?}` has no `lane` field.
 
 **Resume binding.** A mode-on session freezes `exclusive-surface/1` in its header and a mode-mixed
@@ -198,8 +199,8 @@ verified against each other before the first guest exists.
 | method | lane | contract |
 |---|---|---|
 | `tools.read({path,offset?,limit?})` | both | Numbered rows, the returned window's exact `content` bytes (line endings and a missing trailing newline preserved; `lines[].text` stays stripped) and the direct tool's footer metadata; offset defaults to 1, limit defaults to and is capped at 2000 lines, a line over 2000 bytes is clipped on a UTF-8 boundary, the row budget is 50,000 bytes (the same byte count the direct `read` tool charges) and a file over 256 MiB is refused. The serialized record (lines plus content after JSON escaping) also stops at a row boundary under 300 KiB — with `complete:false`, a JSON-escaped budget reason and the next offset in the footer — so it always fits the 320 KiB reply frame. |
-| `tools.search({pattern,path?,glob?,files_only?})` | both | RE2 search with typed hits; dot-directories and dot-files are skipped, files over 4 MiB are skipped, 100 hits are shown and up to 5000 collected. Unlike the direct `search` it does **not** read `.gitignore`/`.ignore` (a documented limitation: the guest walker is self-contained, the direct tool's ignore parser lives in `internal/tools`). |
-| `tools.ls({path?,hidden?})` | both | One directory level, typed entries, sorted, 1000-entry display cap. |
+| `tools.search({pattern,path?,glob?,files_only?})` | both | RE2 search returning `{hits:[{path,line,text}]}` (typed hits); dot-directories and dot-files are skipped, files over 4 MiB are skipped, 100 hits are shown and up to 5000 collected. Unlike the direct `search` it does **not** read `.gitignore`/`.ignore` (a documented limitation: the guest walker is self-contained, the direct tool's ignore parser lives in `internal/tools`). |
+| `tools.ls({path?,hidden?})` | both | One directory level, returning `{entries:[{name,type,display}]}` (typed entries, sorted, 1000-entry display cap). |
 | `tools.batchRead([{tool,args}])` or `{requests:[…]}` | both | 1–64 local `read`/`search`/`ls` requests in one host call, serially and in declared order; one typed result per element. A batch reply over its 320 KiB frame stops admitting elements (one budget-boundary error, then `not_started` with a reason) instead of overflowing. |
 | `tools.stageWrite({path,content})` | `stage` | Stage a whole-file create or replace; returns `{staged,path,bytes,sha256,content,truncated}`. The content must fit one 64 KiB request frame after JSON escaping, so a larger whole-file image is built in ≤32 KiB `stageEdit` chunks (the postimage may grow to the 512 KiB bound). |
 | `tools.stageEdit({path,old_string,new_string,replace_all?})` | `stage` | Stage one exact edit under the direct matcher's rules against a read file or an earlier staged image. |

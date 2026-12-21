@@ -340,7 +340,7 @@ func TestMixedPromptIsItsOwnVariant(t *testing.T) {
 		"direct tools", "1–5 files", "more than five files", "bulk or repetitive", "read-only lookups/searches",
 		// stage-only API and synchronicity
 		"tools.read", "tools.search", "tools.ls", "tools.batchRead", "tools.stageWrite", "tools.stageEdit", "text()", "log()",
-		"1-64 serially", "r.content", "await every call serially", "never `Promise.all`", "return only the synthesized result",
+		"->{hits:[{path}]}", "->{entries:[{name,type}]}", "1-64 serially", "r.content", "await every call serially", "never `Promise.all`", "return only the synthesized result",
 		"256 host calls / 128 staged files",
 		// staging semantics
 		"one approval", "no cross-file rollback", "headless ask/auto",

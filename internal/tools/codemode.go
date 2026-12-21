@@ -68,12 +68,12 @@ const codemodeSchema = `{"type":"object","properties":{` +
 // ninth tool and pays for it on every turn of every session, so the text names
 // the routing boundary (bulk file edits use it, direct tools own the rest) and
 // the whole stage-only guest API, and names none of the live capabilities.
-const codemodeMixedDescription = "Use for bulk/repetitive file edits >5 files only; direct tools for lookups/searches, small edits, shell, web, mcp. " +
-	"Run JavaScript in the stage-only QuickJS reactor; JSON return is the result, text() emits text. " +
-	"API: tools.read({path,offset?,limit?}) (r.content); tools.search({pattern,path?,glob?,files_only?}); tools.ls({path?,hidden?}); " +
+const codemodeMixedDescription = "Use for bulk/repetitive file edits >5 files; direct tools for lookups/small edits/shell/web/mcp. " +
+	"Run JS in the stage-only reactor; JSON return is the result. " +
+	"API: tools.read({path,offset?,limit?}) (r.content); tools.search({pattern,path?,glob?,files_only?})->{hits:[{path,line,text}]}; tools.ls({path?,hidden?})->{entries:[{name,type}]}; " +
 	"tools.batchRead({requests:[{tool,args}]}) 1-64 serially; tools.stageWrite({path,content}); " +
-	"tools.stageEdit({path,old_string,new_string,replace_all?}); log(). " +
-	"Await every host call serially (never Promise.all); max 256 calls / 128 staged files. " +
+	"tools.stageEdit({path,old_string,new_string,replace_all?}); text(), log(). " +
+	"Await every host call (never Promise.all); max 256 calls / 128 staged files. " +
 	"Files land only after a successful return; one applies, several ask once and apply in order, no cross-file rollback."
 
 // codemodeMixedSchema is the mixed-mode input: no lane field exists, so the
