@@ -52,6 +52,50 @@
   the three self-knowledge mirrors re-copied byte-exactly, and the counts re-measured
   (537 Go files, 17 `internal/` packages, 23 Go packages, 2162 tests).
 
+### 8-tool hardening and prompt trim (Part 2)
+
+- **Failing-test investigation gate works in every language** (`internal/tools/runstate.go`,
+  `read.go`, `shell.go`, `write.go`, `tool.go`): a shared `isTestPath` recognizes Go `*_test.go`,
+  Python `test_*.py` / `*_test.py`, JS/TS `*.test.*` / `*.spec.*`, Ruby `*_spec.rb`, Java
+  `*Test.java`, C# `*Tests.cs`, PHP `*Test.php` and anything under `tests/` or `__tests__/`;
+  `findTestFile` parses pytest/Jest/RSpec/JUnit/dotnet/PHPUnit/Cargo output through the same
+  predicate and falls back to `the failing test file` instead of `*_test.go`. Once the failing
+  test was read, the gate accepts the already-read target file (`Reads.Has`) without the dummy
+  post-read search, and `write` over an existing non-test file follows the same rule (new files
+  and test files stay open). `testRunners` gains `python -m pytest`, `python3 -m unittest`,
+  `uv run pytest`, `bun test` and `pnpm test`.
+- **`search` globs go through `globToRegexp`** (`internal/tools/search.go`, `ignore.go`):
+  `**/*.go`, `src/**/*.ts` and `*.{ts,tsx}` (single-level brace alternation) now match instead of
+  silently returning `[no matches]` from `path.Match`; one 64K scanner buffer is reused across
+  files, and a RE2 lookaround/backreference compile error carries the workaround hint.
+- **`edit` reads the preimage once** (`internal/tools/edit.go`, `editapply.go`,
+  `filechange.go`, `directjournal.go`): freshness is verified with `Reads.CheckBytes` on the
+  bytes already read, the journal's `pre` digest comes from those bytes (`beginDirectFileWith`),
+  and the post-commit stamp is recorded from the verified output — no second open or hash per
+  edit. Fuzzy re-indentation converts a column delta into the file's own tab/space style (the
+  prefix match emitted `\t    ` in tab-indented files); a failed `old_string` whose first
+  non-trivial line matches 1–3 file lines names them with a `re-read with offset=N` hint; diffs
+  use 2 context lines.
+- **Pressure-gated `[meter: …]`** (`internal/agent/meter.go`, `agent.go`): the per-batch line is
+  emitted only when the context is at least half the effective window, a run budget is active,
+  the batch count reaches half `maxSteps`, or every fifth batch (BASELINE measured +4% tokens on
+  short runs from the unconditional line). `context.meter: false` still disables it.
+- **Smarter stale-result elision** (`internal/agent/elision.go`): a read is stale when a later
+  equal-or-wider read of the same path covers its window or when the file was edited and then
+  re-read; an edit diff is stale after a later whole-file write or three or more later edits on
+  the same path (the latest diff stays live); error results stay live.
+- **Actionable shell refusals** (`internal/tools/shell.go`, `internal/permissions/shell.go`):
+  an unallowlisted binary under `/tmp`, `/var/tmp` or `$TMPDIR` appends the project-runner hint
+  (`go run . / go test`) to the denial, and a non-literal redirect target names the literal-path
+  and `t.TempDir()` alternatives — the security rules are unchanged.
+- **System prompt trimmed** (`internal/agent/system-prompt.md`): removed bullets that only
+  restated frozen tool schemas, the code-enforced SQLite WAL rule, the duplicated injection
+  bullet and the `shortcut:` marker; added domain-boundary/negative-case validation, the
+  no-narration-turn rule and the project-runner clause. The built prompt drops from 50 newlines /
+  6 144 bytes to 36 / 4 521 (~400 tokens saved on every turn of every session); the golden was
+  regenerated once and `TestBuildSystemPromptLineBudget` lowered to 37 lines / 4 600 bytes.
+  `-update` regenerates the prompt golden on a reviewed edit.
+
 ## v0.9.5 (2026-12-19)
 
 ### Codemode ACP card

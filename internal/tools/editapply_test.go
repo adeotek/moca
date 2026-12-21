@@ -143,7 +143,7 @@ func TestFormatDiff(t *testing.T) {
 	orig := "1\n2\n3\n4\n5\n6\n7\n8\n"
 	out, hunks, _ := applyEdit([]byte(orig), "5\n", "five\n", false)
 	d := formatDiff("f", splitLines(orig), splitLines(string(out)), hunks)
-	want := "--- f\n+++ f\n@@ -2,7 +2,7 @@\n 2\n 3\n 4\n-5\n+five\n 6\n 7\n 8\n"
+	want := "--- f\n+++ f\n@@ -3,5 +3,5 @@\n 3\n 4\n-5\n+five\n 6\n 7\n"
 	if d != want {
 		t.Fatalf("got\n%s\nwant\n%s", d, want)
 	}
@@ -285,5 +285,42 @@ func TestEditReplaceAllSameLineMergesHunk(t *testing.T) {
 	}
 	if !strings.Contains(r.Content, "changed lines 1-1;") {
 		t.Fatalf("unexpected range in content:\n%s", r.Content)
+	}
+}
+
+// TestEditFuzzyTabSpaceReindent: fuzzy matching between a spaces-written
+// old_string and a tab-indented file (and the reverse) keeps the file's own
+// indent style instead of emitting a mixed "\t    " prefix.
+func TestEditFuzzyTabSpaceReindent(t *testing.T) {
+	tabsIn := "func f() {\n\tif a {\n\t\tb()\n\t}\n}\n"
+	got := mustApply(t, tabsIn, "    if a {\n        b()\n    }", "    if a {\n        c()\n        d()\n    }", false)
+	want := "func f() {\n\tif a {\n\t\tc()\n\t\td()\n\t}\n}\n"
+	if got != want {
+		t.Fatalf("spaces old_string in tab file:\n got %q\nwant %q", got, want)
+	}
+	spacesIn := "class A:\n    def f(self):\n        return 1\n"
+	got = mustApply(t, spacesIn, "\tdef f(self):\n\t\treturn 1", "\tdef f(self):\n\t\treturn 2", false)
+	want = "class A:\n    def f(self):\n        return 2\n"
+	if got != want {
+		t.Fatalf("tab old_string in space file:\n got %q\nwant %q", got, want)
+	}
+}
+
+// TestEditNearestLineHint: a missed old_string names the closest matching
+// line and a targeted re-read offset; four or more candidate lines give no
+// hint instead of a wrong one.
+func TestEditNearestLineHint(t *testing.T) {
+	in := "package x\n\nfunc Totals() int {\n\treturn 1\n}\n"
+	e := applyErr(t, in, "func Totals() int {\n\treturn 2\n}", "x", false)
+	if !strings.Contains(e, "closest line match near line(s) 3") || !strings.Contains(e, "offset=1") {
+		t.Fatalf("nearest-line hint missing: %s", e)
+	}
+	many := ""
+	for range 4 {
+		many += "value = compute()\n"
+	}
+	e = applyErr(t, many, "value = compute()\nmissing = 1\n", "x", false)
+	if strings.Contains(e, "closest line match") {
+		t.Fatalf("four matches must not produce a hint: %s", e)
 	}
 }

@@ -286,15 +286,15 @@ Do **not** ship Part 2 changes blind. Measure each sub-part against the clean Pa
 - [x] **1.5** Delete `docs/specs/codemode.md` & clean refs; update `SPECS.md`, `README.md`, `AGENTS.md`, `BENCHMARKS.md`, `CHANGELOG.md`, mirrors, counts; run full Part 1 verification battery
 
 ### Part 2A — 8-Tool & Harness Hardening (zero schema change)
-- [ ] **2A.1** Multi-language `isTestPath` + `findTestFile`; allow `edit` after test read + source file read; apply guard consistently in `write.go`
-- [ ] **2A.2** `search.go` `**` + `{a,b}` globs via `globToRegexp`, scanner buffer reuse, RE2 lookaround hint
-- [ ] **2A.3** Fix `editapply.go` tab/space fuzzy re-indentation; deduplicate 6× disk reads/hashes per `edit`; nearest-line miss hint; 2-line diff context
-- [ ] **2A.4** Pressure/cadence-gated `[meter: ...]` emission (`meter.go`/`agent.go`)
-- [ ] **2A.5** Extend `elision.go` `staleResults` for superseded reads and edit diffs
-- [ ] **2A.6** Actionable shell refusal hints (`non-literal redirect`, `/tmp` binaries) + broader `testRunners`
+- [x] **2A.1** Multi-language `isTestPath` + `findTestFile`; allow `edit` after test read + source file read; apply guard consistently in `write.go`
+- [x] **2A.2** `search.go` `**` + `{a,b}` globs via `globToRegexp`, scanner buffer reuse, RE2 lookaround hint
+- [x] **2A.3** Fix `editapply.go` tab/space fuzzy re-indentation; deduplicate 6× disk reads/hashes per `edit`; nearest-line miss hint; 2-line diff context
+- [x] **2A.4** Pressure/cadence-gated `[meter: ...]` emission (`meter.go`/`agent.go`)
+- [x] **2A.5** Extend `elision.go` `staleResults` for superseded reads and edit diffs
+- [x] **2A.6** Actionable shell refusal hints (`non-literal redirect`, `/tmp` binaries) + broader `testRunners`
 - [ ] **2A Gate** Eval A/B `part2a-tools` vs `part1-base` (`evalstats -compare`)
 
 ### Part 2B — System Prompt Tightening & Solve-Rate Rules
-- [ ] **2B.1** Deduplicate schema overlap, remove code-enforced SQLite WAL bullet, merge injection bullets, drop `shortcut:` bullet, tighten working style
-- [ ] **2B.2** Add concise domain-boundary testing, no-narration-turn, and project-runner rules; lower `TestBuildSystemPromptLineBudget` to ≤ 40 lines / ≤ 4,800 B
+- [x] **2B.1** Deduplicate schema overlap, remove code-enforced SQLite WAL bullet, merge injection bullets, drop `shortcut:` bullet, tighten working style
+- [x] **2B.2** Add concise domain-boundary testing, no-narration-turn, and project-runner rules; lower `TestBuildSystemPromptLineBudget` to ≤ 40 lines / ≤ 4,800 B
 - [ ] **2B Gate** Eval A/B `part2b-prompt` vs `part2a-tools` + full standing verification battery, docs, mirrors, counts, `graphify update .`

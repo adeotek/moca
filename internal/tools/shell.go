@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
+	"regexp"
 	"strings"
 	"time"
 
@@ -117,9 +119,9 @@ func approve(ctx context.Context, env *Env, need, every []string, command string
 		return nil
 	case Deny:
 		if canAlways {
-			return fmt.Errorf("refused: `%s` is not allowlisted and the user did not approve it; ask the user to allow it or use another approach", subject)
+			return fmt.Errorf("refused: `%s` is not allowlisted and the user did not approve it; ask the user to allow it or use another approach%s", subject, tmpBinaryRefusalHint(names))
 		}
-		return fmt.Errorf("refused: `%s` needs explicit user approval for every call and it was not given", subject)
+		return fmt.Errorf("refused: `%s` needs explicit user approval for every call and it was not given%s", subject, tmpBinaryRefusalHint(names))
 	default:
 		// An out-of-range Answer — a non-conforming asker, or a value a
 		// future front end sends that this build does not know — must
@@ -128,6 +130,40 @@ func approve(ctx context.Context, env *Env, need, every []string, command string
 		// the command unapproved.
 		return fmt.Errorf("refused: `%s` needs explicit user approval and the approval answer was not recognised — ask the user to allow it or use another approach", subject)
 	}
+}
+
+// tmpBinaryRefusalHint suggests the project's own runner when a refused name
+// is an absolute binary path under a temp dir: `go build -o /tmp/x . && /tmp/x`
+// fails at the approval ladder, and the generic "use another approach" text
+// makes models retry variants instead of running the project's runner.
+func tmpBinaryRefusalHint(names []string) string {
+	for _, n := range names {
+		p := strings.ReplaceAll(n, `\`, "/")
+		if !strings.HasPrefix(p, "/") {
+			continue
+		}
+		for _, dir := range tmpBinDirs() {
+			if p == dir || strings.HasPrefix(p, dir+"/") {
+				return "; run via the project runner (e.g. go run . / go test) instead of executing a compiled binary under /tmp"
+			}
+		}
+	}
+	return ""
+}
+
+// tmpBinDirs are the temp roots an unallowlisted compiled binary may live
+// under (/tmp, /var/tmp, $TMPDIR and the platform's os.TempDir).
+func tmpBinDirs() []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, d := range []string{"/tmp", "/var/tmp", os.TempDir(), os.Getenv("TMPDIR")} {
+		d = strings.TrimRight(strings.ReplaceAll(d, `\`, "/"), "/")
+		if d != "" && !seen[d] {
+			seen[d] = true
+			out = append(out, d)
+		}
+	}
+	return out
 }
 
 // ShellBeforeDispatch is the shell tool's pre-dispatch barrier: it records the
@@ -333,7 +369,7 @@ func (shellTool) run(ctx context.Context, env *Env, input json.RawMessage, befor
 				if f := findTestFile(out.Output); f != "" {
 					env.FailingTest = f
 				} else if env.FailingTest == "" {
-					env.FailingTest = "*_test.go"
+					env.FailingTest = "the failing test file"
 				}
 			}
 		default: // a green run ends the failing state
@@ -346,8 +382,10 @@ func (shellTool) run(ctx context.Context, env *Env, input json.RawMessage, befor
 }
 
 // testRunners identify a test run from its command line (case-insensitive).
-var testRunners = []string{"go test", "pytest", "cargo test", "dotnet test", "npm test", "npm run test",
-	"yarn test", "jest", "vitest", "rspec", "phpunit", "mvn test", "gradle test", "make test", "rtk test"}
+var testRunners = []string{"go test", "pytest", "python -m pytest", "python3 -m pytest", "python -m unittest",
+	"python3 -m unittest", "uv run pytest", "cargo test", "dotnet test", "npm test", "npm run test",
+	"yarn test", "pnpm test", "bun test", "jest", "vitest", "rspec", "phpunit", "mvn test", "gradle test",
+	"make test", "rtk test"}
 
 // testRunCommand reports whether the command line runs tests.
 func testRunCommand(command string) bool {
@@ -368,27 +406,19 @@ func testRunFailed(command, output string, exit int, timedOut bool) bool {
 		(exit != 0 || strings.Contains(strings.ToLower(output), "fail"))
 }
 
-// findTestFile returns the first *_test.go file named in test output
-// ("calc_test.go:17: Sum(...) = 5, want 6").
-func findTestFile(output string) string {
-	for i := 0; ; {
-		j := strings.Index(output[i:], "_test.go")
-		if j < 0 {
-			return ""
-		}
-		j += i
-		start := j
-		for start > 0 && isPathByte(output[start-1]) {
-			start--
-		}
-		if start < j {
-			return output[start : j+len("_test.go")]
-		}
-		i = j + len("_test.go")
-	}
-}
+// testFileRe matches a path-like token that may name a test file in any
+// runner's output (Go, pytest, Jest/Vitest, RSpec, JUnit, dotnet, PHPUnit,
+// Cargo); isTestPath is the final word on whether the token counts.
+var testFileRe = regexp.MustCompile(`[A-Za-z0-9_.\-]+(?:/[A-Za-z0-9_.\-]+)*\.(?:go|py|js|ts|jsx|tsx|mjs|cjs|rb|java|cs|php|rs)`)
 
-func isPathByte(b byte) bool {
-	return b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' ||
-		b == '_' || b == '-' || b == '.' || b == '/'
+// findTestFile returns the first file named in test output that isTestPath
+// recognizes ("calc_test.go:17: ...", "FAILED tests/test_calc.py::test_add",
+// "src/a.test.ts:12:5", "CalculatorTest.java:12", "CalculatorTests.cs(12,5)").
+func findTestFile(output string) string {
+	for _, tok := range testFileRe.FindAllString(output, -1) {
+		if isTestPath(tok) {
+			return tok
+		}
+	}
+	return ""
 }

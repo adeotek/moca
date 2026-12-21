@@ -78,6 +78,28 @@ func globToRegexp(g string) string {
 			}
 			sb.WriteString("[" + cls + "]")
 			i += end
+		case c == '{':
+			// Single-level brace alternation: "*.{ts,tsx}" → "*.\(?:ts|tsx\)".
+			// An unbalanced or comma-less brace is a literal character.
+			end := strings.IndexByte(g[i:], '}')
+			if end < 0 {
+				sb.WriteString(`\{`)
+				continue
+			}
+			alts := strings.Split(g[i+1:i+end], ",")
+			if len(alts) < 2 {
+				sb.WriteString(`\{`)
+				continue
+			}
+			sb.WriteString("(?:")
+			for k, alt := range alts {
+				if k > 0 {
+					sb.WriteString("|")
+				}
+				sb.WriteString(globToRegexp(alt))
+			}
+			sb.WriteString(")")
+			i += end
 		case c == '\\' && i+1 < len(g):
 			i++
 			sb.WriteString(regexp.QuoteMeta(string(g[i])))

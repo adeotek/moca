@@ -642,7 +642,7 @@ func unwrap(args []*syntax.Word) ([]int, error) {
 func (s *Shell) checkTarget(w *syntax.Word, cwdUnknown bool) error {
 	t, ok := wordLit(w)
 	if !ok {
-		return fmt.Errorf("non-literal redirect/tee target refused")
+		return fmt.Errorf("non-literal redirect/tee target refused; use a literal path inside the workdir, or write/run a test (e.g. t.TempDir()) instead of redirecting to a shell variable")
 	}
 	return s.checkTargetText(t, cwdUnknown)
 }

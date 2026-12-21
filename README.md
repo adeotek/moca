@@ -61,7 +61,7 @@ moca config sample    # print a complete, commented user config (every option, d
 moca config check     # validate your config and the project's .moca/config.jsonc, listing every issue
 ```
 
-`context.meter` (default on) appends a per-batch `[meter: …]` runtime line to the last tool result; `"context": { "meter": false }` disables it. Opt-in run ceilings `context.maxInputTokens` and `context.maxWallSeconds` (default 0/off) wrap a run up cleanly at the batch boundary and exit 3 in `-p`. `context.cacheKeepaliveSeconds` (default 240 s; 0 disables) keeps an Anthropic prompt cache warm during long `shell` calls. `moca config sample` is the full reference: copy it to `~/.config/moca/config.jsonc` and edit — the active values are the built-in defaults, so an unchanged copy behaves identically. `moca config check` reports unknown keys, malformed JSONC, rule syntax and `line:col` for each issue (exit 2 when there are any); the project file is only read for a trusted workdir and says so when it isn't.
+`context.meter` (default on) appends a `[meter: …]` runtime line to the last tool result when a pressure gate opens (context ≥ half the window, a budget active, half the step budget, or every fifth batch); `"context": { "meter": false }` disables it. Opt-in run ceilings `context.maxInputTokens` and `context.maxWallSeconds` (default 0/off) wrap a run up cleanly at the batch boundary and exit 3 in `-p`. `context.cacheKeepaliveSeconds` (default 240 s; 0 disables) keeps an Anthropic prompt cache warm during long `shell` calls. `moca config sample` is the full reference: copy it to `~/.config/moca/config.jsonc` and edit — the active values are the built-in defaults, so an unchanged copy behaves identically. `moca config check` reports unknown keys, malformed JSONC, rule syntax and `line:col` for each issue (exit 2 when there are any); the project file is only read for a trusted workdir and says so when it isn't.
 
 Each version extracts its built-in skills to its own directory under `~/.local/share/moca/builtin-skills/` and keeps the older ones, so a moca still running from the previous version is not pulled out from under. Once nothing older is running, `moca prune` removes every one but the current version's (`moca prune --dry-run` lists them first); sessions, snapshots, history and your config are never touched.
 
@@ -316,10 +316,10 @@ invent — `/review` re-reads the lines before writing a finding, `/audit` searc
 what it searched before calling anything dead, `/debt` never invents a trigger for a marker that names none.
 A `shortcut:` comment that names its limit is a decision, not a finding.
 
-**Where the markers come from.** The working style asks the agent to leave `shortcut: <the limit>, revisit when
-<trigger>` in the code it wrote; `/debt` harvests those. The rate is low — measured, 1 run of 42 emitted one,
-and it named no trigger — so `/debt` also reads the deferral words a repository already carries instead of
-pretending the marker is a census.
+**Where the markers come from.** The system prompt used to ask the agent to leave `shortcut: <the limit>, revisit when
+<trigger>` in the code it wrote — measured at 1 run of 42, with no trigger — so the ask was dropped and `/debt` reads
+the markers a repository already carries (and the `TODO`/`FIXME`/`HACK` words beside them) instead of pretending the
+marker is a census.
 
 **Headless too.** Since v0.8.2 `moca -p "/review src/store"` and an ACP `session/prompt` expand `/name` the
 way the TUI does — one rule (`skills.ExpandCommand`), not a second copy that drifts.

@@ -67,6 +67,9 @@ func TestMeterResultIsAppendOnly(t *testing.T) {
 		textTurn("done"),
 	)
 	a, _, _ := startTestWith(t, s, "", "")
+	// A budget-active run emits the meter on every batch (the pressure gate);
+	// an ordinary run emits it only at pressure or the 5-batch heartbeat.
+	a.opts.Config.Context.MaxInputTokens = 1_000_000
 	if _, err := a.Run(context.Background(), "go"); err != nil {
 		t.Fatal(err)
 	}
@@ -95,6 +98,53 @@ func TestMeterResultIsAppendOnly(t *testing.T) {
 	for _, want := range []string{"batch 1/40", "batch 2/40"} {
 		if !strings.Contains(string(third), want) {
 			t.Fatalf("request 3 missing %q: %s", want, third)
+		}
+	}
+}
+
+// TestMeterPressureGate: the [meter: …] line is emitted only when it carries
+// information — context at half its window, an active budget, the second half
+// of the step budget, or every fifth batch.
+func TestMeterDue(t *testing.T) {
+	base := meterState{Batches: 1, MaxSteps: 40, CtxTokens: 1000, CtxWindow: 128_000}
+	cases := []struct {
+		name string
+		st   meterState
+		want bool
+	}{
+		{"low pressure batch 1", base, false},
+		{"low pressure batch 4", func() meterState { s := base; s.Batches = 4; return s }(), false},
+		{"fifth batch heartbeat", func() meterState { s := base; s.Batches = 5; return s }(), true},
+		{"context at half window", func() meterState { s := base; s.CtxTokens = 64_000; return s }(), true},
+		{"context above half window", func() meterState { s := base; s.CtxTokens = 100_000; return s }(), true},
+		{"half the step budget", func() meterState { s := base; s.Batches = 20; return s }(), true},
+		{"step budget with a small MaxSteps", func() meterState { s := base; s.MaxSteps = 2; s.Batches = 1; return s }(), true},
+		{"input budget active", func() meterState { s := base; s.MaxInput = 5000; return s }(), true},
+		{"wall budget active", func() meterState { s := base; s.MaxWall = 600; return s }(), true},
+		{"zero batches never emits", func() meterState { s := base; s.Batches = 0; return s }(), false},
+	}
+	for _, c := range cases {
+		if got := meterDue(c.st); got != c.want {
+			t.Errorf("%s: meterDue = %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+// TestMeterQuietUnderNoPressure: a short default-config run carries no
+// [meter: …] line at all — the per-batch tax the pressure gate removes.
+func TestMeterQuietUnderNoPressure(t *testing.T) {
+	s := newScript(t,
+		toolTurn([2]string{"ls", `{}`}),
+		toolTurn([2]string{"ls", `{}`}),
+		textTurn("done"),
+	)
+	a, _, _ := startTestWith(t, s, "", "")
+	if _, err := a.Run(context.Background(), "go"); err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range a.entries {
+		if e.Type == session.TypeToolResult && e.ToolResult != nil && strings.Contains(e.ToolResult.Content, "[meter:") {
+			t.Fatalf("short ambient run attached a meter line: %q", e.ToolResult.Content)
 		}
 	}
 }

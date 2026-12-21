@@ -85,15 +85,26 @@ func fileDigest(path string) (digest string, absent bool, err error) {
 // Nothing has been written when a refusal is returned.
 func beginDirectFile(env *Env, op, display, abs string, post []byte) (*JournalTarget, *Result) {
 	if env.Journal == nil {
-		if !env.JournalRequired {
-			return nil, nil
-		}
-		r := errorf("refused: the crash journal could not be opened with verified exclusive ownership; nothing was written and no write will be retried unjournaled (%s)", JournalRemedy)
-		return nil, &r
+		return beginDirectFileWith(env, op, display, post, "", false)
 	}
 	pre, absent, err := fileDigest(abs)
 	if err != nil {
 		r := errorf("refused: %s could not be read for the crash journal's preimage (%v); nothing was written (%s)", display, err, JournalRemedy)
+		return nil, &r
+	}
+	return beginDirectFileWith(env, op, display, post, pre, absent)
+}
+
+// beginDirectFileWith is beginDirectFile from a preimage digest the caller
+// already holds: edit reads the file once and passes sumHex of those bytes, so
+// the journal does not reopen and re-hash it (§14). absent reports that the
+// target did not exist (preDigest is ignored then).
+func beginDirectFileWith(env *Env, op, display string, post []byte, preDigest string, absent bool) (*JournalTarget, *Result) {
+	if env.Journal == nil {
+		if !env.JournalRequired {
+			return nil, nil
+		}
+		r := errorf("refused: the crash journal could not be opened with verified exclusive ownership; nothing was written and no write will be retried unjournaled (%s)", JournalRemedy)
 		return nil, &r
 	}
 	if op == "" {
@@ -105,7 +116,7 @@ func beginDirectFile(env *Env, op, display, abs string, post []byte) (*JournalTa
 	}
 	t := JournalTarget{Op: op, Path: display, Absent: absent, Bytes: len(post), SHA256: sumHex(post)}
 	if !absent {
-		t.Pre = pre
+		t.Pre = preDigest
 	}
 	if err := env.Journal.Begin(JournalBatch{Targets: []JournalTarget{t}}); err != nil {
 		r := errorf("refused: the crash journal could not record this %s before it changed anything (%v); nothing was written (%s)", op, err, journalRefusalRemedy(err))

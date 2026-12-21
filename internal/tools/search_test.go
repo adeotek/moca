@@ -112,3 +112,40 @@ func TestSearchLongMultibyteLineValidUTF8(t *testing.T) {
 		t.Fatalf("expected ellipsis on truncated line: %q", r.Content)
 	}
 }
+
+// TestSearchGlobPatterns: the glob goes through globToRegexp, so ** crosses
+// directories and {a,b} alternates; the RE2 lookaround error carries the
+// workaround hint.
+func TestSearchGlobPatterns(t *testing.T) {
+	env, root := testEnv(t)
+	write(t, root, "a.go", "needle\n")
+	write(t, root, "md.txt", "needle\n")
+	write(t, root, "src/b.ts", "needle\n")
+	write(t, root, "src/c.tsx", "needle\n")
+	write(t, root, "src/deep/d.ts", "needle\n")
+	write(t, root, "src/e.md", "needle\n")
+	search := func(glob string) string {
+		t.Helper()
+		r := run(t, searchTool{}, env, map[string]any{"pattern": "needle", "glob": glob, "files_only": true})
+		if r.IsError {
+			t.Fatalf("search glob %q: %s", glob, r.Content)
+		}
+		return r.Content
+	}
+	if got := search("**/*.go"); got != "a.go" {
+		t.Fatalf("**/*.go = %q", got)
+	}
+	if got := search("src/**/*.ts"); got != "src/b.ts\nsrc/deep/d.ts" {
+		t.Fatalf("src/**/*.ts = %q", got)
+	}
+	if got := search("src/*.{ts,tsx}"); got != "src/b.ts\nsrc/c.tsx" {
+		t.Fatalf("src/*.{ts,tsx} = %q", got)
+	}
+	if got := search("*.{go,md}"); got != "a.go\nsrc/e.md" {
+		t.Fatalf("*.{go,md} = %q", got)
+	}
+	r := run(t, searchTool{}, env, map[string]any{"pattern": `(?=needle)`})
+	if !r.IsError || !strings.Contains(r.Content, "RE2") || !strings.Contains(r.Content, "outer/positive pattern") {
+		t.Fatalf("lookaround error must carry the RE2 hint: %q", r.Content)
+	}
+}

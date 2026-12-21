@@ -84,6 +84,16 @@ func (t *ReadTracker) CheckBytes(abs string, b []byte) error {
 	return nil
 }
 
+// Has reports whether abs has a recorded stamp from a read or write in this
+// session (no disk access): the investigation gate lets an edit through when
+// the model already read the file it is about to change.
+func (t *ReadTracker) Has(abs string) bool {
+	t.mu.Lock()
+	_, ok := t.m[abs]
+	t.mu.Unlock()
+	return ok
+}
+
 func (t *ReadTracker) Check(abs string) error {
 	cur, err := stampOf(abs)
 	if errors.Is(err, fs.ErrNotExist) {

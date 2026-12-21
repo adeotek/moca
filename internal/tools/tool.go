@@ -555,7 +555,7 @@ func runRecovered(ctx context.Context, t Tool, env *Env, call llm.ToolCall) (res
 // text (or shell out entirely with cat/sed) without reading the failing test
 // or locating the cause with search; the §14 demo requires both before the
 // fix. State: shell.go (TestFailed/FailingTest, cleared by a green run),
-// read.go (TestSeen/FailingTest), search.go (Searched).
+// read.go (TestSeen/FailingTest, any test path), search.go (Searched).
 func investigationHint(env *Env) string {
 	if env.Plan {
 		// Plan mode inspects, it does not fix: a failing test run during
@@ -572,26 +572,33 @@ func investigationHint(env *Env) string {
 }
 
 // investigationRefusal is the edit gate for the same protocol: while a
-// failing test run's investigation is incomplete the edit tool refuses —
-// weak models treat "read the file"/"locate the cause" as satisfied by
-// shell equivalents (cat/sed), so hints alone lose; the guard is what binds.
-func investigationRefusal(env *Env) string {
+// failing test run's investigation is incomplete the edit refuses — weak
+// models treat "read the file"/"locate the cause" as satisfied by shell
+// equivalents (cat/sed), so hints alone lose; the guard is what binds. Once
+// the failing test has been read (TestSeen), the protocol is satisfied when
+// the model either searched or already read the file it is about to change
+// (Reads.Has(abs)) — the second read makes the dummy post-read search the
+// earlier gate demanded unnecessary.
+func investigationRefusal(env *Env, abs string) string {
 	if env.Plan {
 		// Edits in plan mode can only touch docs/plans/*.md — the fix-loop
 		// protocol governs code edits and must not block plan updates.
 		return ""
 	}
-	if !env.TestFailed || (env.TestSeen && env.Searched) {
+	if !env.TestFailed {
+		return ""
+	}
+	if env.TestSeen && (env.Searched || (abs != "" && env.Reads != nil && env.Reads.Has(abs))) {
 		return ""
 	}
 	if !env.TestSeen {
 		name := env.FailingTest
 		if name == "" {
-			name = "*_test.go"
+			name = "the failing test file"
 		}
 		return fmt.Sprintf("refused: tests are failing — read the failing test file (%s) with the read tool and locate the cause with the search tool before editing", name)
 	}
-	return "refused: tests are failing — locate the cause with the search tool before editing"
+	return "refused: tests are failing — read the file you are about to change or locate the cause with the search tool before editing"
 }
 
 // skillHintMark is the stable prefix of the skill-learning nudge's text (the

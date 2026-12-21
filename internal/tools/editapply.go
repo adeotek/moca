@@ -180,7 +180,98 @@ func replaceExact(text, oldS, newS string) (string, []hunk) {
 	return sb.String(), hunks
 }
 
-func indentOf(s string) string { return s[:len(s)-len(strings.TrimLeft(s, " \t"))] }
+func indentOf(s string) string { return s[:len(s)-len(strings.TrimLeft(s, " 	"))] }
+
+// indentTabCols is the column width of a tab for the fuzzy re-indent
+// conversion: only used to translate a relative indent delta from one style
+// to the other (spaces in old_string vs tabs in the file, or vice versa).
+const indentTabCols = 4
+
+// indentCols measures an indent string's width in columns (tab = 4).
+func indentCols(s string) int {
+	n := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] == '	' {
+			n += indentTabCols
+		} else {
+			n++
+		}
+	}
+	return n
+}
+
+// indentShift applies a column delta relative to base in the file's own
+// style: tabs (one level = indentTabCols columns, remainder as spaces) when
+// the file indents with tabs, spaces otherwise. A negative delta trims
+// columns off the base indent.
+func indentShift(base string, delta int, tabs bool) string {
+	if delta < 0 {
+		return trimIndentCols(base, -delta)
+	}
+	if delta == 0 {
+		return base
+	}
+	if !tabs {
+		return base + strings.Repeat(" ", delta)
+	}
+	var sb strings.Builder
+	sb.WriteString(base)
+	for delta >= indentTabCols {
+		sb.WriteByte('	')
+		delta -= indentTabCols
+	}
+	sb.WriteString(strings.Repeat(" ", delta))
+	return sb.String()
+}
+
+// trimIndentCols removes up to cols columns of trailing indent from s.
+func trimIndentCols(s string, cols int) string {
+	i := len(s)
+	for i > 0 && cols > 0 {
+		if s[i-1] == '	' {
+			cols -= indentTabCols
+		} else {
+			cols--
+		}
+		i--
+	}
+	return s[:i]
+}
+
+// nearestLineHint suggests the closest matching line when old_string misses:
+// the first non-trivial line (>= 8 non-space chars) of old_string is matched
+// (trimmed) against the file's lines; one to three hits yield the line
+// numbers and a targeted re-read offset, so the model fetches a small window
+// instead of re-reading the whole file.
+func nearestLineHint(fileLines, oldLines []string) string {
+	var probe string
+	for _, ol := range oldLines {
+		if t := strings.TrimSpace(ol); len(t) >= 8 {
+			probe = t
+			break
+		}
+	}
+	if probe == "" {
+		return ""
+	}
+	var hits []int
+	for i, fl := range fileLines {
+		if strings.TrimSpace(fl) == probe {
+			hits = append(hits, i+1)
+			if len(hits) > 3 {
+				return ""
+			}
+		}
+	}
+	if len(hits) == 0 {
+		return ""
+	}
+	ls := make([]string, len(hits))
+	for i, h := range hits {
+		ls[i] = fmt.Sprint(h)
+	}
+	return fmt.Sprintf(" (closest line match near line(s) %s — re-read with offset=%d)", strings.Join(ls, ", "), max(1, hits[0]-3))
+}
 
 func replaceFuzzy(text, oldS, newS string) (string, []hunk, error) {
 	oldLines := splitLines(oldS)
@@ -211,7 +302,7 @@ func replaceFuzzy(text, oldS, newS string) (string, []hunk, error) {
 		if lineNumPrefix.MatchString(oldS) {
 			msg += "; old_string looks like it includes read's `N|` line-number prefixes — drop them"
 		}
-		return "", nil, errors.New(msg)
+		return "", nil, errors.New(msg + nearestLineHint(fileLines, oldLines))
 	}
 	if len(starts) > 1 {
 		ls := make([]int, len(starts))
@@ -229,25 +320,25 @@ func replaceFuzzy(text, oldS, newS string) (string, []hunk, error) {
 			break
 		}
 	}
+	// The file's own indent style decides the re-indentation unit: a
+	// tab-indented file must get tabs back even when old_string used spaces
+	// (the old prefix match could emit "	    " and corrupt the indentation).
+	fileTabs := false
+	for _, fl := range fileLines {
+		if strings.HasPrefix(fl, "	") {
+			fileTabs = true
+			break
+		}
+	}
+	oldCols := indentCols(oldInd)
 	var repl []string
 	for _, nl := range splitLines(newS) {
 		if strings.TrimSpace(nl) == "" {
 			repl = append(repl, "")
 			continue
 		}
-		ind := indentOf(nl)
-		switch {
-		case strings.HasPrefix(ind, oldInd):
-			ind = fileInd + ind[len(oldInd):]
-		case strings.HasPrefix(oldInd, ind):
-			removed := oldInd[len(ind):]
-			if strings.HasSuffix(fileInd, removed) {
-				ind = fileInd[:len(fileInd)-len(removed)]
-			} else {
-				ind = fileInd[:max(0, len(fileInd)-len(removed))]
-			}
-		}
-		repl = append(repl, ind+strings.TrimLeft(nl, " \t"))
+		delta := indentCols(indentOf(nl)) - oldCols
+		repl = append(repl, indentShift(fileInd, delta, fileTabs)+strings.TrimLeft(nl, " 	"))
 	}
 	orig := fileLines[at : at+len(oldLines)]
 	out := append(append(append([]string{}, fileLines[:at]...), repl...), fileLines[at+len(oldLines):]...)
@@ -265,7 +356,7 @@ func replaceFuzzy(text, oldS, newS string) (string, []hunk, error) {
 	return strings.Join(out, "\n"), []hunk{{Line: at + 1, Old: orig, New: hunkNew}}, nil
 }
 
-// formatDiff renders unified-diff hunks with 3 lines of context, computed
+// formatDiff renders unified-diff hunks with 2 lines of context, computed
 // from the original and new full line slices. Common leading/trailing lines
 // inside a hunk become context.
 func formatDiff(path string, orig, upd []string, hunks []hunk) string {
@@ -286,8 +377,8 @@ func formatDiff(path string, orig, upd []string, hunks []hunk) string {
 		oDel := o[pre : len(o)-suf]
 		nAdd := n[pre : len(n)-suf]
 		oEnd := min(len(orig), oStart+len(oDel))
-		ctxA := max(0, oStart-3)
-		ctxB := min(len(orig), oEnd+3)
+		ctxA := max(0, oStart-2)
+		ctxB := min(len(orig), oEnd+2)
 		nStart := ctxA + shift
 		oldCount := (oStart - ctxA) + len(oDel) + (ctxB - oEnd)
 		newCount := (oStart - ctxA) + len(nAdd) + (ctxB - oEnd)

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/adeotek/moca/internal/llm"
@@ -103,6 +104,14 @@ func TestTestRunCommand(t *testing.T) {
 		{"go test ./...", true},
 		{"rtk test -- go test ./... 2>&1 | tail -30", true},
 		{"pytest -q", true},
+		{"python -m pytest -q", true},
+		{"python3 -m pytest", true},
+		{"python -m unittest discover", true},
+		{"python3 -m unittest", true},
+		{"uv run pytest", true},
+		{"pnpm test", true},
+		{"bun test", true},
+		{"python3 script.py", false},
 		{"ls calc && rtk test -- go test ./calc -v", true},
 		{"make build", false},
 		{"cat calc/calc.go", false},
@@ -120,6 +129,14 @@ func TestFindTestFile(t *testing.T) {
 		{"[FAIL] FAILURES:\n  --- FAIL: TestTotals (0.00s)", ""},
 		{"ok  	example.com/x	0.002s", ""},
 		{"pkg/deep/foo_test.go:1: boom\nother_test.go:2: x", "pkg/deep/foo_test.go"},
+		{"FAILED tests/test_calc.py::test_add - assert 3 == 4", "tests/test_calc.py"},
+		{"test_calc.py:12: AssertionError", "test_calc.py"},
+		{"at src/app.test.ts:12:5", "src/app.test.ts"},
+		{"CalculatorTest.java:12: error: cannot find symbol", "CalculatorTest.java"},
+		{"CalculatorTests.cs(12,5): error CS1002", "CalculatorTests.cs"},
+		{"spec/calc_spec.rb:4: failure", "spec/calc_spec.rb"},
+		{"--> tests/integration.rs:12:5", "tests/integration.rs"},
+		{"src/main.go:12: undefined: x", ""},
 	}
 	for _, c := range cases {
 		if got := findTestFile(c.out); got != c.want {
@@ -176,17 +193,25 @@ func TestInvestigationRefusal(t *testing.T) {
 	cases := []struct {
 		name string
 		env  Env
+		abs  string
 		want string
 	}{
-		{"unread failing test", Env{TestFailed: true, FailingTest: "calc_test.go"},
+		{"unread failing test", Env{TestFailed: true, FailingTest: "calc_test.go"}, "",
 			"refused: tests are failing — read the failing test file (calc_test.go) with the read tool and locate the cause with the search tool before editing"},
-		{"read but no search", Env{TestFailed: true, TestSeen: true},
-			"refused: tests are failing — locate the cause with the search tool before editing"},
-		{"complete", Env{TestFailed: true, TestSeen: true, Searched: true}, ""},
-		{"no failing run", Env{}, ""},
+		{"unread failing test, unnamed", Env{TestFailed: true}, "",
+			"refused: tests are failing — read the failing test file (the failing test file) with the read tool and locate the cause with the search tool before editing"},
+		{"read but no search and target unread", Env{TestFailed: true, TestSeen: true}, "/w/unread.go",
+			"refused: tests are failing — read the file you are about to change or locate the cause with the search tool before editing"},
+		{"read and searched", Env{TestFailed: true, TestSeen: true, Searched: true}, "", ""},
+		{"read test and read the target file", Env{TestFailed: true, TestSeen: true, Reads: func() *ReadTracker {
+			t := NewReadTracker()
+			t.RecordStamp("/w/a.go", time.Time{}, 1, [32]byte{})
+			return t
+		}()}, "/w/a.go", ""},
+		{"no failing run", Env{}, "", ""},
 	}
 	for _, c := range cases {
-		if got := investigationRefusal(&c.env); got != c.want {
+		if got := investigationRefusal(&c.env, c.abs); got != c.want {
 			t.Errorf("%s: %q, want %q", c.name, got, c.want)
 		}
 	}
@@ -201,15 +226,13 @@ func TestEditRefusesIncompleteInvestigation(t *testing.T) {
 	if !r.IsError || !strings.Contains(r.Content, "refused") || !strings.Contains(r.Content, "read the failing test file (x_test.go)") {
 		t.Fatalf("edit must be refused while the failing test is unread: %q", r.Content)
 	}
+	// A completed investigation needs the failing test AND the source (or a
+	// search): f.go was already read above, so reading the failing test is
+	// enough — the dummy post-read search the old gate demanded is gone.
 	env.TestSeen = true
 	r = run(t, editTool{}, env, map[string]any{"path": "f.go", "old_string": "var V = 1", "new_string": "var V = 2"})
-	if !r.IsError || !strings.Contains(r.Content, "locate the cause with the search tool") {
-		t.Fatalf("edit must be refused while the search is missing: %q", r.Content)
-	}
-	env.Searched = true
-	r = run(t, editTool{}, env, map[string]any{"path": "f.go", "old_string": "var V = 1", "new_string": "var V = 2"})
 	if r.IsError {
-		t.Fatalf("edit must pass once the protocol is done: %q", r.Content)
+		t.Fatalf("edit must pass once the failing test and the target file were read: %q", r.Content)
 	}
 }
 
@@ -297,7 +320,7 @@ func TestShellOwnBreakageDoesNotArmInvestigation(t *testing.T) {
 		[]byte("package x\n\nimport \"testing\"\n\nfunc TestFail(t *testing.T) { t.Fatal(\"boom\") }\n"), 0o644)
 	env.Edited = true
 	run(t, shellTool{}, env, map[string]any{"command": "go test ./..."})
-	if env.TestFailed || env.FailingTest != "" || investigationRefusal(env) != "" {
+	if env.TestFailed || env.FailingTest != "" || investigationRefusal(env, "") != "" {
 		t.Fatalf("own breakage armed the protocol: failed=%v file=%q", env.TestFailed, env.FailingTest)
 	}
 	env.BeginRun()
@@ -391,5 +414,100 @@ func TestShellSummaryMultibyteValidUTF8(t *testing.T) {
 	}
 	if !strings.Contains(r.Summary, "...") {
 		t.Fatalf("expected truncated summary, got %q", r.Summary)
+	}
+}
+
+func TestIsTestPath(t *testing.T) {
+	cases := []struct {
+		path string
+		want bool
+	}{
+		{"calc_test.go", true},
+		{"pkg/deep/foo_test.go", true},
+		{"test_calc.py", true},
+		{"calc_test.py", true},
+		{"tests/test_calc.py", true},
+		{"src/app.test.ts", true},
+		{"src/app.spec.tsx", true},
+		{"app.test.mjs", true},
+		{"app.test.cjs", true},
+		{"spec/calc_spec.rb", true},
+		{"src/CalculatorTest.java", true},
+		{"CalcTests.cs", true},
+		{"CalcTest.php", true},
+		{"tests/integration.rs", true},
+		{"__tests__/sum.js", true},
+		{"src/main.go", false},
+		{"src/calc.py", false},
+		{"src/app.ts", false},
+		{"contest.go", false},
+		{"docs/testing.md", false},
+	}
+	for _, c := range cases {
+		if got := isTestPath(c.path); got != c.want {
+			t.Errorf("isTestPath(%q) = %v, want %v", c.path, got, c.want)
+		}
+	}
+}
+
+// TestMultiLanguageFailingTestGate: a pytest-shaped failure arms FailingTest
+// with the Python test path; reading that test and the source unlocks edit
+// without the dummy search the old gate demanded.
+func TestMultiLanguageFailingTestGate(t *testing.T) {
+	env, root := testEnv(t)
+	env.Commands = &fakeCmds{}
+	env.ShellEnv = os.Environ()
+	write(t, root, "test_calc.py", "def test_add():\n    assert add(1, 2) == 4\n")
+	write(t, root, "calc.py", "def add(a, b):\n    return a + b\n")
+	run(t, shellTool{}, env, map[string]any{"command": "echo pytest && echo 'FAILED test_calc.py::test_add - assert 3 == 4' && exit 1"})
+	if !env.TestFailed || env.FailingTest != "test_calc.py" {
+		t.Fatalf("pytest-shaped failure must arm the state: failed=%v file=%q", env.TestFailed, env.FailingTest)
+	}
+	run(t, readTool{}, env, map[string]any{"path": "test_calc.py"})
+	if !env.TestSeen || env.FailingTest != "" {
+		t.Fatalf("reading a Python test file must set TestSeen and clear FailingTest: seen=%v file=%q", env.TestSeen, env.FailingTest)
+	}
+	run(t, readTool{}, env, map[string]any{"path": "calc.py"})
+	r := run(t, editTool{}, env, map[string]any{"path": "calc.py", "old_string": "return a + b", "new_string": "return a + b + 1"})
+	if r.IsError {
+		t.Fatalf("edit must pass after the failing test and the source were read: %q", r.Content)
+	}
+}
+
+// TestWriteRespectsInvestigationGate: overwriting an existing non-test file is
+// gated like edit; creating a new file stays open; reading the failing test and
+// the target unlocks it.
+func TestWriteRespectsInvestigationGate(t *testing.T) {
+	env, root := testEnv(t)
+	write(t, root, "src.py", "def add(a, b):\n    return a + b\n")
+	write(t, root, "test_src.py", "def test_add():\n    assert add(1, 2) == 4\n")
+	env.TestFailed, env.FailingTest = true, "test_src.py"
+	r := run(t, writeTool{}, env, map[string]any{"path": "src.py", "content": "def add(a, b):\n    return a + b + 1\n"})
+	if !r.IsError || !strings.Contains(r.Content, "read the failing test file") {
+		t.Fatalf("write over a non-test file before reading the failing test must refuse: %q", r.Content)
+	}
+	if r := run(t, writeTool{}, env, map[string]any{"path": "new.py", "content": "x = 1\n"}); r.IsError {
+		t.Fatalf("creating a new file must not be gated: %q", r.Content)
+	}
+	run(t, readTool{}, env, map[string]any{"path": "test_src.py"})
+	run(t, readTool{}, env, map[string]any{"path": "src.py"})
+	if r := run(t, writeTool{}, env, map[string]any{"path": "src.py", "content": "def add(a, b):\n    return a + b + 1\n"}); r.IsError {
+		t.Fatalf("write must pass after the failing test and the target were read: %q", r.Content)
+	}
+}
+
+// TestTmpBinaryRefusalHint: an unallowlisted binary under a temp dir carries
+// the project-runner hint; an ordinary unallowlisted name does not.
+func TestTmpBinaryRefusalHint(t *testing.T) {
+	env, _ := testEnv(t)
+	env.Commands = &fakeCmds{need: []string{"/tmp/moca-bin"}}
+	r := run(t, shellTool{}, env, map[string]any{"command": "/tmp/moca-bin"})
+	if !r.IsError || !strings.Contains(r.Content, "go run . / go test") || !strings.Contains(r.Content, "compiled binary under /tmp") {
+		t.Fatalf("tmp binary refusal must carry the runner hint: %q", r.Content)
+	}
+	env.Commands = &fakeCmds{need: []string{"python"}}
+	r = run(t, shellTool{}, env, map[string]any{"command": "python x"})
+	if !r.IsError || strings.Contains(r.Content, "compiled binary under /tmp") {
+		t.Fatalf("hint must not fire on a non-temp name: %q", r.Content)
 	}
 }

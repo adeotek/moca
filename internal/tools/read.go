@@ -168,7 +168,7 @@ func (readTool) Run(_ context.Context, env *Env, input json.RawMessage) Result {
 				env.Reads.RecordStamp(abs, now.ModTime(), cw.n, sum)
 			}
 		}
-		if strings.HasSuffix(a.Path, "_test.go") {
+		if isTestPath(a.Path) {
 			env.TestSeen = true
 			env.FailingTest = ""
 		}

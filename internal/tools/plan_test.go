@@ -157,11 +157,11 @@ func TestPlanModeSuppressesInvestigationProtocol(t *testing.T) {
 	if h := investigationHint(env); h != "" {
 		t.Fatalf("no hint in plan mode: %q", h)
 	}
-	if msg := investigationRefusal(env); msg != "" {
+	if msg := investigationRefusal(env, ""); msg != "" {
 		t.Fatalf("no refusal in plan mode: %q", msg)
 	}
 	env.Plan = false
-	if investigationHint(env) == "" || investigationRefusal(env) == "" {
+	if investigationHint(env) == "" || investigationRefusal(env, "") == "" {
 		t.Fatal("the protocol must engage without plan mode")
 	}
 }

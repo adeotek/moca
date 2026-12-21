@@ -40,8 +40,77 @@ func TestStaleResults(t *testing.T) {
 		res("98", big, false),
 	}
 	ids, saved := staleResults(live)
-	if strings.Join(ids, ",") != "r1,r2,r7" || saved < 2900 {
+	// r7 is an errored result and stays live (errors are evidence, never a
+	// stale view); r1, r2 are superseded by the same call / whole-file write.
+	if strings.Join(ids, ",") != "r1,r2" || saved < 1900 {
 		t.Fatalf("ids=%v saved=%d", ids, saved)
+	}
+}
+
+// TestStaleResultsSupersession: the wider read, the edit-then-reread and the
+// three-edits rules — plus the no-false-elision cases (disjoint windows stay
+// live, the newest edit diff stays live, an errored edit supersedes nothing).
+func TestStaleResultsSupersession(t *testing.T) {
+	use := func(id, name, in string) compact.Entry {
+		return compact.Entry{ID: "u" + id, Kind: compact.KindToolUse, Call: &llm.ToolCall{ID: id, Name: name, Input: json.RawMessage(in)}}
+	}
+	res := func(id, content string, isErr bool) compact.Entry {
+		return compact.Entry{ID: "r" + id, Kind: compact.KindToolResult, Result: &llm.ToolResult{CallID: id, Content: content, IsError: isErr}}
+	}
+	big := strings.Repeat("x", 4000)
+	// (a) wide re-read covers a narrow earlier read; a disjoint earlier read stays live.
+	live := []compact.Entry{
+		use("1", "read", `{"path":"a.go","offset":1,"limit":50}`), res("1", big, false),
+		use("2", "read", `{"path":"a.go","limit":400}`), res("2", big, false), // covers [1,401)
+		use("3", "read", `{"path":"b.go","offset":1,"limit":20}`), res("3", big, false),
+		use("4", "read", `{"path":"b.go","offset":100,"limit":20}`), res("4", big, false), // disjoint: 3 stays
+	}
+	if ids, _ := staleResults(live); strings.Join(ids, ",") != "r1" {
+		t.Fatalf("covering read: ids=%v, want r1 (r3 disjoint must stay)", ids)
+	}
+	// (b) a read before an edit is stale once a later read shows the new file;
+	// without the re-read it stays live.
+	withoutReRead := []compact.Entry{
+		use("1", "read", `{"path":"a.go"}`), res("1", big, false),
+		use("2", "edit", `{"path":"a.go","old_string":"x","new_string":"y"}`), res("2", "diff", false),
+	}
+	if ids, _ := staleResults(withoutReRead); len(ids) != 0 {
+		t.Fatalf("read then edit without re-read must stay live: ids=%v", ids)
+	}
+	withReRead := append(append([]compact.Entry{}, withoutReRead...),
+		use("3", "read", `{"path":"a.go"}`), res("3", big, false))
+	if ids, _ := staleResults(withReRead); strings.Join(ids, ",") != "r1" {
+		t.Fatalf("edit then re-read: ids=%v, want r1", ids)
+	}
+	// (c) an edit diff is superseded by a later whole-file write, and by three
+	// later edits (the latest diff stays live); an errored edit counts for nothing.
+	edits := []compact.Entry{
+		use("1", "edit", `{"path":"c.go","old_string":"a","new_string":"b"}`), res("1", "d1", false),
+		use("2", "edit", `{"path":"c.go","old_string":"b","new_string":"c"}`), res("2", "d2", false),
+		use("3", "edit", `{"path":"c.go","old_string":"c","new_string":"d"}`), res("3", "d3", false),
+		use("4", "edit", `{"path":"c.go","old_string":"d","new_string":"e"}`), res("4", "d4", false),
+	}
+	if ids, _ := staleResults(edits); strings.Join(ids, ",") != "r1" {
+		t.Fatalf("four edits: ids=%v, want only r1 (latest three stay live)", ids)
+	}
+	two := edits[:4]
+	writeAfter := []compact.Entry{
+		use("1", "edit", `{"path":"e.go","old_string":"a","new_string":"b"}`), res("1", "d1", false),
+		use("2", "write", `{"path":"e.go","content":"whole"}`), res("2", "d2", false),
+	}
+	if ids, _ := staleResults(writeAfter); strings.Join(ids, ",") != "r1" {
+		t.Fatalf("edit then write: ids=%v, want r1", ids)
+	}
+	failedEdit := []compact.Entry{
+		use("1", "edit", `{"path":"f.go","old_string":"a","new_string":"b"}`), res("1", "d1", false),
+		use("2", "edit", `{"path":"f.go","old_string":"x","new_string":"y"}`), res("2", "boom", true),
+	}
+	if ids, _ := staleResults(failedEdit); len(ids) != 0 {
+		t.Fatalf("a failed edit must not supersede: ids=%v", ids)
+	}
+	// three edits total (two later) keep the first diff live
+	if ids, _ := staleResults(two); len(ids) != 0 {
+		t.Fatalf("three edits in total: the first diff has only two later edits and stays live: ids=%v", ids)
 	}
 }
 
