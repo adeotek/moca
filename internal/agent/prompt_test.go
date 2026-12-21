@@ -336,11 +336,12 @@ func TestMixedPromptIsItsOwnVariant(t *testing.T) {
 		t.Fatalf("the mixed prompt leaves a raw slot:\n%s", mixed)
 	}
 	for _, want := range []string{
-		// routing boundary: direct tools first, codemode bulk only
-		"direct tools", "1–5 files", "more than five files", "bulk or repetitive", "filtering/aggregation",
+		// routing boundary: direct tools first, codemode bulk file edits only
+		"direct tools", "1–5 files", "more than five files", "bulk or repetitive", "read-only lookups/searches",
 		// stage-only API and synchronicity
 		"tools.read", "tools.search", "tools.ls", "tools.batchRead", "tools.stageWrite", "tools.stageEdit", "text()", "log()",
-		"await every call serially", "never `Promise.all`", "return only the synthesized result",
+		"1-64 serially", "r.content", "await every call serially", "never `Promise.all`", "return only the synthesized result",
+		"256 host calls / 128 staged files",
 		// staging semantics
 		"one approval", "no cross-file rollback", "headless ask/auto",
 		// direct-tool rules survive
@@ -352,7 +353,11 @@ func TestMixedPromptIsItsOwnVariant(t *testing.T) {
 		}
 	}
 	// The live-only capabilities are not presented as available inside
-	// codemode — the routing block names the stage-only API only.
+	// codemode — the routing block names the stage-only API only — and the
+	// old bulk-read/filtering promise that drew triage runs into codemode is gone.
+	if strings.Contains(mixed, "filtering/aggregation") {
+		t.Error("the mixed prompt still promises cross-file filtering/aggregation")
+	}
 	for _, bad := range []string{"tools.shell", "tools.mcp.call", "tools.mcp.search", "tools.mcp.describe", "tools.web.fetch", "tools.web.search", "live codemode program"} {
 		if strings.Contains(mixed, bad) {
 			t.Errorf("the mixed prompt advertises a live codemode capability: %q", bad)

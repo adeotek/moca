@@ -5,11 +5,12 @@ package codemode
 //
 // It is deliberately read-only and deliberately dumb about authority: it
 // resolves a path inside the root, refuses anything outside it, and mirrors
-// internal/tools/read.go's limits and rendering (1-based offset, default 400
-// lines, at most 2000, a 50 KiB record budget, the same `[lines A-B of TOTAL]`
-// footer). It is the reference backend for the engine slice; the coordinator
-// slice rebinds the same frame names to the live tool policy instead of using
-// this type.
+// internal/tools/read.go's limits and rendering (1-based offset, default 2000
+// lines for the guest, at most 2000, a 50 KiB row budget, the same
+// `[lines A-B of TOTAL]` footer) plus exact `content` bytes. A serialized
+// record also stops at a row boundary below the host reply frame. It is the
+// reference backend for the engine slice; the coordinator slice rebinds the
+// same frame names to the live tool policy instead of using this type.
 
 import (
 	"bufio"
@@ -34,10 +35,15 @@ import (
 // direct tool page the same way.
 const (
 	readMaxLines     = 2000
-	readDefaultLines = 400
+	readDefaultLines = 2000
 	readMaxBytes     = 50_000
 	readMaxLineLen   = 2000
 	readMaxFileSize  = 256 << 20
+	// readReplyBudget caps the serialized ReadRecord (lines + content after
+	// JSON escaping) below TheABI.Limits.ResponseBytes (327680), leaving
+	// reply-envelope headroom: encoding/json can escape one input byte to six.
+	// A page that would exceed it stops at a row boundary, complete:false.
+	readReplyBudget = 300 << 10
 )
 
 // search's limits, mirrored from internal/tools/search.go.
@@ -132,6 +138,7 @@ type ReadRow struct {
 // Staged marks a record rendered from a staged overlay image rather than from
 // disk (§4.1: a read of a staged path sees the overlay, and says so).
 type ReadRecord struct {
+	Content  string    `json:"content"`
 	Lines    []ReadRow `json:"lines"`
 	Offset   int       `json:"offset"`
 	Limit    int       `json:"limit"`
@@ -183,12 +190,14 @@ type readArgs struct {
 	Limit  *int   `json:"limit"`
 }
 
-// read mirrors internal/tools/read.go: offset defaults to 1, limit to 400 and
+// read mirrors internal/tools/read.go: offset defaults to 1, limit to 2000 and
 // is capped at 2000, a line longer than 2000 bytes is clipped (on a UTF-8
 // boundary rather than mid-rune, because this record is JSON the program will
 // parse), and the footer names the window and the total exactly as the direct
-// tool does. An out-of-range offset or a missing file is a typed error — in a
-// batch that error occupies its element slot and the next element still runs.
+// tool does. Content is the returned window's exact bytes (line endings and a
+// missing trailing newline included). An out-of-range offset or a missing file
+// is a typed error — in a batch that error occupies its element slot and the
+// next element still runs.
 func (l *Local) read(raw json.RawMessage) (json.RawMessage, *CallError) {
 	var a readArgs
 	if cerr := decodeStrict(raw, &a, "tools.read"); cerr != nil {
@@ -316,12 +325,13 @@ func ReadImage(name string, data []byte, offset, limit int) (json.RawMessage, *C
 // A message with %s names the file the caller substitutes.
 func readWindow(r io.Reader, offset, limit int) (ReadRecord, *CallError) {
 	rows := make([]ReadRow, 0, min(limit, 64))
+	segments := make([]string, 0, min(limit, 64))
 	br := bufio.NewReaderSize(r, 64<<10)
-	lineNo, last, total, chars := 0, offset-1, 0, 0
+	lineNo, total, chars := 0, 0, 0
 	stoppedChars := false
 	clippedLine, clippedAt := false, 0
 	for {
-		line, more, rerr := readLine(br, readMaxLineLen)
+		line, ending, more, rerr := readLine(br, readMaxLineLen)
 		if rerr != nil {
 			if rerr != io.EOF {
 				return ReadRecord{}, &CallError{Class: "host", Message: rerr.Error()}
@@ -353,15 +363,47 @@ func readWindow(r io.Reader, offset, limit int) (ReadRecord, *CallError) {
 		}
 		chars += entryBytes
 		rows = append(rows, ReadRow{N: lineNo, Text: line, Clipped: more})
-		last = lineNo
+		segments = append(segments, line+ending)
 	}
 	if total == 0 {
-		return ReadRecord{Lines: []ReadRow{}, Offset: offset, Limit: limit, Total: 0, Complete: true, Footer: "[empty file]"}, nil
+		return ReadRecord{Content: "", Lines: []ReadRow{}, Offset: offset, Limit: limit, Total: 0, Complete: true, Footer: "[empty file]"}, nil
 	}
 	if offset > total {
 		return ReadRecord{}, &CallError{Class: "invalid_args", Message: fmt.Sprintf("offset %d is past the end (%d lines)", offset, total)}
 	}
-	rec := ReadRecord{Lines: rows, Offset: offset, Limit: limit, Total: total, Complete: last == total && !clippedLine}
+	// The serialized record must fit one host reply frame. Escaping can grow
+	// a row (and its content twin) up to sixfold, so the page budget alone is
+	// not a reply-size bound: drop trailing rows until json.Marshal fits under
+	// readReplyBudget, then report the short window honestly.
+	trimmed := false
+	var rec ReadRecord
+	for {
+		rec = composeReadRecord(rows, segments, offset, limit, total, clippedLine, clippedAt, stoppedChars, trimmed)
+		raw, err := json.Marshal(rec)
+		if err != nil {
+			return ReadRecord{}, &CallError{Class: "host", Message: err.Error()}
+		}
+		if len(raw) <= readReplyBudget || len(rows) <= 1 {
+			break
+		}
+		rows = rows[:len(rows)-1]
+		segments = segments[:len(segments)-1]
+		trimmed = true
+	}
+	return rec, nil
+}
+
+// composeReadRecord renders one window from the retained rows; the caller may
+// have dropped trailing rows to fit the serialized reply budget.
+func composeReadRecord(rows []ReadRow, segments []string, offset, limit, total int, clippedLine bool, clippedAt int, stoppedChars, trimmed bool) ReadRecord {
+	last := offset - 1
+	if len(rows) > 0 {
+		last = rows[len(rows)-1].N
+	}
+	rec := ReadRecord{
+		Content: strings.Join(segments, ""), Lines: rows, Offset: offset, Limit: limit, Total: total,
+		Complete: last == total && !clippedLine,
+	}
 	rec.Footer = fmt.Sprintf("[lines %d-%d of %d]", offset, last, total)
 	if last < total {
 		rec.Footer = fmt.Sprintf("[lines %d-%d of %d — use offset=%d to continue, or search for what you need]",
@@ -370,13 +412,16 @@ func readWindow(r io.Reader, offset, limit int) (ReadRecord, *CallError) {
 		if stoppedChars {
 			rec.Reasons = append(rec.Reasons, fmt.Sprintf("the %d-byte record budget clipped the window at line %d; use offset=%d to continue", readMaxBytes, last+1, last+1))
 		}
+		if trimmed {
+			rec.Reasons = append(rec.Reasons, fmt.Sprintf("the JSON-escaped reply budget clipped the window at line %d; use offset=%d to continue", last+1, last+1))
+		}
 	}
 	if clippedLine {
 		// A returned row whose text was cut is not complete content coverage:
 		// the reader must not read complete:true as "these bytes are the file".
 		rec.Reasons = append(rec.Reasons, fmt.Sprintf("line %d was clipped at %d bytes", clippedAt, readMaxLineLen))
 	}
-	return rec, nil
+	return rec
 }
 
 // search mirrors internal/tools/search.go's matching and clipping; ignore files
@@ -667,22 +712,28 @@ func mustJSON(v any) (json.RawMessage, *CallError) {
 	return b, nil
 }
 
-// readLine reads one line (without its newline; a trailing \r is trimmed),
-// capped at max bytes with more=true when the line continues past the cap.
-// io.EOF is returned only when nothing was read. (Mirrors
-// internal/tools/read.go's helper.)
-func readLine(br *bufio.Reader, max int) (line string, more bool, err error) {
+// readLine reads one line (without its newline; a trailing \r is trimmed)
+// and returns the original ending ("\r\n", "\n" or "" at EOF without a
+// trailing newline) so content can preserve the source bytes. The line is
+// capped at max bytes with more=true when it continues past the cap; io.EOF is
+// returned only when nothing was read. (Mirrors internal/tools/read.go's
+// helper plus the ending.)
+func readLine(br *bufio.Reader, max int) (line, ending string, more bool, err error) {
 	var sb strings.Builder
 	for {
-		b, err := br.ReadByte()
-		if err != nil {
+		b, rerr := br.ReadByte()
+		if rerr != nil {
 			if sb.Len() > 0 {
-				return sb.String(), more, nil
+				return sb.String(), "", more, nil
 			}
-			return "", false, err
+			return "", "", false, rerr
 		}
 		if b == '\n' {
-			return strings.TrimSuffix(sb.String(), "\r"), more, nil
+			s := sb.String()
+			if strings.HasSuffix(s, "\r") {
+				return strings.TrimSuffix(s, "\r"), "\r\n", more, nil
+			}
+			return s, "\n", more, nil
 		}
 		if sb.Len() < max {
 			sb.WriteByte(b)

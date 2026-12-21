@@ -22,7 +22,7 @@ func TestCodemodeSpecFrozen(t *testing.T) {
 	const wantName = "codemode"
 	const wantDescription = "Run JavaScript in a sandboxed QuickJS reactor; the JSON return is the result, text() emits text. " +
 		"Await every host call: calls run in order, never overlap; batch reads: one tools.batchRead, never Promise.all. API: " +
-		"tools.read({path,offset?,limit?}); tools.search({pattern,path?,glob?}); tools.ls({path}); tools.batchRead runs 1-16 serially; " +
+		"tools.read({path,offset?,limit?}); tools.search({pattern,path?,glob?}); tools.ls({path}); tools.batchRead runs 1-64 serially; " +
 		"tools.stageWrite/tools.stageEdit stage in the stage lane (one applies, several ask once and apply in order, no cross-file rollback); " +
 		"tools.shell({command,timeout?}) runs one command in the live lane under the shell policy; " +
 		"tools.mcp.search/describe find a tool (live lane, no approval), then tools.mcp.call({server,tool,args?}) calls it under its approvals. " +
@@ -153,14 +153,16 @@ func TestCodemodeRunServesReadsBatchAndRefusesWebPrompts(t *testing.T) {
 
 // The mixed surface's ninth tool is its own frozen declaration: the builtin
 // eight-tool golden stays untouched and this literal is the pin — name, the
-// description's bytes (512 cap), the exact schema with no lane field, and the
+// description's bytes (700 cap), the exact schema with no lane field, and the
 // contract clauses the plan names.
 func TestMixedCodemodeSpecFrozen(t *testing.T) {
 	const wantName = "codemode"
-	const wantDescription = "Use for bulk/repetitive work on >5 files or cross-file filtering/aggregation; direct tools handle small edits, shell, web, mcp. " +
-		"Run JavaScript in the sandboxed stage-only QuickJS reactor; JSON return is the result. " +
-		"API: tools.read, tools.search, tools.ls, tools.stageWrite, tools.stageEdit, text(), log(). " +
-		"Await every host call; batch reads: tools.batchRead (1-16 serially), never Promise.all. " +
+	const wantDescription = "Use for bulk/repetitive file edits >5 files only; direct tools for lookups/searches, small edits, shell, web, mcp. " +
+		"Run JavaScript in the stage-only QuickJS reactor; JSON return is the result, text() emits text. " +
+		"API: tools.read({path,offset?,limit?}) (r.content); tools.search({pattern,path?,glob?,files_only?}); tools.ls({path?,hidden?}); " +
+		"tools.batchRead({requests:[{tool,args}]}) 1-64 serially; tools.stageWrite({path,content}); " +
+		"tools.stageEdit({path,old_string,new_string,replace_all?}); log(). " +
+		"Await every host call serially (never Promise.all); max 256 calls / 128 staged files. " +
 		"Files land only after a successful return; one applies, several ask once and apply in order, no cross-file rollback."
 	const wantSchema = `{"type":"object","properties":{` +
 		`"program":{"type":"string","description":"JavaScript program body for bulk file reads, filtering, or staged edits"},` +
@@ -174,8 +176,8 @@ func TestMixedCodemodeSpecFrozen(t *testing.T) {
 	if spec.Description != wantDescription {
 		t.Fatalf("the mixed codemode description changed; its bytes are frozen:\n got %q\nwant %q", spec.Description, wantDescription)
 	}
-	if n := len(spec.Description); n > 512 {
-		t.Fatalf("the mixed codemode description is %d bytes; the cap is 512", n)
+	if n := len(spec.Description); n > 700 {
+		t.Fatalf("the mixed codemode description is %d bytes; the cap is 700", n)
 	}
 	if string(spec.Schema) != wantSchema {
 		t.Fatalf("the mixed codemode schema changed:\n got %s\nwant %s", spec.Schema, wantSchema)
@@ -186,17 +188,18 @@ func TestMixedCodemodeSpecFrozen(t *testing.T) {
 	if strings.Contains(string(spec.Schema), `"lane"`) || strings.Contains(string(spec.Schema), "lane") {
 		t.Fatal("the mixed schema must not declare a lane property")
 	}
-	for _, clause := range []string{">5 files", "cross-file filtering/aggregation", "direct tools", "stage-only",
-		"Await every host call", "tools.batchRead", "never Promise.all", "1-16 serially",
+	for _, clause := range []string{">5 files", "direct tools", "stage-only",
+		"Await every host call", "tools.batchRead", "never Promise.all", "1-64 serially",
+		"{path", "{requests", "r.content", "256", "128",
 		"tools.read", "tools.search", "tools.ls", "tools.stageWrite", "tools.stageEdit", "text()", "log()",
 		"land only after a successful return", "several ask once and apply in order", "no cross-file rollback"} {
 		if !strings.Contains(spec.Description, clause) {
 			t.Errorf("the mixed description does not state %q", clause)
 		}
 	}
-	for _, liveCap := range []string{"tools.shell", "tools.mcp", "tools.web"} {
+	for _, liveCap := range []string{"tools.shell", "tools.mcp", "tools.web", "filtering/aggregation"} {
 		if strings.Contains(spec.Description, liveCap) {
-			t.Errorf("the mixed description advertises a live capability %q", liveCap)
+			t.Errorf("the mixed description advertises a capability outside its routing boundary: %q", liveCap)
 		}
 	}
 	// The zero value stays the mode-on declaration, byte for byte.

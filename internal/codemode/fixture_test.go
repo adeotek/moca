@@ -7,6 +7,7 @@ package codemode
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -776,5 +777,166 @@ func TestFixtureCompletionIsNotForgeable(t *testing.T) {
 				t.Fatalf("the run reports success: value=%s", res.Value)
 			}
 		})
+	}
+}
+
+// TestFixtureReadContentKeepsTrailingNewline reproduces the mixed-r1 failure
+// shape end to end: lines[].text joined with "\n" loses the file's trailing
+// newline; r.content carries the exact bytes.
+func TestFixtureReadContentKeepsTrailingNewline(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "f.txt"), []byte("alpha\nbeta\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loc, err := NewLocal(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	disp := func(ctx context.Context, c Call) (json.RawMessage, *CallError) { return loc.Dispatch(ctx, c) }
+	src := `const r = await tools.read({path:"f.txt"}); return {joined: r.lines.map(l => l.text).join("\n"), content: r.content};`
+	res, cerr := DefaultEngine().Execute(context.Background(), src, disp, Options{})
+	if cerr != nil {
+		t.Fatalf("execute: %v", cerr)
+	}
+	var out struct {
+		Joined  string `json:"joined"`
+		Content string `json:"content"`
+	}
+	if err := json.Unmarshal(res.Value, &out); err != nil {
+		t.Fatalf("value %s: %v", res.Value, err)
+	}
+	if out.Joined != "alpha\nbeta" {
+		t.Fatalf("lines join = %q, want the missing-trailing-newline shape", out.Joined)
+	}
+	if out.Content != "alpha\nbeta\n" {
+		t.Fatalf("content = %q, want the exact source bytes", out.Content)
+	}
+}
+
+// TestFixtureReadAdversarialReplyReachesTheGuest: a 50 KiB control-byte file
+// escapes to ~590 KiB with lines + content; the shortened record must still
+// arrive as a value, not as the host's typed limit refusal.
+func TestFixtureReadAdversarialReplyReachesTheGuest(t *testing.T) {
+	dir := t.TempDir()
+	var b strings.Builder
+	line := strings.Repeat("\x01", 1000)
+	for i := 0; i < 50; i++ {
+		b.WriteString(line)
+		b.WriteByte('\n')
+	}
+	if err := os.WriteFile(filepath.Join(dir, "ctl.txt"), []byte(b.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loc, err := NewLocal(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	disp := func(ctx context.Context, c Call) (json.RawMessage, *CallError) { return loc.Dispatch(ctx, c) }
+	src := `const r = await tools.read({path:"ctl.txt"}); return {complete: r.complete, lines: r.lines.length, reasons: r.reasons.join(" ")};`
+	res, cerr := DefaultEngine().Execute(context.Background(), src, disp, Options{})
+	if cerr != nil {
+		t.Fatalf("the host treated the shortened read as a failure: %v", cerr)
+	}
+	if got := string(res.Value); !strings.Contains(got, `"complete":false`) || !strings.Contains(got, "JSON-escaped reply budget") {
+		t.Fatalf("result = %s, want an incomplete record naming the JSON-escaped budget", got)
+	}
+}
+
+// TestFixtureBatchReadSixtyFour: a full 64-element batch of small files runs
+// serially and completely under the default caps (64 batch elements reserve
+// 64 of the 256 host calls), and 65 is refused before any host work.
+func TestFixtureBatchReadSixtyFour(t *testing.T) {
+	dir := t.TempDir()
+	for i := 0; i < maxBatch; i++ {
+		if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("f%02d.txt", i)), []byte("x\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	loc, err := NewLocal(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	disp := func(ctx context.Context, c Call) (json.RawMessage, *CallError) { return loc.Dispatch(ctx, c) }
+	var sb strings.Builder
+	sb.WriteString("const b = await tools.batchRead([")
+	for i := 0; i < maxBatch; i++ {
+		if i > 0 {
+			sb.WriteString(",")
+		}
+		fmt.Fprintf(&sb, `{tool:"read",args:{path:"f%02d.txt"}}`, i)
+	}
+	sb.WriteString("]); return {complete:b.complete, n:b.results.length, notStarted:b.not_started, first:b.results[0].ok, last:b.results[63].ok};")
+	res, cerr := DefaultEngine().Execute(context.Background(), sb.String(), disp, Options{})
+	if cerr != nil {
+		t.Fatalf("64-element batch: %v", cerr)
+	}
+	var out struct {
+		Complete   bool `json:"complete"`
+		N          int  `json:"n"`
+		NotStarted int  `json:"notStarted"`
+		First      bool `json:"first"`
+		Last       bool `json:"last"`
+	}
+	if err := json.Unmarshal(res.Value, &out); err != nil {
+		t.Fatalf("value %s: %v", res.Value, err)
+	}
+	if !out.Complete || out.N != maxBatch || out.NotStarted != 0 || !out.First || !out.Last {
+		t.Fatalf("64-element batch = %+v, want complete 64/64", out)
+	}
+
+	var over strings.Builder
+	over.WriteString("const b = await tools.batchRead([")
+	for i := 0; i < maxBatch+1; i++ {
+		if i > 0 {
+			over.WriteString(",")
+		}
+		over.WriteString(`{tool:"ls",args:{path:"."}}`)
+	}
+	over.WriteString("]); return b.complete;")
+	res, cerr = DefaultEngine().Execute(context.Background(), over.String(), disp, Options{})
+	if cerr == nil || cerr.Class != "invalid_args" {
+		t.Fatalf("65-element batch = %+v (value %s), want invalid_args before host work; %v", cerr, res.Value, cerr)
+	}
+}
+
+// TestFixtureBatchReadReplyBudgetReportsNotStarted: when 64 large-but-valid
+// reads cannot fit one 320 KiB batch reply, the host keeps the prefix, marks
+// the tail not_started, and returns a value instead of overflowing the frame.
+func TestFixtureBatchReadReplyBudgetReportsNotStarted(t *testing.T) {
+	dir := t.TempDir()
+	body := strings.Repeat(strings.Repeat("x", 99)+"\n", 100) // ~10 KB, 100 rows
+	if err := os.WriteFile(filepath.Join(dir, "big.txt"), []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loc, err := NewLocal(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	disp := func(ctx context.Context, c Call) (json.RawMessage, *CallError) { return loc.Dispatch(ctx, c) }
+	var sb strings.Builder
+	sb.WriteString("const b = await tools.batchRead([")
+	for i := 0; i < maxBatch; i++ {
+		if i > 0 {
+			sb.WriteString(",")
+		}
+		sb.WriteString(`{tool:"read",args:{path:"big.txt"}}`)
+	}
+	sb.WriteString("]); return {complete:b.complete, n:b.results.length, notStarted:b.not_started, ok:b.results.filter(r => r.ok).length, err:b.results.filter(r => r.error).length};")
+	res, cerr := DefaultEngine().Execute(context.Background(), sb.String(), disp, Options{})
+	if cerr != nil {
+		t.Fatalf("oversized batch reply was refused as a limit error: %v", cerr)
+	}
+	var out struct {
+		Complete   bool `json:"complete"`
+		N          int  `json:"n"`
+		NotStarted int  `json:"notStarted"`
+		OK         int  `json:"ok"`
+		Err        int  `json:"err"`
+	}
+	if err := json.Unmarshal(res.Value, &out); err != nil {
+		t.Fatalf("value %s: %v", res.Value, err)
+	}
+	if out.Complete || out.N != maxBatch || out.NotStarted == 0 || out.OK == 0 || out.Err < 1 || out.OK+out.Err+out.NotStarted != maxBatch {
+		t.Fatalf("oversized batch = %+v, want a value prefix, one budget-boundary error and a not_started tail covering all %d elements", out, maxBatch)
 	}
 }

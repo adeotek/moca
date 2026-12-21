@@ -486,7 +486,7 @@ type batchReply struct {
 	Bytes      int64         `json:"bytes"`
 }
 
-// handleBatch runs 1–16 local requests in ONE host call, serially and in input
+// handleBatch runs 1–64 local requests in ONE host call, serially and in input
 // order. Every element occupies its own slot — success, typed error, or
 // not_started with a reason — so a missing file or a bad offset is an item
 // diagnostic, not a program abort, and a refusal stops admission without

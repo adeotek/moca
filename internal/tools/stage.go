@@ -40,11 +40,11 @@ import (
 
 // The per-program bounds of §4.1 #2.
 const (
-	maxStageTargets  = 32
+	maxStageTargets  = 128
 	maxStageFile     = 512 << 10 // per existing preimage and per desired image
 	maxStageEdit     = 32 << 10  // edit text per target (this stage's old+new)
-	maxStageEditSum  = 256 << 10 // edit text across the program
-	maxStageRetained = 2 << 20   // combined pre+post images held for the batch
+	maxStageEditSum  = 1 << 20   // edit text across the program
+	maxStageRetained = 8 << 20   // combined pre+post images held for the batch
 	maxStageContent  = 64 << 10  // proposed content returned per stage reply
 )
 

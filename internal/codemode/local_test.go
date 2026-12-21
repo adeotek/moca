@@ -39,8 +39,8 @@ func readRecord(t *testing.T, loc *Local, args string) ReadRecord {
 	return rec
 }
 
-// read mirrors internal/tools/read.go: 1-based offset, 400-line default, the
-// 2000-line cap, the direct footer text and an out-of-range offset as a typed
+// read mirrors internal/tools/read.go: 1-based offset, 2000-line default (the
+// guest window), the 2000-line cap, the direct footer text and an out-of-range offset as a typed
 // error rather than a program abort.
 func TestLocalReadMirrorsTheDirectTool(t *testing.T) {
 	loc, dir := newLocal(t)
@@ -406,4 +406,168 @@ func TestLocalSearchCompleteAndBudgetTimeout(t *testing.T) {
 			t.Fatalf("budget exhaustion = %+v, want Class timeout", cerr)
 		}
 	})
+}
+
+// TestLocalReadContentPreservesSourceBytes: content is the exact returned
+// window — original line endings and a missing trailing newline included —
+// while lines[].text keeps the direct tool's stripped text.
+func TestLocalReadContentPreservesSourceBytes(t *testing.T) {
+	cases := []struct {
+		name  string
+		body  string
+		lines []string
+	}{
+		{"trailing newline", "alpha\nbeta\n", []string{"alpha", "beta"}},
+		{"no trailing newline", "alpha\nbeta", []string{"alpha", "beta"}},
+		{"crlf preserved", "a\r\nb\r\n", []string{"a", "b"}},
+		{"empty", "", nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			loc, dir := newLocal(t)
+			if err := os.WriteFile(filepath.Join(dir, "f.txt"), []byte(tc.body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			rec := readRecord(t, loc, `{"path":"f.txt"}`)
+			if rec.Content != tc.body {
+				t.Fatalf("Content = %q, want %q", rec.Content, tc.body)
+			}
+			if len(rec.Lines) != len(tc.lines) {
+				t.Fatalf("lines = %+v, want %d rows", rec.Lines, len(tc.lines))
+			}
+			for i, want := range tc.lines {
+				if rec.Lines[i].Text != want {
+					t.Fatalf("line %d = %q, want %q", i+1, rec.Lines[i].Text, want)
+				}
+			}
+		})
+	}
+}
+
+// TestLocalReadDefaultWindowIs2000Lines: the default limit is 2000 (matching
+// readMaxLines) and content matches the file byte for byte.
+func TestLocalReadDefaultWindowIs2000Lines(t *testing.T) {
+	loc, dir := newLocal(t)
+	var b strings.Builder
+	for i := 1; i <= 600; i++ {
+		fmt.Fprintf(&b, "line %03d\n", i)
+	}
+	if b.Len() >= readMaxBytes {
+		t.Fatalf("fixture is %d bytes; want < %d", b.Len(), readMaxBytes)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "big.txt"), []byte(b.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rec := readRecord(t, loc, `{"path":"big.txt"}`)
+	if rec.Limit != readMaxLines || rec.Total != 600 || len(rec.Lines) != 600 || !rec.Complete {
+		t.Fatalf("default window = limit %d total %d rows %d complete %v", rec.Limit, rec.Total, len(rec.Lines), rec.Complete)
+	}
+	if rec.Content != b.String() {
+		t.Fatalf("Content does not match the file byte for byte (%d vs %d bytes)", len(rec.Content), b.Len())
+	}
+}
+
+// TestLocalReadImageContent: staged overlay reads carry the same content.
+func TestLocalReadImageContent(t *testing.T) {
+	body := "one\r\ntwo\n"
+	v, cerr := ReadImage("staged.txt", []byte(body), 1, readMaxLines)
+	if cerr != nil {
+		t.Fatalf("ReadImage: %v", cerr)
+	}
+	var rec ReadRecord
+	if err := json.Unmarshal(v, &rec); err != nil {
+		t.Fatal(err)
+	}
+	if !rec.Staged || rec.Content != body || len(rec.Lines) != 2 || rec.Lines[0].Text != "one" {
+		t.Fatalf("staged read = %+v", rec)
+	}
+}
+
+// TestLocalReadContentIsNotLinesJoin reproduces the mixed-r1 failure shape:
+// joining lines[].text with "\n" loses the trailing newline; content keeps it.
+func TestLocalReadContentIsNotLinesJoin(t *testing.T) {
+	loc, dir := newLocal(t)
+	body := "alpha\nbeta\n"
+	if err := os.WriteFile(filepath.Join(dir, "f.txt"), []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rec := readRecord(t, loc, `{"path":"f.txt"}`)
+	texts := make([]string, 0, len(rec.Lines))
+	for _, l := range rec.Lines {
+		texts = append(texts, l.Text)
+	}
+	if joined := strings.Join(texts, "\n"); joined != "alpha\nbeta" {
+		t.Fatalf("lines join = %q, want the missing-trailing-newline shape", joined)
+	}
+	if rec.Content != body {
+		t.Fatalf("content = %q, want exact source %q", rec.Content, body)
+	}
+}
+
+// TestLocalReadFitsTheReplyFrameEvenUnderHeavyJSONEscaping: control bytes
+// escape to six bytes each and the record carries both lines and content; the
+// page must stop at a row boundary inside the reply budget instead of handing
+// the host a value the 320 KiB frame refuses.
+func TestLocalReadFitsTheReplyFrameEvenUnderHeavyJSONEscaping(t *testing.T) {
+	loc, dir := newLocal(t)
+	// 50 lines × 1000 \x01: ~50 KB raw, ~590 KB escaped (lines + content).
+	var b strings.Builder
+	line := strings.Repeat("\x01", 1000)
+	for i := 0; i < 50; i++ {
+		b.WriteString(line)
+		b.WriteByte('\n')
+	}
+	if err := os.WriteFile(filepath.Join(dir, "ctl.txt"), []byte(b.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	raw, cerr := call(t, loc, "read", `{"path":"ctl.txt"}`)
+	if cerr != nil {
+		t.Fatalf("read = %v, want a value inside the budget", cerr)
+	}
+	if len(raw) > readReplyBudget {
+		t.Fatalf("serialized record = %d bytes; budget is %d", len(raw), readReplyBudget)
+	}
+	if len(raw) >= TheABI.Limits.ResponseBytes {
+		t.Fatalf("serialized record = %d bytes; reply frame is %d", len(raw), TheABI.Limits.ResponseBytes)
+	}
+	var rec ReadRecord
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		t.Fatal(err)
+	}
+	if rec.Complete {
+		t.Fatalf("an escaped-budget-shortened page claimed complete: %+v", rec)
+	}
+	if reasons := strings.Join(rec.Reasons, " "); !strings.Contains(reasons, "JSON-escaped reply budget") {
+		t.Fatalf("reasons = %v, want the JSON-escaped budget named", rec.Reasons)
+	}
+	if len(rec.Lines) == 0 {
+		t.Fatal("the shortened page has no rows")
+	}
+	if rec.Lines[0].N != 1 || rec.Lines[len(rec.Lines)-1].N != len(rec.Lines) {
+		t.Fatalf("rows = %d (first %d last %d), want a contiguous page from line 1", len(rec.Lines), rec.Lines[0].N, rec.Lines[len(rec.Lines)-1].N)
+	}
+	if !strings.Contains(rec.Footer, fmt.Sprintf("use offset=%d to continue", len(rec.Lines)+1)) {
+		t.Fatalf("footer = %q, want the next offset after the shortened window", rec.Footer)
+	}
+	// The whole host reply envelope still fits the frame capacity.
+	enc, err := encodeReply(reply{ID: 1, Value: raw}, TheABI.Limits.ResponseBytes)
+	if err != nil || len(enc) > TheABI.Limits.ResponseBytes {
+		t.Fatalf("encodeReply = %d bytes, %v; frame is %d", len(enc), err, TheABI.Limits.ResponseBytes)
+	}
+	// A normal ~48 KiB file still fits the page without shortening.
+	body := strings.Repeat(strings.Repeat("x", 1000)+"\n", 48)
+	if err := os.WriteFile(filepath.Join(dir, "plain.txt"), []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	plainRaw, cerr := call(t, loc, "read", `{"path":"plain.txt"}`)
+	if cerr != nil || len(plainRaw) > readReplyBudget {
+		t.Fatalf("plain read = %d bytes, %v; budget %d", len(plainRaw), cerr, readReplyBudget)
+	}
+	var plain ReadRecord
+	if err := json.Unmarshal(plainRaw, &plain); err != nil {
+		t.Fatal(err)
+	}
+	if !plain.Complete || plain.Content != body {
+		t.Fatalf("plain read = complete %v content %d bytes, want complete and exact %d", plain.Complete, len(plain.Content), len(body))
+	}
 }

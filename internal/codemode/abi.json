@@ -94,11 +94,11 @@
           "name": "limit",
           "type": "integer",
           "required": false,
-          "doc": "max lines to return (default 400, max 2000)"
+          "doc": "max lines to return (default 2000, max 2000)"
         }
       ],
-      "returns": "{lines:[{n,text,clipped}],offset,limit,total,complete,reasons,footer,staged?}",
-      "example": "const r = await tools.read({path: 'go.mod', limit: 40}); return r.lines"
+      "returns": "{content,lines:[{n,text,clipped}],offset,limit,total,complete,reasons,footer,staged?}",
+      "example": "const r = await tools.read({path: 'go.mod', limit: 40}); return r.content"
     },
     "tools.search": {
       "frame": "search",
@@ -301,13 +301,13 @@
     "tools.batchRead": {
       "frame": "batch.read",
       "op": "call",
-      "summary": "Run 1-16 local read/search/ls requests in one host call, serially and in order.",
+      "summary": "Run 1-64 local read/search/ls requests in one host call, serially and in order.",
       "args": [
         {
           "name": "requests",
           "type": "array",
           "required": true,
-          "doc": "1-16 {tool:'read'|'search'|'ls', args:{...}} objects"
+          "doc": "1-64 {tool:'read'|'search'|'ls', args:{...}} objects"
         }
       ],
       "returns": "{results:[{ok:true,value}|{ok:false,error}|{not_started:true,reason}],complete,not_started,bytes}",

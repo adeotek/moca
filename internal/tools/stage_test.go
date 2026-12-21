@@ -167,7 +167,7 @@ func TestStageAliasAndSymlinkRefused(t *testing.T) {
 // retained images) would refuse here.
 func TestStageRestageReauditsBudgets(t *testing.T) {
 	env, root := testEnv(t)
-	// 32 distinct targets: the 32nd must be restageable.
+	// maxStageTargets distinct targets: the last must be restageable.
 	lane := stageLaneFor(env)
 	for i := 0; i < maxStageTargets; i++ {
 		name := fmt.Sprintf("f%02d.txt", i)
@@ -178,7 +178,7 @@ func TestStageRestageReauditsBudgets(t *testing.T) {
 	}
 	last := fmt.Sprintf("f%02d.txt", maxStageTargets-1)
 	if _, cerr := lane.stageWrite(laneArgs(t, map[string]any{"path": last, "content": "v2\n"})); cerr != nil {
-		t.Fatalf("restaging the 32nd target refused: %v", cerr)
+		t.Fatalf("restaging the last target refused: %v", cerr)
 	}
 	if len(lane.targets) != maxStageTargets {
 		t.Fatalf("targets = %d, want %d", len(lane.targets), maxStageTargets)
@@ -218,7 +218,7 @@ func TestStageRestageReauditsBudgets(t *testing.T) {
 
 // Every per-program bound refuses with its own class and latches.
 func TestStageBounds(t *testing.T) {
-	t.Run("32 targets", func(t *testing.T) {
+	t.Run("128 targets", func(t *testing.T) {
 		env, root := testEnv(t)
 		lane := stageLaneFor(env)
 		for i := 0; i < maxStageTargets; i++ {
@@ -229,8 +229,22 @@ func TestStageBounds(t *testing.T) {
 			}
 		}
 		_, cerr := lane.stageWrite(laneArgs(t, map[string]any{"path": "one-too-many.txt", "content": "z\n"}))
-		if cerr == nil || cerr.Class != "budget" || !strings.Contains(cerr.Message, "at most 32") {
-			t.Fatalf("33rd target = %v, want budget", cerr)
+		if cerr == nil || cerr.Class != "budget" || !strings.Contains(cerr.Message, "at most 128") {
+			t.Fatalf("129th target = %v, want budget", cerr)
+		}
+	})
+	t.Run("97 small files fit one program", func(t *testing.T) {
+		env, root := testEnv(t)
+		lane := stageLaneFor(env)
+		for i := 0; i < 97; i++ {
+			name := fmt.Sprintf("b%03d.txt", i)
+			writeAndRead(t, env, root, name, "v0\n")
+			if _, cerr := lane.stageWrite(laneArgs(t, map[string]any{"path": name, "content": "v1\n"})); cerr != nil {
+				t.Fatalf("97-file batch target %s: %v", name, cerr)
+			}
+		}
+		if len(lane.targets) != 97 {
+			t.Fatalf("targets = %d, want 97", len(lane.targets))
 		}
 	})
 	t.Run("512 KiB desired", func(t *testing.T) {
@@ -263,40 +277,40 @@ func TestStageBounds(t *testing.T) {
 			t.Fatalf("oversized edit = %v", cerr)
 		}
 	})
-	t.Run("256 KiB edit text total", func(t *testing.T) {
+	t.Run("1 MiB edit text total", func(t *testing.T) {
 		env, root := testEnv(t)
 		lane := stageLaneFor(env)
-		for i := 0; i < 9; i++ {
-			name := fmt.Sprintf("m%d.txt", i)
-			writeAndRead(t, env, root, name, "head\n"+strings.Repeat(string(rune('a'+i)), 15<<10)+"\ntail\n")
-			_, cerr := lane.stageEdit(laneArgs(t, map[string]any{
-				"path": name, "old_string": strings.Repeat(string(rune('a'+i)), 15<<10), "new_string": strings.Repeat(string(rune('z'-i)), 15<<10),
-			}))
-			if i < 8 && cerr != nil {
+		block := strings.Repeat("a", 16<<10)
+		for i := 0; i < 32; i++ {
+			name := fmt.Sprintf("m%02d.txt", i)
+			writeAndRead(t, env, root, name, block+"\n")
+			if _, cerr := lane.stageEdit(laneArgs(t, map[string]any{
+				"path": name, "old_string": block, "new_string": strings.Repeat("b", 16<<10),
+			})); cerr != nil {
 				t.Fatalf("edit %d: %v", i, cerr)
 			}
-			if i == 8 {
-				if cerr == nil || cerr.Class != "budget" || !strings.Contains(cerr.Message, "256 KiB") {
-					t.Fatalf("9th edit = %v, want the total budget", cerr)
-				}
-			}
+		}
+		writeAndRead(t, env, root, "m32.txt", "x\n")
+		_, cerr := lane.stageEdit(laneArgs(t, map[string]any{"path": "m32.txt", "old_string": "x", "new_string": "y"}))
+		if cerr == nil || cerr.Class != "budget" || !strings.Contains(cerr.Message, "1024 KiB") {
+			t.Fatalf("33rd target's edit = %v, want the total budget (1024 KiB)", cerr)
 		}
 	})
-	t.Run("2 MiB retained", func(t *testing.T) {
+	t.Run("8 MiB retained", func(t *testing.T) {
 		env, root := testEnv(t)
 		lane := stageLaneFor(env)
 		body := strings.Repeat("x", maxStageFile)
-		for i := 0; i < 2; i++ {
-			name := fmt.Sprintf("r%d.txt", i)
+		for i := 0; i < 8; i++ {
+			name := fmt.Sprintf("r%02d.txt", i)
 			writeAndRead(t, env, root, name, body)
 			if _, cerr := lane.stageWrite(laneArgs(t, map[string]any{"path": name, "content": body})); cerr != nil {
 				t.Fatalf("retained %d: %v", i, cerr)
 			}
 		}
-		writeAndRead(t, env, root, "r2.txt", body)
-		_, cerr := lane.stageWrite(laneArgs(t, map[string]any{"path": "r2.txt", "content": body}))
-		if cerr == nil || cerr.Class != "budget" || !strings.Contains(cerr.Message, "2 MiB") {
-			t.Fatalf("third image = %v, want the retained budget", cerr)
+		writeAndRead(t, env, root, "r08.txt", body)
+		_, cerr := lane.stageWrite(laneArgs(t, map[string]any{"path": "r08.txt", "content": body}))
+		if cerr == nil || cerr.Class != "budget" || !strings.Contains(cerr.Message, "8 MiB") {
+			t.Fatalf("ninth image = %v, want the retained budget", cerr)
 		}
 	})
 }

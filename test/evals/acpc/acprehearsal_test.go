@@ -777,8 +777,8 @@ func TestACPRehearsal(t *testing.T) {
 		if got := descs[8]; got != tools.MixedSurface()[8].Spec().Description {
 			t.Fatalf("the ninth description is not the frozen mixed one:\n got %q\nwant %q", got, tools.MixedSurface()[8].Spec().Description)
 		}
-		if len(descs[8]) > 512 {
-			t.Fatalf("the mixed codemode description is %d bytes, the cap is 512", len(descs[8]))
+		if len(descs[8]) > 700 {
+			t.Fatalf("the mixed codemode description is %d bytes, the cap is 700", len(descs[8]))
 		}
 		if descs[8] == tools.CodemodeSurface()[0].Spec().Description {
 			t.Fatal("mixed declares the exclusive codemode description, not the stage-only one")

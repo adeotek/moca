@@ -55,11 +55,11 @@ schemas are untouched.
 **Mixed mode (`mixed-stage-surface/1`).** `mixed` declares the eight frozen builtins in their own
 order plus the stage-only codemode tool as the ninth (`tools.MixedSurface`; the first eight specs
 byte-identical to `Builtins()`). Its `codemode` tool has its own frozen literal
-(`TestMixedCodemodeSpecFrozen`): a **≤ 512-byte** description (510 today) that states the routing
-boundary — direct tools for 1–5 files, single edits, commands, web lookups and MCP calls; `codemode`
-only for bulk or repetitive work across more than five files or cross-file filtering/aggregation —
-the stage-only API, the synchronous contract and the staging semantics, and names no live
-capability. Its schema is `{program, timeout_ms?}` with no `lane` field
+(`TestMixedCodemodeSpecFrozen`): a **≤ 700-byte** description (699 today) that states the routing
+boundary — direct tools for read-only lookups/searches, small edits (1–5 files), commands, web and
+MCP; `codemode` only for bulk or repetitive file edits across more than five files — the stage-only
+API, the exact argument shapes, the read `content` field, the 1–64 batch and the 256/128 caps, the
+synchronous contract and the staging semantics, and names no live capability. Its schema is `{program, timeout_ms?}` with no `lane` field
 (`additionalProperties:false`): a strict decode refuses `lane` as an unknown property. The tool
 always runs in the `stage` lane; `tools.shell`, `tools.mcp.call`/`search`/`describe` and
 `tools.web.fetch`/`search` refuse before any lane — typed `refused`, naming the direct tool that
@@ -80,12 +80,14 @@ own embedded template, which keeps the read-before-write, verification, untruste
 rules; states the guest API and the stage/live split in the tool description's terms; and
 mentions MCP only through `tools.mcp.call`, never a direct `mcp` tool; the read-only discovery
 methods are named in the tool description instead. Mode `mixed` selects
-`internal/agent/system-prompt-mixed.md`, the off template byte for byte plus one routing block
-(default to the direct tools for 1–5 files, single edits, commands, web lookups and MCP calls;
-`codemode` only for bulk or repetitive work across more than five files or cross-file
-filtering/aggregation; the stage-only API awaited serially, never `Promise.all`, returning only the
-synthesized result; multi-target staging asks one approval with no cross-file rollback and refuses
-in headless ask/auto, where singleton stages or direct edits apply). Both render through the same
+`internal/agent/system-prompt-mixed.md`, the off template plus one three-line routing block (901
+bytes): the direct tools for read-only lookups/searches, small edits (1–5 files), commands, web and
+MCP; `codemode` only for bulk or repetitive file edits across more than five files; inside
+`codemode` only the stage API with named-field object arguments, `r.content`, the 1–64 serial
+`tools.batchRead`, 256 host calls and 128 staged files, awaited serially, never `Promise.all`,
+returning only the synthesized result; and multi-target staging that asks one approval with no
+cross-file rollback and refuses in headless ask/auto, where singleton stages or direct edits apply.
+Both render through the same
 `{{token}}` replacer. The skills roster remains, and so does the MCP server roster — the live lane
 reaches those servers through `tools.mcp.call`, so the names are what the model needs to search and
 describe them (mixed names the direct `mcp` tool as usual); the self-managed-skills block belongs to
@@ -100,7 +102,7 @@ is awaited, many reads go in one `tools.batchRead` and never in `Promise.all` �
 whole wired surface: read/search/ls/batchRead, stageWrite/stageEdit, shell, mcp.search/describe/call,
 web.search/fetch, `text` and `log`. The input schema is `{program, lane?, timeout_ms?}`, with
 `additionalProperties:false`. In `mixed` the ninth tool carries its own frozen literal capped at
-**512 UTF-8 bytes** (510 today) over the stage-only API only (`TestMixedCodemodeSpecFrozen`), and
+**700 UTF-8 bytes** (699 today) over the stage-only API only (`TestMixedCodemodeSpecFrozen`), and
 its input schema `{program, timeout_ms?}` has no `lane` field.
 
 **Resume binding.** A mode-on session freezes `exclusive-surface/1` in its header and a mode-mixed
@@ -141,7 +143,7 @@ default and the stage-only ninth tool is a per-session user switch on an `off` c
   fsync rule, stage-only dispatch) and clears them on the way back (`Registry.Unregister`).
 - **What does not change.** The frozen system prompt stays the `off` template byte for byte and the
   session header freezes no `codemodeSurface` key: the mode-on/mixed prompt variants belong to the
-  config modes. The ninth tool's own frozen ≤ 512-byte description carries the routing boundary and
+  config modes. The ninth tool's own frozen ≤ 700-byte description carries the routing boundary and
   the stage-only API. The declared tool list changes, so the next request is one prompt-cache reset
   (the TUI says so after toggling).
 - **Resume.** Each toggle appends a metadata-only `codemode_toggle` pre-conversation entry
@@ -195,10 +197,10 @@ verified against each other before the first guest exists.
 
 | method | lane | contract |
 |---|---|---|
-| `tools.read({path,offset?,limit?})` | both | Numbered rows plus the direct tool's footer metadata; offset defaults to 1, limit to 400 and is capped at 2000 lines, a line over 2000 bytes is clipped on a UTF-8 boundary, the window budget is 50,000 bytes (the same byte count the direct `read` tool charges) and a file over 256 MiB is refused. |
+| `tools.read({path,offset?,limit?})` | both | Numbered rows, the returned window's exact `content` bytes (line endings and a missing trailing newline preserved; `lines[].text` stays stripped) and the direct tool's footer metadata; offset defaults to 1, limit defaults to and is capped at 2000 lines, a line over 2000 bytes is clipped on a UTF-8 boundary, the row budget is 50,000 bytes (the same byte count the direct `read` tool charges) and a file over 256 MiB is refused. The serialized record (lines plus content after JSON escaping) also stops at a row boundary under 300 KiB — with `complete:false`, a JSON-escaped budget reason and the next offset in the footer — so it always fits the 320 KiB reply frame. |
 | `tools.search({pattern,path?,glob?,files_only?})` | both | RE2 search with typed hits; dot-directories and dot-files are skipped, files over 4 MiB are skipped, 100 hits are shown and up to 5000 collected. Unlike the direct `search` it does **not** read `.gitignore`/`.ignore` (a documented limitation: the guest walker is self-contained, the direct tool's ignore parser lives in `internal/tools`). |
 | `tools.ls({path?,hidden?})` | both | One directory level, typed entries, sorted, 1000-entry display cap. |
-| `tools.batchRead([{tool,args}])` or `{requests:[…]}` | both | 1–16 local `read`/`search`/`ls` requests in one host call, serially and in declared order; one typed result per element. |
+| `tools.batchRead([{tool,args}])` or `{requests:[…]}` | both | 1–64 local `read`/`search`/`ls` requests in one host call, serially and in declared order; one typed result per element. A batch reply over its 320 KiB frame stops admitting elements (one budget-boundary error, then `not_started` with a reason) instead of overflowing. |
 | `tools.stageWrite({path,content})` | `stage` | Stage a whole-file create or replace; returns `{staged,path,bytes,sha256,content,truncated}`. The content must fit one 64 KiB request frame after JSON escaping, so a larger whole-file image is built in ≤32 KiB `stageEdit` chunks (the postimage may grow to the 512 KiB bound). |
 | `tools.stageEdit({path,old_string,new_string,replace_all?})` | `stage` | Stage one exact edit under the direct matcher's rules against a read file or an earlier staged image. |
 | `tools.shell({command,timeout?})` | `live` | One command through the full ordinary shell tool; returns `{exit_code,output,timed_out}`; timeout defaults to 30 s and caps at 300 s. |
@@ -276,15 +278,15 @@ band; the default is 10 s, so a supplied value can lower or raise it).
 | linear memory | 32 MiB (512 pages) |
 | JS heap / linear stack / JS stack | 12 MiB / 2 MiB / 1 MiB |
 | active budget | 10 s default, 1–30 s band; a live command has its own 30 s default, 300 s cap and pauses the active clock while it runs |
-| attempted host calls | 64 default, 1–256 band; invalid and refused calls and batch elements are charged; exhaustion is sticky. `text`/`log` events are **not** counted here — they are charged to the output budget only, so a program's diagnostics cannot exhaust its grants (the per-kind record ceiling is 200). |
+| attempted host calls | 256 default, 1–512 band; invalid and refused calls and batch elements are charged; exhaustion is sticky. `text`/`log` events are **not** counted here — they are charged to the output budget only, so a program's diagnostics cannot exhaust its grants (the per-kind record ceiling is 200). |
 | combined output (`value` + `text` + `log`) | 32 KiB default, 1–65536 bytes; charged before appending |
 | cumulative inspected bytes | 256 MiB per program |
-| staged targets | 32 distinct paths per program |
+| staged targets | 128 distinct paths per program (count cap; the 8 MiB retained and 1 MiB edit-text bounds refuse a large batch first) |
 | per-file image | 512 KiB, both the existing preimage and the desired image. A `stageWrite` call's content must fit one 64 KiB request frame after JSON escaping; a larger image is built as a first `stageWrite` plus ≤32 KiB `stageEdit` chunks (each chunk's old+new text is capped at 32 KiB), and the postimage may grow to this bound. |
-| edit text | 32 KiB per target, 256 KiB per program |
-| retained images | 2 MiB of combined pre- and post-images |
+| edit text | 32 KiB per target, 1 MiB per program |
+| retained images | 8 MiB of combined pre- and post-images |
 | proposed content per stage reply | 64 KiB, clipped on a UTF-8 boundary and to the encoded reply |
-| batch | 1–16 local requests |
+| batch | 1–64 local requests (count cap; the 320 KiB reply budget stops admission first and reports `not_started`) |
 
 Nested reads return typed data with `complete` and reasons, never display text. There is no opaque
 cursor or `next` field: continuation is another explicit `{path,offset,limit}` call, and a source
@@ -937,7 +939,7 @@ Every change on this line runs the standing battery:
 - the six cross-builds (`linux`, `darwin`, `windows` × `amd64`, `arm64`) and the natively executed
   Windows job above;
 - `TestSchemasFrozen` for the eight built-ins, `TestCodemodeSpecFrozen` (the description's 768-byte
-  cap and frozen literal), `TestMixedCodemodeSpecFrozen` (the mixed description's 512-byte cap,
+  cap and frozen literal), `TestMixedCodemodeSpecFrozen` (the mixed description's 700-byte cap,
   lane-less schema and stage-only API), `TestCodemodeSurfaceIsTheTwoToolPair`,
   `TestMixedSurfaceHasNineToolsInOrder`, `TestMixedCodemodeRefusesLaneAndLiveCapabilities`,
   `TestOnStartDeclaresTheCodemodeSurface`, `TestMixedStartDeclaresNineToolsAndHeader`,

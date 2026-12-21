@@ -36,9 +36,9 @@ const (
 
 // The per-program budgets of §3.1's settings table, with the slice's ceilings.
 const (
-	DefaultMaxCalls        = 64
+	DefaultMaxCalls        = 256
 	MinMaxCalls            = 1
-	MaxMaxCalls            = 256
+	MaxMaxCalls            = 512
 	DefaultMaxOutputBytes  = 32768
 	MinMaxOutputBytes      = 1
 	MaxMaxOutputBytes      = 65536

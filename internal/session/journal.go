@@ -50,7 +50,7 @@ const (
 	// as no evidence.
 	journalTombstoneSuffix = ".deleting"
 	// maxJournalBytes bounds what recovery will read from a sidecar. A batch
-	// holds at most 32 targets, so a larger file is not one of ours.
+	// holds at most 128 targets, so a larger file is not one of ours.
 	maxJournalBytes = 4 << 20
 )
 

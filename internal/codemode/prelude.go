@@ -10,9 +10,9 @@ import (
 //go:embed prelude.js
 var preludeJS string
 
-// maxBatch is how many requests one tools.batchRead call may carry (§3: 1–16).
+// maxBatch is how many requests one tools.batchRead call may carry (§3: 1–64).
 // It is rendered into the prelude and enforced again by the host.
-const maxBatch = 16
+const maxBatch = 64
 
 // guestAPIJSON is the catalog exactly as the guest sees it: compact JSON with
 // sorted keys, so the rendered prelude is byte-stable.

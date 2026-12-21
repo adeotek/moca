@@ -196,7 +196,7 @@
     return function (a) { return invoke(spec.op, spec.frame, checkArgs(full, a)); };
   }
 
-  // batchRead is one host call carrying 1–16 local requests: the host runs them
+  // batchRead is one host call carrying 1–64 local requests: the host runs them
   // serially, in order, and answers one typed result per element. It accepts
   // the positional form the plan documents and the object form the ABI declares.
   function batchRead(requests) {

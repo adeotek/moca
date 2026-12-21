@@ -48,7 +48,7 @@ const CodemodeEnvelopeVersion = 1
 // it with tools.mcp.search/describe.
 const codemodeDescription = "Run JavaScript in a sandboxed QuickJS reactor; the JSON return is the result, text() emits text. " +
 	"Await every host call: calls run in order, never overlap; batch reads: one tools.batchRead, never Promise.all. API: " +
-	"tools.read({path,offset?,limit?}); tools.search({pattern,path?,glob?}); tools.ls({path}); tools.batchRead runs 1-16 serially; " +
+	"tools.read({path,offset?,limit?}); tools.search({pattern,path?,glob?}); tools.ls({path}); tools.batchRead runs 1-64 serially; " +
 	"tools.stageWrite/tools.stageEdit stage in the stage lane (one applies, several ask once and apply in order, no cross-file rollback); " +
 	"tools.shell({command,timeout?}) runs one command in the live lane under the shell policy; " +
 	"tools.mcp.search/describe find a tool (live lane, no approval), then tools.mcp.call({server,tool,args?}) calls it under its approvals. " +
@@ -64,14 +64,16 @@ const codemodeSchema = `{"type":"object","properties":{` +
 	`"required":["program"],"additionalProperties":false}`
 
 // codemodeMixedDescription is frozen by TestMixedCodemodeSpecFrozen and must
-// stay under 512 UTF-8 bytes (§2): the mixed surface exposes a stage-only
+// stay under 700 UTF-8 bytes (§2): the mixed surface exposes a stage-only
 // ninth tool and pays for it on every turn of every session, so the text names
-// the routing boundary (bulk work uses it, direct tools own the rest) and the
-// whole stage-only guest API, and names none of the live capabilities.
-const codemodeMixedDescription = "Use for bulk/repetitive work on >5 files or cross-file filtering/aggregation; direct tools handle small edits, shell, web, mcp. " +
-	"Run JavaScript in the sandboxed stage-only QuickJS reactor; JSON return is the result. " +
-	"API: tools.read, tools.search, tools.ls, tools.stageWrite, tools.stageEdit, text(), log(). " +
-	"Await every host call; batch reads: tools.batchRead (1-16 serially), never Promise.all. " +
+// the routing boundary (bulk file edits use it, direct tools own the rest) and
+// the whole stage-only guest API, and names none of the live capabilities.
+const codemodeMixedDescription = "Use for bulk/repetitive file edits >5 files only; direct tools for lookups/searches, small edits, shell, web, mcp. " +
+	"Run JavaScript in the stage-only QuickJS reactor; JSON return is the result, text() emits text. " +
+	"API: tools.read({path,offset?,limit?}) (r.content); tools.search({pattern,path?,glob?,files_only?}); tools.ls({path?,hidden?}); " +
+	"tools.batchRead({requests:[{tool,args}]}) 1-64 serially; tools.stageWrite({path,content}); " +
+	"tools.stageEdit({path,old_string,new_string,replace_all?}); log(). " +
+	"Await every host call serially (never Promise.all); max 256 calls / 128 staged files. " +
 	"Files land only after a successful return; one applies, several ask once and apply in order, no cross-file rollback."
 
 // codemodeMixedSchema is the mixed-mode input: no lane field exists, so the
