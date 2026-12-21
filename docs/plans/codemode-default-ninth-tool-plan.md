@@ -710,8 +710,8 @@ test ! -e docs/specs/codemode.md
 - [x] `manifest-mixed-r2.json` (`unapproved-for-spend`; `tier2Pilot` block) + `run.sh` manifest/`--tier`-driven config & model + `validate.py --manifest` (492 Tier-1 sessions: 98/98/50 per arm, $10, one look)
 - [x] `analyze_mixed.py --include-smoke` + failure-class/limit counters + selftest
 - [x] smoke acceptance via `--include-smoke` (14/14, mixed bulk oracle pass + multi-target commit, failure <10%, 0 limit)
-- [ ] operator spend approval → off then mixed → `records/mixed-r2-*` + `MIXED-R2-RESULT.md`
-- [ ] Tier 1 all 5 clauses **PASS → 3A** / any fail **FAIL → 3B** (Tier 2 never changes it)
+- [x] operator spend approval → off then mixed → `records/mixed-r2-*` + `MIXED-R2-RESULT.md`
+- [x] Tier 1 all 5 clauses **PASS → 3A** / any fail **FAIL → 3B** (Tier 2 never changes it) — verdict **FAIL** (clauses 2 and 3) → Phase 3B
 
 ### Phase 3A — Promote (PASS / written waiver)
 - [ ] 3A.1 six-method abi guest, prelude/tests, reactor diff empty

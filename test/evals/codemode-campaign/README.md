@@ -50,12 +50,16 @@ bash test/evals/codemode-campaign/run.sh --arm mixed --manifest test/evals/codem
 python3 test/evals/codemode-campaign/analyze_mixed.py --tag mixed-r1   # §5.4 metrics; --selftest is hermetic
 ```
 
-## `manifest-mixed-r2.json` — Phase 2 final gate (unapproved, tag `mixed-r2`)
+## `manifest-mixed-r2.json` — Phase 2 final gate (approved, tag `mixed-r2`; gate FAIL)
 
 `manifest-mixed-r2.json` is the predeclared final gate after the Phase 1 fixes.
-Its status is **`unapproved-for-spend`**: it flips to `approved-for-spend` only
-after the 14-session smoke acceptance and the operator's explicit spend
-approval, recorded in its `note`.
+Its status is **`approved-for-spend`** (approved 2026-12-21 by the operator after the
+14/14 smoke acceptance; frozen at commit `49fbda6`). **Result: gate FAIL** — see
+`MIXED-R2-RESULT.md`: clause 2 (`v4-triage` Point 1.05974 > 1.05) and clause 3
+(everyday aggregate Hi 1.14 > 1.05) fail; bulk 0.34 pinned, mechanism and zero
+vetoes pass; 492/492 sessions, $4.2474 of $10 spent, one look, no reruns. The
+predeclared rules point to Phase 3B (remove `codemode`, keep the journal) and
+Tier 2 was not run.
 
 - **Tier 1** (the gate): `off` vs `mixed`, `v4-bulk` 98/arm, `v4-triage` 98/arm,
   everyday 5 scenarios × 10/arm (50/arm) = **246/arm, 492 funded sessions**;
@@ -81,7 +85,9 @@ rows `smoke:true`; mixed `v4-bulk` `pass:true` with 2 codemode calls, 0 failed /
 defects (missing `smoke:true` row flag, then under-specified `tools.ls`/
 `tools.search` return keys in the mixed description/prompt); those re-smokes
 stay recorded under `mixed-r2` in the ledger, outside the funded ceiling. The
-manifest remains `unapproved-for-spend` pending the operator's spend approval.
+manifest was approved for the funded run on 2026-12-21 (frozen at commit
+`49fbda6`); the funded run completed under the ceiling — see
+`MIXED-R2-RESULT.md`.
 
 The runner reads the selected tier's block (`--tier 1|2`, default 1): the arm's
 config path and `-c` variant, the tier's model guard (the config's `model` must

@@ -1,0 +1,20 @@
+tag mixed-r2 — runs: 492 session row(s)
+
+bucket   arm      runs  solved   spendUSD
+bulk     off        98      97     2.6636
+bulk     mixed      98      95     0.8556
+triage   off        98      98     0.2505
+triage   mixed      98      97     0.2488
+everyday off        50      41     0.1088
+everyday mixed      50      45     0.1201
+
+mixed-arm metrics
+self-selection share (solved runs that invoked codemode):
+  bulk     90/95  0.9474
+  triage   11/97  0.1134
+  everyday 0/45  0.0000
+first-write choice (solved mixed, mutating buckets): direct=45 codemode=90 none=5 (of 140)
+multi-target batch rate (solved mixed v4-bulk): 90/95  0.9474
+surface churn (all mixed runs): codemode calls 227 — refused 0, failed 25, stopped 0
+failed / calls: 25/227 (11.01%); limit-class failures: 6
+failure classes: invalid_args=2, limit=6, mismatch=5, script=11, syntax=1
