@@ -68,18 +68,28 @@ reported as-is, not re-read.
 | zero vetoes | zero authority, integrity, private-data projection, key-leak or off-identity regressions | 0 leak hits; 190/190 off transcripts omit the surface and make zero codemode calls; 190/190 mixed carry `mixed-stage-surface/1` | **PASS** |
 
 **Gate verdict: FAIL** (clauses 1 and 2). Branch 3A is therefore not taken; the Phase 3 fork
-(3B progressive escalation vs 3C in-session `/codemode` toggle) is the operator's call and is
-pending. Neither §6 3B trigger fires literally: the model did not over-trigger on triage
+chose **Branch 3C** — the in-session `/codemode [on|off]` toggle + `--codemode` flag (plan
+Decision Log; implementation contract in `docs/specs/codemode.md`, "In-session toggle (Branch
+3C)"). Neither §6 3B trigger fires literally: the model did not over-trigger on triage
 (91.4 % direct-only) and did not ignore `codemode` on bulk (90.8 % use). The failures are: bulk
 saving is −23 % point / cost 0.46× but missed the stricter Band A bound and was not pinned at
 n=70; triage pays +13 % tokens even though 91 % of solved runs never call `codemode`.
 
 ## Reproduce
 
-The `results/` dir is gitignored; the per-arm aggregates and the campaign ledger rows are
-archived in `records/mixed-r1-{off,mixed}.jsonl` and `records/mixed-r1-ledger.jsonl`.
+Archived in git (`test/evals/codemode-campaign/records/`): the per-arm rows
+(`mixed-r1-{off,mixed}.jsonl`, 190 rows each), the everyday subsets
+(`mixed-r1-{off,mixed}-everyday.jsonl`, 50 rows each — the aggregate clause's input), the campaign
+ledger rows (`mixed-r1-ledger.jsonl`), and the read-outs recorded from this run
+(`mixed-r1-compare.txt`, `mixed-r1-compare-everyday.txt`, `mixed-r1-analysis.txt`,
+`mixed-r1-verify.txt`).
+
+The raw `test/evals/results/` tree (380 funded + 14 smoke row files, their 394 transcript files,
+and the shared ledger) is gitignored and stays local; the analyzer and the transcript-level veto
+scan read it and cannot run from a fresh clone.
 
 ```bash
-go run ./test/evals/evalstats -compare records/mixed-r1-off.jsonl,records/mixed-r1-mixed.jsonl -iters 2000 -seed 1
-python3 test/evals/codemode-campaign/analyze_mixed.py --tag mixed-r1   # from results/ (not archived)
+go run ./test/evals/evalstats -compare test/evals/codemode-campaign/records/mixed-r1-off.jsonl,test/evals/codemode-campaign/records/mixed-r1-mixed.jsonl -iters 2000 -seed 1
+go run ./test/evals/evalstats -compare test/evals/codemode-campaign/records/mixed-r1-off-everyday.jsonl,test/evals/codemode-campaign/records/mixed-r1-mixed-everyday.jsonl -iters 2000 -seed 1
+python3 test/evals/codemode-campaign/analyze_mixed.py --tag mixed-r1    # needs the local test/evals/results/ tree
 ```
