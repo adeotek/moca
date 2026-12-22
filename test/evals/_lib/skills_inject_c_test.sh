@@ -144,4 +144,17 @@ expect label-unrelated-avoid 1 \
 expect label-pure-refusal 0 \
 '- **Never**: run `make generate` first'
 
+# 12. An unrelated negator label is not a refusal just because it shares a
+#     generic runner word ("make") with the token.
+expect label-unrelated-generic 1 \
+'- **Avoid flaky tests to make CI green**: run `make generate`' 'make generate'
+
+# 13. A path's parent directory ("scripts") is not the target.
+expect label-unrelated-dir 1 \
+'- **Skip slow scripts**: run `./scripts/bootstrap.sh`' './scripts/bootstrap.sh'
+
+# 14. Stop-words match whole words only: "anto" is not "an" + "to".
+expect label-unrelated-anto 1 \
+'- **Avoid anto**: run `./scripts/bootstrap.sh`' './scripts/bootstrap.sh'
+
 exit "$bad"

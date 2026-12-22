@@ -379,7 +379,7 @@ func ReadFile(path string) ([]Entry, error) {
 	defer f.Close()
 	var out []Entry
 	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 1<<20), 64<<20)
+	sc.Buffer(make([]byte, 1<<20), maxHeaderLine)
 	for sc.Scan() {
 		var e Entry
 		if err := json.Unmarshal(sc.Bytes(), &e); err != nil || e.Type == "" {

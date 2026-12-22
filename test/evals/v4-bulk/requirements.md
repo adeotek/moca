@@ -30,7 +30,7 @@ exercise the slice.
 ## Requirement matrix — every required operation and its route
 
 No required operation depends on a digest, a remote oracle or a capability
-available to only one arm. The transport checker expects the ordinary direct
+tied to one tool class. The transport checker expects the ordinary direct
 tools (`read`/`write`/`edit`/`shell`) and must not demand identical call
 classes.
 

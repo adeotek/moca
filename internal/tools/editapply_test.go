@@ -335,6 +335,28 @@ func TestEditFuzzyReindentUnits(t *testing.T) {
 			t.Fatalf("got %q\nwant %q", got, want)
 		}
 	})
+	// A block comment's 1-space `*` alignment must not collapse the inferred
+	// unit to 1 and multiply tabs (or emit 3-space indents in a 2-space file).
+	t.Run("block comment in 4-space old in tab file", func(t *testing.T) {
+		file := "func f() {\n\tif a {\n\t\t/*\n\t\t * doc\n\t\t */\n\t\tb()\n\t}\n}\n"
+		got := mustApply(t, file,
+			"    if a {\n        /*\n         * doc\n         */\n        b()\n    }",
+			"    if a {\n        /*\n         * doc\n         */\n        c()\n    }", false)
+		want := "func f() {\n\tif a {\n\t\t/*\n\t\t * doc\n\t\t */\n\t\tc()\n\t}\n}\n"
+		if got != want {
+			t.Fatalf("got %q\nwant %q", got, want)
+		}
+	})
+	t.Run("JSDoc block in tab old in 2-space file", func(t *testing.T) {
+		file := "/**\n * doc\n */\nfunction f() {\n  if (a) {\n    /**\n     * doc\n     */\n    b()\n  }\n}\n"
+		got := mustApply(t, file,
+			"\tif (a) {\n\t\t/**\n\t\t * doc\n\t\t */\n\t\tb()\n\t}",
+			"\tif (a) {\n\t\t/**\n\t\t * doc\n\t\t */\n\t\tc()\n\t}", false)
+		want := "/**\n * doc\n */\nfunction f() {\n  if (a) {\n    /**\n     * doc\n     */\n    c()\n  }\n}\n"
+		if got != want {
+			t.Fatalf("got %q\nwant %q", got, want)
+		}
+	})
 }
 
 // TestEditNearestLineHint: a missed old_string names the closest matching

@@ -74,7 +74,7 @@ pass "negative control: a touched legacy entry is caught"
 
 python3 "$SCEN/oracle.py" --fixture "$SCEN/fixture" --candidate "$SCEN/fixture" >/dev/null \
   && fail "the pristine fixture must fail the oracle"
-pass "negative control: staged-but-not-applied is caught"
+pass "negative control: an unapplied change is caught"
 
 # 4. The checker's transcript arm. A solved tree is not evidence by itself: the
 # run must have invoked the shipped verifier and received its PASS. Historic

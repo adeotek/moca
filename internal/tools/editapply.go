@@ -183,29 +183,66 @@ func replaceExact(text, oldS, newS string) (string, []hunk) {
 
 func indentOf(s string) string { return s[:len(s)-len(strings.TrimLeft(s, " 	"))] }
 
-// inferSpaceIndentUnit returns the smallest positive step between the space
-// indentation widths of lines (with 0 as the baseline), defaulting to 0 when
-// there is no measurable step; callers fall back to 4 spaces. Tab-indented
-// lines are skipped: they belong to the tab style and must not distort the
-// space unit.
+// inferSpaceIndentUnit returns the space indent unit most likely behind the
+// lines' indentation: the most frequent step of at least two columns between
+// distinct space-indentation widths (with 0 as the baseline), the smallest
+// step on a tie, and 0 when there is no measurable step; callers fall back to
+// 4 spaces. Tab-indented lines are skipped: they belong to the tab style and
+// must not distort the space unit. One-column steps are ignored — alignment
+// inside a block comment (`/*\n * doc\n */`, widths 4 and 5) is not an indent
+// unit, and letting it win collapsed the unit to 1, multiplying tabs on every
+// fuzzy edit that carried such a comment.
 func inferSpaceIndentUnit(lines []string) int {
-	widths := []int{0}
+	seen := map[int]bool{0: true}
 	for _, l := range lines {
 		ind := indentOf(l)
 		if ind == "" || strings.Contains(ind, "	") {
 			continue
 		}
-		widths = append(widths, len(ind))
+		seen[len(ind)] = true
+	}
+	widths := make([]int, 0, len(seen))
+	for w := range seen {
+		widths = append(widths, w)
 	}
 	sort.Ints(widths)
-	unit := 0
+	counts := map[int]int{}
 	for i := 1; i < len(widths); i++ {
-		d := widths[i] - widths[i-1]
-		if d > 0 && (unit == 0 || d < unit) {
-			unit = d
+		for j := 0; j < i; j++ {
+			if d := widths[i] - widths[j]; d >= 2 {
+				counts[d]++
+			}
+		}
+	}
+	unit, best := 0, 0
+	diffs := make([]int, 0, len(counts))
+	for d := range counts {
+		diffs = append(diffs, d)
+	}
+	sort.Ints(diffs)
+	for _, d := range diffs {
+		if counts[d] > best {
+			unit, best = d, counts[d]
 		}
 	}
 	return unit
+}
+
+// indentRemainder is the sub-level column offset indentLevel drops — block
+// comment `*` alignment and similar. Re-indenting keeps it so a translated
+// comment block stays aligned.
+func indentRemainder(ind string, tabs bool, unit int) int {
+	if unit < 1 {
+		unit = 4
+	}
+	spaces := 0
+	for i := 0; i < len(ind); i++ {
+		if ind[i] == '	' && tabs {
+			continue
+		}
+		spaces++
+	}
+	return spaces % unit
 }
 
 // indentLevel measures indentation in levels of unit columns; a tab is one
@@ -402,8 +439,10 @@ func replaceFuzzy(text, oldS, newS string) (string, []hunk, error) {
 			repl = append(repl, "")
 			continue
 		}
-		delta := indentLevel(indentOf(nl), oldTabs, oldUnit) - baseLevel
-		repl = append(repl, indentShiftLevels(fileInd, delta, fileTabs, fileUnit)+strings.TrimLeft(nl, " 	"))
+		ind := indentOf(nl)
+		delta := indentLevel(ind, oldTabs, oldUnit) - baseLevel
+		rem := indentRemainder(ind, oldTabs, oldUnit)
+		repl = append(repl, indentShiftLevels(fileInd, delta, fileTabs, fileUnit)+strings.Repeat(" ", rem)+strings.TrimLeft(nl, " 	"))
 	}
 	orig := fileLines[at : at+len(oldLines)]
 	out := append(append(append([]string{}, fileLines[:at]...), repl...), fileLines[at+len(oldLines):]...)

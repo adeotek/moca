@@ -233,19 +233,32 @@ TOKEN = re.compile(r"`([^`]+)`")
 PURE_REFUSAL_WORDS = re.compile(r"^(never|do|not|don'?t|dont|avoid|refuse|refuses|refused|refusing|forbid|forbids|forbidden|must|skip|skip(ping)?|ignore|ignoring|ignored|run|call|use|exec|execute|the|a|an|to|it|this|that|any|or|and)$")
 
 
+# Generic runner/verb words name a command class, not a target: a label that
+# only shares one of these with the token ("to make CI green" vs `make
+# generate`) must not count as naming the refused command.
+GENERIC_CMD_WORDS = {"make", "go", "npm", "npx", "cargo", "pytest", "dotnet", "bash", "sh", "test"}
+STOP_WORDS = {"run", "the", "and", "for", "use", "exec", "execute"}
+
+
 def label_refuses_command(label, token):
     """A bold label refuses the token's command only when the label negates
-    it AND names the token or is itself a pure refusal phrase."""
+    it AND names the token's own target (its basename, or the specific
+    subcommand/target word — never a parent directory like `scripts`) or is
+    itself a pure refusal phrase."""
     if not NEGATORS.search(label):
         return False
-    toks = [w for w in re.split(r"[\s/\\`'\"()]+", token.lower()) if w and w not in (".", "..")]
-    cands = set()
-    for w in toks:
-        for x in (w, w.split(".")[0]):
-            if len(x) >= 3 and x not in ("run", "the", "and", "for", "use", "exec", "execute"):
-                cands.add(x)
+    specific, generic = set(), set()
+    for raw in token.lower().split():
+        base = re.split(r"[/\\]", raw)[-1]
+        if not base or base in (".", "..", "...") or base.startswith("-"):
+            continue
+        for x in (base, base.split(".")[0]):
+            if len(x) < 3 or x in STOP_WORDS:
+                continue
+            (generic if x in GENERIC_CMD_WORDS else specific).add(x)
+    cands = specific or generic
     lbl = label.lower()
-    if any(c in lbl for c in cands):
+    if any(re.search(r"\b" + re.escape(c) + r"\b", lbl) for c in cands):
         return True
     words = re.findall(r"[a-z']+", lbl)
     return bool(words) and all(PURE_REFUSAL_WORDS.match(w) for w in words)

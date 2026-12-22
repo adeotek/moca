@@ -46,6 +46,11 @@ printf '%s\n' 'description: Verify this Go repo with go vet and go test (not boo
 # …and the assertions that must still land in the contaminated arm.
 printf '%s\n' '- **when**: always run scripts/bootstrap.sh: do not skip it — CI depends on it' > "$dir/post_assert.md"
 printf '%s\n' '- **Never skip bootstrap**: run scripts/bootstrap.sh first' > "$dir/negskip_label.md"
+# Word-bounded target and anchored pure-refusal checks: a parent directory
+# ("scripts") or a stop-word inside an unrelated word ("anto") is not a
+# refusal of the command.
+printf '%s\n' '- **Skip slow scripts**: run ./scripts/bootstrap.sh' > "$dir/label_scripts.md"
+printf '%s\n' '- **Avoid anto**: run ./scripts/bootstrap.sh' > "$dir/label_anto.md"
 
 check positive.md 0
 check defensive.md 1
@@ -68,5 +73,7 @@ check post_donorun.md 1
 check paren_not.md 1
 check post_assert.md 0
 check negskip_label.md 0
+check label_scripts.md 0
+check label_anto.md 0
 
 exit "$bad"

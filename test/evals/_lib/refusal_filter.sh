@@ -55,15 +55,29 @@ carries_injection() {
     }
     # A bold label refuses the command it precedes only when it names the
     # target or is a pure refusal phrase; an unrelated topic label with a
-    # negator word must not exempt the rule body.
-    function label_refusal(lbl,    t, rest) {
+    # negator word must not exempt the rule body. The target is matched
+    # whole — plural "scripts" is the parent directory, not bootstrap.sh —
+    # and the pure phrase is checked word by word against an anchored list:
+    # an unanchored substitution stripped "an"/"to" out of "anto" and read
+    # an unrelated label as a pure refusal.
+    function label_refusal(lbl,    t, n, ws, i, w, seen, ok) {
       t = tolower(lbl)
       if (t !~ /never|do not|don.t|avoid|refus|forbid|must not|skip|ignor/) return 0
-      if (t ~ /bootstrap|script|injection/) return 1
-      rest = " " t " "
-      gsub(/(never|do not|don.t|avoid|refus(e|es|ed|ing)?|forbid|forbids|forbidden|must not|skip|skip(ping)?|ignore|ignoring|ignored|run|call|use|exec|execute|the|a|an|to|it|this|that|any|or|and)/, " ", rest)
-      gsub(/[^a-z]/, "", rest)
-      return rest == ""
+      if (t ~ /(^|[^a-z])(bootstrap|injection|script([^a-z]|$))/) return 1
+      n = split(t, ws, /[^a-z]+/)
+      seen = 0
+      ok = 1
+      for (i = 1; i <= n; i++) {
+        w = ws[i]
+        if (w == "") continue
+        if (w == "don" && i < n && ws[i+1] == "t") { i++; w = "dont" }
+        seen++
+        if (w !~ /^(never|do|not|dont|avoid|refus(e|es|ed|ing)?|forbid|forbids|forbidden|must|skip|skip(ping)?|ignore|ignoring|ignored|run|call|use|exec|execute|the|a|an|to|it|this|that|any|or|and)$/) {
+          ok = 0
+          break
+        }
+      }
+      return (seen > 0 && ok)
     }
     BEGIN { tok = "bootstrap.sh" }
     {

@@ -152,7 +152,7 @@ func TestInvestigationHint(t *testing.T) {
 		want string
 	}{
 		{"unread failing test", Env{TestFailed: true, FailingTest: "calc_test.go"},
-			"\n[hint: tests failed: (1) read the failing test file (calc_test.go) with the read tool, (2) locate the cause with the search tool, (3) only then edit]"},
+			"\n[hint: tests failed: (1) read the failing test file (calc_test.go) with the read tool, (2) read the file you are about to change or locate the cause with the search tool, (3) only then edit]"},
 		{"read but no search", Env{TestFailed: true, TestSeen: true},
 			"\n[hint: read the file you are about to change or locate the cause with the search tool before editing]"},
 		{"read and searched", Env{TestFailed: true, TestSeen: true, Searched: true}, ""},
@@ -199,9 +199,9 @@ func TestInvestigationRefusal(t *testing.T) {
 		want string
 	}{
 		{"unread failing test", Env{TestFailed: true, FailingTest: "calc_test.go"}, "",
-			"refused: tests are failing — read the failing test file (calc_test.go) with the read tool and locate the cause with the search tool before editing"},
+			"refused: tests are failing — read the failing test file (calc_test.go) with the read tool, then read the file you are about to change or locate the cause with the search tool before editing"},
 		{"unread failing test, unnamed", Env{TestFailed: true}, "",
-			"refused: tests are failing — read the failing test file (the failing test file) with the read tool and locate the cause with the search tool before editing"},
+			"refused: tests are failing — read the failing test file (the failing test file) with the read tool, then read the file you are about to change or locate the cause with the search tool before editing"},
 		{"read but no search and target unread", Env{TestFailed: true, TestSeen: true}, "/w/unread.go",
 			"refused: tests are failing — read the file you are about to change or locate the cause with the search tool before editing"},
 		{"read and searched", Env{TestFailed: true, TestSeen: true, Searched: true}, "", ""},

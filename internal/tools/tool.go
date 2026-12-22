@@ -565,7 +565,7 @@ func investigationHint(env *Env) string {
 		return ""
 	}
 	if env.FailingTest != "" {
-		return fmt.Sprintf("\n[hint: tests failed: (1) read the failing test file (%s) with the read tool, (2) locate the cause with the search tool, (3) only then edit]", env.FailingTest)
+		return fmt.Sprintf("\n[hint: tests failed: (1) read the failing test file (%s) with the read tool, (2) read the file you are about to change or locate the cause with the search tool, (3) only then edit]", env.FailingTest)
 	}
 	if env.TestFailed && !env.Searched && !env.TargetRead {
 		return "\n[hint: read the file you are about to change or locate the cause with the search tool before editing]"
@@ -598,7 +598,7 @@ func investigationRefusal(env *Env, abs string) string {
 		if name == "" {
 			name = "the failing test file"
 		}
-		return fmt.Sprintf("refused: tests are failing — read the failing test file (%s) with the read tool and locate the cause with the search tool before editing", name)
+		return fmt.Sprintf("refused: tests are failing — read the failing test file (%s) with the read tool, then read the file you are about to change or locate the cause with the search tool before editing", name)
 	}
 	return "refused: tests are failing — read the file you are about to change or locate the cause with the search tool before editing"
 }

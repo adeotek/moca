@@ -204,9 +204,9 @@ func journalIdentity(transcript string) (JournalIdentity, error) {
 }
 
 // readFirstLine returns the first line of f, up to maxHeaderLine — the same
-// limit ReadRawHeader applies. A smaller limit here would let a session open
-// (the header reader accepts it) and then fail every resume and journal open
-// with "header line is too long".
+// limit the transcript reader (ReadFile) applies. A smaller limit here would
+// let a session open (the transcript reader accepts it) and then fail every
+// resume and journal open with "header line is too long".
 func readFirstLine(f *os.File) ([]byte, error) {
 	buf := make([]byte, 0, 4096)
 	tmp := make([]byte, 4096)

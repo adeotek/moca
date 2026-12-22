@@ -77,6 +77,15 @@
   test (L-4), and shellcheck-clean scripts (L-5). `make vet` clean and the full race suite green
   (**2185 tests across 23 Go packages**, +13); SPECS.md and the self-knowledge mirror are
   byte-identical.
+- **Core-hardening review fix pass 2 (2026-12-22):** all valid findings from
+  `docs/reviews/2026-12-22-core-hardening-review-pass-2.md` closed: comment-alignment-safe
+  fuzzy re-indent unit inference that keeps sub-level alignment (M-1), word-bounded bold-label
+  refusal targets and anchored pure-refusal words in both eval scans (M-2), SPECS header
+  cleanup of deleted ninth-tool/legacy-resume clauses plus §15 tidy and a mirror re-copy (M-3),
+  orphaned `session.ReadRawHeader` removed while `ReadFile` shares `maxHeaderLine` (L-1),
+  `v4-bulk` single-surface wording (L-2), and first-step investigation hint/refusal wording
+  naming the target file (L-3). `make vet` clean and the full race suite green (2171 tests
+  across 23 Go packages, net 0); SPECS.md and the self-knowledge mirror are byte-identical.
 
 ## v0.9.4 (2026-12-19)
 
