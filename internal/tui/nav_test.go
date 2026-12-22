@@ -1410,17 +1410,17 @@ func TestReplayRepairedCrashKeepsEachUseOnItsOwnResult(t *testing.T) {
 	}
 }
 
-// A historical codemode call replays as a generic tool row: its stored
-// content is the body and the row names the call alone — no receipt facts are
+// A historical tool call replays as a generic tool row: its stored content is
+// the body and the row names the call alone — no receipt facts are
 // reconstructed.
-func TestReplayLegacyCodemodeRendersAsGenericRow(t *testing.T) {
+func TestReplayLegacyToolRendersAsGenericRow(t *testing.T) {
 	env := `{"version":1,"text":["done"],"calls":2,"ms":28,"value":null}`
-	calls := []llm.ToolCall{{ID: "cm1", Name: "codemode", Input: []byte(`{"program":"return 1","lane":"stage"}`)}}
+	calls := []llm.ToolCall{{ID: "cm1", Name: "legacy_tool", Input: []byte(`{"program":"return 1","lane":"stage"}`)}}
 	msgs := replayMessages(calls, []llm.ToolResult{{CallID: "cm1", Content: env}})
 	m := newTestModel()
 	out, _ := simulate(m, m.replay(msgs, 3, nil))
 	out = ansi.Strip(out)
-	if !strings.Contains(out, "▸ #1 codemode") || strings.Contains(out, "receipt only") {
+	if !strings.Contains(out, "▸ #1 legacy_tool") || strings.Contains(out, "receipt only") {
 		t.Fatalf("replay row: %q", out)
 	}
 	it, ok := m.items.Get(1)

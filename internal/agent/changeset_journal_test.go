@@ -682,7 +682,7 @@ func TestRecoveredBatchWarningNamesTheInterruptedCall(t *testing.T) {
 			"recovered an interrupted write: 0 confirmed landed, 0 unknown, 0 not started — no write was retried"},
 		{"edit", session.JournalUse{Tool: "edit"},
 			"recovered an interrupted edit: 0 confirmed landed, 0 unknown, 0 not started — no write was retried"},
-		{"unknown-tool (legacy)", session.JournalUse{Tool: "codemode", Live: true},
+		{"unknown-tool (legacy)", session.JournalUse{Tool: "legacy_tool", Live: true},
 			"recovered an interrupted live program: 0 commands completed, 0 refused, 0 not started, 0 outcome unknown — no command was retried"},
 		{"legacy-live", session.JournalUse{Live: true},
 			"recovered an interrupted live program: 0 commands completed, 0 refused, 0 not started, 0 outcome unknown — no command was retried"},

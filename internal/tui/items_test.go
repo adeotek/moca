@@ -61,10 +61,10 @@ func TestToolItemDoesNotRepeatTheName(t *testing.T) {
 	if plain.Line != "▸ #3 read a/b.go 1-10/40" {
 		t.Fatalf("line = %q", plain.Line)
 	}
-	// A historical codemode call replays as an ordinary tool row: the name
+	// A historical tool call replays as an ordinary tool row: the name
 	// stands alone, tight, and its stored content is the body.
-	legacy := s.AddTool(llm.ToolCall{Name: "codemode"}, tools.Result{Content: `{"version":1}`})
-	if legacy.Line != "▸ #4 codemode" || legacy.Body != `{"version":1}` {
+	legacy := s.AddTool(llm.ToolCall{Name: "legacy_tool"}, tools.Result{Content: `{"version":1}`})
+	if legacy.Line != "▸ #4 legacy_tool" || legacy.Body != `{"version":1}` {
 		t.Fatalf("legacy row = %+v", legacy)
 	}
 }

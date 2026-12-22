@@ -68,8 +68,8 @@ func TestParseArgs(t *testing.T) {
 	if m, _ := o.ResolveMode(yoloCfg); m != "yolo" {
 		t.Fatal("no flag → config yolo decides")
 	}
-	if _, err := parseArgs([]string{"--codemode", "-p", "x"}, nil); err == nil {
-		t.Fatal("--codemode is retired and must be a usage error")
+	if _, err := parseArgs([]string{"--no-such-flag", "-p", "x"}, nil); err == nil {
+		t.Fatal("an unknown flag is a usage error")
 	}
 	if _, err := parseArgs([]string{"--effort", "med", "-p", "x"}, nil); err == nil {
 		t.Fatal("bad effort is a usage error")
@@ -94,7 +94,7 @@ func TestHelpListsSurface(t *testing.T) {
 			}
 		}
 		// The consolidated flag surface: no retired flags.
-		for _, gone := range []string{"--plan", "--yolo", "--no-yolo", "--codemode"} {
+		for _, gone := range []string{"--plan", "--yolo", "--no-yolo"} {
 			if strings.Contains(out.String(), gone) {
 				t.Errorf("%s: usage still documents %q", arg, gone)
 			}
@@ -450,11 +450,11 @@ func TestOneShotToolLoopContract(t *testing.T) {
 }
 
 // The one-shot tool line owns the tool name; a summary that already carries it
-// ("codemode: program ok (…)") prints the name once.
+// ("shell: program ok (…)") prints the name once.
 func TestToolLineDoesNotRepeatTheName(t *testing.T) {
 	cases := []struct{ name, summary, want string }{
-		{"codemode", "codemode: program ok (3 calls, 42ms)", "program ok (3 calls, 42ms)"},
-		{"codemode", "codemode: applied main.go (1 calls, 8ms)", "applied main.go (1 calls, 8ms)"},
+		{"shell", "shell: program ok (3 calls, 42ms)", "program ok (3 calls, 42ms)"},
+		{"shell", "shell: applied main.go (1 calls, 8ms)", "applied main.go (1 calls, 8ms)"},
 		{"ls", "internal (12)", "internal (12)"},
 	}
 	for _, c := range cases {
