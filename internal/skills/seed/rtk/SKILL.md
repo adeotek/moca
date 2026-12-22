@@ -1,6 +1,6 @@
 ---
 name: rtk
-description: Token-compressed CLI proxy (rtk 1.3). Prefer it for shell command output whenever a wrapper exists — tests `rtk test go test ./...`, noisy builds `rtk err <cmd>`, git `rtk git …`, logs `rtk log`, JSON `rtk json`, docker/k8s/gh listings — same signal, far fewer tokens. For files use moca's read/search/ls tools.
+description: Token-compressed CLI proxy (rtk 1.4). Prefer it for shell command output whenever a wrapper exists — tests `rtk test go test ./...`, noisy builds `rtk err <cmd>`, git `rtk git …`, logs `rtk log`, JSON `rtk json`, docker/k8s/gh listings — same signal, far fewer tokens. For files use moca's read/search/ls tools.
 ---
 # rtk — prefer compressed command output
 
@@ -33,5 +33,5 @@ Rules:
 - moca's `search` tool beats `rtk rg` / `rtk grep` / `rtk ast-grep` for finding code: it is tracked and respects ignore files. Use the rtk variants only for output you already filter in a shell pipeline.
 - `rtk` is allowlisted, but so must be the command it runs: the analyser unwraps `rtk <cmd>` — `rtk bypass python x` needs `python` allowlisted. Its own read-only subcommands (`rtk read`, `rtk gain`, `rtk env`, …) need only `rtk`; `rtk ls`/`find`/`grep`/`tree` need that tool allowlisted too, and so do the wrapper proxies (`glab`, `aws`, `psql`, `pnpm`, `dotnet`, `oc`, `wget`, `nix`, `mvn`, `gradlew`, `cargo`, `npm`, `pip`, `uv`, `pytest`, `tsc`, `jest`, `ruff`, …) — each asks once on a default config.
 - Don't wrap commands whose full output you must parse exactly (e.g. `git diff` you will apply as a patch).
-- `rtk init` installs rtk's own instructions into another agent's config (Claude Code, Cursor, OpenCode, Gemini). moca ships this skill instead: don't run `rtk init` to configure moca, and leave its global installs alone.
+- `rtk init` installs rtk's own instructions into another agent's config (Claude Code, Cursor, Windsurf, OpenCode, Gemini, …; 1.4 guides the choice through an agent/pipeline menu). moca ships this skill instead: don't run `rtk init` to configure moca, and leave its global installs alone.
 - `rtk gain` shows the savings recorded on this machine — a cheap check that rtk is actually being used. `rtk pipeline`, `rtk methods`, `rtk plugins` and `rtk tasks` are authoring/admin surfaces that normal work never needs.

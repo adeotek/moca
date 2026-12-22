@@ -8,7 +8,8 @@ import (
 // rtk must never launder a non-allowlisted command: `rtk <cmd>` is unwrapped
 // like env/time, the wrapped name passes the same analysis, and rtk itself
 // must be allowlisted too. Subcommand classes come from the real CLI (rtk
-// 1.2.0, re-checked 2026-11-13) — see rtk.go.
+// 1.4.0, re-checked 2026-12-22; the 1.4.0 command list is identical to
+// 1.3.0's) — see rtk.go.
 func TestRtkUnwrap(t *testing.T) {
 	root, _, _ := setup(t)
 	j, _ := NewJail(root, nil, nil)
@@ -89,7 +90,7 @@ func TestRtkUnwrap(t *testing.T) {
 		"rtk mvn test | rtk git log":     {need: []string{"mvn"}},
 
 		// Pinned probe result (rtk 0.51.0, 2026-10-06; re-probed on 1.1.0,
-		// 2026-10-27: `rtk test echo A --shell` prints `A --shell`): after the
+		// 2026-10-27 and 1.4.0, 2026-12-22: `rtk test echo A --shell` prints `A --shell`): after the
 		// command word, `--shell` is literal argv of that command — the harness
 		// spy never ran; only the option-before-command form executes a string
 		// and is refused above.

@@ -8,8 +8,9 @@ import (
 )
 
 // rtk subcommand classes, captured from `rtk --help` and `rtk <sub> --help`
-// (rtk 1.3.0, 2026-12-15, linuxbrew install; 1.2.1 captured 2026-11-21;
-// 1.2.0 captured 2026-11-13; first captured on 0.51.0, 2026-10-06), plus
+// (rtk 1.4.0, 2026-12-22, linuxbrew install; 1.3.0 captured 2026-12-15;
+// 1.2.1 captured 2026-11-21; 1.2.0 captured 2026-11-13; first captured on
+// 0.51.0, 2026-10-06), plus
 // execution probes:
 // `rtk test echo x` and `rtk test -- echo x` both run the command directly;
 // `rtk err`, `rtk summary` and `rtk run` take the command as the first
@@ -60,6 +61,16 @@ import (
 // filters (terraform, nix, ansible, opentofu) and recall tracking, neither a
 // subcommand. Every name in the two maps still exists and still runs nothing
 // user-named or the same first word.
+//
+// The 1.4.0 re-check (2026-12-22) changed no class: the full `rtk --help`
+// text is byte-identical to the 1.3.0 binary's, so no subcommand was added,
+// renamed or removed; the 1.4.0 release (2026-12-16) is the `init` guided
+// agent/pipeline menu, telemetry/tracking internals and bug fixes (jest,
+// jj, log, pipeline status, proxy TLS, search passthrough, vitest), none a
+// subcommand or a class change. Execution probes re-run: `rtk run -c
+// 'echo S'` prints S, `rtk test echo A --shell` prints `A --shell`, `rtk
+// test -- echo HI` prints HI. Every name in the two maps still exists and
+// still runs nothing user-named or the same first word.
 //
 // The analyser's contract (§7/§10): `rtk <cmd>` is unwrapped like env/time —
 // the wrapped command passes the same analysis — and rtk itself must be
