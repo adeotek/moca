@@ -7,14 +7,6 @@ import (
 	"os"
 )
 
-// donorCodemodeKeys are the header keys a codemode-enabled build writes into
-// a session's first line. Header has none of them, so a typed decode silently
-// drops them — and resume would then run a session whose stored system prompt
-// still promises the tools that build declared. Reading the header raw and
-// refusing is the typed fix: the file is not corrupted, it is from a build
-// this one cannot honor.
-var donorCodemodeKeys = []string{"codemode", "codemodeNetwork", "codemodeExposure", "codemodeEdits"}
-
 // maxHeaderLine is the largest first line a session reader accepts. The header
 // embeds the whole rendered system prompt, global and project instructions
 // included, so it can be far larger than bufio's 64 KiB default. The transcript
@@ -56,20 +48,4 @@ func ReadRawHeader(path string) (json.RawMessage, error) {
 		return nil, fmt.Errorf("%s: not a moca session", path)
 	}
 	return line.Session, nil
-}
-
-// RawHeaderCodemodeKeys lists the codemode keys the raw header carries, in
-// donorCodemodeKeys order. Empty means a header this build can decode fully.
-func RawHeaderCodemodeKeys(raw json.RawMessage) []string {
-	var fields map[string]json.RawMessage
-	if json.Unmarshal(raw, &fields) != nil {
-		return nil
-	}
-	var out []string
-	for _, k := range donorCodemodeKeys {
-		if _, ok := fields[k]; ok {
-			out = append(out, k)
-		}
-	}
-	return out
 }

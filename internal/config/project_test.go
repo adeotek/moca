@@ -145,26 +145,6 @@ func TestLoadProjectMCP(t *testing.T) {
 	}
 }
 
-// Removing the codemode block is a migration: both the user config and a
-// project file reject the retired key with a hint that names the block and the
-// fix, not just "unknown field".
-func TestCodemodeKeyHint(t *testing.T) {
-	const want = `codemode has been removed; remove the "codemode" block from the config`
-	if _, err := Parse([]byte(`{"codemode":{"mode":"off"}}`)); err == nil || !strings.Contains(err.Error(), want) {
-		t.Fatalf("user config: err = %v, want hint %q", err, want)
-	}
-	wd := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(wd, ".moca"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(ProjectConfigFile(wd), []byte(`{"codemode":{"mode":"on"}}`), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := LoadProject(wd); err == nil || !strings.Contains(err.Error(), want) || !strings.Contains(err.Error(), ProjectConfigFile(wd)) {
-		t.Fatalf("project config: err = %v, want hint %q naming %s", err, want, ProjectConfigFile(wd))
-	}
-}
-
 func TestResolveAutoClassifier(t *testing.T) {
 	bptr := func(b bool) *bool { return &b }
 	cases := []struct {

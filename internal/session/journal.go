@@ -84,9 +84,8 @@ func ChangesetLockPath(transcript string) string { return transcript + Changeset
 
 // JournalIdentity is the full header identity every record carries: the
 // session header entry's own id, the transcript's id8, the workdir, the start
-// time, the provider/model pair the session froze and the moca version (and
-// the legacy codemode surface when one was recorded). A journal whose records
-// name another identity is refused, never merged.
+// time, the provider/model pair the session froze and the moca version. A
+// journal whose records name another identity is refused, never merged.
 type JournalIdentity struct {
 	Entry     string `json:"entry"`
 	ID8       string `json:"id8"`
@@ -95,7 +94,6 @@ type JournalIdentity struct {
 	Provider  string `json:"provider"`
 	Model     string `json:"model"`
 	Version   string `json:"mocaVersion"`
-	Surface   string `json:"surface,omitempty"`
 }
 
 // JournalTarget is one file of the batch: the operation, the path the guest
@@ -201,7 +199,7 @@ func journalIdentity(transcript string) (JournalIdentity, error) {
 	}
 	return JournalIdentity{
 		Entry: e.ID, ID8: idOf(transcript), Workdir: h.Workdir, StartedAt: started,
-		Provider: h.Provider, Model: h.Model, Version: h.MocaVersion, Surface: h.CodemodeSurface,
+		Provider: h.Provider, Model: h.Model, Version: h.MocaVersion,
 	}, nil
 }
 
