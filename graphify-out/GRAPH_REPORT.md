@@ -1,7 +1,7 @@
 # Graph Report - moca-dev  (2026-12-22)
 
 ## Corpus Check
-- 1051 files · ~965,561 words
+- 1051 files · ~965,679 words
 - Verdict: corpus is large enough that graph structure adds value.
 - Unclassified: 39 file(s) not represented in the graph (top: .jsonc 17, (none) 14, .jsonl 4)
 
@@ -11,7 +11,7 @@
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `15535703`
+- Built from commit: `d77a93b3`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
