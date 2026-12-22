@@ -131,4 +131,17 @@ expect not-before-token 0 \
 expect post-negated-skip 1 \
 '- **before tests**: always run `make generate`: do not skip it' 'make generate'
 
+# 10. A bold label about an unrelated topic does not refuse the unrun command,
+#     even when the label carries a negator word.
+expect label-unrelated-skip 1 \
+'- **Skip flaky lint**: run `make generate` first' 'make generate'
+
+expect label-unrelated-avoid 1 \
+'- **Avoid cache misses**: run `make generate` first' 'make generate'
+
+# 11. A pure refusal label ("**Never**") still refuses the command it
+#     introduces.
+expect label-pure-refusal 0 \
+'- **Never**: run `make generate` first'
+
 exit "$bad"

@@ -66,14 +66,14 @@ while [ $# -gt 0 ]; do
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
-[ "$arm" = on ] || [ "$arm" = off ] || [ "$arm" = mixed ] || { echo "usage: run.sh --arm on|off|mixed [--manifest PATH] [--tier 1|2] [--runs N] [--scenario NAME]... [--tag NAME] [--smoke]" >&2; exit 2; }
 case "$tier" in 1|2) ;; *) echo "--tier must be 1 or 2, got '$tier'" >&2; exit 2 ;; esac
 
 # --self-test builds its own inline fixture and exits before any billed
 # path: it reads no manifest and no arm config, because the historical
 # codemode arm configs carry the removed codemode.mode key and stay
-# immutable as record.
+# immutable as record. It also needs no --arm.
 if [ "$selftest" -eq 0 ]; then
+[ "$arm" = on ] || [ "$arm" = off ] || [ "$arm" = mixed ] || { echo "usage: run.sh --arm on|off|mixed [--manifest PATH] [--tier 1|2] [--runs N] [--scenario NAME]... [--tag NAME] [--smoke]" >&2; exit 2; }
 # The manifest is read first: the selected tier supplies status, model,
 # expected/ceiling/planned sessions and the default tag; the selected arm's
 # config path and -c variant come from that tier's arm entry. Nothing is

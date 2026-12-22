@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -265,27 +266,53 @@ func agedResults(live []compact.Entry, keepRecent int) ([]agedCand, int) {
 	return out, saved
 }
 
-// elideReadDefaultLimit and elideReadMaxLimit mirror the read tool's window
-// contract (§10): the default 400-line window and the 2000-line per-call cap.
-const (
-	elideReadDefaultLimit = 400
-	elideReadMaxLimit     = 2000
-)
+// readRangeRe parses a read result's footer: `[lines A-B of TOTAL]` with an
+// optional continuation hint after a space. An `[empty file]` result is
+// treated as the empty range (1, 0, 0).
+var readRangeRe = regexp.MustCompile(`^\[lines (\d+)-(\d+) of (\d+)(?: [^\]]*)?\]$`)
+
+// parseReadRange returns the actual line range a read result covered, read
+// from its footer rather than from the requested offset/limit: read stops at
+// its byte cap, so a requested [1, 400] window can have returned only lines
+// 1-60. A missing or unparseable footer returns ok=false — never assume
+// coverage from a requested window.
+func parseReadRange(content string) (start, end, total int, ok bool) {
+	lines := strings.Split(stripTrailingNotices(content), "\n")
+	if len(lines) == 0 {
+		return 0, 0, 0, false
+	}
+	last := strings.TrimSpace(lines[len(lines)-1])
+	if last == "[empty file]" {
+		return 1, 0, 0, true
+	}
+	m := readRangeRe.FindStringSubmatch(last)
+	if m == nil {
+		return 0, 0, 0, false
+	}
+	start, err1 := strconv.Atoi(m[1])
+	end, err2 := strconv.Atoi(m[2])
+	total, err3 := strconv.Atoi(m[3])
+	if err1 != nil || err2 != nil || err3 != nil || start < 1 || end < start || end > total {
+		return 0, 0, 0, false
+	}
+	return start, end, total, true
+}
 
 // elideCall is the call metadata the elision rules need.
 type elideCall struct {
 	key, name string
 	path      string
-	// readOff/readLimit are a read's effective requested window (1-based
-	// offset, clamped limit), used to tell a covering re-read from a
-	// disjoint window.
-	readOff, readLimit int
 }
 
-// elideResult pairs a tool result with the call that produced it.
+// elideResult pairs a tool result with the call that produced it, plus the
+// actual line range read's footer reports (for a read result).
 type elideResult struct {
 	entry compact.Entry
 	call  elideCall
+	// readStart/readEnd/readTotal are the returned range parsed from the
+	// footer; readRange is false when the result carries no parseable footer.
+	readStart, readEnd, readTotal int
+	readRange                     bool
 }
 
 // staleResults returns the ids of live tool results superseded by a later
@@ -300,26 +327,25 @@ func staleResults(live []compact.Entry) ([]string, int) {
 		switch e.Kind {
 		case compact.KindToolUse:
 			ci := elideCall{key: callKey(e.Call.Name, e.Call.Input), name: e.Call.Name}
-			var in struct {
-				Path   string `json:"path"`
-				Offset *int   `json:"offset"`
-				Limit  *int   `json:"limit"`
+			// Decode the path on its own: tools.decode accepts string-encoded
+			// ints (coerceInputForStruct), so unmarshalling the whole input
+			// into *int fields fails and would drop the path for that entry.
+			var pin struct {
+				Path string `json:"path"`
 			}
-			if json.Unmarshal(e.Call.Input, &in) == nil && in.Path != "" {
-				ci.path = filepath.Clean(in.Path)
-				if e.Call.Name == "read" {
-					ci.readOff, ci.readLimit = 1, elideReadDefaultLimit
-					if in.Offset != nil {
-						ci.readOff = *in.Offset
-					}
-					if in.Limit != nil {
-						ci.readLimit = min(*in.Limit, elideReadMaxLimit)
-					}
-				}
+			if json.Unmarshal(e.Call.Input, &pin) == nil && pin.Path != "" {
+				ci.path = filepath.Clean(pin.Path)
 			}
 			calls[e.Call.ID] = ci
 		case compact.KindToolResult:
-			order = append(order, elideResult{e, calls[e.Result.CallID]})
+			if e.Result == nil {
+				continue
+			}
+			r := elideResult{entry: e, call: calls[e.Result.CallID]}
+			if r.call.name == "read" {
+				r.readStart, r.readEnd, r.readTotal, r.readRange = parseReadRange(e.Result.Content)
+			}
+			order = append(order, r)
 		}
 	}
 	stub := compact.Tokens(len(session.ElidedStub))
@@ -341,10 +367,12 @@ func staleResults(live []compact.Entry) ([]string, int) {
 // non-error result:
 //   - the same call ran again (re-read, re-run test, re-fetched page);
 //   - a read was followed by a write of the whole file;
-//   - a read's window is covered by a later, equal-or-wider read window of the
-//     same path, or the file was edited and then re-read;
+//   - a read's returned line range (its footer, not the requested window) is
+//     covered by a later read of the same path; after an edit a later read
+//     supersedes an earlier read only when it covers that returned range or
+//     reads the whole file;
 //   - an edit diff is superseded by a later write of the same path, or by
-//     three or more later edits to it (the latest diff stays live).
+//     three or more later edits to it (the latest three diffs stay live).
 //
 // Every rule requires the later result to be a non-error: a failed call never
 // replaces a good result.
@@ -370,11 +398,12 @@ func staleResult(r elideResult, later []elideResult) bool {
 			case "edit":
 				sawEdit = true
 			case "read":
-				if l.call.readOff <= r.call.readOff && l.call.readOff+l.call.readLimit >= r.call.readOff+r.call.readLimit {
+				if r.readRange && l.readRange &&
+					l.readStart <= r.readStart && l.readEnd >= r.readEnd {
 					return true
 				}
-				if sawEdit {
-					return true // the file changed since this read and a fresh read exists
+				if sawEdit && l.readRange && l.readStart == 1 && l.readEnd == l.readTotal {
+					return true // a whole-file re-read supersedes any earlier window
 				}
 			}
 		case "edit":

@@ -168,9 +168,12 @@ func (readTool) Run(_ context.Context, env *Env, input json.RawMessage) Result {
 				env.Reads.RecordStamp(abs, now.ModTime(), cw.n, sum)
 			}
 		}
-		if isTestPath(a.Path) {
+		rel := journalDisplay(env, abs)
+		if isTestPath(rel) {
 			env.TestSeen = true
 			env.FailingTest = ""
+		} else if env.TestSeen {
+			env.TargetRead = true
 		}
 	}
 	if total == 0 {

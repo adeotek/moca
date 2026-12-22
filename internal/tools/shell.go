@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -138,12 +139,12 @@ func approve(ctx context.Context, env *Env, need, every []string, command string
 // makes models retry variants instead of running the project's runner.
 func tmpBinaryRefusalHint(names []string) string {
 	for _, n := range names {
-		p := strings.ReplaceAll(n, `\`, "/")
-		if !strings.HasPrefix(p, "/") {
+		p := tmpPathSlash(n)
+		if !tmpPathAbsolute(p) {
 			continue
 		}
 		for _, dir := range tmpBinDirs() {
-			if p == dir || strings.HasPrefix(p, dir+"/") {
+			if tmpPathWithin(p, dir) {
 				return "; run via the project runner (e.g. go run . / go test) instead of executing a compiled binary under /tmp"
 			}
 		}
@@ -151,16 +152,70 @@ func tmpBinaryRefusalHint(names []string) string {
 	return ""
 }
 
+// tmpPathSlash normalizes separators to forward slashes and trims trailing
+// slashes (a root stays "/").
+func tmpPathSlash(p string) string {
+	p = strings.ReplaceAll(p, `\`, "/")
+	for len(p) > 1 && strings.HasSuffix(p, "/") {
+		p = strings.TrimSuffix(p, "/")
+	}
+	return p
+}
+
+// tmpPathAbsolute reports whether a slash-normalized path is absolute on
+// either platform: a leading slash or a Windows drive letter ("C:/…").
+func tmpPathAbsolute(p string) bool {
+	if strings.HasPrefix(p, "/") {
+		return true
+	}
+	return len(p) >= 3 &&
+		((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) &&
+		p[1] == ':' && p[2] == '/'
+}
+
+// tmpPathWithin reports whether p is dir or a descendant of it, comparing
+// case-insensitively on a case-folding filesystem (Windows).
+func tmpPathWithin(p, dir string) bool {
+	p, dir = tmpPathSlash(p), tmpPathSlash(dir)
+	if dir == "" {
+		return false
+	}
+	if caseInsensitiveFS {
+		p, dir = strings.ToLower(p), strings.ToLower(dir)
+	}
+	return p == dir || strings.HasPrefix(p, dir+"/")
+}
+
 // tmpBinDirs are the temp roots an unallowlisted compiled binary may live
-// under (/tmp, /var/tmp, $TMPDIR and the platform's os.TempDir).
+// under (/tmp, /var/tmp, $TMPDIR and the platform's os.TempDir), plus each
+// root's symlink-resolved form so macOS's /private/tmp matches /tmp.
 func tmpBinDirs() []string {
 	seen := map[string]bool{}
 	var out []string
-	for _, d := range []string{"/tmp", "/var/tmp", os.TempDir(), os.Getenv("TMPDIR")} {
-		d = strings.TrimRight(strings.ReplaceAll(d, `\`, "/"), "/")
-		if d != "" && !seen[d] {
-			seen[d] = true
+	add := func(d string) {
+		if d == "" {
+			return
+		}
+		d = tmpPathSlash(d)
+		if d == "" {
+			return
+		}
+		key := d
+		if caseInsensitiveFS {
+			key = strings.ToLower(key)
+		}
+		if !seen[key] {
+			seen[key] = true
 			out = append(out, d)
+		}
+	}
+	for _, d := range []string{"/tmp", "/var/tmp", os.TempDir(), os.Getenv("TMPDIR")} {
+		if d == "" {
+			continue
+		}
+		add(d)
+		if resolved, err := filepath.EvalSymlinks(d); err == nil {
+			add(resolved)
 		}
 	}
 	return out
@@ -364,6 +419,9 @@ func (shellTool) run(ctx context.Context, env *Env, input json.RawMessage, befor
 			// red run): the investigation protocol is for failures the run
 			// found, and arming it here locks edit out of the fix.
 		case testRunFailed(a.Command, out.Output, out.ExitCode, out.TimedOut):
+			if !env.TestFailed {
+				env.TargetRead = false // a new failure starts the protocol fresh
+			}
 			env.TestFailed = true
 			if !env.TestSeen {
 				if f := findTestFile(out.Output); f != "" {
@@ -373,7 +431,7 @@ func (shellTool) run(ctx context.Context, env *Env, input json.RawMessage, befor
 				}
 			}
 		default: // a green run ends the failing state
-			env.TestFailed, env.FailingTest = false, ""
+			env.TestFailed, env.FailingTest, env.TargetRead = false, "", false
 		}
 	}
 	rep.Result = Result{Content: body + status, IsError: out.ExitCode != 0 || out.TimedOut,
@@ -382,8 +440,8 @@ func (shellTool) run(ctx context.Context, env *Env, input json.RawMessage, befor
 }
 
 // testRunners identify a test run from its command line (case-insensitive).
-var testRunners = []string{"go test", "pytest", "python -m pytest", "python3 -m pytest", "python -m unittest",
-	"python3 -m unittest", "uv run pytest", "cargo test", "dotnet test", "npm test", "npm run test",
+var testRunners = []string{"go test", "pytest", "python -m unittest",
+	"python3 -m unittest", "cargo test", "dotnet test", "npm test", "npm run test",
 	"yarn test", "pnpm test", "bun test", "jest", "vitest", "rspec", "phpunit", "mvn test", "gradle test",
 	"make test", "rtk test"}
 

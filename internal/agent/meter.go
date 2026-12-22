@@ -7,9 +7,10 @@ import (
 	"time"
 )
 
-// meterState is the per-batch runtime snapshot rendered into the last tool
-// result of every non-empty batch. It is appended before persistence so the
-// notice is replayed byte-identically on every later request (append-only).
+// meterState is the batch runtime snapshot rendered into the last tool result
+// of a non-empty batch when meterDue opens (pressure/cadence-gated). It is
+// appended before persistence so the notice is replayed byte-identically on
+// every later request (append-only).
 type meterState struct {
 	Batches   int
 	MaxSteps  int

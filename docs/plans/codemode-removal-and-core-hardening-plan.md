@@ -1,7 +1,7 @@
 # Plan: Remove `codemode` & Harden the 8-Tool Core and System Prompt
 
-- **Status:** Draft (2026-12-21) — awaiting operator approval before execution.
-- **Branch:** `chore/codemode` (or a dedicated follow-up branch for Part 2 after Part 1 merges).
+- **Status:** Executed (2026-12-22) — Parts 1, 2A and 2B complete; eval gates recorded below.
+- **Branch:** `feat/core-hardening` (stacked on `chore/codemode` for Part 1).
 - **Normative references:** [SPECS.md](../specs/SPECS.md), [MIXED-R2-RESULT.md](../../test/evals/codemode-campaign/MIXED-R2-RESULT.md), [BASELINE.md](../../test/evals/BASELINE.md)
 - **Prior handoff:** `docs/plans/codemode-default-ninth-tool-handoff.md` (records the `mixed-r2` FAIL verdict and root-cause analysis).
 

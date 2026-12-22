@@ -66,9 +66,9 @@ func (t *ReadTracker) RecordStamp(abs string, mod time.Time, size int64, sum [32
 	t.mu.Unlock()
 }
 
-// CheckBytes is the stage lane's freshness test: the admitted bytes must be
-// exactly the version a successful read recorded. It compares size and digest
-// against the tracked stamp, so it needs no pathname reopen and the staging
+// CheckBytes verifies an edit's preimage freshness: the admitted bytes must
+// be exactly the version a successful read recorded. It compares size and
+// digest against the tracked stamp, so it needs no pathname reopen and the
 // preimage read can never grant freshness by itself. It records nothing.
 func (t *ReadTracker) CheckBytes(abs string, b []byte) error {
 	sum := sha256.Sum256(b)

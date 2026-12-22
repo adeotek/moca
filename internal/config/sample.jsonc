@@ -119,7 +119,7 @@
     "compactAtPercent": 75, // operating trigger as % of the effective window; 0 = reserve trigger
     "maxWindowTokens": 0, // working-window cap; 0 = the model's advertised window (no cap)
     "summaryModel": "", // optional provider/model for compaction summaries; empty = model
-    "meter": true, // per-batch [meter: …] runtime line on the last tool result; false disables
+    "meter": true, // pressure/cadence-gated [meter: …] runtime line on the last tool result; false disables
     "maxInputTokens": 0, // opt-in run ceiling: input tokens before a graceful wrap-up; 0 = off
     "maxWallSeconds": 0, // opt-in run ceiling: wall-clock seconds before a graceful wrap-up; 0 = off
     "cacheKeepaliveSeconds": 240 // Anthropic cache refresh during a blocking shell call; 0 = off, must be < 300

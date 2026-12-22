@@ -67,14 +67,18 @@ func (searchTool) Run(ctx context.Context, env *Env, input json.RawMessage) Resu
 		}
 		return errorf("invalid pattern (Go RE2 syntax — no lookaround or backreferences): %v%s", err, hint)
 	}
-	// The glob is compiled once through the same glob-to-RE2 conversion the
-	// ignore matcher uses: path.Match never crosses "/", so "**/*.go" and
-	// "*.{ts,tsx}" silently matched nothing before.
+	// The glob goes through searchGlobToRegexp: globToRegexp's gitignore
+	// semantics plus single-level {a,b} alternation, and a malformed pattern
+	// errors explicitly instead of silently matching nothing.
 	var globRe *regexp.Regexp
 	globPath := false
 	if a.Glob != "" {
-		globPath = strings.Contains(a.Glob, "/")
-		gre, gerr := regexp.Compile("^" + globToRegexp(a.Glob) + "$")
+		globPath = strings.Contains(a.Glob, "/") || strings.Contains(a.Glob, "**")
+		expr, gerr := searchGlobToRegexp(a.Glob)
+		if gerr != nil {
+			return errorf("invalid glob %q: %v", a.Glob, gerr)
+		}
+		gre, gerr := regexp.Compile("^" + expr + "$")
 		if gerr != nil {
 			return errorf("invalid glob %q: %v", a.Glob, gerr)
 		}

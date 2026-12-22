@@ -35,7 +35,7 @@ func isTestPath(p string) bool {
 			return true
 		}
 	case ".mjs", ".cjs":
-		if strings.Contains(lower, ".test.") {
+		if strings.Contains(lower, ".test.") || strings.Contains(lower, ".spec.") {
 			return true
 		}
 	}
@@ -73,7 +73,7 @@ func (e *Env) BeginRun() {
 	// T-1: the investigation hints are per run. A search or a test read in run
 	// 1 used to satisfy run 2's "you have not looked yet" gate, so the hint
 	// never fired in a resumed session.
-	e.TestSeen, e.TestFailed, e.Searched = false, false, false
+	e.TestSeen, e.TestFailed, e.Searched, e.TargetRead = false, false, false, false
 	e.FailingTest = ""
 }
 

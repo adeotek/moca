@@ -306,6 +306,37 @@ func TestEditFuzzyTabSpaceReindent(t *testing.T) {
 	}
 }
 
+// TestEditFuzzyReindentUnits: fuzzy re-indentation translates levels using
+// each side's inferred indent unit (2-space old in a tab file, tab old in a
+// 2-space file) and does not let a stray tab-prefixed raw-string line flip a
+// space-indented file to tabs.
+func TestEditFuzzyReindentUnits(t *testing.T) {
+	t.Run("2-space old_string in tab file", func(t *testing.T) {
+		file := "func f() {\n\tif a {\n\t\tb()\n\t}\n}\n"
+		got := mustApply(t, file, "  if a {\n    b()\n  }", "  if a {\n    c()\n  }", false)
+		want := "func f() {\n\tif a {\n\t\tc()\n\t}\n}\n"
+		if got != want {
+			t.Fatalf("got %q\nwant %q", got, want)
+		}
+	})
+	t.Run("tab old_string in 2-space file", func(t *testing.T) {
+		file := "func f() {\n  if a {\n    b()\n  }\n}\n"
+		got := mustApply(t, file, "\tif a {\n\t\tb()\n\t}", "\tif a {\n\t\tc()\n\t}", false)
+		want := "func f() {\n  if a {\n    c()\n  }\n}\n"
+		if got != want {
+			t.Fatalf("got %q\nwant %q", got, want)
+		}
+	})
+	t.Run("stray tab line in space file", func(t *testing.T) {
+		file := "const s = `\n\traw tabbed line\n`\nfunc f() {\n  if a {\n    b()\n  }\n}\n"
+		got := mustApply(t, file, "  if a {\n    b()\n  }", "  if a {\n    c()\n  }", false)
+		want := "const s = `\n\traw tabbed line\n`\nfunc f() {\n  if a {\n    c()\n  }\n}\n"
+		if got != want {
+			t.Fatalf("got %q\nwant %q", got, want)
+		}
+	})
+}
+
 // TestEditNearestLineHint: a missed old_string names the closest matching
 // line and a targeted re-read offset; four or more candidate lines give no
 // hint instead of a wrong one.

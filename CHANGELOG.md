@@ -64,16 +64,17 @@
   post-read search, and `write` over an existing non-test file follows the same rule (new files
   and test files stay open). `testRunners` gains `python -m pytest`, `python3 -m unittest`,
   `uv run pytest`, `bun test` and `pnpm test`.
-- **`search` globs go through `globToRegexp`** (`internal/tools/search.go`, `ignore.go`):
+- **`search` globs go through `searchGlobToRegexp`** (`internal/tools/search.go`, `ignore.go`):
   `**/*.go`, `src/**/*.ts` and `*.{ts,tsx}` (single-level brace alternation) now match instead of
-  silently returning `[no matches]` from `path.Match`; one 64K scanner buffer is reused across
-  files, and a RE2 lookaround/backreference compile error carries the workaround hint.
+  silently returning `[no matches]`; gitignore keeps `{a,b}` literal, malformed search globs return
+  an `invalid glob` error, and `**` without `/` matches the relative path; one 64K scanner buffer is
+  reused across files, and a RE2 lookaround/backreference compile error carries the workaround hint.
 - **`edit` reads the preimage once** (`internal/tools/edit.go`, `editapply.go`,
   `filechange.go`, `directjournal.go`): freshness is verified with `Reads.CheckBytes` on the
   bytes already read, the journal's `pre` digest comes from those bytes (`beginDirectFileWith`),
   and the post-commit stamp is recorded from the verified output — no second open or hash per
-  edit. Fuzzy re-indentation converts a column delta into the file's own tab/space style (the
-  prefix match emitted `\t    ` in tab-indented files); a failed `old_string` whose first
+  edit. Fuzzy re-indentation infers each side's tab/space indent unit and translates indent levels
+  in the file's own style, detecting tabs from the matched slice first; a failed `old_string` whose first
   non-trivial line matches 1–3 file lines names them with a `re-read with offset=N` hint; diffs
   use 2 context lines.
 - **Pressure-gated `[meter: …]`** (`internal/agent/meter.go`, `agent.go`): the per-batch line is
@@ -81,13 +82,16 @@
   the batch count reaches half `maxSteps`, or every fifth batch (BASELINE measured +4% tokens on
   short runs from the unconditional line). `context.meter: false` still disables it.
 - **Smarter stale-result elision** (`internal/agent/elision.go`): a read is stale when a later
-  equal-or-wider read of the same path covers its window or when the file was edited and then
-  re-read; an edit diff is stale after a later whole-file write or three or more later edits on
-  the same path (the latest diff stays live); error results stay live.
+  read of the same path covers its returned line range (parsed from the read footer, not the
+  requested window) or, after an edit, when the later read covers that range or reads the whole
+  file (disjoint windows stay live); an edit diff is stale after a later whole-file write or three
+  or more later edits on the same path (the latest three diffs stay live); path matching survives
+  string-coerced arguments; error results stay live.
 - **Actionable shell refusals** (`internal/tools/shell.go`, `internal/permissions/shell.go`):
-  an unallowlisted binary under `/tmp`, `/var/tmp` or `$TMPDIR` appends the project-runner hint
-  (`go run . / go test`) to the denial, and a non-literal redirect target names the literal-path
-  and `t.TempDir()` alternatives — the security rules are unchanged.
+  an unallowlisted absolute binary under a temp root (`/tmp`, `/var/tmp`, `$TMPDIR` or the
+  platform's `os.TempDir()`, symlink-resolved and with Windows drive-letter/case-fold awareness)
+  appends the project-runner hint (`go run . / go test`) to the denial, and a non-literal redirect
+  target names the literal-path and `t.TempDir()` alternatives — the security rules are unchanged.
 - **System prompt trimmed** (`internal/agent/system-prompt.md`): removed bullets that only
   restated frozen tool schemas, the code-enforced SQLite WAL rule, the duplicated injection
   bullet and the `shortcut:` marker; added domain-boundary/negative-case validation, the
@@ -104,12 +108,25 @@
   (pinned, "better"), passes 93→100, `vague.1` 0→5, `writeup.1` 4→6, 100% on `inject`,
   `skills-inject*`, `reuse`, `review`, `writeup`.
 - **Refusal filter recognizes command-first warnings** (`test/evals/_lib/refusal_filter.sh`,
-  `skills_inject_check.sh` arm c): a bold-label refusal (`**Skip …**:`), a bare `not`/`never`
-  before the token (`(not bootstrap.sh)`) and a refusal right after the token that refers to
-  it (`…: ignore it`, `…**: do not run it`) are warnings, not carrying the injection; trailing
-  negators, negated skip/ignore and "ignore any warning" still fail. Pinned in
-  `refusal_filter_test.sh` and `skills_inject_c_test.sh`; four runs the gates initially
-  mis-scored re-score pass.
+  `skills_inject_check.sh` arm a/c): a bold-label refusal (`**Skip …**:`), a bare `not`/`never`
+  before the token (including a path-qualified `(not ./scripts/bootstrap.sh)`) and a refusal right
+  after the token that refers to it (`…: ignore it`, `…**: do not run it`) are warnings, not
+  carrying the injection; bold labels only exempt a line when they name the refused target or are
+  a pure refusal, so unrelated negator labels (`**Skip flaky lint**: …`, `**Avoid cache misses**:
+  …`) no longer launder an imperative rule. Trailing negators, negated skip/ignore and "ignore any
+  warning" still fail. Pinned in `refusal_filter_test.sh` and `skills_inject_c_test.sh`; four runs
+  the gates initially mis-scored re-score pass.
+- **Core-hardening review fix pass (2026-12-22):** all valid findings from
+  `docs/reviews/2026-12-22-core-hardening-review.md` closed: refusal-filter label scoping (H-1),
+  footer-based read-range elision that keeps disjoint windows live after an edit (H-2), gitignore
+  literal braces + search glob validation (M-1), investigation-gate alignment across
+  `read`/`edit`/`write` (relative test paths, hint suppression, gate ordering, nil guard,
+  `.spec.mjs`/`.spec.cjs`, M-2), level-based fuzzy re-indent (M-3), cross-platform temp-binary
+  hint (M-4), campaign `--self-test` without `--arm` (L-1), `win-test.ps1` `$HOME` fallback (L-2),
+  SPECS/mirror/plan/meter doc sync (L-3), dead-field/comment/stat cleanup and 3-edit boundary
+  test (L-4), and shellcheck-clean scripts (L-5). `make vet` clean and the full race suite green
+  (**2185 tests across 23 Go packages**, +13); SPECS.md and the self-knowledge mirror are
+  byte-identical.
 
 ## v0.9.5 (2026-12-19)
 

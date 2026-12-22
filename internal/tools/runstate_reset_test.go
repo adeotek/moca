@@ -16,12 +16,12 @@ func TestBeginRunResetsInvestigationState(t *testing.T) {
 	setSkillDir(t, env, root)
 	env.Commands = &fakeCmds{}
 
-	env.Searched, env.TestSeen, env.TestFailed = true, true, true
+	env.Searched, env.TestSeen, env.TestFailed, env.TargetRead = true, true, true, true
 	env.FailingTest = "TestX"
 	env.BeginRun()
-	if env.Searched || env.TestSeen || env.TestFailed || env.FailingTest != "" {
-		t.Fatalf("BeginRun kept run 1's investigation state: searched=%v seen=%v failed=%v %q",
-			env.Searched, env.TestSeen, env.TestFailed, env.FailingTest)
+	if env.Searched || env.TestSeen || env.TestFailed || env.TargetRead || env.FailingTest != "" {
+		t.Fatalf("BeginRun kept run 1's investigation state: searched=%v seen=%v failed=%v target=%v %q",
+			env.Searched, env.TestSeen, env.TestFailed, env.TargetRead, env.FailingTest)
 	}
 }
 

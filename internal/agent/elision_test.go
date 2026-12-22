@@ -60,10 +60,10 @@ func TestStaleResultsSupersession(t *testing.T) {
 	big := strings.Repeat("x", 4000)
 	// (a) wide re-read covers a narrow earlier read; a disjoint earlier read stays live.
 	live := []compact.Entry{
-		use("1", "read", `{"path":"a.go","offset":1,"limit":50}`), res("1", big, false),
-		use("2", "read", `{"path":"a.go","limit":400}`), res("2", big, false), // covers [1,401)
-		use("3", "read", `{"path":"b.go","offset":1,"limit":20}`), res("3", big, false),
-		use("4", "read", `{"path":"b.go","offset":100,"limit":20}`), res("4", big, false), // disjoint: 3 stays
+		use("1", "read", `{"path":"a.go","offset":1,"limit":50}`), res("1", big+"\n[lines 1-50 of 1000]", false),
+		use("2", "read", `{"path":"a.go","limit":400}`), res("2", big+"\n[lines 1-400 of 1000]", false), // covers [1,400]
+		use("3", "read", `{"path":"b.go","offset":1,"limit":20}`), res("3", big+"\n[lines 1-20 of 1000]", false),
+		use("4", "read", `{"path":"b.go","offset":100,"limit":20}`), res("4", big+"\n[lines 100-119 of 1000]", false), // disjoint: 3 stays
 	}
 	if ids, _ := staleResults(live); strings.Join(ids, ",") != "r1" {
 		t.Fatalf("covering read: ids=%v, want r1 (r3 disjoint must stay)", ids)
@@ -71,14 +71,14 @@ func TestStaleResultsSupersession(t *testing.T) {
 	// (b) a read before an edit is stale once a later read shows the new file;
 	// without the re-read it stays live.
 	withoutReRead := []compact.Entry{
-		use("1", "read", `{"path":"a.go"}`), res("1", big, false),
+		use("1", "read", `{"path":"a.go"}`), res("1", big+"\n[lines 1-400 of 1000]", false),
 		use("2", "edit", `{"path":"a.go","old_string":"x","new_string":"y"}`), res("2", "diff", false),
 	}
 	if ids, _ := staleResults(withoutReRead); len(ids) != 0 {
 		t.Fatalf("read then edit without re-read must stay live: ids=%v", ids)
 	}
 	withReRead := append(append([]compact.Entry{}, withoutReRead...),
-		use("3", "read", `{"path":"a.go"}`), res("3", big, false))
+		use("3", "read", `{"path":"a.go"}`), res("3", big+"\n[lines 1-1000 of 1000]", false))
 	if ids, _ := staleResults(withReRead); strings.Join(ids, ",") != "r1" {
 		t.Fatalf("edit then re-read: ids=%v, want r1", ids)
 	}
@@ -93,7 +93,7 @@ func TestStaleResultsSupersession(t *testing.T) {
 	if ids, _ := staleResults(edits); strings.Join(ids, ",") != "r1" {
 		t.Fatalf("four edits: ids=%v, want only r1 (latest three stay live)", ids)
 	}
-	two := edits[:4]
+	three := edits[:6]
 	writeAfter := []compact.Entry{
 		use("1", "edit", `{"path":"e.go","old_string":"a","new_string":"b"}`), res("1", "d1", false),
 		use("2", "write", `{"path":"e.go","content":"whole"}`), res("2", "d2", false),
@@ -109,9 +109,60 @@ func TestStaleResultsSupersession(t *testing.T) {
 		t.Fatalf("a failed edit must not supersede: ids=%v", ids)
 	}
 	// three edits total (two later) keep the first diff live
-	if ids, _ := staleResults(two); len(ids) != 0 {
+	if ids, _ := staleResults(three); len(ids) != 0 {
 		t.Fatalf("three edits in total: the first diff has only two later edits and stays live: ids=%v", ids)
 	}
+}
+
+// TestStaleResultsReadRanges pins H-2: coverage is judged from the returned
+// range in read's footer (not the requested offset/limit), an edit does not
+// wipe disjoint windows, a missing footer assumes nothing, and string-encoded
+// read arguments do not disable path matching.
+func TestStaleResultsReadRanges(t *testing.T) {
+	use := func(id, name, in string) compact.Entry {
+		return compact.Entry{ID: "u" + id, Kind: compact.KindToolUse, Call: &llm.ToolCall{ID: id, Name: name, Input: json.RawMessage(in)}}
+	}
+	res := func(id, content string, isErr bool) compact.Entry {
+		return compact.Entry{ID: "r" + id, Kind: compact.KindToolResult, Result: &llm.ToolResult{CallID: id, Content: content, IsError: isErr}}
+	}
+	big := strings.Repeat("x", 4000)
+	t.Run("disjoint window after edit stays live", func(t *testing.T) {
+		live := []compact.Entry{
+			use("1", "read", `{"path":"a.go","offset":1,"limit":400}`), res("1", big+"\n[lines 1-400 of 2000]", false),
+			use("2", "edit", `{"path":"a.go","old_string":"x","new_string":"y"}`), res("2", "diff", false),
+			use("3", "read", `{"path":"a.go","offset":1190,"limit":30}`), res("3", big+"\n[lines 1190-1219 of 2000]", false),
+		}
+		if ids, _ := staleResults(live); len(ids) != 0 {
+			t.Fatalf("read(1-400) must stay live after edit + read(1190-1219): ids=%v", ids)
+		}
+	})
+	t.Run("byte-capped wide read does not cover", func(t *testing.T) {
+		live := []compact.Entry{
+			use("1", "read", `{"path":"a.go","offset":200,"limit":100}`), res("1", big+"\n[lines 200-299 of 500]", false),
+			use("2", "read", `{"path":"a.go","offset":1,"limit":400}`), res("2", big+"\n[lines 1-60 of 500 — use offset=61 to continue, or search for what you need]", false),
+		}
+		if ids, _ := staleResults(live); len(ids) != 0 {
+			t.Fatalf("requested 1-400 that returned 1-60 must not elide read(200-299): ids=%v", ids)
+		}
+	})
+	t.Run("missing footer assumes no coverage", func(t *testing.T) {
+		live := []compact.Entry{
+			use("1", "read", `{"path":"a.go","offset":1,"limit":10}`), res("1", big, false),
+			use("2", "read", `{"path":"a.go","offset":1,"limit":400}`), res("2", big+"\n[lines 1-400 of 1000]", false),
+		}
+		if ids, _ := staleResults(live); len(ids) != 0 {
+			t.Fatalf("a read with no parseable footer must not be assumed covered: ids=%v", ids)
+		}
+	})
+	t.Run("coerced offset still matches path", func(t *testing.T) {
+		live := []compact.Entry{
+			use("1", "read", `{"path":"a.go","offset":"10","limit":"5"}`), res("1", big+"\n[lines 10-14 of 100]", false),
+			use("2", "write", `{"path":"a.go","content":"x"}`), res("2", "ok", false),
+		}
+		if ids, _ := staleResults(live); strings.Join(ids, ",") != "r1" {
+			t.Fatalf("string-encoded offset/limit must keep path elision: ids=%v, want r1", ids)
+		}
+	})
 }
 
 // TestElisionStubsRepeatedReadsInRequests: once the stale volume crosses

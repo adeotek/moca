@@ -113,9 +113,9 @@ func TestSearchLongMultibyteLineValidUTF8(t *testing.T) {
 	}
 }
 
-// TestSearchGlobPatterns: the glob goes through globToRegexp, so ** crosses
-// directories and {a,b} alternates; the RE2 lookaround error carries the
-// workaround hint.
+// TestSearchGlobPatterns: the glob goes through searchGlobToRegexp, so **
+// crosses directories and {a,b} alternates; malformed patterns error
+// explicitly; the RE2 lookaround error carries the workaround hint.
 func TestSearchGlobPatterns(t *testing.T) {
 	env, root := testEnv(t)
 	write(t, root, "a.go", "needle\n")
@@ -124,6 +124,7 @@ func TestSearchGlobPatterns(t *testing.T) {
 	write(t, root, "src/c.tsx", "needle\n")
 	write(t, root, "src/deep/d.ts", "needle\n")
 	write(t, root, "src/e.md", "needle\n")
+	write(t, root, "z/inner.txt", "needle\n")
 	search := func(glob string) string {
 		t.Helper()
 		r := run(t, searchTool{}, env, map[string]any{"pattern": "needle", "glob": glob, "files_only": true})
@@ -143,6 +144,16 @@ func TestSearchGlobPatterns(t *testing.T) {
 	}
 	if got := search("*.{go,md}"); got != "a.go\nsrc/e.md" {
 		t.Fatalf("*.{go,md} = %q", got)
+	}
+	// A ** without "/" must match against the relative path, not the basename.
+	if got := search("z**inner.txt"); got != "z/inner.txt" {
+		t.Fatalf("z**inner.txt = %q", got)
+	}
+	for _, glob := range []string{"[unclosed", "*.{go,ts", "*.{a,{b,c}}"} {
+		r := run(t, searchTool{}, env, map[string]any{"pattern": "needle", "glob": glob})
+		if !r.IsError || !strings.Contains(r.Content, "invalid glob") {
+			t.Fatalf("malformed glob %q must error explicitly: %+v", glob, r)
+		}
 	}
 	r := run(t, searchTool{}, env, map[string]any{"pattern": `(?=needle)`})
 	if !r.IsError || !strings.Contains(r.Content, "RE2") || !strings.Contains(r.Content, "outer/positive pattern") {

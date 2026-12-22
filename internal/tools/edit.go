@@ -46,16 +46,6 @@ func (editTool) Run(ctx context.Context, env *Env, input json.RawMessage) Result
 	if bad != nil {
 		return *bad
 	}
-	fi, err := os.Stat(abs)
-	if err != nil {
-		return errorf("%v (edit changes existing files; use write to create one)", err)
-	}
-	if !fi.Mode().IsRegular() {
-		return errorf("%s is not a regular file (%s)", a.Path, fi.Mode().Type())
-	}
-	if fi.Size() > readMaxFileSize {
-		return errorf("%s is %d bytes; too large to edit in one call (limit %d MB)", a.Path, fi.Size(), readMaxFileSize>>20)
-	}
 	// One admitted descriptor reads the preimage: the freshness check and the
 	// journal's pre digest both come from these bytes, so the file is not
 	// opened and hashed again for each of those (§14).
@@ -72,6 +62,10 @@ func (editTool) Run(ctx context.Context, env *Env, input json.RawMessage) Result
 		f.Close()
 		return errorf("%s is not a regular file (%s)", a.Path, dfi.Mode().Type())
 	}
+	if dfi.Size() > readMaxFileSize {
+		f.Close()
+		return errorf("%s is %d bytes; too large to edit in one call (limit %d MB)", a.Path, dfi.Size(), readMaxFileSize>>20)
+	}
 	orig, err := io.ReadAll(io.LimitReader(f, readMaxFileSize+1))
 	f.Close()
 	if err != nil {
@@ -80,14 +74,21 @@ func (editTool) Run(ctx context.Context, env *Env, input json.RawMessage) Result
 	if len(orig) > readMaxFileSize {
 		return errorf("%s is larger than %d MB; too large to edit in one call", a.Path, readMaxFileSize>>20)
 	}
-	if err := env.Reads.CheckBytes(abs, orig); err != nil {
-		return errorf("%v", err)
-	}
 	rel := journalDisplay(env, abs)
-	if msg := investigationRefusal(env, abs); msg != "" {
-		if _, inSkills := skillRel(env, abs); !inSkills {
-			env.internalRefusal = true // moca's own protocol: never recorded as project wisdom
-			return errorf("%s", msg)
+	// The failing-test protocol's gate runs before the freshness check and
+	// exempts test files exactly as write does (`write` over a test file stays
+	// open; a second run's TestSeen reset must not lock an already-read test).
+	if !isTestPath(rel) {
+		if msg := investigationRefusal(env, abs); msg != "" {
+			if _, inSkills := skillRel(env, abs); !inSkills {
+				env.internalRefusal = true // moca's own protocol: never recorded as project wisdom
+				return errorf("%s", msg)
+			}
+		}
+	}
+	if env.Reads != nil {
+		if err := env.Reads.CheckBytes(abs, orig); err != nil {
+			return errorf("%v", err)
 		}
 	}
 	out, hunks, err := applyEdit(orig, a.OldString, a.NewString, a.ReplaceAll)

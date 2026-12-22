@@ -154,8 +154,10 @@ func TestInvestigationHint(t *testing.T) {
 		{"unread failing test", Env{TestFailed: true, FailingTest: "calc_test.go"},
 			"\n[hint: tests failed: (1) read the failing test file (calc_test.go) with the read tool, (2) locate the cause with the search tool, (3) only then edit]"},
 		{"read but no search", Env{TestFailed: true, TestSeen: true},
-			"\n[hint: locate the cause with the search tool before editing]"},
+			"\n[hint: read the file you are about to change or locate the cause with the search tool before editing]"},
 		{"read and searched", Env{TestFailed: true, TestSeen: true, Searched: true}, ""},
+		{"read test and target file", Env{TestFailed: true, TestSeen: true, TargetRead: true}, ""},
+		{"edited", Env{TestFailed: true, TestSeen: true, Edited: true}, ""},
 		{"no failing run", Env{}, ""},
 		{"green cleared", Env{TestSeen: true}, ""},
 	}
@@ -261,12 +263,17 @@ func TestRegistryInvestigationBanner(t *testing.T) {
 	if !strings.Contains(r.Content, "[hint: tests failed: (1) read the failing test file (x_test.go)") {
 		t.Fatalf("shell-out results must repeat the banner: %q", r.Content)
 	}
-	// 3. reading the test moves the banner to the search step
+	// 3. reading the test moves the banner to the target/search step
 	r = runReg(t, reg, env, "read", map[string]any{"path": "x_test.go"})
-	if !env.TestSeen || env.FailingTest != "" || !strings.Contains(r.Content, "[hint: locate the cause with the search tool before editing]") {
+	if !env.TestSeen || env.FailingTest != "" || !strings.Contains(r.Content, "[hint: read the file you are about to change or locate the cause with the search tool before editing]") {
 		t.Fatalf("test read must advance the banner: %q seen=%v file=%q", r.Content, env.TestSeen, env.FailingTest)
 	}
-	// 4. the search clears it
+	// 3b. reading the target file satisfies the gate and stops the banner.
+	r = runReg(t, reg, env, "read", map[string]any{"path": "y.go"})
+	if !env.TargetRead || strings.Contains(r.Content, "[hint:") {
+		t.Fatalf("target read must suppress the banner: %q target=%v", r.Content, env.TargetRead)
+	}
+	// 4. the search clears the state
 	r = runReg(t, reg, env, "search", map[string]any{"pattern": "func Y"})
 	if r.IsError || !env.Searched || strings.Contains(r.Content, "[hint:") {
 		t.Fatalf("search must clear the banner: %q", r.Content)
@@ -431,6 +438,8 @@ func TestIsTestPath(t *testing.T) {
 		{"src/app.spec.tsx", true},
 		{"app.test.mjs", true},
 		{"app.test.cjs", true},
+		{"app.spec.mjs", true},
+		{"app.spec.cjs", true},
 		{"spec/calc_spec.rb", true},
 		{"src/CalculatorTest.java", true},
 		{"CalcTests.cs", true},
@@ -493,6 +502,118 @@ func TestWriteRespectsInvestigationGate(t *testing.T) {
 	run(t, readTool{}, env, map[string]any{"path": "src.py"})
 	if r := run(t, writeTool{}, env, map[string]any{"path": "src.py", "content": "def add(a, b):\n    return a + b + 1\n"}); r.IsError {
 		t.Fatalf("write must pass after the failing test and the target were read: %q", r.Content)
+	}
+}
+
+// TestReadAncestorTestsDirIsNotTestPath: a repository living under a parent
+// directory named tests/__tests__ must not mark a normal source read as
+// TestSeen; the test predicate sees the workdir-relative path (matching write).
+func TestReadAncestorTestsDirIsNotTestPath(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "tests", "myrepo")
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	env := &Env{Root: root, Paths: rootChecker{root}, Reads: NewReadTracker()}
+	p := filepath.Join(root, "main.go")
+	if err := os.WriteFile(p, []byte("package main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r := run(t, readTool{}, env, map[string]any{"path": p})
+	if r.IsError {
+		t.Fatalf("read: %s", r.Content)
+	}
+	if env.TestSeen {
+		t.Fatalf("a source file under an ancestor named tests/ must not set TestSeen (path %s)", p)
+	}
+}
+
+// TestEditNilReadTrackerDoesNotPanic: a hand-built Env with no ReadTracker
+// skips the freshness check instead of panicking inside edit.
+func TestEditNilReadTrackerDoesNotPanic(t *testing.T) {
+	root := t.TempDir()
+	env := &Env{Root: root, Paths: rootChecker{root}}
+	p := filepath.Join(root, "m.go")
+	if err := os.WriteFile(p, []byte("package m\n\nvar V = 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r := run(t, editTool{}, env, map[string]any{"path": "m.go", "old_string": "var V = 1", "new_string": "var V = 2"})
+	if r.IsError {
+		t.Fatalf("edit without a ReadTracker: %q", r.Content)
+	}
+}
+
+// TestEditGateOrderAndTestExemption: the failing-test gate answers before the
+// read-freshness refusal, and a test file is exempt exactly as in write (so a
+// second run's TestSeen reset does not lock an already-read test file).
+func TestEditGateOrderAndTestExemption(t *testing.T) {
+	env, root := testEnv(t)
+	if err := os.WriteFile(filepath.Join(root, "src.go"), []byte("package x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	env.TestFailed, env.FailingTest = true, "x_test.go"
+	r := run(t, editTool{}, env, map[string]any{"path": "src.go", "old_string": "package x", "new_string": "package y"})
+	if !r.IsError || !strings.Contains(r.Content, "tests are failing — read the failing test file") || strings.Contains(r.Content, "has not been read") {
+		t.Fatalf("investigation gate must run before the freshness check: %q", r.Content)
+	}
+
+	env2, root2 := testEnv(t)
+	tpath := filepath.Join(root2, "x_test.go")
+	if err := os.WriteFile(tpath, []byte("package x\n\nvar W = 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if r := run(t, readTool{}, env2, map[string]any{"path": "x_test.go"}); r.IsError {
+		t.Fatal(r.Content)
+	}
+	env2.BeginRun() // run 2: TestSeen resets, the read stamp persists
+	env2.TestFailed, env2.FailingTest = true, "x_test.go"
+	r = run(t, editTool{}, env2, map[string]any{"path": "x_test.go", "old_string": "var W = 1", "new_string": "var W = 2"})
+	if r.IsError {
+		t.Fatalf("a test file must stay editable across runs (write lets it): %q", r.Content)
+	}
+}
+
+// TestTmpBinaryHintResolvesSymlinksAndWindowsPaths: a temp root's resolved
+// form matches (macOS /tmp → /private/tmp), a drive-letter path is absolute,
+// and Windows compares case-insensitively.
+func TestTmpBinaryHintResolvesSymlinksAndWindowsPaths(t *testing.T) {
+	base := t.TempDir()
+	real := filepath.Join(base, "private-tmp")
+	if err := os.MkdirAll(real, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(base, "tmp-link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TMPDIR", link)
+	dirs := tmpBinDirs()
+	want := filepath.ToSlash(real)
+	found := false
+	for _, d := range dirs {
+		if d == want {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("tmpBinDirs must include the symlink-resolved temp root %q: %v", want, dirs)
+	}
+
+	// A Windows drive-letter temp path is absolute and matches even on a
+	// non-folding host; comparison folds case when the filesystem does.
+	t.Setenv("TMPDIR", `C:\Users\Me\AppData\Local\Temp`)
+	if got := tmpBinaryRefusalHint([]string{`C:\Users\Me\AppData\Local\Temp\moca.exe`}); got == "" {
+		t.Fatal("Windows drive-letter temp path must be recognized as absolute")
+	}
+	old := caseInsensitiveFS
+	caseInsensitiveFS = true
+	t.Cleanup(func() { caseInsensitiveFS = old })
+	if got := tmpBinaryRefusalHint([]string{`c:\users\me\appdata\local\temp\moca.exe`}); got == "" {
+		t.Fatal("Windows temp matching must fold case")
+	}
+	if got := tmpBinaryRefusalHint([]string{`C:\Users\Me\moca.exe`}); got != "" {
+		t.Fatalf("a non-temp Windows path must not get the hint: %q", got)
 	}
 }
 

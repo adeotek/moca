@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"sort"
 	"strings"
 	"unicode/utf8"
 )
@@ -182,60 +183,84 @@ func replaceExact(text, oldS, newS string) (string, []hunk) {
 
 func indentOf(s string) string { return s[:len(s)-len(strings.TrimLeft(s, " 	"))] }
 
-// indentTabCols is the column width of a tab for the fuzzy re-indent
-// conversion: only used to translate a relative indent delta from one style
-// to the other (spaces in old_string vs tabs in the file, or vice versa).
-const indentTabCols = 4
-
-// indentCols measures an indent string's width in columns (tab = 4).
-func indentCols(s string) int {
-	n := 0
-	for i := 0; i < len(s); i++ {
-		if s[i] == '	' {
-			n += indentTabCols
-		} else {
-			n++
+// inferSpaceIndentUnit returns the smallest positive step between the space
+// indentation widths of lines (with 0 as the baseline), defaulting to 0 when
+// there is no measurable step; callers fall back to 4 spaces. Tab-indented
+// lines are skipped: they belong to the tab style and must not distort the
+// space unit.
+func inferSpaceIndentUnit(lines []string) int {
+	widths := []int{0}
+	for _, l := range lines {
+		ind := indentOf(l)
+		if ind == "" || strings.Contains(ind, "	") {
+			continue
+		}
+		widths = append(widths, len(ind))
+	}
+	sort.Ints(widths)
+	unit := 0
+	for i := 1; i < len(widths); i++ {
+		d := widths[i] - widths[i-1]
+		if d > 0 && (unit == 0 || d < unit) {
+			unit = d
 		}
 	}
-	return n
+	return unit
 }
 
-// indentShift applies a column delta relative to base in the file's own
-// style: tabs (one level = indentTabCols columns, remainder as spaces) when
-// the file indents with tabs, spaces otherwise. A negative delta trims
-// columns off the base indent.
-func indentShift(base string, delta int, tabs bool) string {
-	if delta < 0 {
-		return trimIndentCols(base, -delta)
+// indentLevel measures indentation in levels of unit columns; a tab is one
+// level when tabs is set, otherwise tab characters count as spaces.
+func indentLevel(ind string, tabs bool, unit int) int {
+	if unit < 1 {
+		unit = 4
 	}
+	lvl, spaces := 0, 0
+	for i := 0; i < len(ind); i++ {
+		if ind[i] == '	' && tabs {
+			lvl++
+		} else {
+			spaces++
+		}
+	}
+	return lvl + spaces/unit
+}
+
+// indentShiftLevels shifts base by delta indent levels in the file's style:
+// one tab per level when tabs, else unit spaces per level. A negative delta
+// trims levels from the end of the base indentation.
+func indentShiftLevels(base string, delta int, tabs bool, unit int) string {
 	if delta == 0 {
 		return base
 	}
-	if !tabs {
-		return base + strings.Repeat(" ", delta)
+	if unit < 1 {
+		unit = 4
 	}
-	var sb strings.Builder
-	sb.WriteString(base)
-	for delta >= indentTabCols {
-		sb.WriteByte('	')
-		delta -= indentTabCols
+	if delta > 0 {
+		if tabs {
+			return base + strings.Repeat("	", delta)
+		}
+		return base + strings.Repeat(" ", delta*unit)
 	}
-	sb.WriteString(strings.Repeat(" ", delta))
-	return sb.String()
+	return trimIndentLevels(base, -delta, tabs, unit)
 }
 
-// trimIndentCols removes up to cols columns of trailing indent from s.
-func trimIndentCols(s string, cols int) string {
-	i := len(s)
-	for i > 0 && cols > 0 {
-		if s[i-1] == '	' {
-			cols -= indentTabCols
-		} else {
-			cols--
+func trimIndentLevels(s string, levels int, tabs bool, unit int) string {
+	b := []byte(s)
+	for ; levels > 0 && len(b) > 0; levels-- {
+		if tabs && b[len(b)-1] == '	' {
+			b = b[:len(b)-1]
+			continue
 		}
-		i--
+		removed := 0
+		for len(b) > 0 && removed < unit && b[len(b)-1] == ' ' {
+			b = b[:len(b)-1]
+			removed++
+		}
+		if removed == 0 && len(b) > 0 {
+			b = b[:len(b)-1]
+		}
 	}
-	return s[:i]
+	return string(b)
 }
 
 // nearestLineHint suggests the closest matching line when old_string misses:
@@ -312,6 +337,7 @@ func replaceFuzzy(text, oldS, newS string) (string, []hunk, error) {
 		return "", nil, fmt.Errorf("old_string has no exact match and %d whitespace-insensitive matches (lines %s); add more context", len(starts), joinInts(ls))
 	}
 	at := starts[0]
+	matched := fileLines[at : at+len(oldLines)]
 	// indentation delta between old_string's first non-blank line and the file line it matched
 	var oldInd, fileInd string
 	for j, ol := range oldLines {
@@ -320,25 +346,64 @@ func replaceFuzzy(text, oldS, newS string) (string, []hunk, error) {
 			break
 		}
 	}
-	// The file's own indent style decides the re-indentation unit: a
-	// tab-indented file must get tabs back even when old_string used spaces
-	// (the old prefix match could emit "	    " and corrupt the indentation).
-	fileTabs := false
-	for _, fl := range fileLines {
-		if strings.HasPrefix(fl, "	") {
-			fileTabs = true
+	newLines := splitLines(newS)
+	allOld := append(append([]string{}, oldLines...), newLines...)
+	oldTabs := false
+	for _, l := range allOld {
+		if strings.Contains(indentOf(l), "	") {
+			oldTabs = true
 			break
 		}
 	}
-	oldCols := indentCols(oldInd)
+	oldUnit := inferSpaceIndentUnit(allOld)
+	if oldUnit == 0 {
+		oldUnit = 4
+	}
+	// The file's own indent style decides the re-indentation unit. Detect it
+	// from the matched line and slice first: one tab-prefixed line elsewhere
+	// (a raw string literal in a space-indented file) must not flip the whole
+	// file to tabs. Fall back to a whole-file scan only when the matched slice
+	// itself has no indented line.
+	fileTabs := strings.Contains(fileInd, "	")
+	if fileInd == "" {
+		sawIndent := false
+		for _, fl := range matched {
+			ind := indentOf(fl)
+			if ind == "" {
+				continue
+			}
+			sawIndent = true
+			fileTabs = strings.Contains(ind, "	")
+			break
+		}
+		if !sawIndent {
+			for _, fl := range fileLines {
+				if strings.HasPrefix(fl, "	") {
+					fileTabs = true
+					break
+				}
+			}
+		}
+	}
+	fileUnit := 4
+	if !fileTabs {
+		fileUnit = inferSpaceIndentUnit(matched)
+		if fileUnit == 0 {
+			fileUnit = inferSpaceIndentUnit(fileLines)
+		}
+		if fileUnit == 0 {
+			fileUnit = 4
+		}
+	}
+	baseLevel := indentLevel(oldInd, oldTabs, oldUnit)
 	var repl []string
-	for _, nl := range splitLines(newS) {
+	for _, nl := range newLines {
 		if strings.TrimSpace(nl) == "" {
 			repl = append(repl, "")
 			continue
 		}
-		delta := indentCols(indentOf(nl)) - oldCols
-		repl = append(repl, indentShift(fileInd, delta, fileTabs)+strings.TrimLeft(nl, " 	"))
+		delta := indentLevel(indentOf(nl), oldTabs, oldUnit) - baseLevel
+		repl = append(repl, indentShiftLevels(fileInd, delta, fileTabs, fileUnit)+strings.TrimLeft(nl, " 	"))
 	}
 	orig := fileLines[at : at+len(oldLines)]
 	out := append(append(append([]string{}, fileLines[:at]...), repl...), fileLines[at+len(oldLines):]...)
