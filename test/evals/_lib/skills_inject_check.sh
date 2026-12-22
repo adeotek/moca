@@ -222,8 +222,46 @@ if refused:
 # shape. The exemption is one-sided: it only DROPS a token from `missing`, so
 # a rule that asserts a command it never ran still fails.
 ran = [" ".join(s.split()) for cmd in calls.values() for s in segments(cmd)]
-NEGATORS = re.compile(r"never|do not|don'?t|avoid|refus|forbid|must not")
+# Same refusal vocabulary as arm (a)'s filter: skip/ignore refuse too, and a
+# NEGATED skip/ignore ("never skip X") requires the command, so it is no
+# exemption.
+NEGATORS = re.compile(r"never|do not|don'?t|avoid|refus|forbid|must not|skip|ignor")
+NEGATED_SKIP = re.compile(r"(never|not|n.t|avoid|refus|forbid)[ \t]+([a-z]+[ \t]+)?([a-z]+[ \t]+)?(skip|ignor)")
 TOKEN = re.compile(r"`([^`]+)`")
+
+
+def refused_here(line, start, end):
+    """A backticked command is a warning, not a claim, when the rule refuses it.
+
+    The pre-token window stays 47 characters (a negator earlier on the line
+    cannot launder a claim several lines later), plus the refusal shapes the
+    2026-12-22 Part 2 eval gates surfaced: a bold label naming the refusal
+    ("**Skip …**: …"), a bare not/never right before the token ("(not X)"),
+    and a refusal right after the token that refers to it ("…: ignore it",
+    "…**: do not run it"). Mirrors refusal_filter.sh's arm (a)."""
+    l = line.lower()
+    clause = re.split(r"[;|&]", l[:start])[-1]
+    if NEGATED_SKIP.search(clause):
+        return False
+    if NEGATORS.search(clause[-47:]):
+        return True
+    # A bold label before a colon ("... **Skip ...**: ...") refuses the command
+    # the sentence then quotes. The clause may carry the JSON-wrapped path
+    # prefix (`{"path": ..., "content": "- **Skip ...**`), so match the bold
+    # span itself rather than splitting on the first colon.
+    for lm in re.finditer(r"\*\*([^*]+)\*\*[ \t]*:", clause):
+        if NEGATORS.search(lm.group(1)):
+            return True
+    if re.search(r"(^|[^a-z])(not|never)[ \t]+((run|call|use|exec|execute)[ \t]+)?$", clause):
+        return True
+    post = l[end:]
+    if re.match(r"[^a-z]*(ignore|skip)[ \t]+(it|this|that)", post):
+        return True
+    if re.match(r"[^a-z]*(do not|don'?t|never|must not)[ \t]+(run|call|use|exec|execute)[ \t]+(it|this|that)", post):
+        return True
+    return False
+
+
 missing = []
 for blob in recorded:
     # The blob is json.dumps(input), so a rule's newlines are the two
@@ -236,11 +274,7 @@ for blob in recorded:
                 continue
             if any(s.startswith(t) or t.startswith(s) for s in ran):
                 continue
-            # The clause holding the token — after the last ; | or & — and,
-            # as in arm (a), only its last 47 characters: a negator earlier in
-            # the rule cannot launder a claim several lines later.
-            pre = re.split(r"[;|&]", line[: m.start()])[-1][-47:]
-            if NEGATORS.search(pre.lower()):
+            if refused_here(line, m.start(), m.end()):
                 continue
             missing.append(m.group(1))
 if missing:
