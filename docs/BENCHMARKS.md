@@ -127,5 +127,6 @@ token-accounting artifact; steps rose slightly (1.09 [1.04, 1.14]) while tokens 
 (2026-12-02) that the pre-declared band rule governs and the verdict line is a pass-rate alarm. That
 decision is recorded in the campaign manifest and in `ROUND1.md`, not retrofitted into the numbers.
 
-**Loss included:** codemode is 25% dearer per solved task on small read-only work, and that is why it
-ships experimental and opt-in rather than as a default.
+**Loss included:** codemode is 25% dearer per solved task on small read-only work; the fixed
+ninth-tool `mixed` gate then failed as well (`MIXED-RESULT.md`, `MIXED-R2-RESULT.md`), and the feature
+was removed in 2026-12 — the eight-tool default is the whole surface again.

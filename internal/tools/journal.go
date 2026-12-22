@@ -79,3 +79,12 @@ type JournalEffect struct {
 	Seq int
 	Op  string
 }
+
+// The four effect outcomes: one name for one host fact, so a tool and the
+// journal cannot drift.
+const (
+	EffectNotStarted = "not_started"
+	EffectRefused    = "refused"
+	EffectCompleted  = "completed"
+	EffectUnknown    = "outcome_unknown"
+)

@@ -164,9 +164,6 @@ type Agent struct {
 	model   provider.Model
 	adapter provider.Adapter
 	effort  llm.Effort
-	// codemode is the session's frozen mode: mode on declares the two-tool
-	// surface and binds results to the changeset journal; off is untouched.
-	codemode bool
 	// rescueEffort and rescueMaxTokens override the effort and the output ceiling
 	// for exactly one turn: the retry after a truncated reply runs at low at most
 	// (rescueLevel) with a raised ceiling (rescueBudget), so the thought or the
@@ -276,13 +273,6 @@ func New(o Options) (*Agent, error) {
 		a.subdirHints.seedPrior(o.Prior)
 	}
 	a.lastTurnAt = lastPriorTurnAt(o.Prior)
-	a.codemode = o.Config.CodemodeMode() == config.CodemodeOn
-	// The codemode programs and the outer batch check their admission barrier
-	// (§4.2) against this session's steering queue. Off never consults it, so
-	// off scheduling is untouched.
-	if a.codemode && a.opts.Env != nil {
-		a.opts.Env.Interrupt = a.interrupt
-	}
 	// One Agent is one session: the "allow for this session" set lives in
 	// this wrapper, so /clear and /resume (a new Agent) start empty and
 	// /mode, /model and /effort keep it. nil in stays nil (-p denies).
@@ -447,9 +437,8 @@ func (a *Agent) append(e session.Entry) (session.Entry, error) {
 	return a.appendEntry(e, false)
 }
 
-// appendEntry is append with the on-mode durability rule: sync fsyncs the
-// entry before the caller may retire journal evidence or publish state. Off
-// always passes false, so its writer behaviour is unchanged.
+// appendEntry is append with the journal durability rule: sync fsyncs the
+// entry before the caller may retire journal evidence or publish state.
 func (a *Agent) appendEntry(e session.Entry, sync bool) (session.Entry, error) {
 	// A user message appended while plan mode is on carries the flag its
 	// envelope renders from (B1.1): the flag lives on the entry, so the
@@ -692,7 +681,7 @@ func (a *Agent) result(call llm.ToolCall, r tools.Result) error {
 func (a *Agent) resultWithJournal(call llm.ToolCall, r tools.Result, j *session.Journal) error {
 	e := session.Entry{Type: session.TypeToolResult,
 		ToolResult: &llm.ToolResult{CallID: call.ID, Content: r.Content, IsError: r.IsError}}
-	if j != nil || a.codemode {
+	if j != nil {
 		a.mu.Lock()
 		var err error
 		if j != nil && j.Started() {
@@ -731,7 +720,7 @@ func (a *Agent) abort(reason string) {
 	// the fix is paired with the exact use it answers, never with the
 	// first entry that happens to carry the id.
 	for _, p := range session.RepairPairs(entries, reason) {
-		e, err := a.appendEntry(p.Result, a.codemode)
+		e, err := a.appendEntry(p.Result, false)
 		if err != nil || e.ToolResult == nil {
 			continue
 		}
@@ -990,7 +979,7 @@ func (a *Agent) run(ctx context.Context, prompt string, o RunOpts) (Outcome, err
 				if !nudged {
 					// One bounded retry: a plan run must end with its file.
 					nudged = true
-					if err := a.nudge("plan", a.planNudgeText()); err != nil {
+					if err := a.nudge("plan", planNudge); err != nil {
 						return Outcome{}, err
 					}
 					continue
@@ -1036,20 +1025,6 @@ func (a *Agent) run(ctx context.Context, prompt string, o RunOpts) (Outcome, err
 				a.abort(session.AbortedByUser)
 				return Outcome{}, ctx.Err()
 			}
-			if a.codemode {
-				// The admission barrier (§4.2) also guards the outer batch: a
-				// message queued while an earlier sibling ran means no later
-				// sibling starts. The skipped call still gets exactly one
-				// factual result — never silence — and the queued text follows
-				// every result of this batch.
-				if cause := a.interrupt(); cause != "" {
-					a.emit(ToolStart{Call: call})
-					if err := a.result(call, tools.InterruptedResult(cause)); err != nil {
-						return Outcome{}, err
-					}
-					continue
-				}
-			}
 			a.emit(ToolStart{Call: call})
 			var r tools.Result
 			var j *session.Journal
@@ -1078,7 +1053,7 @@ func (a *Agent) run(ctx context.Context, prompt string, o RunOpts) (Outcome, err
 					MaxInput:  a.opts.Config.Context.MaxInputTokens,
 					MaxWall:   a.opts.Config.Context.MaxWallSeconds,
 				}
-				r = tools.AppendNotice(r, call.Name, "meter", meterLine(st))
+				r = tools.AppendNotice(r, meterLine(st))
 			}
 			if err := a.resultWithJournal(call, r, j); err != nil {
 				return Outcome{}, err

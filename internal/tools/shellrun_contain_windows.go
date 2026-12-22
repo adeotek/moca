@@ -80,7 +80,7 @@ type jobObjectExtendedLimitInformation struct {
 // The semantic, in one sentence: every process assigned to the job dies with
 // the call — not when the call returns, and not when moca is killed. A
 // descendant created in the Start→assignment interval is outside the job;
-// docs/specs/codemode.md records that gap rather than claiming it away.
+// SPECS §10 records that gap rather than claiming it away.
 // See the package-level comment above for why a grandchild that outlived a
 // normally-exiting command is killed on purpose.
 //

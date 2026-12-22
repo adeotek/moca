@@ -2,8 +2,13 @@
 // starts the client, initializes, opens a session, sends one prompt, and
 // writes the run record. It never uses testing.T.
 //
-//	go run ./test/evals/acpc/driver -bin ./bin/moca -config arm.jsonc \
-//	  -cwd /tmp/work -prompt-file prompt.txt -scope /tmp/work -out run.json
+//	run = go run ./test/evals/acpc/driver -bin ./bin/moca -config arm.jsonc \
+//	  -cwd /tmp/work -prompt-file prompt.txt -scope /tmp/work -out run.json \
+//	  [-mode ask] [-approve] [-model provider/model]
+//
+// -mode, -approve and -model are forwarded as `moca acp` flags (mode defaults
+// to ask; --approve trusts project resources; -model overrides the config's
+// model pin). The campaign driver uses -mode ask -approve.
 //
 // The consent policy is deny-by-default: only the offered `allow-once`
 // option is ever selected, and only when every path the request names
@@ -61,6 +66,9 @@ func main() {
 		deadline   = flag.Duration("deadline", 2*time.Minute, "per-call deadline")
 		transcript = flag.String("transcript", "", "optional JSONL transcript path")
 		out        = flag.String("out", "", "run record path (default: stdout)")
+		mode       = flag.String("mode", "ask", "permission mode passed to `moca acp --mode`")
+		approve    = flag.Bool("approve", false, "pass --approve to `moca acp` (trust project resources)")
+		model      = flag.String("model", "", "optional --model passed to `moca acp`")
 	)
 	var scopes scopeList
 	flag.Var(&scopes, "scope", "absolute root a permission may touch (repeatable; default: the workdir)")
@@ -94,7 +102,14 @@ func main() {
 	}
 
 	pol := newPolicy(work, scopes)
-	rec, err := run(*bin, *config, work, prompt, *deadline, *transcript, pol)
+	extra := []string{"--mode", *mode}
+	if *model != "" {
+		extra = append(extra, "--model", *model)
+	}
+	if *approve {
+		extra = append(extra, "--approve")
+	}
+	rec, err := run(*bin, *config, work, prompt, *deadline, *transcript, extra, pol)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "driver:", err)
 		os.Exit(1)
@@ -122,12 +137,13 @@ func main() {
 }
 
 // run drives one session and always reaps the child.
-func run(bin, config, work, prompt string, deadline time.Duration, transcript string, pol *policy) (*record, error) {
+func run(bin, config, work, prompt string, deadline time.Duration, transcript string, extra []string, pol *policy) (*record, error) {
 	started := time.Now()
 	c, err := acpc.Start(acpc.Options{
 		Bin:            bin,
 		Config:         config,
 		Workdir:        work,
+		ExtraArgs:      extra,
 		Deadline:       deadline,
 		Policy:         pol.decide,
 		TranscriptPath: transcript,

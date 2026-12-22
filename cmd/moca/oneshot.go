@@ -40,7 +40,7 @@ func firstLine(s string) string {
 }
 
 // trimToolName keeps a summary that already names its tool from printing the
-// name twice ("▸ codemode codemode: program ok"): the line owns the prefix.
+// name twice ("▸ read read: ..."): the line owns the prefix.
 func trimToolName(name, summary string) string {
 	return strings.TrimPrefix(summary, name+": ")
 }

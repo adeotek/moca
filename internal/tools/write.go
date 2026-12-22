@@ -10,7 +10,6 @@ import (
 	"os"
 	"strings"
 
-	"github.com/adeotek/moca/internal/codemode"
 	"github.com/adeotek/moca/internal/llm"
 )
 
@@ -93,7 +92,7 @@ func (writeTool) Run(ctx context.Context, env *Env, input json.RawMessage) Resul
 // countFileLines counts a file's lines by streaming it (a previous version
 // loaded the whole file just for the count).
 func countFileLines(path string) (int, error) {
-	f, err := codemode.OpenRegularFile(path)
+	f, err := openRegularFile(path)
 	if err != nil {
 		return 0, err
 	}

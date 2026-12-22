@@ -445,14 +445,11 @@ func TestModelTemperatureReachesRequests(t *testing.T) {
 	}
 }
 
-// H-23: non-codemode abort must pair by occurrence (session.RepairPairs) so a
-// reused provider call ID on a later turn still gets a synthetic tool_result
-// and emits ToolEnd for the aborted call rather than the earlier turn's call.
-func TestAbortNonCodemodeReusedCallIDRepairsSecondOccurrence(t *testing.T) {
+// H-23: abort must pair by occurrence (session.RepairPairs) so a reused
+// provider call ID on a later turn still gets a synthetic tool_result and
+// emits ToolEnd for the aborted call rather than the earlier turn's call.
+func TestAbortReusedCallIDRepairsSecondOccurrence(t *testing.T) {
 	a, _, evs := startTest(t, newScript(t), 40)
-	if a.codemode {
-		t.Fatal("expected non-codemode session")
-	}
 	m1, _ := a.append(session.Entry{Type: session.TypeMessage, Message: &llm.Message{Role: llm.RoleAssistant}})
 	a.append(session.Entry{Type: session.TypeToolUse, ToolUse: &session.ToolUse{
 		MessageID: m1.ID, Call: llm.ToolCall{ID: "call_0", Name: "read", Input: json.RawMessage(`{"path":"a.go"}`)},

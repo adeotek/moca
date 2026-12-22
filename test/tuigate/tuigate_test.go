@@ -1,12 +1,10 @@
 //go:build tuigate
 
 // Package tuigate drives the built `moca` TUI in tmux against a scripted
-// openai-completions provider and asserts the codemode activity, navigation,
-// help and resume contracts end to end. It is the hermetic gate for the TUI
-// work (the codemode activity/navigation/help plan, Task 6 — the plan file is
-// deleted at close-out per the repo rule; `git log -- docs/plans/` keeps it): a
-// real terminal, a real binary, no provider key, no rtk on the child's PATH (the
-// launcher filters it), no network beyond the loopback provider.
+// openai-completions provider and asserts the ordinary 8-tool activity,
+// navigation, help, typing and resume contracts end to end: a real terminal,
+// a real binary, no provider key, no rtk on the child's PATH (the launcher
+// filters it), no network beyond the loopback provider.
 //
 // Every leg is checked by a pure function over an observation the drive
 // recorded, so a negative control can feed the same function a mutated
@@ -30,8 +28,6 @@ import (
 	"sync"
 	"testing"
 	"time"
-
-	"github.com/adeotek/moca/internal/tools"
 )
 
 var (
@@ -40,27 +36,31 @@ var (
 )
 
 const (
-	// marker is assembled by the command at run time (printf joins two
-	// arguments), so its joined spelling never appears in the scripted
-	// program, in the model-facing envelope or in the persisted session: it
-	// exists only in the host's display record and in the shell output.
-	marker = "GATEOUT_Q9"
-	// argTail ends the compound command's last, 160-rune argument. It is far
-	// past the 128-cluster preview, so the row cannot show it and the pager
-	// must.
-	argTail = "LONGARGTAIL_7K2"
+	// navToken appears twice in the shell call's output: the nav leg searches
+	// the pager for it and walks the 1/2 → 2/2 matches. printf joins the two
+	// fragments at run time, so the joined token lives only in the output.
+	navFrag1 = "GATETOKEN_"
+	navFrag2 = "5V8"
+	navToken = navFrag1 + navFrag2
+	navShell = "printf '%s%s\\n%s%s\\n' " + navFrag1 + " " + navFrag2 + " " + navFrag1 + " " + navFrag2
+	editOld  = "line two"
+	editNew  = "line 2"
+	editRow  = "edit gate-read.txt [+1 −1]"
+
 	// draftText is typed into the composer before the key list is toggled:
 	// the overlay must not eat it.
 	draftText = "gate-draft-keep"
-	// offShell is the codemode-off shell call: printf joins two fragments at
-	// run time, so offToken exists only in the command's OUTPUT (the pager
-	// body) — never in the scrollback row or the pager title that echo the
-	// command text. The off leg's Ctrl+O assertion is proved by this token,
+
+	// typingShell is the typing leg's shell call: printf joins two fragments
+	// at run time, so typingToken exists only in the command's OUTPUT (the
+	// pager body) — never in the scrollback row or the pager title that echo
+	// the command text. The leg's Ctrl+O assertion is proved by this token,
 	// so a disabled binding cannot pass on the row's echo.
-	offFrag1 = "ORDDETAIL_"
-	offFrag2 = "4X7Q"
-	offToken = offFrag1 + offFrag2
-	offShell = "printf '%s%s\\n' " + offFrag1 + " " + offFrag2
+	typingFrag1  = "ORDDETAIL_"
+	typingFrag2  = "4X7Q"
+	typingToken  = typingFrag1 + typingFrag2
+	typingShell  = "printf '%s%s\\n' " + typingFrag1 + " " + typingFrag2
+	typingAnswer = "TYPINGANSWER_3B1"
 
 	// mainAnswer is the main fixture's scripted final answer: a token unique
 	// to this run, so the waits for "the answer printed" cannot match another
@@ -83,15 +83,13 @@ type turn struct {
 	text      string
 }
 
-// scripted serves the turns in order and records every request body. A turn
-// past the end answers a plain "(script exhausted)" text so a stray request
-// cannot hang the TUI.
+// scripted serves the turns in order. A turn past the end answers a plain
+// "(script exhausted)" text so a stray request cannot hang the TUI.
 type scripted struct {
-	mu     sync.Mutex
-	turns  []turn
-	n      int
-	bodies []string
-	srv    *httptest.Server
+	mu    sync.Mutex
+	turns []turn
+	n     int
+	srv   *httptest.Server
 }
 
 func newScripted(t *testing.T, turns []turn) *scripted {
@@ -103,9 +101,7 @@ func newScripted(t *testing.T, turns []turn) *scripted {
 			io.WriteString(w, `{"data":[{"id":"m","limit":{"context":65536,"output":4096}}]}`)
 			return
 		}
-		body, _ := io.ReadAll(r.Body)
 		p.mu.Lock()
-		p.bodies = append(p.bodies, string(body))
 		i := p.n
 		p.n++
 		var tn turn
@@ -134,41 +130,6 @@ func newScripted(t *testing.T, turns []turn) *scripted {
 	}))
 	t.Cleanup(p.srv.Close)
 	return p
-}
-
-func (p *scripted) requests() []string {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return append([]string(nil), p.bodies...)
-}
-
-// toolPayloads extracts the role:"tool" message contents from every recorded
-// request: the model-facing tool results, as the provider received them.
-func toolPayloads(bodies []string) []string {
-	var out []string
-	for _, b := range bodies {
-		var req struct {
-			Messages []struct {
-				Role    string          `json:"role"`
-				Content json.RawMessage `json:"content"`
-			} `json:"messages"`
-		}
-		if json.Unmarshal([]byte(b), &req) != nil {
-			continue
-		}
-		for _, m := range req.Messages {
-			if m.Role != "tool" {
-				continue
-			}
-			var s string
-			if json.Unmarshal(m.Content, &s) == nil {
-				out = append(out, s)
-			} else {
-				out = append(out, string(m.Content))
-			}
-		}
-	}
-	return out
 }
 
 // ---------------------------------------------------------------------------
@@ -223,7 +184,7 @@ func requireTmux(t *testing.T) {
 }
 
 // sessionPrefix makes every tmux session this run owns unique: two gates can
-// run at once, and a user session named "on" is never killed. run.sh passes
+// run at once, and a user session named "main" is never killed. run.sh passes
 // TUIGATE_SESSION_TOKEN so its EXIT trap can reap exactly this run's sessions
 // after an abort; a direct `go test` falls back to pid+time.
 var sessionPrefix = "tuigate-" + sessionToken() + "-"
@@ -304,39 +265,6 @@ func (p *pane) mustWait(want string, timeout time.Duration) string {
 			p.t.Fatalf("tmux lost the pane (%v) while waiting for %q; last screen:\n%s", p.captureErr, want, out)
 		}
 		p.t.Fatalf("tmux pane never showed %q within %s; last screen:\n%s", want, timeout, out)
-	}
-	return out
-}
-
-// waitHistory polls the scrollback for want (printed text that has scrolled
-// above the visible screen, like /help).
-func (p *pane) waitHistory(want string, lines int, timeout time.Duration) (string, bool) {
-	p.t.Helper()
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		if out := p.history(lines); strings.Contains(out, want) {
-			return out, true
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	return p.history(lines), false
-}
-
-// mustWaitHistory is waitHistory's checked form.
-func (p *pane) mustWaitHistory(want string, lines int, timeout time.Duration) string {
-	p.t.Helper()
-	out, ok := p.waitHistory(want, lines, timeout)
-	if !ok {
-		dump(p.t, "probe", out)
-		dir := *gateDir
-		if dir == "" {
-			dir = p.t.TempDir()
-		}
-		captureWidths(p.t, p, dir, "probe")
-		if p.captureErr != nil {
-			p.t.Fatalf("tmux lost the pane (%v) while waiting for scrollback %q; last capture:\n%s", p.captureErr, want, tail(out, 30))
-		}
-		p.t.Fatalf("tmux scrollback never showed %q within %s; last capture:\n%s", want, timeout, tail(out, 30))
 	}
 	return out
 }
@@ -427,7 +355,7 @@ type fixture struct {
 // fixture's own name, so every tmux target in this run stays its own.
 func (f *fixture) sessionName() string { return sessionPrefix + f.name }
 
-func newFixture(t *testing.T, name string, turns []turn, codemode bool) *fixture {
+func newFixture(t *testing.T, name string, turns []turn) *fixture {
 	t.Helper()
 	base := *gateDir
 	if base == "" {
@@ -438,8 +366,7 @@ func newFixture(t *testing.T, name string, turns []turn, codemode bool) *fixture
 		data: filepath.Join(base, name, "data"), state: filepath.Join(base, name, "state"),
 		cache: filepath.Join(base, name, "cache")}
 	// A reused GATE_DIR (an explicit dir from a failed run) must not leak
-	// an earlier run's files into this fixture: onlySession would find two
-	// transcripts, and a staged file would flip create to replace.
+	// an earlier run's files into this fixture.
 	if err := os.RemoveAll(f.base); err != nil {
 		t.Fatal(err)
 	}
@@ -460,9 +387,6 @@ func newFixture(t *testing.T, name string, turns []turn, codemode bool) *fixture
 			"auth": "api_key", "apiKey": "env:" + keyVar,
 			"models": map[string]any{"m": map[string]any{"contextWindow": 65536}},
 		}},
-	}
-	if codemode {
-		cfg["codemode"] = map[string]any{"mode": "on"}
 	}
 	raw, _ := json.MarshalIndent(cfg, "", "  ")
 	if err := os.WriteFile(filepath.Join(f.cfg, "moca", "config.jsonc"), append(raw, '\n'), 0o600); err != nil {
@@ -554,8 +478,7 @@ func (f *fixture) ready() {
 	f.pane.send("run the gate")
 }
 
-// waitDone waits for the scripted conversation to finish: the last item row
-// exists and the final text answer is printed.
+// waitDone waits for the scripted conversation to reach want.
 func (f *fixture) waitDone(want string) string {
 	f.t.Helper()
 	out, ok := f.pane.waitFor(want, 60*time.Second)
@@ -588,103 +511,13 @@ func (f *fixture) closePager() {
 // observation types and the checks each leg runs
 // ---------------------------------------------------------------------------
 
-type searchProbe struct {
-	hits   int    // the pager's M in n/M, 0 when the search found nothing
-	screen string // the alt screen after the search
-}
-
-type captureObs struct {
-	scrollback string
-	row1, row3 string
-	files      map[string]string
-	bodies     []string
-	tool       []string
-	argSearch  searchProbe
-	markSearch searchProbe
-}
-
-// checkCapture returns one violation per failed clause. Clause ids are stable:
-// the negative controls assert on them.
-func checkCapture(o captureObs) []string {
-	var v []string
-	add := func(id, format string, args ...any) { v = append(v, id+": "+fmt.Sprintf(format, args...)) }
-
-	if o.row1 == "" {
-		add("capture/row", "the codemode row #1 is not on screen")
-	} else {
-		if !strings.Contains(o.row1, "codemode ran 1 command") {
-			add("capture/row", "the row does not read `codemode ran 1 command`: %q", o.row1)
-		}
-		if !strings.Contains(o.row1, "…") {
-			add("capture/row", "the row is not the fitted preview (no ellipsis): %q", o.row1)
-		}
-		if strings.Contains(o.row1, argTail) {
-			add("capture/row", "the row carries the last full argument; it must clip at the preview: %q", o.row1)
-		}
-	}
-	if o.row3 == "" {
-		add("capture/row", "the refused-shell row #3 is not on screen")
-	} else {
-		if !strings.Contains(o.row3, "codemode refused · applied 2 files") {
-			add("capture/row", "row #3 does not read `codemode refused · applied 2 files`: %q", o.row3)
-		}
-		if !strings.Contains(o.row3, "gate-a.txt; gate-b.txt") {
-			add("capture/row", "row #3 does not name both confirmed paths: %q", o.row3)
-		}
-	}
-	// The header echoes the query, so the header's own occurrence proves
-	// nothing: the match's row must be on screen. Soft wrap can split a
-	// long token across body rows (at 120 cols the 160-rune argument
-	// straddles two), so the body region — everything below the header,
-	// which is one row by the suffix budget's own contract — is joined
-	// back before the check: a match scrolled into view reconstructs, one
-	// left off-screen does not.
-	bodyOf := func(screen string) string {
-		if i := strings.Index(screen, "\n"); i >= 0 {
-			return strings.ReplaceAll(screen[i+1:], "\n", "")
-		}
-		return ""
-	}
-	if o.argSearch.hits < 1 || !strings.Contains(bodyOf(o.argSearch.screen), argTail) {
-		add("capture/pager-arg", "the last full argument is not visible in the pager's body (hits %d)", o.argSearch.hits)
-	}
-	if o.markSearch.hits < 1 || !strings.Contains(bodyOf(o.markSearch.screen), marker) {
-		add("capture/pager-marker", "the shell-output marker past the guest cap is not visible in the pager's body (hits %d)", o.markSearch.hits)
-	}
-	for path, want := range map[string]string{"gate-a.txt": "alpha\n", "gate-b.txt": "beta\n"} {
-		if got, ok := o.files[path]; !ok {
-			add("capture/files", "%s was not staged on disk", path)
-		} else if got != want {
-			add("capture/files", "%s is %q on disk, want %q", path, got, want)
-		}
-	}
-	if len(o.tool) == 0 {
-		add("capture/payload", "no tool-result payload reached the provider")
-	}
-	for _, b := range o.bodies {
-		if strings.Contains(b, marker) {
-			add("capture/payload", "the runtime marker rides a provider request body")
-			break
-		}
-	}
-	for _, c := range o.tool {
-		if strings.Contains(c, marker) {
-			add("capture/payload", "the runtime marker rides a tool-result payload")
-			break
-		}
-	}
-	if !strings.Contains(strings.Join(o.tool, "\n"), fmt.Sprintf(`"version":%d`, tools.CodemodeEnvelopeVersion)) {
-		add("capture/payload", "no codemode envelope reached the provider as a tool result")
-	}
-	return v
-}
-
 type navObs struct {
-	titles []string // #1, after ], after ], after ] (no-op), after [
-	body3  string
-	// body3After is the whole pane at the boundary `]`: a no-op must leave
-	// the screen byte-identical, not just the title.
-	body3After    string
+	titles []string // #1 shell, #2 thinking, #3 read, #4 edit, #4 after a boundary `]`, #3 after `[`
+	// bodyEdit is the whole pane at the edit item (#4); bodyEditAfter is the
+	// same after the boundary `]`: a no-op must leave the screen
+	// byte-identical, not just the title.
+	bodyEdit      string
+	bodyEditAfter string
 	roundTripPre  string // the whole pager screen (header + body) before the overlay
 	roundTripPost string // the same screen after the overlay closes
 	draftSeen     string // the key list opened over the draft
@@ -694,30 +527,33 @@ type navObs struct {
 func checkNav(o navObs) []string {
 	var v []string
 	add := func(id, format string, args ...any) { v = append(v, id+": "+fmt.Sprintf(format, args...)) }
-	if len(o.titles) < 5 {
-		return []string{"nav/open: the bracket walk did not record five titles"}
+	if len(o.titles) < 6 {
+		return []string{"nav/open: the bracket walk did not record six titles"}
 	}
-	if !strings.Contains(o.titles[0], "#1 · codemode · live") {
-		add("nav/open", "`/show 1` does not open the live codemode receipt: %q", o.titles[0])
+	if !strings.Contains(o.titles[0], "#1 · shell") {
+		add("nav/open", "`/show 1` does not open the shell item: %q", o.titles[0])
 	}
 	if !strings.Contains(o.titles[1], "#2 · thinking") {
 		add("nav/next", "`]` does not walk to the thinking item: %q", o.titles[1])
 	}
-	if !strings.Contains(o.titles[2], "#3 · codemode · stage") {
-		add("nav/next", "`]` does not walk on to the staged receipt: %q", o.titles[2])
+	if !strings.Contains(o.titles[2], "#3 · read gate-read.txt") {
+		add("nav/next", "`]` does not walk on to the read item: %q", o.titles[2])
 	}
-	if o.titles[3] != o.titles[2] {
-		add("nav/boundary", "`]` on the last item moved: %q -> %q", o.titles[2], o.titles[3])
+	if !strings.Contains(o.titles[3], "#4 · "+editRow) {
+		add("nav/next", "`]` does not walk on to the edit diff: %q", o.titles[3])
 	}
-	if o.body3After != o.body3 {
-		add("nav/boundary", "`]` on the last item changed the screen without changing the item: %q -> %q", o.body3, o.body3After)
+	if o.titles[4] != o.titles[3] {
+		add("nav/boundary", "`]` on the last item moved: %q -> %q", o.titles[3], o.titles[4])
 	}
-	if !strings.Contains(o.titles[4], "#2 · thinking") {
-		add("nav/prev", "`[` does not walk back to the thinking item: %q", o.titles[4])
+	if o.bodyEditAfter != o.bodyEdit {
+		add("nav/boundary", "`]` on the last item changed the screen without changing the item: %q -> %q", o.bodyEdit, o.bodyEditAfter)
 	}
-	if !strings.Contains(o.body3, "files:") || !strings.Contains(o.body3, "--- gate-a.txt") ||
-		!strings.Contains(o.body3, "+++ gate-a.txt") || !strings.Contains(o.body3, "+alpha") {
-		add("nav/diff", "the staged receipt's pager does not carry the file diff: %q", firstLines(o.body3, 3))
+	if !strings.Contains(o.titles[5], "#3 · read gate-read.txt") {
+		add("nav/prev", "`[` does not walk back to the read item: %q", o.titles[5])
+	}
+	if !strings.Contains(o.bodyEdit, "--- gate-read.txt") || !strings.Contains(o.bodyEdit, "+++ gate-read.txt") ||
+		!strings.Contains(o.bodyEdit, "-"+editOld) || !strings.Contains(o.bodyEdit, "+"+editNew) {
+		add("nav/diff", "the edit item's pager does not carry the file diff: %q", firstLines(o.bodyEdit, 3))
 	}
 	if o.roundTripPre == "" || o.roundTripPre != o.roundTripPost {
 		add("nav/roundtrip", "closing the key list did not return to the same pager state: %q -> %q",
@@ -728,10 +564,10 @@ func checkNav(o navObs) []string {
 	// close that resets the search or the offset fails here, not just a
 	// changed item title.
 	for _, h := range []string{o.roundTripPre, o.roundTripPost} {
-		if !strings.Contains(h, "#1 · codemode · live") {
+		if !strings.Contains(h, "#1 · shell") {
 			add("nav/roundtrip", "the round-trip header lost the item title: %q", h)
 		}
-		if !strings.Contains(h, "/"+argTail+" 2/2") {
+		if !strings.Contains(h, "/"+navToken+" 2/2") {
 			add("nav/roundtrip", "the round-trip header lost the applied search and its 2/2 match: %q", h)
 		}
 		if !strings.Contains(h, "q close") {
@@ -807,66 +643,7 @@ func checkHelp(o helpObs) []string {
 	return v
 }
 
-type restartObs struct {
-	rows    string // the replayed scrollback rows
-	receipt string // the resumed pager on the staged receipt
-	session string // the session transcript alone
-	files   string // every session/data/log/config byte, concatenated
-}
-
-func checkRestart(o restartObs) []string {
-	var v []string
-	add := func(id, format string, args ...any) { v = append(v, id+": "+fmt.Sprintf(format, args...)) }
-	if !strings.Contains(o.rows, "codemode · receipt only") {
-		add("restart/row", "the replayed row does not read `receipt only`: %q", firstLines(o.rows, 4))
-	}
-	if strings.Contains(o.rows, marker) {
-		add("restart/row", "the runtime marker is on the replayed screen")
-	}
-	if !strings.Contains(o.receipt, "status: ok") || !strings.Contains(o.receipt, "calls: 3") {
-		add("restart/receipt", "the replayed receipt is missing its facts: %q", firstLines(o.receipt, 4))
-	}
-	if !strings.Contains(o.receipt, "applied: gate-a.txt") || !strings.Contains(o.receipt, "gate-b.txt") {
-		add("restart/receipt", "the replayed receipt does not name the confirmed paths: %q", firstLines(o.receipt, 5))
-	}
-	if !strings.Contains(o.receipt, "Full command details were not saved.") {
-		add("restart/receipt", "the replayed receipt is missing the not-saved notice")
-	}
-	for _, leak := range []string{marker, "seq 1 3000", argTail, "printf"} {
-		if strings.Contains(o.receipt, leak) {
-			add("restart/receipt", "the replayed receipt borrows a command fact (%q)", leak)
-		}
-	}
-	// The scan must be load-bearing: the transcript it walked carries the
-	// model-facing envelope (the facts the receipt is rebuilt from) and the
-	// log carries the run's own lines, or "no marker" proves nothing. The
-	// changeset journal is retired before this scan (the outer result
-	// landed and closed it), so its cleanliness is architectural rather
-	// than scanned: the journal API carries intents and digests only, and
-	// a display record cannot serialize at all — both pinned by
-	// TestCodemodeDisplayNeverReachesModelFacingOrPersistedSurfaces, which
-	// walks the very fake whose calls are asserted non-empty.
-	// The anchor is the model-facing envelope itself: the session entry
-	// encodes the tool result content as a JSON string, so the envelope's
-	// quotes are escaped in the file bytes (`\"version\":N`). "codemode" and
-	// "gate-a.txt" alone also appear in the tool call's name and input, where
-	// a transcript that lost its results would still satisfy them.
-	if !strings.Contains(o.session, fmt.Sprintf("\\\"version\\\":%d", tools.CodemodeEnvelopeVersion)) {
-		add("restart/files", "the session transcript carries no model-facing codemode envelope")
-	}
-	if !strings.Contains(o.files, "msg=start") {
-		add("restart/files", "the logs were not scanned")
-	}
-	if strings.Contains(o.files, marker) {
-		add("restart/files", "the runtime marker is persisted in moca's session/data/log files")
-	}
-	if strings.Contains(o.files, keyDummy) {
-		add("restart/files", "the provider key leaked into the session/data/log files")
-	}
-	return v
-}
-
-type offObs struct {
+type typingObs struct {
 	pane string
 	body string
 	// decoder probes
@@ -877,64 +654,75 @@ type offObs struct {
 	bareOverlay bool   // an overlay opened from the bare characters
 }
 
-func checkOff(o offObs) []string {
+func checkTyping(o typingObs) []string {
 	var v []string
 	add := func(id, format string, args ...any) { v = append(v, id+": "+fmt.Sprintf(format, args...)) }
 	if want := "▸ #1 read gate-read.txt 1-3/3"; !strings.Contains(o.pane, want) {
-		add("off/rows", "the read row is not the ordinary one (want %q): %q", want, firstLines(o.pane, 8))
+		add("typing/rows", "the read row is not the ordinary one (want %q): %q", want, firstLines(o.pane, 8))
 	}
-	if want := "▸ #2 shell " + offShell + " [exit 0]"; !strings.Contains(o.pane, want) {
-		add("off/rows", "the shell row is not the ordinary one (want %q): %q", want, firstLines(o.pane, 8))
+	if want := "▸ #2 shell " + typingShell + " [exit 0]"; !strings.Contains(o.pane, want) {
+		add("typing/rows", "the shell row is not the ordinary one (want %q): %q", want, firstLines(o.pane, 8))
 	}
 	if strings.Contains(o.pane, "codemode") {
-		add("off/rows", "a codemode surface appears with codemode off")
+		add("typing/rows", "a retired codemode surface appears on the ordinary screen")
 	}
 	// The pager title echoes the item line, so a title-only match proves
 	// nothing about the body: require the pager's own header and the output
 	// token the command builds at run time.
 	if !strings.Contains(o.body, "#2 · shell") || !strings.Contains(o.body, "q close") ||
-		!strings.Contains(o.body, offToken) {
-		add("off/pager", "ctrl+o does not open the ordinary shell detail with its output (want `#2 · shell`, `q close` and %q): %q",
-			offToken, firstLines(o.body, 3))
+		!strings.Contains(o.body, typingToken) {
+		add("typing/pager", "ctrl+o does not open the ordinary shell detail with its output (want `#2 · shell`, `q close` and %q): %q",
+			typingToken, firstLines(o.body, 3))
 	}
 	for name, s := range map[string]string{"ctrl+/ (ESC[47;5u)": o.chordSlash, "ctrl+_ (ESC[95;5u)": o.chordUnder, "ctrl+_ (0x1f)": o.chordLegacy} {
 		if !strings.Contains(s, "Key bindings") {
-			add("off/chord", "%s does not open the key list: %q", name, firstLines(s, 2))
+			add("typing/chord", "%s does not open the key list: %q", name, firstLines(s, 2))
 		}
 	}
 	if !strings.Contains(o.bare, "/?_") {
-		add("off/bare", "bare /, ? and _ did not reach the composer: %q", firstLines(o.bare, 3))
+		add("typing/bare", "bare /, ? and _ did not reach the composer: %q", firstLines(o.bare, 3))
 	}
 	if o.bareOverlay {
-		add("off/bare", "a bare /, ? or _ opened the key list")
+		add("typing/bare", "a bare /, ? or _ opened the key list")
 	}
 	return v
 }
 
-// captureDump is the capture leg's whole observation, in the order the
-// clauses read it.
-func captureDump(o captureObs) string {
-	var b strings.Builder
-	b.WriteString("== scrollback ==\n" + o.scrollback)
-	b.WriteString("\n== row #1 ==\n" + o.row1)
-	b.WriteString("\n== row #3 ==\n" + o.row3)
-	b.WriteString("\n== pager after the argument search ==\n" + o.argSearch.screen)
-	b.WriteString("\n== pager after the marker search ==\n" + o.markSearch.screen)
-	for name, body := range o.files {
-		fmt.Fprintf(&b, "\n== %s ==\n%q", name, body)
-	}
-	for _, t := range o.tool {
-		b.WriteString("\n== tool payload ==\n" + t)
-	}
-	return b.String()
+type restartObs struct {
+	rows    string // the replayed scrollback rows
+	session string // the session transcript alone
+	files   string // every session/data/log/config byte, concatenated
 }
 
+func checkRestart(o restartObs) []string {
+	var v []string
+	add := func(id, format string, args ...any) { v = append(v, id+": "+fmt.Sprintf(format, args...)) }
+	for _, want := range []string{"▸ #4 edit gate-read.txt", mainAnswer} {
+		if !strings.Contains(o.rows, want) {
+			add("restart/row", "the replayed screen lacks %q: %q", want, firstLines(o.rows, 6))
+		}
+	}
+	if !strings.Contains(o.session, "1|line one") {
+		add("restart/session", "the session transcript lost the read tool result")
+	}
+	// The scan must be load-bearing: the logs carry the run's own lines, or
+	// "no key" proves nothing.
+	if !strings.Contains(o.files, "msg=start") {
+		add("restart/files", "the logs were not scanned")
+	}
+	if strings.Contains(o.files, keyDummy) {
+		add("restart/files", "the provider key leaked into the session/data/log files")
+	}
+	return v
+}
+
+// navDump is the nav leg's whole observation, in the order the clauses read it.
 func navDump(o navObs) string {
 	var b strings.Builder
 	for i, title := range o.titles {
 		fmt.Fprintf(&b, "title[%d] = %q\n", i, title)
 	}
-	b.WriteString("== pager #3 ==\n" + o.body3)
+	b.WriteString("== pager #4 ==\n" + o.bodyEdit)
 	fmt.Fprintf(&b, "\nroundtrip pre  = %q\nroundtrip post = %q\n", o.roundTripPre, o.roundTripPost)
 	b.WriteString("== draft overlay ==\n" + o.draftSeen + "\n== draft after ==\n" + o.draftAfter)
 	return b.String()
@@ -965,11 +753,9 @@ func dump(t *testing.T, name, text string) {
 }
 
 // captureWidths keeps the failing pane at the run width and at two narrower
-// readings (60 and 40 columns; 40 is among the plan's width-test values, 60 is
-// an extra mid-point): a layout defect at 120 columns is often only visible
-// narrow, and the verification line is "keep wide/narrow captures on failure".
-// Only called on a failure: it resizes the pane, reads it three times and
-// restores the run size.
+// readings (60 and 40 columns): a layout defect at 120 columns is often only
+// visible narrow. Only called on a failure: it resizes the pane, reads it
+// three times and restores the run size.
 func captureWidths(t *testing.T, p *pane, dir, name string) {
 	t.Helper()
 	if p == nil {
@@ -1030,64 +816,18 @@ func requireClause(t *testing.T, name, clause string, violations []string) {
 // the drive
 // ---------------------------------------------------------------------------
 
-var (
-	argSearchRe  = regexp.MustCompile(`/` + regexp.QuoteMeta(argTail) + ` (\d+)/(\d+)`)
-	markSearchRe = regexp.MustCompile(`/` + regexp.QuoteMeta(marker) + ` (\d+)/(\d+)`)
-)
-
-// searchInPager runs `/query` in the open pager and reports the header's
-// match counter and the screen the match was scrolled to.
-func searchInPager(t *testing.T, p *pane, query string, re *regexp.Regexp) searchProbe {
-	t.Helper()
-	p.typeText("/" + query)
-	p.key("Enter")
-	deadline := time.Now().Add(10 * time.Second)
-	var screen string
-	hits := 0
-	for time.Now().Before(deadline) {
-		screen = p.capture()
-		if m := re.FindStringSubmatch(screen); m != nil {
-			hits, _ = strconv.Atoi(m[2])
-			break
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	return searchProbe{hits: hits, screen: screen}
-}
-
-func runCaptureProbe(t *testing.T, f *fixture) captureObs {
-	t.Helper()
-	o := captureObs{}
-	o.scrollback = f.pane.capture()
-	o.row1 = lineWith(o.scrollback, "#1 codemode")
-	o.row3 = lineWith(o.scrollback, "#3 codemode")
-
-	f.pane.send("/show 1")
-	f.pane.mustWait("#1 · codemode · live", 10*time.Second)
-	o.argSearch = searchInPager(t, f.pane, argTail, argSearchRe)
-	o.markSearch = searchInPager(t, f.pane, marker, markSearchRe)
-	o.files = map[string]string{}
-	for _, name := range []string{"gate-a.txt", "gate-b.txt"} {
-		if b, err := os.ReadFile(filepath.Join(f.work, name)); err == nil {
-			o.files[name] = string(b)
-		}
-	}
-	o.bodies = f.prov.requests()
-	o.tool = toolPayloads(o.bodies)
-	f.closePager()
-	return o
-}
-
 func runNavProbe(t *testing.T, f *fixture) navObs {
 	t.Helper()
 	o := navObs{}
 	f.pane.send("/show 1")
-	o.titles = append(o.titles, titleLine(f.pane.mustWait("#1 · codemode · live", 10*time.Second)))
+	o.titles = append(o.titles, titleLine(f.pane.mustWait("#1 · shell", 10*time.Second)))
 	f.pane.key("]")
 	o.titles = append(o.titles, titleLine(f.pane.mustWait("#2 · thinking", 10*time.Second)))
 	f.pane.key("]")
-	o.body3 = f.pane.mustWait("#3 · codemode · stage", 10*time.Second)
-	o.titles = append(o.titles, titleLine(o.body3))
+	o.titles = append(o.titles, titleLine(f.pane.mustWait("#3 · read gate-read.txt", 10*time.Second)))
+	f.pane.key("]")
+	o.bodyEdit = f.pane.mustWait("#4 · "+editRow, 10*time.Second)
+	o.titles = append(o.titles, titleLine(o.bodyEdit))
 	f.pane.key("]")
 	// A no-op must stay put over a stable window: one capture after a fixed
 	// sleep could miss a move that only lands later.
@@ -1105,21 +845,21 @@ func runNavProbe(t *testing.T, f *fixture) navObs {
 	// The boundary's no-op is proven on the whole screen, not just the
 	// title: a `]` that re-opened the pager (same item, reset scroll or
 	// search state) would keep the title byte-identical.
-	o.body3After = f.pane.capture()
+	o.bodyEditAfter = f.pane.capture()
 	f.pane.key("[")
-	o.titles = append(o.titles, titleLine(f.pane.mustWait("#2 · thinking", 10*time.Second)))
+	o.titles = append(o.titles, titleLine(f.pane.mustWait("#3 · read gate-read.txt", 10*time.Second)))
 
 	// Back to #1 with a live search, then the key list over it: closing must
 	// land on the same query and the same match.
 	f.pane.key("q")
 	f.composer()
 	f.pane.send("/show 1")
-	f.pane.mustWait("#1 · codemode · live", 10*time.Second)
-	f.pane.typeText("/" + argTail)
+	f.pane.mustWait("#1 · shell", 10*time.Second)
+	f.pane.typeText("/" + navToken)
 	f.pane.key("Enter")
-	f.pane.mustWait("/"+argTail+" 1/2", 5*time.Second)
+	f.pane.mustWait("/"+navToken+" 1/2", 5*time.Second)
 	f.pane.key("n")
-	f.pane.mustWait("/"+argTail+" 2/2", 5*time.Second)
+	f.pane.mustWait("/"+navToken+" 2/2", 5*time.Second)
 	o.roundTripPre = f.pane.capture()
 	f.pane.raw("\x1b[47;5u")
 	f.pane.mustWait("Key bindings  q close", 10*time.Second)
@@ -1130,8 +870,8 @@ func runNavProbe(t *testing.T, f *fixture) navObs {
 	// The close lands back on the pager, not the composer: same item, same
 	// query, same match. The full screen is captured so the comparison
 	// keeps the search state and the body's scroll position.
-	f.pane.mustWait("#1 · codemode · live", 10*time.Second)
-	f.pane.mustWait("/"+argTail+" 2/2", 5*time.Second)
+	f.pane.mustWait("#1 · shell", 10*time.Second)
+	f.pane.mustWait("/"+navToken+" 2/2", 5*time.Second)
 	// The whole screen is compared, not just the header: closing must
 	// restore the origin exactly — the same query, the same selected
 	// match, and the same viewport offset over the same body rows.
@@ -1230,15 +970,12 @@ func runRestartProbe(t *testing.T, f *fixture) restartObs {
 		saveArtifacts(t, f.base, p, out)
 		t.Fatalf("the session did not resume:\n%s", out)
 	}
-	// The resume replays the transcript as a queue of prints. Typing /show 3
-	// while one is still in flight interleaves the command echo with the
-	// replay and the pager opens with its title scrolled off the alt screen
-	// (the run-2 failure the review kept: /show 3 still in the composer, no
-	// pager). Wait for the replay's LAST row, its final answer and the
-	// composer anchor, so the print queue is drained before the keys go in.
-	if out, ok := p.waitFor("#3 codemode · receipt only", 30*time.Second); !ok {
+	// The resume replays the transcript as a queue of prints: wait for the
+	// replay's LAST row, its final answer and the composer anchor, so the
+	// print queue is drained before the screen is judged.
+	if out, ok := p.waitFor("▸ #4 edit gate-read.txt", 30*time.Second); !ok {
 		saveArtifacts(t, f.base, p, out)
-		t.Fatalf("the replayed transcript never reached its last row (`#3 codemode · receipt only`):\n%s", tail(out, 12))
+		t.Fatalf("the replayed transcript never reached its last row (`▸ #4 edit gate-read.txt`):\n%s", tail(out, 12))
 	}
 	if out, ok := p.waitFor(mainAnswer, 30*time.Second); !ok {
 		saveArtifacts(t, f.base, p, out)
@@ -1253,30 +990,6 @@ func runRestartProbe(t *testing.T, f *fixture) restartObs {
 		t.Fatalf("the resumed status bar never appeared:\n%s", tail(out, 12))
 	}
 	o.rows = p.capture()
-
-	p.send("/show 3")
-	out, ok := p.waitFor("#3 · codemode · receipt only", 8*time.Second)
-	if !ok {
-		// A command dropdown can consume the first Enter as a completion; the
-		// draft then still holds the command. Send one more Enter and retry.
-		if strings.Contains(out, "/show 3") {
-			p.key("Enter")
-			out, ok = p.waitFor("#3 · codemode · receipt only", 8*time.Second)
-		}
-	}
-	if !ok {
-		saveArtifacts(t, f.base, p, out)
-		t.Fatalf("`/show 3` did not open the replayed receipt: the pager title %q never appeared (last screen kept):\n%s",
-			"#3 · codemode · receipt only", tail(out, 20))
-	}
-	// The body can land a frame after the title: poll for its own anchor
-	// rather than judging the title's capture.
-	body, ok := p.waitFor("status: ok", 5*time.Second)
-	if !ok {
-		saveArtifacts(t, f.base, p, body)
-		t.Fatalf("the replayed receipt pager opened without its body (`status: ok` missing — the title is scrolled off or the pager is mid-render):\n%s", tail(body, 20))
-	}
-	o.receipt = body
 	o.files = scanFiles(t, f.data, f.state, f.cfg)
 	for _, name := range mustGlob(t, filepath.Join(f.data, "moca", "sessions", "*-"+f.session+".jsonl")) {
 		if b, err := os.ReadFile(name); err == nil {
@@ -1286,18 +999,18 @@ func runRestartProbe(t *testing.T, f *fixture) restartObs {
 	return o
 }
 
-func runOffProbe(t *testing.T, f *fixture) offObs {
+func runTypingProbe(t *testing.T, f *fixture) typingObs {
 	t.Helper()
-	o := offObs{}
+	o := typingObs{}
 	o.pane = f.pane.capture()
 	f.pane.key("C-o")
 	// The pager's own header, then the runtime token its body carries: the
 	// title echo alone is not the detail. A binding that never opened the
-	// pager leaves the composer screen here and checkOff's off/pager clause
-	// reports it.
+	// pager leaves the composer screen here and checkTyping's typing/pager
+	// clause reports it.
 	body, pagerOpen := f.pane.waitFor("#2 · shell", 10*time.Second)
 	if pagerOpen {
-		body, _ = f.pane.waitFor(offToken, 5*time.Second)
+		body, _ = f.pane.waitFor(typingToken, 5*time.Second)
 		f.closePager()
 	}
 	o.body = body
@@ -1327,15 +1040,6 @@ func runOffProbe(t *testing.T, f *fixture) offObs {
 // helpers over observations
 // ---------------------------------------------------------------------------
 
-func lineWith(s, want string) string {
-	for _, l := range strings.Split(s, "\n") {
-		if strings.Contains(l, want) {
-			return l
-		}
-	}
-	return ""
-}
-
 // titleLine is the pager's header row: the first non-empty line of the alt
 // screen, cut before the dim state suffix.
 func titleLine(s string) string {
@@ -1347,18 +1051,6 @@ func titleLine(s string) string {
 			return strings.TrimSpace(l[:i])
 		}
 		return strings.TrimSpace(l)
-	}
-	return ""
-}
-
-// headerLine is the pager's full header row: the first non-empty line of the
-// alt screen, still carrying the dim state suffix (q close, the applied query
-// and its n/M counter, the item hints).
-func headerLine(s string) string {
-	for _, l := range strings.Split(s, "\n") {
-		if strings.TrimSpace(l) != "" {
-			return strings.TrimSpace(l)
-		}
 	}
 	return ""
 }
@@ -1388,9 +1080,7 @@ func onlySession(t *testing.T, data string) string {
 	return base[len(base)-8:]
 }
 
-// scanFiles concatenates every session, log and config byte moca wrote: the
-// runtime trace's absence there — not from the screen — is the proof it was
-// never persisted.
+// scanFiles concatenates every session, log and config byte moca wrote.
 func scanFiles(t *testing.T, dirs ...string) string {
 	t.Helper()
 	var b strings.Builder
@@ -1400,17 +1090,12 @@ func scanFiles(t *testing.T, dirs ...string) string {
 				return nil
 			}
 			// The overflow area is the shell tool's own full-output spill
-			// (§10), not a trace: a command's output lives there by design
-			// and the model is told where. The trace's absence must be
-			// proved on what moca writes about the *run*: the session file,
-			// the journal, the logs and the config.
+			// (§10), not a trace.
 			if strings.Contains(path, string(filepath.Separator)+"overflow"+string(filepath.Separator)) {
 				return nil
 			}
 			// The auth store legitimately holds a credential the user
-			// typed: a key scan must not flag moca's own store. The leak
-			// is a key where no store belongs — the session, the logs,
-			// the config or the screen.
+			// typed: a key scan must not flag moca's own store.
 			if strings.HasSuffix(path, filepath.Join("moca", "auth.json")) {
 				return nil
 			}
@@ -1448,81 +1133,38 @@ func saveArtifacts(t *testing.T, base string, p *pane, pane string) {
 // the scripted programs
 // ---------------------------------------------------------------------------
 
-const longArg = "LONGARG_" + "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" + "_" + argTail
-
-// liveProgram is the compound command: 6000 output lines, the runtime marker
-// between the halves, and the long literal last argument the row clips. The
-// marker never reaches the model because the guest discards the reply and the
-// envelope carries no shell output — the 12K model-facing cap is not what
-// hides it. Sitting past that cap is what makes the pager's copy prove the
-// display keeps the runner's pre-truncation output.
-func liveProgram(withShell bool) string {
-	var b strings.Builder
-	if withShell {
-		cmd := "seq 1 3000; printf '%s%s\\n' GATE OUT_Q9; seq 3001 6000; printf '%s\\n' '" + longArg + "'"
-		arg, _ := json.Marshal(cmd)
-		fmt.Fprintf(&b, "var r = await tools.shell({command: %s});\n", arg)
-	}
-	b.WriteString("var f = await tools.read({path: 'gate-read.txt', limit: 5});\n")
-	b.WriteString("return 'live ok';")
-	return b.String()
-}
-
-const stageProgram = `var s = '';
-try { await tools.shell({command: 'echo refused-in-stage'}); } catch (e) { s = String(e && e.message || e); }
-await tools.stageWrite({path: 'gate-a.txt', content: 'alpha\n'});
-await tools.stageWrite({path: 'gate-b.txt', content: 'beta\n'});
-return 'staged';`
-
 // fixtureSelfCheck pins the properties the legs' claims rest on that cannot
-// be seen from the run itself: the long argument is past the 128-cluster
-// row, and the marker sits past the 12,000-byte model-facing shell cap
-// (tools.ShellMaxOutput) — not because that cap hides it (the guest discards the
-// reply; the envelope carries no shell output) but because a marker beyond
-// the cap is what proves the pager shows the runner's pre-truncation output.
-// The launcher's PATH cannot resolve rtk on a host where rtk is installed.
+// be seen from the run itself. The launcher's PATH cannot resolve rtk on a
+// host where rtk is installed.
 func fixtureSelfCheck(t *testing.T) {
 	t.Helper()
-	if n := len([]rune(longArg)); n <= 128 {
-		t.Fatalf("the last argument is %d clusters, not past the 128-cluster preview", n)
-	}
-	seq := 0
-	for i := 1; i <= 3000; i++ {
-		seq += len(strconv.Itoa(i)) + 1
-	}
-	if seq <= tools.ShellMaxOutput {
-		t.Fatalf("the marker lands at byte %d, not past the model-facing cap %d", seq, tools.ShellMaxOutput)
-	}
 	// internal/agent sets the prompt's RTK flag from exec.LookPath("rtk").
 	// The gate must take the no-rtk path even on a host where rtk is
 	// installed: the child's PATH is filtered, and the filter must leave the
-	// tools the gate actually uses — the shell tool runs bash, and the live
-	// program needs seq.
+	// tools the gate actually uses — the shell tool runs bash.
 	path := rtkFreePath()
 	if found, ok := lookPathIn(path, "rtk"); ok {
 		t.Fatalf("the gate's PATH still resolves rtk at %s: the no-rtk contract would not be exercised", found)
 	}
-	for _, tool := range []string{"bash", "seq"} {
-		if _, ok := lookPathIn(path, tool); !ok {
-			t.Fatalf("the gate's PATH no longer resolves %s: the filter must drop only the rtk directory", tool)
-		}
+	if _, ok := lookPathIn(path, "bash"); !ok {
+		t.Fatal("the gate's PATH no longer resolves bash: the filter must drop only the rtk directory")
 	}
 }
 
-func mainTurns(liveShell bool) []turn {
+func mainTurns() []turn {
 	return []turn{
-		{tool: "codemode", args: map[string]any{"program": liveProgram(liveShell), "lane": "live"}},
-		{reasoning: "the stage lane is next: one refused shell, two staged files",
-			tool: "codemode", args: map[string]any{"program": stageProgram, "lane": "stage"}},
+		{tool: "shell", args: map[string]any{"command": navShell}},
+		{reasoning: "the read and the edit are next", tool: "read", args: map[string]any{"path": "gate-read.txt"}},
+		{tool: "edit", args: map[string]any{"path": "gate-read.txt", "old_string": editOld, "new_string": editNew}},
 		{text: mainAnswer},
 	}
 }
 
-func offTurns() []turn {
+func typingTurns() []turn {
 	return []turn{
 		{tool: "read", args: map[string]any{"path": "gate-read.txt"}},
-		{tool: "shell", args: map[string]any{"command": offShell}},
-		{text: "off done"},
+		{tool: "shell", args: map[string]any{"command": typingShell}},
+		{text: typingAnswer},
 	}
 }
 
@@ -1548,18 +1190,14 @@ func TestTuigate(t *testing.T) {
 	}
 
 	var f *fixture
-	if legWanted("capture") || legWanted("nav") || legWanted("help") || legWanted("restart") {
-		f = newFixture(t, "on", mainTurns(true), true)
+	if legWanted("nav") || legWanted("help") || legWanted("restart") {
+		f = newFixture(t, "main", mainTurns())
 		f.ready()
-		f.waitDone("▸ #3 codemode")
+		f.waitDone("▸ #4 " + editRow)
 		if out, ok := f.pane.waitFor(mainAnswer, 30*time.Second); !ok {
 			saveArtifacts(t, f.base, f.pane, out)
 			t.Fatalf("the scripted run did not finish:\n%s", out)
 		}
-	}
-	var obsCapture captureObs
-	if legWanted("capture") {
-		obsCapture = runCaptureProbe(t, f)
 	}
 	var obsNav navObs
 	if legWanted("nav") {
@@ -1570,28 +1208,22 @@ func TestTuigate(t *testing.T) {
 		obsHelp = runHelpProbe(t, f)
 	}
 
-	var off *fixture
-	var obsOff offObs
-	if legWanted("off") {
-		off = newFixture(t, "off", offTurns(), false)
-		off.ready()
-		off.waitDone("▸ #2 shell")
-		if out, ok := off.pane.waitFor("off done", 30*time.Second); !ok {
-			saveArtifacts(t, off.base, off.pane, out)
-			t.Fatalf("the codemode-off run did not finish:\n%s", out)
+	var typing *fixture
+	var obsTyping typingObs
+	if legWanted("typing") {
+		typing = newFixture(t, "typing", typingTurns())
+		typing.ready()
+		typing.waitDone("▸ #2 shell")
+		if out, ok := typing.pane.waitFor(typingAnswer, 30*time.Second); !ok {
+			saveArtifacts(t, typing.base, typing.pane, out)
+			t.Fatalf("the typing run did not finish:\n%s", out)
 		}
-		obsOff = runOffProbe(t, off)
+		obsTyping = runTypingProbe(t, typing)
 	}
 
 	// The at-rest legs run while their pane is still alive: a failure keeps
-	// the pane at the run width and at two narrow widths (the verification
-	// line asks for wide/narrow captures; 60 and 40 are the practical
-	// half-widths). Restart runs last because it quits the main TUI.
-	if legWanted("capture") {
-		t.Run("capture", func(t *testing.T) {
-			requireClean(t, "capture", checkCapture(obsCapture), captureDump(obsCapture), f.pane)
-		})
-	}
+	// the pane at the run width and at two narrow widths. Restart runs last
+	// because it quits the main TUI.
 	if legWanted("nav") {
 		t.Run("nav", func(t *testing.T) {
 			requireClean(t, "nav", checkNav(obsNav), navDump(obsNav), f.pane)
@@ -1603,9 +1235,9 @@ func TestTuigate(t *testing.T) {
 			requireClean(t, "help", checkHelp(obsHelp), "== /help ==\n"+obsHelp.helpText+"\n== overlay ==\n"+obsHelp.overlay, f.pane)
 		})
 	}
-	if legWanted("off") {
-		t.Run("off", func(t *testing.T) {
-			requireClean(t, "off", checkOff(obsOff), "== scrollback ==\n"+obsOff.pane+"\n== pager ==\n"+obsOff.body+"\n== bare ==\n"+obsOff.bare, off.pane)
+	if legWanted("typing") {
+		t.Run("typing", func(t *testing.T) {
+			requireClean(t, "typing", checkTyping(obsTyping), "== scrollback ==\n"+obsTyping.pane+"\n== pager ==\n"+obsTyping.body+"\n== bare ==\n"+obsTyping.bare, typing.pane)
 		})
 	}
 
@@ -1613,60 +1245,47 @@ func TestTuigate(t *testing.T) {
 	if legWanted("restart") {
 		obsRestart = runRestartProbe(t, f)
 		t.Run("restart", func(t *testing.T) {
-			requireClean(t, "restart", checkRestart(obsRestart), "== rows ==\n"+obsRestart.rows+"\n== receipt ==\n"+obsRestart.receipt+"\n== files ==\n"+obsRestart.files, f.resume)
+			requireClean(t, "restart", checkRestart(obsRestart), "== rows ==\n"+obsRestart.rows+"\n== session ==\n"+obsRestart.session+"\n== files ==\n"+obsRestart.files, f.resume)
 		})
 	}
 	if legWanted("negative") {
 		t.Run("negative", func(t *testing.T) {
-			negativeControls(t, f, obsCapture, obsNav, obsHelp, obsRestart, obsOff)
+			negativeControls(t, obsNav, obsHelp, obsTyping, obsRestart)
 		})
 	}
 }
 
 // negativeControls mutates one recorded observation per named defect and
-// requires the draft's own clause to fail. The mutant run for the dropped
-// command is a real second TUI session with a fixture whose program omits it,
-// so the "clipping" and "dropped" controls cover both a mutated artifact and
-// a mutated fixture.
-func negativeControls(t *testing.T, f *fixture, cap captureObs, nav navObs, help helpObs, restart restartObs, off offObs) {
-	if v := checkCapture(cap); len(v) != 0 {
-		t.Fatalf("the capture observation is already dirty: %v", v)
-	}
+// requires the draft's own clause to fail.
+func negativeControls(t *testing.T, nav navObs, help helpObs, typing typingObs, restart restartObs) {
 	if v := checkNav(nav); len(v) != 0 {
 		t.Fatalf("the nav observation is already dirty: %v", v)
 	}
 	if v := checkHelp(help); len(v) != 0 {
 		t.Fatalf("the help observation is already dirty: %v", v)
 	}
+	if v := checkTyping(typing); len(v) != 0 {
+		t.Fatalf("the typing observation is already dirty: %v", v)
+	}
 	if v := checkRestart(restart); len(v) != 0 {
 		t.Fatalf("the restart observation is already dirty: %v", v)
 	}
-	if v := checkOff(off); len(v) != 0 {
-		t.Fatalf("the off observation is already dirty: %v", v)
-	}
 
-	// 1. The pager never showed its body (the row is all there is): the
-	// search screens carry only the row the header echoes.
-	clipped := cap
-	clipped.argSearch = searchProbe{hits: 0, screen: cap.row1}
-	clipped.markSearch = searchProbe{hits: 0, screen: cap.row1}
-	requireClause(t, "pager clipped to the row", "capture/pager-arg", checkCapture(clipped))
-
-	// 2. The last command dropped from the fixture: a real run whose program
-	// has no shell call.
-	dropped := newFixture(t, "nocmd", mainTurns(false), true)
-	dropped.ready()
-	dropped.waitDone("▸ #3 codemode")
-	dropped.pane.mustWait(mainAnswer, 30*time.Second)
-	obsDropped := runCaptureProbe(t, dropped)
-	requireClause(t, "last command dropped", "capture/row", checkCapture(obsDropped))
-	requireClause(t, "last command dropped", "capture/pager-marker", checkCapture(obsDropped))
-
-	// 3. `[`/`]` disabled: the pager stays on the item it opened.
+	// 1. `[`/`]` disabled: the pager stays on the item it opened.
 	stuck := nav
 	stuck.titles = append([]string(nil), nav.titles...)
 	stuck.titles[1] = stuck.titles[0]
 	requireClause(t, "brackets disabled", "nav/next", checkNav(stuck))
+
+	// 2. A boundary `]` that re-opened the last item.
+	moved := nav
+	moved.bodyEditAfter = nav.bodyEdit + "\nre-rendered"
+	requireClause(t, "boundary moved the screen", "nav/boundary", checkNav(moved))
+
+	// 3. The diff body lost its hunk.
+	noDiff := nav
+	noDiff.bodyEdit = strings.Replace(nav.bodyEdit, "+"+editNew, "", 1)
+	requireClause(t, "diff hunk dropped", "nav/diff", checkNav(noDiff))
 
 	// 4. One binding group removed from one surface.
 	short := help
@@ -1677,50 +1296,54 @@ func negativeControls(t *testing.T, f *fixture, cap captureObs, nav navObs, help
 	requireClause(t, "binding group removed", "help/equal", checkHelp(short))
 	requireClause(t, "binding group removed", "help/groups", checkHelp(short))
 
-	// 5. The marker left in the model payload.
-	dirty := cap
-	dirty.bodies = append(append([]string(nil), cap.bodies...), `{"messages":[{"role":"tool","content":"`+marker+`"}]}`)
-	dirty.tool = append(append([]string(nil), cap.tool...), marker)
-	requireClause(t, "marker in the payload", "capture/payload", checkCapture(dirty))
+	// 5. The commands block dropped from /help.
+	noCommands := help
+	noCommands.helpText = strings.Replace(help.helpText, "commands:", "", 1)
+	requireClause(t, "commands block dropped", "help/commands", checkHelp(noCommands))
 
-	// Each remaining leg's own control.
-	leaky := restart
-	leaky.files += marker
-	requireClause(t, "marker persisted", "restart/files", checkRestart(leaky))
-	brokenReceipt := restart
-	brokenReceipt.receipt = restart.receipt + "\ncommand: seq 1 3000"
-	requireClause(t, "receipt borrows a command", "restart/receipt", checkRestart(brokenReceipt))
-
-	codemodeOff := off
-	codemodeOff.pane = strings.Replace(off.pane, "▸ #2 shell", "▸ #2 codemode shell", 1)
-	requireClause(t, "codemode left on", "off/rows", checkOff(codemodeOff))
-	noChord := off
+	// 6. A chord spelling dropped.
+	noChord := typing
 	noChord.chordLegacy = "Ask moca anything…"
-	requireClause(t, "chord spelling dropped", "off/chord", checkOff(noChord))
+	requireClause(t, "chord spelling dropped", "typing/chord", checkTyping(noChord))
 
 	// C1: a harness whose Ctrl+O never opened the pager records the composer
 	// screen as the body. The old `ordinary` check passed on the row's echo;
 	// this control must trip the pager clause alone.
-	noPager := off
-	noPager.body = off.pane
-	v := checkOff(noPager)
-	requireClause(t, "ctrl+o never opened the pager", "off/pager", v)
+	noPager := typing
+	noPager.body = typing.pane
+	v := checkTyping(noPager)
+	requireClause(t, "ctrl+o never opened the pager", "typing/pager", v)
 	if len(v) != 1 {
-		t.Fatalf("the ctrl+o control must trip off/pager alone (the body is the only mutation); violations: %v", v)
+		t.Fatalf("the ctrl+o control must trip typing/pager alone (the body is the only mutation); violations: %v", v)
 	}
 
-	// I3: the rows lost their tails (the line count, the command and the exit
+	// 7. The rows lost their tails (the line count, the command and the exit
 	// status) — the prefix-only assertion the old check shipped.
-	stripped := off
+	stripped := typing
 	stripped.pane = "▸ #1 read gate-read.txt\n▸ #2 shell\n"
-	requireClause(t, "row tails stripped", "off/rows", checkOff(stripped))
+	requireClause(t, "row tails stripped", "typing/rows", checkTyping(stripped))
+
+	// 8. A retired codemode surface reappears on the ordinary screen.
+	codemodeLeft := typing
+	codemodeLeft.pane = strings.Replace(typing.pane, "▸ #2 shell", "▸ #2 codemode shell", 1)
+	requireClause(t, "codemode left on", "typing/rows", checkTyping(codemodeLeft))
+
+	// 9. The provider key persisted in the scanned files.
+	leaky := restart
+	leaky.files += keyDummy
+	requireClause(t, "provider key persisted", "restart/files", checkRestart(leaky))
+
+	// 10. The replay lost its last row.
+	noRow := restart
+	noRow.rows = strings.Replace(restart.rows, "▸ #4 edit gate-read.txt", "▸ #4 edit-missing", 1)
+	requireClause(t, "replayed row missing", "restart/row", checkRestart(noRow))
 
 	// I1: the key-list close reset the pager search.
-	if !strings.Contains(nav.roundTripPost, "/"+argTail+" 2/2") {
+	if !strings.Contains(nav.roundTripPost, "/"+navToken+" 2/2") {
 		t.Fatalf("the nav round-trip observation does not carry the applied search state: %q", nav.roundTripPost)
 	}
 	reset := nav
-	reset.roundTripPost = strings.Replace(nav.roundTripPost, "/"+argTail+" 2/2", "0% · / search", 1)
+	reset.roundTripPost = strings.Replace(nav.roundTripPost, "/"+navToken+" 2/2", "0% · / search", 1)
 	if reset.roundTripPost == nav.roundTripPost {
 		t.Fatal("the search-reset control changed nothing")
 	}

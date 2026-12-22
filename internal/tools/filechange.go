@@ -1,10 +1,9 @@
 package tools
 
-// The shared file-change steps behind the write and edit tools and behind a
-// codemode staged apply (§4.1 #3): resolve under the live policy, prepare the
-// exact bytes that would land, commit them under the snapshot guard, then let
-// the caller record the outcome. A staged apply is this same code — the host
-// never invokes a writing tool to obtain a preview.
+// The shared file-change steps behind the write and edit tools (§4.1 #3):
+// resolve under the live policy, prepare the exact bytes that would land,
+// commit them under the snapshot guard, then let the caller record the
+// outcome.
 
 import (
 	"context"
@@ -15,9 +14,7 @@ import (
 )
 
 // writeTarget resolves one write/edit target under the current file policy:
-// the jail, plan confinement and the ask-write roots, in the one order the
-// direct tools have always used. A staged apply calls it too, so the two
-// cannot drift.
+// the jail, plan confinement and the ask-write roots, in one order.
 func writeTarget(ctx context.Context, env *Env, path string) (string, *Result) {
 	abs, err := env.Paths.Resolve(path, true)
 	if env.Plan && (err != nil || !planAllows(env, abs)) {
@@ -91,36 +88,11 @@ func prepareWrite(env *Env, abs string, data []byte) (*preparedWrite, error) {
 // commit snapshots the preimage, writes the bytes and books what actually
 // landed. Parent creation is the ordinary write behaviour.
 func (w *preparedWrite) commit(env *Env) error {
-	return w.publish(env, false)
-}
-
-// commitCreate is commit for a target the batch saw as absent: the file is
-// created with O_EXCL, so a file that appeared while the batch waited for
-// consent is not replaced (the ordinary singleton create keeps its own path).
-func (w *preparedWrite) commitCreate(env *Env) error {
-	return w.publish(env, true)
-}
-
-// publish is the one commit step: snapshot guard, parent creation, bytes, then
-// the counters and the read stamp. exclusive makes the write itself refuse an
-// existing file rather than truncate it.
-func (w *preparedWrite) publish(env *Env, exclusive bool) error {
 	do := func() error {
 		if err := os.MkdirAll(filepath.Dir(w.abs), 0o755); err != nil {
 			return err
 		}
-		if !exclusive {
-			return os.WriteFile(w.abs, w.data, w.mode)
-		}
-		f, err := os.OpenFile(w.abs, os.O_WRONLY|os.O_CREATE|os.O_EXCL, w.mode)
-		if err != nil {
-			return err
-		}
-		if _, err := f.Write(w.data); err != nil {
-			f.Close()
-			return err
-		}
-		return f.Close()
+		return os.WriteFile(w.abs, w.data, w.mode)
 	}
 	var err error
 	if env.Snap != nil {

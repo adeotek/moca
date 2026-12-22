@@ -296,6 +296,46 @@ func TestTrimPartialLineTruncatesNonEntryJSONTails(t *testing.T) {
 	}
 }
 
+// Legacy decode tolerance: a codemode_toggle entry before the first prompt is
+// buffered like a model/mode switch — it does not materialize a deferred
+// session — and reads back intact in order. No writer emits one any more.
+func TestCodemodeToggleEntryIsPreConversationMetadata(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "sessions")
+	w, err := CreateLazy(dir, Header{Workdir: "/w", Model: "a/b"}, "tog")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Append(Entry{Type: TypeCodemodeToggle, CodemodeToggle: &CodemodeToggle{On: true}}); err != nil {
+		t.Fatal(err)
+	}
+	if w.Created() {
+		t.Fatal("a codemode_toggle entry must not materialize a deferred session")
+	}
+	msg, err := w.Append(Entry{Type: TypeMessage, Message: &llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{{Type: llm.BlockText, Text: "hi"}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !w.Created() {
+		t.Fatal("the first message must create the session")
+	}
+	if _, err := w.Append(Entry{Type: TypeCodemodeToggle, CodemodeToggle: &CodemodeToggle{On: false}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ReadFile(w.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 4 || got[0].Type != TypeSession || got[1].Type != TypeCodemodeToggle || got[2].ID != msg.ID || got[3].Type != TypeCodemodeToggle {
+		t.Fatalf("entries: %+v", got)
+	}
+	if got[1].CodemodeToggle == nil || !got[1].CodemodeToggle.On || got[3].CodemodeToggle == nil || got[3].CodemodeToggle.On {
+		t.Fatalf("toggle payloads: %+v / %+v", got[1].CodemodeToggle, got[3].CodemodeToggle)
+	}
+}
+
 // L-18: Writer.Close must clear w.f so double Close is a safe no-op and
 // subsequent Append calls fail with ErrClosed instead of re-materializing.
 func TestWriterCloseIsIdempotentAndRejectsAppend(t *testing.T) {

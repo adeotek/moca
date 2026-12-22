@@ -57,41 +57,6 @@ func TestProxySearchDescribeCall(t *testing.T) {
 	}
 }
 
-// The codemode guest's discovery surface is the proxy's own search/describe
-// index read: the same manager, the same miss text, no approval question, and
-// exactly one cold-start pause that a warm hit does not repeat.
-func TestProxyIndexSurfaceServesTheGuest(t *testing.T) {
-	p := newProxy(t, nil)
-	// The index surface takes no env and no asker: an index read cannot ask.
-	clk := &pauseClock{}
-	ctx := tools.WithActiveClock(context.Background(), clk)
-	hits, err := p.SearchIndex(ctx, "", "documentation")
-	if err != nil || len(hits) != 1 || hits[0].Server != "docs" || hits[0].Tool != "read_doc" ||
-		!strings.Contains(hits[0].Description, "library documentation") {
-		t.Fatalf("cold search = %+v / %v", hits, err)
-	}
-	if clk.count() != 1 {
-		t.Fatalf("cold search pauses = %d, want exactly 1", clk.count())
-	}
-	if hits, err := p.SearchIndex(ctx, "", "documentation"); err != nil || len(hits) != 1 || clk.count() != 1 {
-		t.Fatalf("warm search = %+v / %v / pauses %d, want a hit and no second pause", hits, err, clk.count())
-	}
-
-	info, err := p.DescribeIndex(context.Background(), "docs", "read_doc")
-	if err != nil || info.Server != "docs" || info.Tool != "read_doc" || !strings.Contains(string(info.InputSchema), `"lib"`) {
-		t.Fatalf("describe = %+v / %v", info, err)
-	}
-	_, err = p.DescribeIndex(context.Background(), "docs", "nope")
-	var ie *tools.MCPIndexError
-	if !errors.As(err, &ie) || ie.Class != "invalid_args" || ie.Message != `server docs has no tool "nope"; use action=search` {
-		t.Fatalf("unknown tool = %v, want the manager's own invalid_args text", err)
-	}
-	_, err = p.SearchIndex(context.Background(), "zzz", "x")
-	if !errors.As(err, &ie) || ie.Class != "invalid_args" || !strings.Contains(ie.Message, `unknown MCP server "zzz" (configured: docs)`) {
-		t.Fatalf("unknown server = %v, want the manager's configured list", err)
-	}
-}
-
 func TestProxyGating(t *testing.T) {
 	p := newProxy(t, nil)
 	r := runP(p, &tools.Env{}, map[string]any{"action": "call", "server": "docs", "tool": "create_issue"})
@@ -187,56 +152,27 @@ func TestProxySearchDescriptionRuneSafe(t *testing.T) {
 	}
 }
 
-// reportMCP runs one proxy call with a host-fact sink and returns both.
-func reportMCP(t *testing.T, p *ProxyTool, env *tools.Env, args map[string]any) (tools.Result, tools.MCPFact) {
-	t.Helper()
-	var got tools.MCPFact
-	ctx := tools.WithMCPFact(context.Background(), func(f tools.MCPFact) { got = f })
-	b, _ := json.Marshal(args)
-	return p.Run(ctx, env, b), got
-}
-
-// The proxy's host fact is the one a nested live lane records: completed when
-// the server answered, refused when the proxy's own gate refused, and
-// not_started when tools/call was never sent.
-func TestProxyReportsTheCallHostFact(t *testing.T) {
-	p := newProxy(t, nil)
-	env := &tools.Env{}
-	r, f := reportMCP(t, p, env, map[string]any{"action": "call", "server": "docs", "tool": "read_doc"})
-	if r.IsError || f.Outcome != tools.EffectCompleted {
-		t.Fatalf("read-only: result %+v fact %+v", r, f)
-	}
-	r, f = reportMCP(t, p, env, map[string]any{"action": "call", "server": "docs", "tool": "create_issue"})
-	if !r.IsError || f.Outcome != tools.EffectRefused {
-		t.Fatalf("refused: result %+v fact %+v", r, f)
-	}
-	r, f = reportMCP(t, p, env, map[string]any{"action": "call", "server": "docs", "tool": "nope"})
-	if !r.IsError || f.Outcome != tools.EffectNotStarted {
-		t.Fatalf("unknown tool: result %+v fact %+v", r, f)
-	}
-	// The fact follows the call, not the proxy's lifetime: a second read-only
-	// call reports completed again.
-	r, f = reportMCP(t, p, env, map[string]any{"action": "call", "server": "docs", "tool": "read_doc"})
-	if r.IsError || f.Outcome != tools.EffectCompleted {
-		t.Fatalf("second read-only: result %+v fact %+v", r, f)
-	}
-}
-
-// A call stopped on the manager's own deadline may have executed: the fact is
-// outcome_unknown with cause timeout, not a not-started refusal.
-func TestProxyReportsACallTimeoutAsUnknown(t *testing.T) {
+// A call stopped on the manager's own deadline may have executed: the journal
+// outcome is outcome_unknown with cause timeout, not a not-started refusal.
+func TestProxyDirectCallTimeoutJournalsUnknown(t *testing.T) {
 	skipWindows(t)
 	s := fakeServer("hangcall")
 	servers := map[string]config.MCPServer{"docs": s}
 	ix, _ := LoadIndex(filepath.Join(t.TempDir(), "ix.json"))
 	m := NewManager(servers, time.Minute, ix, Options{BaseEnv: os.Environ(), CallTimeout: 200 * time.Millisecond})
 	t.Cleanup(m.Close)
-	r, f := reportMCP(t, NewTool(m, servers), &tools.Env{}, map[string]any{"action": "call", "server": "docs", "tool": "read_doc"})
+	p := NewTool(m, servers)
+	reg := tools.NewRegistry(p)
+	env := &tools.Env{Effect: tools.EffectIdentity{Session: "s", Entry: "use-1", Ordinal: 0}}
+	j := &directJournal{}
+	env.Journal, env.JournalRequired = j, true
+	b, _ := json.Marshal(map[string]any{"action": "call", "server": "docs", "tool": "read_doc"})
+	r := reg.Run(context.Background(), env, llm.ToolCall{ID: "call_0", Name: "mcp", Input: b})
 	if !r.IsError || !strings.Contains(r.Content, "did not answer within") {
 		t.Fatalf("result = %+v", r)
 	}
-	if f.Outcome != tools.EffectUnknown || f.Cause != "timeout" {
-		t.Fatalf("fact = %+v, want outcome_unknown + timeout", f)
+	if got, want := strings.Join(j.effects, ","), "intent:1:mcp,outcome:1:mcp:outcome_unknown:timeout"; got != want {
+		t.Fatalf("journal phases = %q, want %q", got, want)
 	}
 }
 
@@ -321,44 +257,5 @@ func TestProxyDirectCallRefusesWhenTheJournalCannotRecordIntent(t *testing.T) {
 	r := reg.Run(context.Background(), env, llm.ToolCall{ID: "call_0", Name: "mcp", Input: b})
 	if !r.IsError || !strings.Contains(r.Content, "intent") {
 		t.Fatalf("result = %q, want the journal-intent refusal", r.Content)
-	}
-}
-
-// L-7: tools.MCPBeforeDispatch runs after Describe and user approval, and
-// immediately before p.m.Call. When it returns an error, the proxy sets
-// EffectRefused and returns an error without dispatching tools/call.
-func TestProxyMCPBeforeDispatchHook(t *testing.T) {
-	skipWindows(t)
-	// Use crashcall so if p.m.Call were ever dispatched, the subprocess would
-	// crash and return a transport error instead of our hook refusal.
-	s := fakeServer("crashcall")
-	servers := map[string]config.MCPServer{"docs": s}
-	ix, _ := LoadIndex(filepath.Join(t.TempDir(), "ix.json"))
-	m := NewManager(servers, time.Minute, ix, Options{BaseEnv: os.Environ()})
-	t.Cleanup(m.Close)
-	p := NewTool(m, servers)
-
-	// 1. User denies -> hook must NOT be called.
-	hookCalls := 0
-	var gotFact tools.MCPFact
-	ctx := tools.WithMCPFact(context.Background(), func(f tools.MCPFact) { gotFact = f })
-	ctx = tools.WithMCPBeforeDispatch(ctx, func() error {
-		hookCalls++
-		return errors.New("refused: pre-dispatch hook")
-	})
-	b, _ := json.Marshal(map[string]any{"action": "call", "server": "docs", "tool": "create_issue"})
-	r := p.Run(ctx, &tools.Env{Ask: func(context.Context, tools.Question) tools.Answer { return tools.Deny }}, b)
-	if !r.IsError || hookCalls != 0 || gotFact.Outcome != tools.EffectRefused {
-		t.Fatalf("denied call: hookCalls=%d fact=%+v res=%+v", hookCalls, gotFact, r)
-	}
-
-	// 2. User approves -> hook runs, returns error -> refused without calling p.m.Call.
-	r = p.Run(ctx, &tools.Env{Ask: func(context.Context, tools.Question) tools.Answer { return tools.AllowOnce }}, b)
-	if !r.IsError || hookCalls != 1 || gotFact.Outcome != tools.EffectRefused || !strings.Contains(r.Content, "pre-dispatch hook") {
-		t.Fatalf("hook error: hookCalls=%d fact=%+v res=%+v", hookCalls, gotFact, r)
-	}
-	// Server is still running (crashcall was never invoked).
-	if len(m.Running()) != 1 {
-		t.Fatalf("p.m.Call was dispatched despite hook refusal (running=%v)", m.Running())
 	}
 }

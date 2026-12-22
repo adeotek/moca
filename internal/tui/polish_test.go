@@ -258,7 +258,7 @@ func TestEmptyPagerKeysSaySoOnce(t *testing.T) {
 		t.Fatalf("a repeated alt+t must not repeat the note: %q", out)
 	}
 	// A tool item now opens, with no note.
-	m.items.AddTool(llm.ToolCall{Name: "read"}, tools.Result{Summary: "a.go"}, 0)
+	m.items.AddTool(llm.ToolCall{Name: "read"}, tools.Result{Summary: "a.go"})
 	if out := drained(m, m.handleKey(keyMsg("ctrl+o"))); out != "" || m.pager == nil {
 		t.Fatalf("a non-empty list opens the pager silently: %q", out)
 	}
@@ -700,44 +700,6 @@ func TestItemLineClamped(t *testing.T) {
 	body := strings.Trim(got, "{}\n")
 	if strings.Contains(body, "\n") || lipgloss.Width(body) > 30 || !strings.HasSuffix(body, "…") {
 		t.Fatalf("item line: %q", body)
-	}
-}
-
-// A codemode row is fitted once, inside Items.add; printItem's clamp is a
-// no-op for it, so the scrollback row is byte-identical to the stored line at
-// every width (one clamp, not two).
-func TestPrintItemLeavesFittedCodemodeLineUntouched(t *testing.T) {
-	m := newTestModel()
-	for _, w := range []int{20, 40, 80, 120} {
-		m.Update(tea.WindowSizeMsg{Width: w, Height: 40})
-		var s Items
-		it := s.AddTool(codemodeCall(), tools.Result{CodemodeDisplay: codemodePagerRecord()}, w)
-		got := strings.Trim(ansi.Strip(printed(m.printItem(it.Line, false))), "{}\n")
-		if got != it.Line {
-			t.Fatalf("width %d: printItem changed the fitted row:\n got %q\nwant %q", w, got, it.Line)
-		}
-		settle(m)
-	}
-}
-
-// A codemode item arriving through agent.ToolEnd prints the record's row — the
-// path the TUI actually takes, width included — and its pager opens the
-// record's body.
-func TestCodemodeToolEndRowThroughTheApp(t *testing.T) {
-	m := newTestModel()
-	rec := codemodePagerRecord()
-	out := ansi.Strip(printed(m.handleAgent(agent.ToolEnd{Call: codemodeCall(),
-		Result: tools.Result{CodemodeDisplay: rec, Summary: "codemode: program ok (2 calls, 28ms)"}})))
-	if !strings.Contains(out, "▸ #1 codemode partial · applied 1 file · ran 1 command (config.go) (28ms)") {
-		t.Fatalf("tool end row: %q", out)
-	}
-	it, ok := m.items.Last()
-	if !ok || it.Display != rec {
-		t.Fatalf("the stored item carries the record: %+v", it)
-	}
-	m.Update(key("ctrl+o"))
-	if m.pager == nil || !strings.Contains(m.pager.vp.GetContent(), "command: go test ./...") {
-		t.Fatal("ctrl+o pages the record's body")
 	}
 }
 

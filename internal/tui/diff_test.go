@@ -58,7 +58,7 @@ func TestEditItemShowsDiff(t *testing.T) {
 // Step 5: "the existing direct-edit diff body [is] byte-unchanged").
 func TestPagerKeepsTheDirectEditDiffBody(t *testing.T) {
 	var s Items
-	edit := s.AddTool(llm.ToolCall{Name: "edit"}, tools.Result{Summary: "a.go [+2 −2]", Detail: sampleDiff}, 0)
+	edit := s.AddTool(llm.ToolCall{Name: "edit"}, tools.Result{Summary: "a.go [+2 −2]", Detail: sampleDiff})
 	p := newPager(edit, 80, 24, "#00ff00")
 	if p.body != edit.Body || p.vp.GetContent() != edit.Body {
 		t.Fatalf("the edit pager body is not the item body:\n got %q\nwant %q", p.body, edit.Body)
@@ -73,7 +73,7 @@ func TestPagerKeepsTheDirectEditDiffBody(t *testing.T) {
 	// A diff with no control bytes reaches the viewport exactly as Result.Detail
 	// carried it: the extra Sanitize is a no-op, never a rewrite.
 	plain := "--- a.go\n+++ a.go\n@@ -1 +1 @@\n-old one\n+new one\n"
-	editPlain := s.AddTool(llm.ToolCall{Name: "edit"}, tools.Result{Summary: "a.go [+1 −1]", Detail: plain}, 0)
+	editPlain := s.AddTool(llm.ToolCall{Name: "edit"}, tools.Result{Summary: "a.go [+1 −1]", Detail: plain})
 	if editPlain.Body != plain {
 		t.Fatalf("the edit item body is not Result.Detail: %q", editPlain.Body)
 	}
@@ -81,7 +81,7 @@ func TestPagerKeepsTheDirectEditDiffBody(t *testing.T) {
 	if p.body != plain || p.vp.GetContent() != plain {
 		t.Fatalf("the direct-edit pager body is not Result.Detail byte for byte:\n got %q\nwant %q", p.body, plain)
 	}
-	read := s.AddTool(llm.ToolCall{Name: "read"}, tools.Result{Summary: "a.go", Detail: plain}, 0)
+	read := s.AddTool(llm.ToolCall{Name: "read"}, tools.Result{Summary: "a.go", Detail: plain})
 	if read.Body != plain {
 		t.Fatalf("the ordinary item body is not Result.Detail: %q", read.Body)
 	}

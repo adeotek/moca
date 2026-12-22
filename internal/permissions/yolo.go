@@ -7,24 +7,12 @@ import (
 )
 
 // Unjailed is the yolo-mode PathChecker (§7.5): it resolves paths like the
-// jail does but never refuses. It keeps the session's read-only roots so the
-// codemode guest's read backend sees the same skill/prompt/spill paths the
-// mode-on prompt lists; yolo widens writes, never the guest's read roster.
+// jail does but never refuses — yolo widens what may be written and read.
 type Unjailed struct {
-	root      string
-	readRoots []string
+	root string
 }
 
 func NewUnjailed(root string) *Unjailed { return &Unjailed{root: root} }
-
-// WithReadRoots copies the session's admitted read roots into the checker.
-func (u *Unjailed) WithReadRoots(roots []string) *Unjailed {
-	u.readRoots = append([]string(nil), roots...)
-	return u
-}
-
-// ReadRoots implements tools.ReadRoots structurally.
-func (u *Unjailed) ReadRoots() []string { return append([]string(nil), u.readRoots...) }
 
 func (u *Unjailed) Resolve(path string, _ bool) (string, error) {
 	if path == "~" || strings.HasPrefix(path, "~/") {

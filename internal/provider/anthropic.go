@@ -189,7 +189,7 @@ func (a *anthropicAdapter) headers(ctx context.Context, req llm.Request) (http.H
 // Keepalive sends the cached request body with max_tokens=1 and the same
 // thinking/output_config parameters as the real request, then consumes the
 // SSE stream for its usage. It keeps Anthropic's 5-minute ephemeral cache
-// warm during a long blocking shell/codemode call. Changing thinking would
+// warm during a long blocking shell call. Changing thinking would
 // change the request and miss the very cache being kept warm (paying a 1.25×
 // write for an entry the next real turn cannot read); a budget-thinking body
 // needs max_tokens above budget_tokens, so it returns ErrKeepaliveUnsupported

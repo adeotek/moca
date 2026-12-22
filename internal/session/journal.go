@@ -50,7 +50,7 @@ const (
 	// as no evidence.
 	journalTombstoneSuffix = ".deleting"
 	// maxJournalBytes bounds what recovery will read from a sidecar. A batch
-	// holds at most 32 targets, so a larger file is not one of ours.
+	// holds at most 128 targets, so a larger file is not one of ours.
 	maxJournalBytes = 4 << 20
 )
 
@@ -85,8 +85,8 @@ func ChangesetLockPath(transcript string) string { return transcript + Changeset
 // JournalIdentity is the full header identity every record carries: the
 // session header entry's own id, the transcript's id8, the workdir, the start
 // time, the provider/model pair the session froze and the moca version (and
-// the codemode surface when one was recorded). A journal whose records name
-// another identity is refused, never merged.
+// the legacy codemode surface when one was recorded). A journal whose records
+// name another identity is refused, never merged.
 type JournalIdentity struct {
 	Entry     string `json:"entry"`
 	ID8       string `json:"id8"`
@@ -140,11 +140,11 @@ type JournalRecord struct {
 	Targets []JournalTarget `json:"targets,omitempty"`
 	Reason  string          `json:"reason,omitempty"`
 	// Tool names the outer call that owns this batch — the registry name the
-	// agent dispatched ('write', 'edit', 'shell', 'mcp' or 'codemode') — so a
-	// crash receipt names the call the user made, never a codemode construct
-	// inferred from the ops (a live program records op "shell" too). Written
-	// only on the begin record; absent in a journal from before the field
-	// existed, which then keeps the older wording.
+	// agent dispatched ('write', 'edit', 'shell', 'mcp') — so a crash receipt
+	// names the call the user made, never a construct inferred from the ops (a
+	// live batch records op "shell" too). Written only on the begin record;
+	// absent in a journal from before the field existed, which then keeps the
+	// older wording.
 	Tool string `json:"tool,omitempty"`
 	// P3a live effects. Live marks a begin record for a program whose effects
 	// are commands rather than file targets; Effect is the effect's increasing
@@ -295,10 +295,10 @@ func (j *Journal) claim() error {
 // file too: a session that never began a batch leaves nothing behind.
 //
 // The lock file is unlinked only while this handle actually owns the lock, and
-// before the release: an unowned handle (a read-only codemode call, or a
-// mutating call whose Begin was refused) must never remove a peer's lock file,
-// and releasing first would let a peer take the orphaned inode while a third
-// process creates a fresh lock file — two owners of one journal.
+// before the release: an unowned handle (a mutating call whose Begin was
+// refused) must never remove a peer's lock file, and releasing first would let
+// a peer take the orphaned inode while a third process creates a fresh lock
+// file — two owners of one journal.
 func (j *Journal) releaseLock() {
 	j.closeFile()
 	if j.release == nil {
@@ -473,15 +473,15 @@ func (j *Journal) Started() bool {
 // Begin claims ownership and syncs the batch's begin record: the manifest in
 // declaration order, each target's operation, path, absence marker and whole
 // image digest, and the outer tool that owns the batch. tool is the registry
-// name the agent dispatched ('write', 'edit', 'shell', 'mcp' or 'codemode');
-// "" is a journal written before the field existed. It must return before the
-// first change; a refusal here means nothing was written.
+// name the agent dispatched ('write', 'edit', 'shell', 'mcp'); "" is a
+// journal written before the field existed. It must return before the first
+// change; a refusal here means nothing was written.
 func (j *Journal) Begin(entryID string, ordinal int, targets []JournalTarget, tool string) error {
 	return j.begin(entryID, ordinal, targets, false, tool)
 }
 
-// BeginLive syncs the begin record of a live program: the same outer identity
-// and owning tool, no file targets. It must return before the first effect's
+// BeginLive syncs the begin record of a live effect batch: the same outer
+// identity and owning tool, no file targets. It must return before the first effect's
 // intent; a live program with no effects never begins, so a read-only program
 // leaves no sidecar.
 func (j *Journal) BeginLive(entryID string, ordinal int, tool string) error {
@@ -719,8 +719,8 @@ type JournalUse struct {
 	Targets []JournalTarget
 	Live    bool
 	// Tool is the outer call that owned the batch as its begin record named
-	// it ('write', 'edit', 'shell', 'mcp', 'codemode'); "" for a journal
-	// written before the field existed.
+	// it ('write', 'edit', 'shell', 'mcp'); "" for a journal written before
+	// the field existed.
 	Tool     string
 	rows     []JournalRow
 	effects  []JournalEffectRow
@@ -892,10 +892,9 @@ func (u JournalUse) Effects() []JournalEffectRow {
 }
 
 // journalSubject names what left the journal in a receipt's first sentence.
-// It comes from the begin record's outer tool, never from the ops — a codemode
-// live program records op "shell" too and is still a live program. A journal
-// written before the field existed, and a codemode call, keep the older
-// wording.
+// It comes from the begin record's outer tool, never from the ops — a live
+// batch records op "shell" too and is still a live batch. A journal written
+// before the field existed, and an unknown tool name, keep the older wording.
 func (u JournalUse) journalSubject() string {
 	switch u.Tool {
 	case "shell":
@@ -915,8 +914,8 @@ func (u JournalUse) journalSubject() string {
 
 // InterruptedCall names the call a crashed journal belonged to, for the human
 // notice: "an interrupted shell call", "an interrupted write". The counts and
-// verdicts around it are unchanged; a journal without the tool field and a
-// codemode call keep the codemode-era wording.
+// verdicts around it are unchanged; a journal without the tool field keeps the
+// legacy wording.
 func (u JournalUse) InterruptedCall() string { return "an interrupted " + u.journalSubject() }
 
 // Receipt is the one bounded factual tool_result a crashed batch owes the

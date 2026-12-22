@@ -68,6 +68,9 @@ func TestParseArgs(t *testing.T) {
 	if m, _ := o.ResolveMode(yoloCfg); m != "yolo" {
 		t.Fatal("no flag → config yolo decides")
 	}
+	if _, err := parseArgs([]string{"--codemode", "-p", "x"}, nil); err == nil {
+		t.Fatal("--codemode is retired and must be a usage error")
+	}
 	if _, err := parseArgs([]string{"--effort", "med", "-p", "x"}, nil); err == nil {
 		t.Fatal("bad effort is a usage error")
 	}
@@ -90,8 +93,8 @@ func TestHelpListsSurface(t *testing.T) {
 				t.Errorf("%s: usage missing %q", arg, want)
 			}
 		}
-		// The consolidated flag surface: no retired mode flags.
-		for _, gone := range []string{"--plan", "--yolo", "--no-yolo"} {
+		// The consolidated flag surface: no retired flags.
+		for _, gone := range []string{"--plan", "--yolo", "--no-yolo", "--codemode"} {
 			if strings.Contains(out.String(), gone) {
 				t.Errorf("%s: usage still documents %q", arg, gone)
 			}

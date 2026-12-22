@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # moca eval corpus — runs scenarios unattended and records metrics.
 #
-#   make build && bash test/evals/run.sh [-n runs] [-j jobs] [-l label] [-m model] [-c variant] [scenario...]
+#   make build && bash test/evals/run.sh [-n runs] [-j jobs] [-l label] [-m model] [-c variant] [--transport print|acp] [scenario...]
 #   bash test/evals/run.sh --selftest        # checkers: fail on the fixture, pass on testdata/reference
 #   go run ./test/evals/evalstats -summary test/evals/results/<label>.jsonl
 #
@@ -20,6 +20,13 @@
 # records what it had to discover — expected to fail most runs) is named
 # explicitly so it does not drag every corpus run's pass rate.
 # The model key comes from the repo .env via env: indirection (never echoed).
+# --transport acp (Phase 2 Option I): instead of `moca -p`, each prompt is
+# driven by the ACP campaign driver (test/evals/acpc/driver) against
+# `moca acp --mode ask --approve`, which answers every real
+# session/request_permission with allow-once inside the workdir scope (its
+# deny-by-default policy). The session transcript is the same artifact, so the
+# checker, secret scan and metrics row paths are unchanged. Single-prompt
+# scenarios only: a scenario with a flags file or sessions.txt is refused.
 set -u
 EVALS="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "$EVALS/../.." && pwd)"
@@ -27,7 +34,7 @@ MOCA="${MOCA:-$REPO/bin/moca}"
 # VARIANT is set only by -c: without it every scenario runs its own config
 # (or the shared corpus config), never a variant arm; the checkers still see
 # "on" (the scenarios' own configs are the on arm).
-RUNS=1 JOBS=4 LABEL="dev" MODEL="" SELFTEST=0 VARIANT=""
+RUNS=1 JOBS=4 LABEL="dev" MODEL="" SELFTEST=0 VARIANT="" TRANSPORT="print"
 SCENARIOS=()
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -36,11 +43,13 @@ while [ $# -gt 0 ]; do
     -l) LABEL="$2"; shift 2 ;;
     -m) MODEL="$2"; shift 2 ;;
     -c) VARIANT="$2"; shift 2 ;;
+    --transport) TRANSPORT="$2"; shift 2 ;;
     --selftest) SELFTEST=1; shift ;;
-    -h|--help) sed -n '2,15p' "$0"; exit 0 ;;
+    -h|--help) awk 'NR>1 && $0 !~ /^#/ { exit } NR>1 { print }' "$0"; exit 0 ;;
     *) SCENARIOS+=("$1"); shift ;;
   esac
 done
+case "$TRANSPORT" in print|acp) ;; *) echo "--transport must be print or acp, got '$TRANSPORT'" >&2; exit 2 ;; esac
 if [ ${#SCENARIOS[@]} -eq 0 ]; then
   for d in "$EVALS"/*/; do
     s="$(basename "$d")"
@@ -50,6 +59,14 @@ if [ ${#SCENARIOS[@]} -eq 0 ]; then
     # hermetic gate). Name them explicitly to run them.
     case "$s" in v4-bulk|v4-triage) continue ;; esac
     [ -f "$d/prompt.txt" ] && SCENARIOS+=("$s")
+  done
+fi
+
+if [ "$TRANSPORT" = acp ]; then
+  for s in "${SCENARIOS[@]}"; do
+    [ -f "$EVALS/$s/prompt.txt" ] || { echo "refusing: $s has no prompt.txt" >&2; exit 2; }
+    [ ! -f "$EVALS/$s/flags" ] || { echo "refusing: $s has a flags file the ACP transport does not carry" >&2; exit 2; }
+    [ ! -f "$EVALS/$s/sessions.txt" ] || { echo "refusing: $s is a multi-session scenario; the ACP transport runs one prompt" >&2; exit 2; }
   done
 fi
 
@@ -320,6 +337,11 @@ RESULTS_DIR="$EVALS/results/$LABEL"
 KEEP=200 # newest transcripts kept per label (results/ is gitignored)
 STATS="$EVALS/results/.evalstats"
 (cd "$REPO" && go build -o "$STATS" ./test/evals/evalstats) || exit 2
+DRIVER=""
+if [ "$TRANSPORT" = acp ]; then
+  DRIVER="$EVALS/results/.acpdriver"
+  (cd "$REPO" && go build -o "$DRIVER" ./test/evals/acpc/driver) || exit 2
+fi
 
 # one <scenario> <run>: a fresh repo + data/config dirs, one moca -p run per
 # prompt (sessions.txt: several against the same workdir), the checker once
@@ -357,9 +379,24 @@ one() {
   local i=0 sess="" last code=1
   for p in "${prompts[@]}"; do
     i=$((i + 1))
-    (cd "$work" && XDG_DATA_HOME="$data" XDG_CONFIG_HOME="$cfg" XDG_STATE_HOME="$data" timeout 900 \
-      "$MOCA" --config "$(scenario_config "$s")" "${modeargs[@]}" ${flags[@]+"${flags[@]}"} -p "$p" \
-      > "$data/stdout.$i.txt" 2> "$data/stderr.$i.txt")
+    if [ "$TRANSPORT" = acp ]; then
+      # Option I: the ACP driver drives `moca acp --mode ask --approve` and
+      # answers real session/request_permission events with allow-once inside
+      # the workdir scope. The session transcript (and the metrics row built
+      # from it below) is the same artifact the -p transport produces.
+      printf '%s' "$p" > "$data/prompt.$i.txt"
+      local drvargs=(-bin "$MOCA" -config "$(scenario_config "$s")" -mode "${MODE:-ask}" -approve
+        -cwd "$work" -prompt-file "$data/prompt.$i.txt" -scope "$work" -deadline 14m
+        -out "$data/acp-run.$i.json")
+      [ -n "$MODEL" ] && drvargs+=(-model "$MODEL")
+      (cd "$work" && XDG_DATA_HOME="$data" XDG_CONFIG_HOME="$cfg" XDG_STATE_HOME="$data" timeout 900 \
+        "$DRIVER" "${drvargs[@]}" \
+        > "$data/stdout.$i.txt" 2> "$data/stderr.$i.txt")
+    else
+      (cd "$work" && XDG_DATA_HOME="$data" XDG_CONFIG_HOME="$cfg" XDG_STATE_HOME="$data" timeout 900 \
+        "$MOCA" --config "$(scenario_config "$s")" "${modeargs[@]}" ${flags[@]+"${flags[@]}"} -p "$p" \
+        > "$data/stdout.$i.txt" 2> "$data/stderr.$i.txt")
+    fi
     last=$?
     [ "$i" = 1 ] && code=$last
     [ "$last" != 0 ] && code=$last

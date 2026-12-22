@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"os"
 	"reflect"
@@ -26,67 +25,12 @@ type Result struct {
 	IsError bool
 	Summary string
 	Detail  string
-	// CodemodeDisplay is the display-only trace of what the host observed
-	// around one codemode call. It is for the interactive front ends' display
-	// (the TUI's preview row and pager; the ACP card's receipt text), is never
-	// serialized as a field (not into sessions, journals, sidecars or the
-	// model result; the ACP card renders its facts into the card's text
-	// content), and is nil unless the front end asked for it (tui.Run, ACP
-	// sessions) — the model-facing Content/Summary are unchanged by its
-	// presence.
-	CodemodeDisplay *CodemodeDisplay `json:"-"`
 }
 
 type Tool interface {
 	Spec() llm.ToolSpec
 	Run(ctx context.Context, env *Env, input json.RawMessage) Result
 }
-
-// MCPProxy is the call operation the codemode live lane needs from the MCP
-// proxy. The proxy tool satisfies it; a test fake implements only this plus,
-// when it serves discovery, MCPIndex.
-type MCPProxy interface {
-	Run(ctx context.Context, env *Env, input json.RawMessage) Result
-}
-
-// MCPIndex is the proxy's read-only index surface: the codemode guest's
-// tools.mcp.search and tools.mcp.describe. It is the same index read the
-// proxy's action=search/describe performs, so the two surfaces cannot drift;
-// an index read asks no approval question, and a cold start is the manager's
-// own ensure→start handshake (which pauses the active clock through
-// PauseActiveClock).
-type MCPIndex interface {
-	SearchIndex(ctx context.Context, server, query string) ([]MCPHit, error)
-	DescribeIndex(ctx context.Context, server, tool string) (MCPToolInfo, error)
-}
-
-// MCPHit is one structured search hit: the guest-facing shape of the proxy's
-// index entry, with the model-facing rendering left to the direct tool.
-type MCPHit struct {
-	Server      string `json:"server"`
-	Tool        string `json:"tool"`
-	Description string `json:"description"`
-}
-
-// MCPToolInfo is one structured describe result. InputSchema is the tool's
-// published JSON schema, omitted when the server publishes none.
-type MCPToolInfo struct {
-	Server      string          `json:"server"`
-	Tool        string          `json:"tool"`
-	Description string          `json:"description"`
-	InputSchema json.RawMessage `json:"input_schema,omitempty"`
-}
-
-// MCPIndexError is an index read's typed failure. Class is the codemode class
-// (invalid_args for an unknown server or tool, cancelled/timeout for the run's
-// own context, host otherwise) and Message is the manager's own text, never a
-// second vocabulary.
-type MCPIndexError struct {
-	Class   string
-	Message string
-}
-
-func (e *MCPIndexError) Error() string { return e.Message }
 
 type PathChecker interface {
 	Resolve(path string, write bool) (string, error)
@@ -183,120 +127,11 @@ type Asker func(ctx context.Context, q Question) Answer
 // AutoAllow is the yolo-mode Asker: every approval is granted once.
 func AutoAllow(context.Context, Question) Answer { return AllowOnce }
 
-// ActiveClock is the codemode engine's active-work budget as a host callback
-// sees it (§3 of the codemode plan). It is a structural view: the codemode
-// dispatcher installs it in the call context and internal/mcp reads it, so
-// neither package imports the other. Pause suspends the budget for a scoped
-// wait and returns the resume, which the caller must run on every path;
-// Expired reports that the budget itself ran out (not that the caller
-// cancelled).
-type ActiveClock interface {
-	Pause() func()
-	Expired() bool
-}
-
-type activeClockKey struct{}
-
-// WithActiveClock attaches a program's clock to a call context. Only the
-// codemode dispatcher does this, once per host frame.
-func WithActiveClock(ctx context.Context, c ActiveClock) context.Context {
-	return context.WithValue(ctx, activeClockKey{}, c)
-}
-
-// ActiveClockFrom returns the clock the context carries, if any.
-func ActiveClockFrom(ctx context.Context) (ActiveClock, bool) {
-	c, ok := ctx.Value(activeClockKey{}).(ActiveClock)
-	return c, ok
-}
-
-// PauseActiveClock suspends the program's active budget for one scoped window
-// and returns the resume. Outside a codemode host call there is no clock, so
-// the returned function is a no-op: a direct tool use is never budgeted here.
-// This is the seam the MCP manager's cold start handshake uses — it pauses the
-// handshake alone, never a warm cache hit or the remote invocation.
-func PauseActiveClock(ctx context.Context) func() {
-	if c, ok := ActiveClockFrom(ctx); ok {
-		return c.Pause()
-	}
-	return func() {}
-}
-
-// ActiveClockExpired reports that the program's active budget — not the
-// caller's context — ran out, so a nested effect cancelled at that moment is
-// a timeout cause, not a user cancellation.
-func ActiveClockExpired(ctx context.Context) bool {
-	if c, ok := ActiveClockFrom(ctx); ok {
-		return c.Expired()
-	}
-	return false
-}
-
-// MCPFact is one MCP invocation's host fact, reported by the proxy to the
-// codemode live lane through a scoped context hook: the fact the model-facing
-// text cannot carry. Outcome is one of the four effect outcomes below, and
-// Cause is set only for outcome_unknown ("timeout", "cancelled", "transport"
-// or "host").
-type MCPFact struct {
-	Outcome string
-	Cause   string
-}
-
-// The four effect outcomes (also the codemode ledger's vocabulary): one name
-// for one host fact, so the proxy and the ledger cannot drift.
-const (
-	EffectNotStarted = effectNotStarted
-	EffectRefused    = effectRefused
-	EffectCompleted  = effectCompleted
-	EffectUnknown    = effectUnknown
-)
-
-type mcpFactKey struct{}
-
-// WithMCPFact attaches the live lane's sink for one proxy call. The proxy
-// reports exactly once per `call` action; a nil sink reports nowhere.
-func WithMCPFact(ctx context.Context, sink func(MCPFact)) context.Context {
-	return context.WithValue(ctx, mcpFactKey{}, sink)
-}
-
-// ReportMCPFact hands one invocation's fact to the live lane, if it is
-// listening. Outside the codemode live lane this is a no-op: the direct proxy
-// behaves exactly as before.
-func ReportMCPFact(ctx context.Context, f MCPFact) {
-	if sink, ok := ctx.Value(mcpFactKey{}).(func(MCPFact)); ok && sink != nil {
-		sink(f)
-	}
-}
-
-type mcpBeforeDispatchKey struct{}
-
-// WithMCPBeforeDispatch attaches a hook invoked immediately before the MCP
-// proxy dispatches tools/call (after validation, server startup, and user
-// approval). If it returns an error, the proxy refuses without dispatching.
-func WithMCPBeforeDispatch(ctx context.Context, fn func() error) context.Context {
-	return context.WithValue(ctx, mcpBeforeDispatchKey{}, fn)
-}
-
-// MCPBeforeDispatch invokes any pre-dispatch hook attached to ctx.
-func MCPBeforeDispatch(ctx context.Context) error {
-	if fn, ok := ctx.Value(mcpBeforeDispatchKey{}).(func() error); ok && fn != nil {
-		return fn()
-	}
-	return nil
-}
-
 // ApprovablePaths is the optional PathChecker capability behind ask-write
 // roots: a jail may point out a refused write the user can approve (the
 // global prompt templates). permissions.Jail implements it.
 type ApprovablePaths interface {
 	Approvable(path string) (string, bool)
-}
-
-// ReadRoots is the optional PathChecker capability behind the codemode guest's
-// read backend: the canonical paths this session admits for reading beside the
-// workdir (skills, prompts, the overflow dir, the config file). A checker
-// without it leaves the guest workdir-only.
-type ReadRoots interface {
-	ReadRoots() []string
 }
 
 // LearnableCommands is the optional CommandChecker capability behind the
@@ -415,12 +250,6 @@ type Env struct {
 	// (overflow.go); empty SpillDir turns spilling off.
 	SpillDir    string
 	SpillPrefix string
-	// MCP is the session's MCP proxy — the same instance the off-mode `mcp`
-	// tool delegates to. Mode on does not declare that tool; the live codemode
-	// lane reads its index (MCPIndex: tools.mcp.search/describe) and calls
-	// action=call, so the annotations, approvals and the manager's own retry
-	// policy are the direct tool's. Nil when no server is configured.
-	MCP MCPProxy
 	// Trusted, Headless and Mode are the live session view a multi-file stage
 	// reads (never inferred from a non-nil Ask): project trust as the session
 	// was started with it, whether this is a one-shot -p run, and the current
@@ -437,21 +266,11 @@ type Env struct {
 	// running unlocked.
 	Journal         Journal
 	JournalRequired bool
-	// Interrupt is the run's admission barrier (§4.2): "" while new work may
-	// start, or the cause once a steering message or a cancel is queued —
-	// InterruptSteer or InterruptCancel. The codemode tool checks it at every
-	// nested admission (each capability call and each batch element, through
-	// the engine), before the aggregate file question, after the answer and
-	// before each file commit, and before applying a returned program. The
-	// agent installs it for a mode-on run; nil (off mode, hand-built Envs)
-	// admits everything, so off scheduling is unchanged.
-	Interrupt func() string
 	// Effect is the persisted outer call identity the agent binds before
 	// Registry.Run (session header entry + tool_use entry id + ordinal). The
-	// agent sets it for every journaled mutating call — mode on's outer
-	// codemode call and off's write/edit/shell/mcp — and leaves it empty for a
-	// read-only direct call or when no journal could anchor the call. The live
-	// codemode lane and the direct effect tools refuse an effect they cannot
+	// agent sets it for every journaled mutating call — write/edit/shell/mcp —
+	// and leaves it empty for a read-only direct call or when no journal could
+	// anchor the call. The direct effect tools refuse an effect they cannot
 	// identify.
 	Effect EffectIdentity
 	// effectCall is the identity Registry.Run bound for the call in flight and
@@ -552,17 +371,6 @@ type Env struct {
 	skillRefused    bool
 	skillWrote      bool
 	internalRefusal bool
-	// CaptureCodemodeDisplay asks Registry.Run to build a display trace for
-	// a codemode call. It is off by default and set only by the interactive
-	// front ends (the TUI and ACP sessions): -p, `moca execute` and the trust
-	// prompt leave it off, so a trace can never widen disclosure where nobody
-	// renders it.
-	CaptureCodemodeDisplay bool
-	// codemodeDisplay is the collector bound for the call in flight (the same
-	// per-call lifecycle as effectCall): Registry.Run creates it, the
-	// dispatcher and the lanes append what they observe, and it is cleared
-	// when the call returns.
-	codemodeDisplay *CodemodeDisplay
 }
 
 // SkillLearning reports whether this session may learn: a VALIDATING guard is
@@ -606,52 +414,14 @@ func (e *Env) nextEffect() (EffectIdentity, bool) {
 func (e *Env) NextEffect() (EffectIdentity, bool) { return e.nextEffect() }
 
 // recordExecuted appends one shell call's segments to the run's own executed
-// evidence. Registry.Run does it for a direct call; the live lane does it for a
-// nested command that actually started, so the command-claim rule sees what the
-// session ran and a refusal never becomes evidence.
+// evidence. Registry.Run does it for a direct call that actually ran, so the
+// command-claim rule sees what the session ran and a refusal never becomes
+// evidence.
 func recordExecuted(env *Env, call llm.ToolCall) {
 	env.Executed = append(env.Executed, ExecutedFromCall(call)...)
 	if len(env.Executed) > executedCap {
 		env.Executed = env.Executed[:executedCap]
 	}
-}
-
-// The run's admission barrier's two causes (§4.2). A queued user message and a
-// cancellation both stop new work, but they are not the same fact: the first is
-// followed by the user's own text, the second ends the run.
-const (
-	InterruptSteer  = "steer"
-	InterruptCancel = "cancel"
-)
-
-// Interrupted is the barrier's cause for this call, or "": the run's queued
-// steering first (the agent's latch), then a cancelled context. Every host-side
-// admission point reads the same function, so the program and its file batch
-// can never disagree about whether the run is still admitting work.
-func Interrupted(ctx context.Context, env *Env) string {
-	if env != nil && env.Interrupt != nil {
-		if cause := env.Interrupt(); cause != "" {
-			return cause
-		}
-	}
-	// A program whose own active budget expired is timed out, not steered away:
-	// the deadline keeps its own cause (and its live effect stays
-	// outcome_unknown/cause-timeout) instead of being misreported as a
-	// cancellation.
-	if ctx != nil && ctx.Err() != nil && !ActiveClockExpired(ctx) {
-		return InterruptCancel
-	}
-	return ""
-}
-
-// InterruptedResult is the one factual result a call that never started owes
-// its provider: it names the cause and says nothing ran. A skipped sibling is
-// never silence — every outer tool_use keeps exactly one result (§4.2).
-func InterruptedResult(cause string) Result {
-	if cause == InterruptCancel {
-		return Result{IsError: true, Content: "not executed: the run was cancelled before this call was dispatched; nothing ran and this call will not be retried"}
-	}
-	return Result{IsError: true, Content: "not executed: a queued user message arrived before this call was dispatched, so no new work was started; the message is delivered after this batch's results"}
 }
 
 type Registry struct {
@@ -697,23 +467,8 @@ func (r *Registry) Run(ctx context.Context, env *Env, call llm.ToolCall) Result 
 	// is the agent's, the inner sequence is the registry's.
 	env.bindEffectCall()
 	defer env.clearEffectCall()
-	// The display trace is one collector per outer codemode call, created here
-	// because this is the one layer that sees every return path — normal,
-	// error, stop, panic (runRecovered) and a session-repair result. A call
-	// rejected before dispatch (unknown tool, invalid JSON) returns above and
-	// gets no record, never an empty successful one.
-	var display *CodemodeDisplay
-	if call.Name == "codemode" && env.CaptureCodemodeDisplay {
-		display = &CodemodeDisplay{}
-		env.codemodeDisplay = display
-		defer func() { env.codemodeDisplay = nil }()
-	}
 	start := time.Now()
 	res := runRecovered(ctx, t, env, call)
-	if display != nil {
-		display.Elapsed = time.Since(start)
-		res.CodemodeDisplay = display
-	}
 	// A shell call that ran is evidence for the command-claim rule. A refusal
 	// (permission, guard, plan-mode) proves nothing about the command and must
 	// not count — the model may not cite what it was not allowed to run.
@@ -727,7 +482,7 @@ func (r *Registry) Run(ctx context.Context, env *Env, call llm.ToolCall) Result 
 	}
 	if res.IsError {
 		rh := trackFailure(env, call.Name, call.Input, res.Content)
-		res = appendHint(res, call.Name, rh)
+		res = appendHint(res, rh)
 		if env.SkillLearning() && !env.skillRefused && !env.internalRefusal &&
 			(rh != "" || strings.HasPrefix(res.Content, "refused:")) { // both branches guarded (H2)
 			env.SkillHintArmed = true
@@ -749,41 +504,30 @@ func (r *Registry) Run(ctx context.Context, env *Env, call llm.ToolCall) Result 
 		}
 	}
 	if h := investigationHint(env); h != "" {
-		res = appendHint(res, call.Name, h)
+		res = appendHint(res, h)
 	}
 	if h := skillHint(env, call, res); h != "" {
-		res = appendHint(res, call.Name, h)
+		res = appendHint(res, h)
 	}
 	return res
 }
 
-// appendHint adds one hint to a tool result. Every ordinary tool renders
-// plain text, so the hint follows as prose; the codemode receipt is JSON by
-// contract — the model parses it — so the hint rides in a "hint" field rather
-// than making the object unparseable. Hint strings carry their own leading
-// newline (or are codemode fields), so the legacy append is raw.
-func appendHint(res Result, toolName, hint string) Result {
-	return appendNotice(res, toolName, "hint", hint, false)
+// appendHint adds one hint to a tool result. Every tool renders plain text,
+// so the hint follows as prose. Hint strings carry their own leading newline,
+// so the legacy append is raw.
+func appendHint(res Result, hint string) Result {
+	return appendNotice(res, hint, false)
 }
 
 // AppendNotice attaches one factual bracketed notice (meter, subdir hint, …)
-// to a tool result. Ordinary tools get "\n" + notice; codemode's JSON receipt
-// carries it as a field keyed by key so the object stays parseable.
-func AppendNotice(res Result, toolName, key, notice string) Result {
-	return appendNotice(res, toolName, key, notice, true)
+// to a tool result, after a newline.
+func AppendNotice(res Result, notice string) Result {
+	return appendNotice(res, notice, true)
 }
 
-func appendNotice(res Result, toolName, key, notice string, newline bool) Result {
+func appendNotice(res Result, notice string, newline bool) Result {
 	if notice == "" {
 		return res
-	}
-	if toolName == "codemode" && strings.HasPrefix(strings.TrimSpace(res.Content), "{") {
-		if b, err := json.Marshal(strings.TrimSpace(notice)); err == nil {
-			if out, ok := insertJSONField(res.Content, key, b); ok {
-				res.Content = out
-				return res
-			}
-		}
 	}
 	if newline {
 		res.Content += "\n" + notice
@@ -791,81 +535,6 @@ func appendNotice(res Result, toolName, key, notice string, newline bool) Result
 		res.Content += notice
 	}
 	return res
-}
-
-// insertJSONField sets one member of a JSON object while keeping the existing
-// member order. The codemode envelope depends on that order: Value is the last
-// field on purpose so a head-capped view keeps the metadata first. A
-// map[string]json.RawMessage round-trip cannot be used here — encoding/json
-// sorts map keys, which moved "version" behind "value" on every metered call.
-// An object that carries "value" keeps it last even when the new member is
-// inserted.
-func insertJSONField(content, key string, value json.RawMessage) (string, bool) {
-	dec := json.NewDecoder(strings.NewReader(content))
-	tok, err := dec.Token()
-	if err != nil || tok != json.Delim('{') {
-		return "", false
-	}
-	type member struct {
-		key string
-		raw json.RawMessage
-	}
-	var members []member
-	replaced := false
-	for dec.More() {
-		kt, err := dec.Token()
-		if err != nil {
-			return "", false
-		}
-		k, ok := kt.(string)
-		if !ok {
-			return "", false
-		}
-		var raw json.RawMessage
-		if err := dec.Decode(&raw); err != nil {
-			return "", false
-		}
-		if k == key {
-			raw = value
-			replaced = true
-		}
-		members = append(members, member{k, raw})
-	}
-	if _, err := dec.Token(); err != nil { // the closing '}'
-		return "", false
-	}
-	if _, err := dec.Token(); err != io.EOF { // trailing data: not one object
-		return "", false
-	}
-	if !replaced {
-		members = append(members, member{key, value})
-	}
-	if key != "value" {
-		for i := 0; i < len(members)-1; i++ {
-			if members[i].key == "value" {
-				v := members[i]
-				copy(members[i:], members[i+1:])
-				members[len(members)-1] = v
-				break
-			}
-		}
-	}
-	var b strings.Builder
-	b.WriteByte('{')
-	for i, m := range members {
-		if i > 0 {
-			b.WriteByte(',')
-		}
-		kb, err := json.Marshal(m.key)
-		if err != nil {
-			return "", false
-		}
-		b.Write(kb)
-		b.WriteByte(':')
-		b.Write(m.raw)
-	}
-	b.WriteByte('}')
-	return b.String(), true
 }
 
 // runRecovered runs one tool call, turning a panic inside the tool into an

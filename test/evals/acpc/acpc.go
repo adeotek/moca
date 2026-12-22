@@ -1,6 +1,6 @@
 // Package acpc is a reusable ACP (Agent Client Protocol) client over stdio.
 //
-// It is the campaign-driver half of the codemode v4 rehearsal: a child
+// It is the driver half of the ACP rehearsal gate (`test/evals/acpc`): a child
 // `moca acp` process on pipes, JSON-RPC 2.0 on newline-delimited stdin/stdout,
 // a decision callback for session/request_permission, a JSONL transcript of
 // every frame, and a deadline on every call. It is deliberately not

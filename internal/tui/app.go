@@ -1777,7 +1777,7 @@ func (m *model) handleAgent(e agent.Event) tea.Cmd {
 		return m.flushThinking()
 	case agent.ToolEnd:
 		m.toolBusy, m.toolArg = "", ""
-		it := m.items.AddTool(e.Call, e.Result, m.width)
+		it := m.items.AddTool(e.Call, e.Result)
 		m.refreshStatus()
 		item := m.printItem(it.Line, e.Result.IsError)
 		if e.Call.Name == "edit" && !e.Result.IsError {
@@ -2251,10 +2251,6 @@ func Run(ctx context.Context, o AppOptions) error {
 	pipe := newEventPipe()
 	o.Start.Emit = pipe.emit
 	o.Start.Ask = newAsker(func(msg tea.Msg) { p.Send(msg) })
-	// The display-only codemode trace is an interactive-session feature: /clear
-	// and /resume inherit the flag through m.start, and no other front end sets
-	// it.
-	o.Start.CaptureCodemodeDisplay = true
 	var a *agent.Agent
 	var err error
 	switch {

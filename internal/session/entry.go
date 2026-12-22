@@ -33,6 +33,10 @@ const (
 	// request, and its Model names what produced it. It never carries
 	// reviewer text into the conversation.
 	TypeGoalReview = "goal_review"
+	// TypeCodemodeToggle is the retired codemode runtime toggle's entry type:
+	// decode tolerance only (a legacy session keeps its ignored toggle rows,
+	// and resume accepts such a transcript as a pre-upgrade 8-tool session).
+	TypeCodemodeToggle = "codemode_toggle"
 )
 
 const (
@@ -55,12 +59,11 @@ type Header struct {
 	// stored prompt, whose text embeds an absolute path (a moved repo or a
 	// changed symlink layout would make the probe lie) — M7.
 	SelfManagedSkills bool `json:"selfManagedSkills,omitempty"`
-	// CodemodeSurface is the frozen codemode surface this session started
-	// with ("exclusive-surface/1" once the mode is on; absent for off, and
-	// absent in every header this build writes). Resume compares it with the
-	// current build's surface before opening the registry, so a session whose
-	// stored prompt promised tools this build does not declare is refused
-	// rather than silently degraded (§10.6).
+	// CodemodeSurface is the retired codemode surface a legacy session started
+	// with ("exclusive-surface/1", "mixed-stage-surface/1"; absent for the
+	// ordinary 8-tool surface). Decode-only: resume accepts "" and refuses any
+	// recorded surface rather than running a session whose stored prompt
+	// promised tools this build does not declare (§10.6).
 	CodemodeSurface string `json:"codemodeSurface,omitempty"`
 	// SpillDir is the session-scoped overflow directory admitted to the jail.
 	// It is chosen before the header and reused on resume; old headers have
@@ -72,6 +75,12 @@ type PermissionMode struct {
 	Yolo bool   `json:"yolo"`
 	Plan bool   `json:"plan,omitempty"`
 	Mode string `json:"mode,omitempty"` // empty = the legacy yolo flag only
+}
+
+// CodemodeToggle is the retired runtime toggle's payload: kept so a legacy
+// codemode_toggle entry decodes (and is ignored) instead of failing the read.
+type CodemodeToggle struct {
+	On bool `json:"on"`
 }
 
 type ToolUse struct {
@@ -226,6 +235,9 @@ type Entry struct {
 	Elision        *Elision        `json:"elision,omitempty"`
 	Trim           *Trim           `json:"trim,omitempty"`
 	Goal           *Goal           `json:"goal,omitempty"`
+	// CodemodeToggle is a legacy codemode_toggle entry's payload: metadata
+	// only, never wire content, and ignored by this build.
+	CodemodeToggle *CodemodeToggle `json:"codemodeToggle,omitempty"`
 	// GoalID ties a user message to a goal (v0.8.0): metadata only, never
 	// wire content. The goal envelopes a request renders for the entry are
 	// selected from GoalID + Nudge; the objective itself comes from the

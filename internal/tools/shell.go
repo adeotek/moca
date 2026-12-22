@@ -130,15 +130,16 @@ func approve(ctx context.Context, env *Env, need, every []string, command string
 	}
 }
 
-// ShellBeforeDispatch is the live lane's pre-dispatch barrier: it records the
-// effect's content-free intent and returns an error to refuse dispatch. It runs
-// after every policy decision and immediately before the process starts, so a
-// refusal here means nothing ran. The direct tool passes nil and is unchanged.
+// ShellBeforeDispatch is the shell tool's pre-dispatch barrier: it records the
+// effect's content-free journal intent and returns an error to refuse
+// dispatch. It runs after every policy decision and immediately before the
+// process starts, so a refusal here means nothing ran. Tests and the plain
+// helper calls pass nil.
 type ShellBeforeDispatch func() error
 
-// shellRun is one shell invocation's full record: the ordinary Result (which is
-// exactly what the direct tool returns) plus the host facts the live lane needs
-// to settle an effect row without parsing model-facing text.
+// shellRun is one shell invocation's full record: the ordinary Result plus the
+// host facts the journal needs to settle an effect outcome without parsing
+// model-facing text.
 type shellRun struct {
 	Result
 	Started  bool // the process actually started
@@ -152,6 +153,30 @@ type shellRun struct {
 	// said no) or "" (the call was admitted; Started says whether the process
 	// actually started).
 	Class string
+}
+
+// settleShell maps the shell tool's host facts to an effect outcome. A
+// nonzero exit still COMPLETED: the command ran, and the ordinary result says
+// its exit status. Only an effect that started and did not settle is unknown.
+func settleShell(rep shellRun) (outcome, cause string) {
+	switch {
+	case rep.Started:
+		if rep.Err == nil && !rep.TimedOut {
+			return EffectCompleted, ""
+		}
+		switch {
+		case rep.TimedOut || errors.Is(rep.CtxErr, context.DeadlineExceeded):
+			return EffectUnknown, "timeout"
+		case errors.Is(rep.CtxErr, context.Canceled):
+			return EffectUnknown, "cancelled"
+		default:
+			return EffectUnknown, "host"
+		}
+	case rep.Class == "refused":
+		return EffectRefused, ""
+	default:
+		return EffectNotStarted, ""
+	}
 }
 
 // Run is one direct shell call. A mutating direct call is journaled in every
@@ -183,7 +208,7 @@ func (shellTool) Run(ctx context.Context, env *Env, input json.RawMessage) Resul
 		return nil
 	})
 	if begun {
-		outcome, cause := settleShell(ctx, rep)
+		outcome, cause := settleShell(rep)
 		if err := env.Journal.EffectOutcome(JournalEffect{Seq: id.Seq, Op: "shell"}, outcome, cause); err != nil {
 			slog.Debug("shell: effect outcome could not be journaled; a resume reports it unknown", "seq", id.Seq, "err", err)
 		}
@@ -191,10 +216,10 @@ func (shellTool) Run(ctx context.Context, env *Env, input json.RawMessage) Resul
 	return rep.Result
 }
 
-// run is the whole ordinary shell tool. before is the live lane's journal
-// barrier; every other caller (the direct tool, plan mode, tests) passes nil,
-// so the policy ladder, guards, deadlines, output handling and verification
-// accounting are the same code for both paths.
+// run is the whole ordinary shell tool. before is the journal barrier; a
+// caller without a journal passes nil, so the policy ladder, guards, deadlines,
+// output handling and verification accounting are the same code for both
+// paths.
 func (shellTool) run(ctx context.Context, env *Env, input json.RawMessage, before ShellBeforeDispatch) shellRun {
 	var a struct {
 		Command string `json:"command"`
@@ -247,7 +272,7 @@ func (shellTool) run(ctx context.Context, env *Env, input json.RawMessage, befor
 	if err := approve(ctx, env, need, every, a.Command); err != nil {
 		return shellRun{Result: errorf("%v", err), Class: "refused"}
 	}
-	// Everything that can refuse has refused. The live lane records its
+	// Everything that can refuse has refused. The journal records its
 	// content-free intent here, before the process exists; an error refuses
 	// dispatch rather than running an unrecorded effect.
 	if before != nil {
@@ -255,12 +280,6 @@ func (shellTool) run(ctx context.Context, env *Env, input json.RawMessage, befor
 			return shellRun{Result: errorf("refused: %v", err), Class: "refused"}
 		}
 	}
-	// The program's active clock measures the script, not the wall time of a
-	// serial shell command it awaits: suspend it for the shell call (the
-	// command's own timeout still bounds it). A codemode-live shell is exempt
-	// from the active deadline; a direct tool use has no clock to pause.
-	resume := PauseActiveClock(ctx)
-	defer resume()
 	out, err := RunShell(ctx, env.Root, env.ShellEnv, a.Command, time.Duration(timeout)*time.Second)
 	rep := shellRun{Started: out.Started, ExitCode: out.ExitCode, TimedOut: out.TimedOut,
 		Output: out.Output, CtxErr: ctx.Err(), Err: err}

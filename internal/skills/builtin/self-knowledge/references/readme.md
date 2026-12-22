@@ -19,7 +19,7 @@ moca is a coding agent for the terminal, inspired by Claude Code, OpenCode and P
 
 ### Why not OpenCode or Pi?
 
-Accuracy on the same model is no longer the gap it was in moca's early betas: on the [2026-12-17 Terminal-Bench 2.0 comparison](https://github.com/adeotek/coding-agent-bench/blob/main/docs/bench-2026-12-17-codemode-comparison.md) (25 scoreable cells × 3 attempts on `opencode-go/deepseek-v4.1-flash`), **moca v0.9.2** solved **81.3%** (`codemode` off, 95% CI 66.7–93.3%) and **85.3%** (`codemode` on, 70.7–96.0%) against **OpenCode 2.5.1** (**84.0%**, 73.3–93.3%) and **Pi 1.10.0** (**78.7%**, 64.0–92.0%), all within 1.6–1.8 min median agent time — every pairwise CI crosses zero, so none of the three separates on solve rate or speed at this power.
+Accuracy on the same model is no longer the gap it was in moca's early betas: on the [2026-12-17 Terminal-Bench 2.0 comparison](https://github.com/adeotek/coding-agent-bench/blob/main/docs/bench-2026-12-17-codemode-comparison.md) (25 scoreable cells × 3 attempts on `opencode-go/deepseek-v4.1-flash`), **moca v0.9.2** solved **81.3%** (95% CI 66.7–93.3%; the report also carries a since-removed experimental `codemode` arm) against **OpenCode 2.5.1** (**84.0%**, 73.3–93.3%) and **Pi 1.10.0** (**78.7%**, 64.0–92.0%), all within 1.6–1.8 min median agent time — every pairwise CI crosses zero, so none of the three separates on solve rate or speed at this power.
 
 Each of the others still has real reasons to pick it: **OpenCode** emits 0.30× as many output tokens (the one token ratio that separated, 333 k total/solved vs moca's 374 k) alongside a wider feature surface; **Pi** was leanest per solved task (312 k tokens / $0.0135 vs moca's 374 k / $0.0145, within CI) with a plugin/extension model. And if you want subagents, hooks, LSP, voice or image tools, those are [explicit non-goals](#non-goals-v1-probably-forever) here. moca's case is the shape of the thing — one static binary with no runtime, eight tools whose schemas do not change under you, ~200 tokens of MCP no matter how many servers you have, skills that migrate unchanged, sessions you can read, and a codebase you can read in an afternoon — without giving up accuracy to get it. Earlier runs, losses included (plus the local `ollama/qwen4:35b-a3b` arm at 52.0% and 15.0 min median), are in [BENCHMARKS.md](docs/BENCHMARKS.md) and the [full report](https://github.com/adeotek/coding-agent-bench/blob/main/docs/bench-2026-12-17-codemode-comparison.md).
 
@@ -61,7 +61,7 @@ moca config sample    # print a complete, commented user config (every option, d
 moca config check     # validate your config and the project's .moca/config.jsonc, listing every issue
 ```
 
-`context.meter` (default on) appends a per-batch `[meter: …]` runtime line to the last tool result; `"context": { "meter": false }` disables it. Opt-in run ceilings `context.maxInputTokens` and `context.maxWallSeconds` (default 0/off) wrap a run up cleanly at the batch boundary and exit 3 in `-p`. `context.cacheKeepaliveSeconds` (default 240 s; 0 disables) keeps an Anthropic prompt cache warm during long `shell`/`codemode` calls. `moca config sample` is the full reference: copy it to `~/.config/moca/config.jsonc` and edit — the active values are the built-in defaults, so an unchanged copy behaves identically. `moca config check` reports unknown keys, malformed JSONC, rule syntax and `line:col` for each issue (exit 2 when there are any); the project file is only read for a trusted workdir and says so when it isn't.
+`context.meter` (default on) appends a per-batch `[meter: …]` runtime line to the last tool result; `"context": { "meter": false }` disables it. Opt-in run ceilings `context.maxInputTokens` and `context.maxWallSeconds` (default 0/off) wrap a run up cleanly at the batch boundary and exit 3 in `-p`. `context.cacheKeepaliveSeconds` (default 240 s; 0 disables) keeps an Anthropic prompt cache warm during long `shell` calls. `moca config sample` is the full reference: copy it to `~/.config/moca/config.jsonc` and edit — the active values are the built-in defaults, so an unchanged copy behaves identically. `moca config check` reports unknown keys, malformed JSONC, rule syntax and `line:col` for each issue (exit 2 when there are any); the project file is only read for a trusted workdir and says so when it isn't.
 
 Each version extracts its built-in skills to its own directory under `~/.local/share/moca/builtin-skills/` and keeps the older ones, so a moca still running from the previous version is not pulled out from under. Once nothing older is running, `moca prune` removes every one but the current version's (`moca prune --dry-run` lists them first); sessions, snapshots, history and your config are never touched.
 
@@ -106,7 +106,7 @@ Optional TUI knobs: `"tui": { "notify": "osc9" }` (`osc9` · `bell` · `off`) �
 
 Web search is keyless by default; to switch engines or lift tavily's rate limit: `"web": { "search": { "provider": "tavily", "apiKey": "env:TAVILY_API_KEY" } }` — `tavily` (default) or `exa` (a key is required). Fetching pages needs no config.
 
-`"codemode": { "mode": "on" }` — **experimental** (see [codemode](#codemode-experimental)). Swaps the tool surface for one `codemode` tool the model drives with a JavaScript program: read tools inside the script, edits staged and applied only after the program returns. Measured 26% fewer tokens per solved task on a 97-file change and **25% more on small read tasks** — enable it for bulk work, not as a default.
+`codemode` was removed (2026-12): the Wasm engine, the ninth tool and its config key are gone, and a config that still carries a `"codemode"` block is rejected by strict decoding with a hint to remove it. The eight frozen tools are the whole surface; the always-on changeset journal for direct `write`/`edit`/`shell`/`mcp` is described in [SPECS §4](docs/specs/SPECS.md).
 
 Secrets never appear as literals: `apiKey` is an optional `env:VAR` reference — or drop it and store the credential with `/login` (TUI) / `moca login` below. A stored key wins over the env reference.
 
@@ -171,7 +171,7 @@ No API key and no model list: moca asks the server (`/api/tags`, `/api/show`) wh
 
 VS Code (any ACP client extension) and Paseo take the same command line: `moca acp`. Optional flags apply to every session the editor opens: `--model provider/model`, `--effort <level>`, `--mode ask|auto|yolo|plan` (the legacy `default` is accepted as `ask`), `--approve` / `--no-approve`. By default a folder you already answered in moca's TUI trust prompt keeps that answer; any other folder the editor opens is trusted (project rules, AGENTS.md, project skills/prompts and project MCP servers apply).
 
-What you get: streamed replies and thinking, tool calls with diffs, codemode receipts, approval prompts, cancel, the permission-mode picker, the model and effort pickers, your prompt templates and skills in the `/` menu, session titles, context-usage and compaction info, warnings as notices (where the editor supports them), and session history: reopen, resume, close and delete past moca sessions of the folder. Not supported: images, editor-provided MCP servers (configure them in moca), and TUI-only commands (`/compact`, `/undo`, …).
+What you get: streamed replies and thinking, tool calls with diffs, approval prompts, cancel, the permission-mode picker, the model and effort pickers, your prompt templates and skills in the `/` menu, session titles, context-usage and compaction info, warnings as notices (where the editor supports them), and session history: reopen, resume, close and delete past moca sessions of the folder. Not supported: images, editor-provided MCP servers (configure them in moca), and TUI-only commands (`/compact`, `/undo`, …).
 
 ## Debugging / logs
 
@@ -249,6 +249,8 @@ moca --continue                 # resume the latest session of this directory (o
 
 Sessions are append-only files under `~/.local/share/moca/sessions/`, keyed by working directory — a TUI session is written on its first prompt, so opening moca and quitting (or only switching model or mode) leaves nothing behind: `--continue` reopens this directory's latest, `--resume <id8>` any of its sessions and `--resume last` its newest (a session resumes only from the directory it started in), and `/sessions` lists, switches or deletes them in the TUI.
 
+**Crash safety.** Every mutating tool call — `write`, `edit`, `shell`, `mcp` — is journaled before it takes effect (a sidecar beside the session transcript, with a verified cross-process lock). A crash mid-call is reconciled on the next `--resume`/`--continue` into a factual receipt — what completed, what is unknown, what never started — and nothing is re-executed or guessed. A shell call's process tree is contained on Windows (a job object) and killed on cancel/timeout on Unix, though a `kill -9` of moca itself still orphans children there. The full contract is [SPECS §4](docs/specs/SPECS.md).
+
 **TUI keys**
 
 | Key | Action |
@@ -258,7 +260,7 @@ Sessions are append-only files under `~/.local/share/moca/sessions/`, keyed by w
 | `esc` | interrupt the run (or a running `!cmd` / `/compact`) |
 | `ctrl+o` | pager on the latest item (full tool output / diff), or on the full command of a pending approval |
 | `alt+t` | pager on the latest thinking block (the whole reasoning chain) |
-| `[` / `]` | step to the previous/next numbered item in the pager (codemode receipt, thinking block, diff…) |
+| `[` / `]` | step to the previous/next numbered item in the pager (thinking block, shell output, diff…) |
 | `ctrl+/` (`ctrl+_`) | key-reference overlay — searchable; `/help` opens the same alt-screen overlay with commands, skills and keys |
 | `ctrl+v` | paste the clipboard at the cursor (a long paste becomes a chip) |
 | `alt+p` | paste chips (large pastes collapsed, buffer intact) |
@@ -279,70 +281,6 @@ Prompt templates (`~/.config/moca/prompts/<name>.md` becomes `/name`) and skills
 **`/goal <objective>`** keeps the session working toward one objective, judged by an evidence-only reviewer that reads tool results, tests and files — never the agent's claims. It runs in bounded rounds (8 continuations, 2 consecutive no-tool rounds) and pauses honestly on errors, cancellation, the step limit or a reviewer failure; the reviewer is one cheap call on the configured `model`, with room for a reasoning route's thinking and one retry if its answer is cut off. `/goal` alone prints the state and the spend, `/goal pause` stops the next round without killing the current turn (`esc` cancels), `/goal resume` starts a fresh budget and `/goal clear` removes it. Plan mode is refused for a start and a resume (its write confinement could never evidence the objective) and pauses an active goal on its next run. TUI only.
 
 **`/plan <request>`** (or `--mode plan`) turns a run into plan mode: the agent reads (shell, web and MCP stay available for investigation under their normal permission rules), writes an implementation plan to `docs/plans/`, and `write`/`edit` reach nothing else — the plan file is the only file those two tools may touch. The shell tool's redirect, `tee` and `time -o` targets are confined to the same zone (a target outside `docs/plans/*.md` is refused before the command runs), while the commands themselves keep their ordinary permission rules: plan mode is a write confinement, not a sandbox — a program that opens files is still only as guarded as the ladder. On Windows the shell analyser is a best-effort word model with no redirect model, so the shell side applies on Unix; there `write`/`edit` alone carry the confinement.
-
-## codemode (experimental)
-
-Off by default. `"codemode": { "mode": "on" }` in the user config (user-level only — a project's
-`.moca/config.jsonc` cannot enable it, and a session saved with it cannot be resumed without it).
-
-The model sees exactly two tools: `codemode` and `web`. Everything else — `read`, `search`, `ls`,
-`shell`, `mcp` and the staged `tools.stageWrite`/`tools.stageEdit` methods — is reachable only from
-inside the program, so one turn's work is one program instead of a long ladder of direct calls (the
-measured saving is on bulk workloads; a small read-only join measured slower — see the experiment
-note below). `write` and `edit` are not guest methods: a program stages bytes with `stageWrite` and
-`stageEdit`, and the host applies them through the ordinary guarded write path after the program
-returns.
-
-```js
-const found = await tools.search({ pattern: "image: v1", path: "services", glob: "service.yaml" });
-for (const f of found.hits.map(h => h.path)) {
-  const doc = await tools.read({ path: f });
-  tools.stageEdit({ path: f, old_string: "image: v1", new_string: "image: v2" });
-}
-log(`staged ${found.total} matches in ${found.hits.length} files`);   // applied when the program returns
-```
-
-`tools.search` answers with a `{total, complete, hits:[{path, line?, text?}], reasons?}` record — the
-pattern is a content regex, `glob` is the filename filter, and `hits` is the array to iterate.
-
-Two lanes, chosen by the program: `stage` (the default) stages writes into an overlay and applies them
-once, after a successful return; `live` runs `tools.shell` and `tools.mcp.call` serially through the
-ordinary tools, with the ordinary approvals. Staged bytes are only written by the ordinary guarded
-write path, so snapshots, `/undo`, plan rules and the skill guard all still apply. A batch of more than
-one target asks **one** question for the whole manifest, and every landed file is journaled before it is
-written, so a crash is a recorded fact rather than a guess.
-
-Each call lands in the transcript as one numbered receipt — a one-row summary and a pager body with
-the full call detail you can open and search — and the receipt is rebuilt (without the live
-detail) when you resume the session. In `moca acp` the tool-call card carries the same receipt;
-a session reopened by the editor falls back to the result envelope. The receipt is host-observed
-facts only: the program's tool result is what the guest returned, so the display trace never enters
-the model's prompt or the session file — it is memory-only, and the receipt is rebuilt from the
-persisted envelope.
-
-**Measured** (2026-12, 336 sessions, $6.66, both arms identical except the switch, 70–98 runs per arm
-per scenario):
-
-| task | tokens per solved task, on vs off |
-|---|---|
-| 97-file bulk change | **0.74** [0.66, 0.83] — 26% cheaper, pinned |
-| small read-only join | **1.25** [1.14, 1.38] — 25% dearer, established |
-
-Read that as the design constraint, not a footnote: a program pays for itself when it replaces many
-calls and costs more when it is larger than the work. On general tasks (the
-[2026-12-17 Terminal-Bench 2.0 comparison](https://github.com/adeotek/coding-agent-bench/blob/main/docs/bench-2026-12-17-codemode-comparison.md),
-25 scoreable cells × 3 attempts on `opencode-go/deepseek-v4.1-flash`), `codemode` on vs off showed no
-measurable difference in solve rate (85.3% vs 81.3%, 95% CI −1.3…+9.4, McNemar p = 0.50) or speed
-(1.8 vs 1.7 min median), with ~19% more total tokens on the pooled run (CI 0.95–1.42; output tokens
-1.13×, CI 1.04–1.28). That is why the switch stays opt-in and why the "faster" claim carries a
-workload.
-
-Known limits: the journal covers every mutating tool — `write`, `edit`, `shell`, `mcp` — in every
-mode, but it reconciles a crash after the fact rather than making a batch atomic; a shell call's
-process tree is contained on Windows (a job object) and killed on cancel/timeout on Unix, but a
-`kill -9` of moca itself still orphans children there. The full contract — measurement, decisions,
-limitations and the native Windows verification — is
-[docs/specs/codemode.md](docs/specs/codemode.md).
 
 ## Extend
 
@@ -461,7 +399,7 @@ make vet            # go vet ./... + gofmt -l . (both must be clean — the CI g
 make release        # six cross-compiled binaries in dist/ (linux, darwin, windows × amd64/arm64)
 ```
 
-`make` falls back to `mise x go -- go` when `go` is not on the PATH; with mise, the same targets run as `mise run build|test|vet|fmt|release|clean`. Seven scripted harnesses sit beside the unit suites. Five are hermetic (no key, no network) and drive the built binary, so `make build` first: **skillgate** (`bash test/skillgate/run.sh` — the self-managed project skills contract end to end, 17 legs, including the write guard and its refusals), **goalgate** (`bash test/goalgate/run.sh` — `/goal` in tmux: work → continue → complete, pause, resume, crash recovery), **acpgate** (`bash test/acpgate/run.sh` — `moca acp` over stdio: a text turn, an approval, cancel, replay, close), **contextgate** (`bash test/contextgate/run.sh` — a growing read history against the 80% estimated-input ceiling: every work request measured independently, at least one compaction summary, the run complete, the provider key un-leaked), and **tuigate** (`bash test/tuigate/run.sh` — the TUI in tmux against a scripted provider: codemode receipts, `[`/`]` item navigation, the `Ctrl+/` and `/help` key reference, a resume, and the codemode-off rows). Two spend real model calls from the repo `.env` (also build first): the **eval corpus** (`bash test/evals/run.sh -n 3 -l <label>` — sixteen scenarios with per-run metrics recorded under `test/evals/results/`, baseline in `test/evals/BASELINE.md`; `bash test/evals/run.sh --selftest` checks every checker with no model at all) and the **ship gate** (`bash test/shipgate/run.sh` — §14, a real bug behind a failing test fixed end to end; the checker is `//go:build shipgate`, so plain `go test ./...` skips it).
+`make` falls back to `mise x go -- go` when `go` is not on the PATH; with mise, the same targets run as `mise run build|test|vet|fmt|release|clean`. Seven scripted harnesses sit beside the unit suites. Five are hermetic (no key, no network) and drive the built binary, so `make build` first: **skillgate** (`bash test/skillgate/run.sh` — the self-managed project skills contract end to end, 17 legs, including the write guard and its refusals), **goalgate** (`bash test/goalgate/run.sh` — `/goal` in tmux: work → continue → complete, pause, resume, crash recovery), **acpgate** (`bash test/acpgate/run.sh` — `moca acp` over stdio: a text turn, an approval, cancel, replay, close), **contextgate** (`bash test/contextgate/run.sh` — a growing read history against the 80% estimated-input ceiling: every work request measured independently, at least one compaction summary, the run complete, the provider key un-leaked), and **tuigate** (`bash test/tuigate/run.sh` — the TUI in tmux against a scripted provider: shell/thinking/diff item navigation, the `Ctrl+/` and `/help` key reference, `Ctrl+O`, bare `/` `?` `_` typing, and a resume). Two spend real model calls from the repo `.env` (also build first): the **eval corpus** (`bash test/evals/run.sh -n 3 -l <label>` — sixteen scenarios with per-run metrics recorded under `test/evals/results/`, baseline in `test/evals/BASELINE.md`; `bash test/evals/run.sh --selftest` checks every checker with no model at all) and the **ship gate** (`bash test/shipgate/run.sh` — §14, a real bug behind a failing test fixed end to end; the checker is `//go:build shipgate`, so plain `go test ./...` skips it).
 
 ## Docs
 
@@ -470,5 +408,3 @@ make release        # six cross-compiled binaries in dist/ (linux, darwin, windo
 ## Status
 
 Latest release: **[github.com/adeotek/moca/releases/latest](https://github.com/adeotek/moca/releases/latest)** · full history in the [changelog](CHANGELOG.md) · published benchmark numbers, losses included, in [BENCHMARKS.md](docs/BENCHMARKS.md).
-
-**Experimental:** `codemode` (opt-in, bulk-workloads only — measured to lose on small tasks). Everything else in this README is the stable surface.
