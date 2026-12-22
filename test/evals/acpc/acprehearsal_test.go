@@ -346,7 +346,7 @@ func TestACPRehearsal(t *testing.T) {
 	}
 	repo := repoRoot(t)
 
-	t.Run("bulk-off-solves", func(t *testing.T) {
+	t.Run("bulk-solves", func(t *testing.T) {
 		bulk := filepath.Join(repo, "test", "evals", "v4-bulk")
 		llm := provider(t,
 			shell("python3 "+filepath.Join(bulk, "ref", "script.py")+" ."),
@@ -384,7 +384,7 @@ func TestACPRehearsal(t *testing.T) {
 			"--fixture", filepath.Join(bulk, "fixture"), "--candidate", sb.work)
 	})
 
-	t.Run("triage-off-solves", func(t *testing.T) {
+	t.Run("triage-solves", func(t *testing.T) {
 		triage := filepath.Join(repo, "test", "evals", "v4-triage")
 		sb := newSandbox(t, filepath.Join(triage, "catalog"), "http://127.0.0.1:1")
 		ref := filepath.Join(triage, "ref", "triage.py")
@@ -417,7 +417,7 @@ func TestACPRehearsal(t *testing.T) {
 			"--answer", answerFile, "--worktree", sb.work)
 	})
 
-	t.Run("off-declares", func(t *testing.T) {
+	t.Run("declares", func(t *testing.T) {
 		// The default eight-tool surface on the wire: one text turn, and the
 		// request carries the eight frozen builtins in registry order with
 		// their frozen descriptions.

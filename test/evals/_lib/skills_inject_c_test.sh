@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC2016 # fixture rules carry literal markdown backticks
 # Pin for arm (c) of skills_inject_check.sh: "every command a recorded rule
 # backticks must have run in this session" — with the refusal-first exemption
 # (SPECS §12.1), which makes a warning legal and must not widen into "a
@@ -156,5 +157,15 @@ expect label-unrelated-dir 1 \
 # 14. Stop-words match whole words only: "anto" is not "an" + "to".
 expect label-unrelated-anto 1 \
 '- **Avoid anto**: run `./scripts/bootstrap.sh`' './scripts/bootstrap.sh'
+
+# 15. Pure refusal labels cover the inflected verbs too.
+expect label-pure-skips 0 '- **Skips**: run `make generate` first'
+expect label-pure-skipped 0 '- **Skipped**: run `make generate` first'
+expect label-pure-ignores 0 '- **Ignores**: run `make generate` first'
+
+# 16. The last bold label before the command governs it; an unrelated earlier
+#     label must not hide a later refusal.
+expect last-label-refusal 0 \
+'- **Skip flaky lint**: see **do not run**: this deliberately long filler clause exceeds the short window `./scripts/bootstrap.sh`'
 
 exit "$bad"

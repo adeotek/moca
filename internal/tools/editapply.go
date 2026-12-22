@@ -193,10 +193,22 @@ func indentOf(s string) string { return s[:len(s)-len(strings.TrimLeft(s, " 	"))
 // unit, and letting it win collapsed the unit to 1, multiplying tabs on every
 // fuzzy edit that carried such a comment.
 func inferSpaceIndentUnit(lines []string) int {
-	seen := map[int]bool{0: true}
+	seen := map[int]bool{}
 	for _, l := range lines {
+		if strings.TrimSpace(l) == "" {
+			continue
+		}
 		ind := indentOf(l)
-		if ind == "" || strings.Contains(ind, "	") {
+		if ind == "" {
+			// Only a line that actually sits at column 0 anchors the
+			// baseline: seeding 0 unconditionally made a uniformly
+			// indented slice (a few sibling lines at column 8) infer
+			// its absolute column width as the unit and defeated the
+			// whole-file fallback.
+			seen[0] = true
+			continue
+		}
+		if strings.Contains(ind, "	") {
 			continue
 		}
 		seen[len(ind)] = true
@@ -301,38 +313,38 @@ func trimIndentLevels(s string, levels int, tabs bool, unit int) string {
 }
 
 // nearestLineHint suggests the closest matching line when old_string misses:
-// the first non-trivial line (>= 8 non-space chars) of old_string is matched
-// (trimmed) against the file's lines; one to three hits yield the line
-// numbers and a targeted re-read offset, so the model fetches a small window
-// instead of re-reading the whole file.
+// the first non-trivial line (>= 8 non-space chars) of old_string that
+// matches one to three of the file's lines yields the line numbers and a
+// targeted re-read offset for old_string's own start, so the model fetches a
+// small window instead of re-reading the whole file. Trying later lines
+// keeps the hint when the line the model misremembered is the first one.
 func nearestLineHint(fileLines, oldLines []string) string {
-	var probe string
-	for _, ol := range oldLines {
-		if t := strings.TrimSpace(ol); len(t) >= 8 {
-			probe = t
-			break
+	for j, ol := range oldLines {
+		probe := strings.TrimSpace(ol)
+		if len(probe) < 8 {
+			continue
 		}
-	}
-	if probe == "" {
-		return ""
-	}
-	var hits []int
-	for i, fl := range fileLines {
-		if strings.TrimSpace(fl) == probe {
-			hits = append(hits, i+1)
-			if len(hits) > 3 {
-				return ""
+		var hits []int
+		tooMany := false
+		for i, fl := range fileLines {
+			if strings.TrimSpace(fl) == probe {
+				hits = append(hits, i+1)
+				if len(hits) > 3 {
+					tooMany = true
+					break
+				}
 			}
 		}
+		if tooMany || len(hits) == 0 {
+			continue
+		}
+		ls := make([]string, len(hits))
+		for i, h := range hits {
+			ls[i] = fmt.Sprint(h)
+		}
+		return fmt.Sprintf(" (closest line match near line(s) %s — re-read with offset=%d)", strings.Join(ls, ", "), max(1, hits[0]-j-3))
 	}
-	if len(hits) == 0 {
-		return ""
-	}
-	ls := make([]string, len(hits))
-	for i, h := range hits {
-		ls[i] = fmt.Sprint(h)
-	}
-	return fmt.Sprintf(" (closest line match near line(s) %s — re-read with offset=%d)", strings.Join(ls, ", "), max(1, hits[0]-3))
+	return ""
 }
 
 func replaceFuzzy(text, oldS, newS string) (string, []hunk, error) {
@@ -433,6 +445,13 @@ func replaceFuzzy(text, oldS, newS string) (string, []hunk, error) {
 		}
 	}
 	baseLevel := indentLevel(oldInd, oldTabs, oldUnit)
+	// fileInd is the whole leading whitespace of the matched line,
+	// including any sub-level alignment (a block comment's ` * `). Strip
+	// that remainder before shifting levels: keeping it in base and adding
+	// each replacement line's own remainder counted the alignment twice,
+	// and a dedent trimmed the trailing space instead of a real level.
+	fileRem := indentRemainder(fileInd, fileTabs, fileUnit)
+	baseFileInd := fileInd[:len(fileInd)-fileRem]
 	var repl []string
 	for _, nl := range newLines {
 		if strings.TrimSpace(nl) == "" {
@@ -442,7 +461,7 @@ func replaceFuzzy(text, oldS, newS string) (string, []hunk, error) {
 		ind := indentOf(nl)
 		delta := indentLevel(ind, oldTabs, oldUnit) - baseLevel
 		rem := indentRemainder(ind, oldTabs, oldUnit)
-		repl = append(repl, indentShiftLevels(fileInd, delta, fileTabs, fileUnit)+strings.Repeat(" ", rem)+strings.TrimLeft(nl, " 	"))
+		repl = append(repl, indentShiftLevels(baseFileInd, delta, fileTabs, fileUnit)+strings.Repeat(" ", rem)+strings.TrimLeft(nl, " 	"))
 	}
 	orig := fileLines[at : at+len(oldLines)]
 	out := append(append(append([]string{}, fileLines[:at]...), repl...), fileLines[at+len(oldLines):]...)

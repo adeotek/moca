@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -152,14 +153,19 @@ func tmpBinaryRefusalHint(names []string) string {
 	return ""
 }
 
-// tmpPathSlash normalizes separators to forward slashes and trims trailing
-// slashes (a root stays "/").
+// tmpPathSlash normalizes separators to forward slashes and cleans . and ..
+// segments (a Windows drive prefix is preserved), so a path such as
+// /tmp/../usr/bin/foo cannot pass the temp-root check.
 func tmpPathSlash(p string) string {
 	p = strings.ReplaceAll(p, `\`, "/")
-	for len(p) > 1 && strings.HasSuffix(p, "/") {
-		p = strings.TrimSuffix(p, "/")
+	drive := ""
+	if len(p) >= 2 && ((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) && p[1] == ':' {
+		drive, p = p[:2], p[2:]
 	}
-	return p
+	if p != "" {
+		p = path.Clean(p)
+	}
+	return drive + p
 }
 
 // tmpPathAbsolute reports whether a slash-normalized path is absolute on
@@ -467,7 +473,7 @@ func testRunFailed(command, output string, exit int, timedOut bool) bool {
 // testFileRe matches a path-like token that may name a test file in any
 // runner's output (Go, pytest, Jest/Vitest, RSpec, JUnit, dotnet, PHPUnit,
 // Cargo); isTestPath is the final word on whether the token counts.
-var testFileRe = regexp.MustCompile(`[A-Za-z0-9_.\-]+(?:/[A-Za-z0-9_.\-]+)*\.(?:go|py|js|ts|jsx|tsx|mjs|cjs|rb|java|cs|php|rs)`)
+var testFileRe = regexp.MustCompile(`[A-Za-z0-9_.\-]+(?:[/\\][A-Za-z0-9_.\-]+)*\.(?:go|py|js|ts|jsx|tsx|mjs|cjs|rb|java|cs|php|rs)`)
 
 // findTestFile returns the first file named in test output that isTestPath
 // recognizes ("calc_test.go:17: ...", "FAILED tests/test_calc.py::test_add",

@@ -14,8 +14,9 @@ import (
 
 // isTestPath reports whether p names a test file in any language the
 // failing-test protocol covers: Go *_test.go, Python test_*.py / *_test.py,
-// JS/TS *.test.* and *.spec.*, Ruby *_spec.rb, Java *Test.java, C# *Tests.cs,
-// PHP *Test.php, and any file under a tests/ or __tests__/ directory.
+// JS/TS *.test.* and *.spec.*, Ruby *_spec.rb / *_test.rb, Java *Test.java /
+// *Tests.java, C# *Tests.cs / *Test.cs, PHP *Test.php, and any file under a
+// tests/ or __tests__/ directory (matched case-insensitively).
 func isTestPath(p string) bool {
 	norm := strings.ReplaceAll(p, `\`, "/")
 	base := path.Base(norm)
@@ -24,9 +25,12 @@ func isTestPath(p string) bool {
 	case strings.HasSuffix(lower, "_test.go"),
 		strings.HasSuffix(lower, "_test.py"),
 		strings.HasPrefix(lower, "test_") && strings.HasSuffix(lower, ".py"),
-		strings.HasSuffix(lower, "_spec.rb"):
+		strings.HasSuffix(lower, "_spec.rb"),
+		strings.HasSuffix(lower, "_test.rb"):
 		return true
-	case strings.HasSuffix(base, "Test.java"), strings.HasSuffix(base, "Tests.cs"), strings.HasSuffix(base, "Test.php"):
+	case strings.HasSuffix(base, "Test.java"), strings.HasSuffix(base, "Tests.java"),
+		strings.HasSuffix(base, "Tests.cs"), strings.HasSuffix(base, "Test.cs"),
+		strings.HasSuffix(base, "Test.php"):
 		return true
 	}
 	switch path.Ext(lower) {
@@ -40,7 +44,7 @@ func isTestPath(p string) bool {
 		}
 	}
 	for _, seg := range strings.Split(norm, "/") {
-		if seg == "tests" || seg == "__tests__" {
+		if strings.EqualFold(seg, "tests") || strings.EqualFold(seg, "__tests__") {
 			return true
 		}
 	}

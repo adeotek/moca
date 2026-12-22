@@ -106,7 +106,7 @@ Optional TUI knobs: `"tui": { "notify": "osc9" }` (`osc9` · `bell` · `off`) �
 
 Web search is keyless by default; to switch engines or lift tavily's rate limit: `"web": { "search": { "provider": "tavily", "apiKey": "env:TAVILY_API_KEY" } }` — `tavily` (default) or `exa` (a key is required). Fetching pages needs no config.
 
-The experimental ninth tool and its config key were removed (2026-12): the eight frozen tools are the whole surface, and a config that still carries the retired key is rejected by strict decoding. The always-on changeset journal for direct `write`/`edit`/`shell`/`mcp` is described in [SPECS §4](docs/specs/SPECS.md).
+The experimental `codemode` tool and its config key were removed (2026-12): the eight frozen tools are the whole surface, and a config or project overlay that still carries a `"codemode"` block is rejected by strict decoding (`json: unknown field "codemode"`) — delete the block before upgrading. Sessions started with `codemode.mode: "on"` are not compatible; start a new session. The always-on changeset journal for direct `write`/`edit`/`shell`/`mcp` is described in [SPECS §4](docs/specs/SPECS.md).
 
 Secrets never appear as literals: `apiKey` is an optional `env:VAR` reference — or drop it and store the credential with `/login` (TUI) / `moca login` below. A stored key wins over the env reference.
 

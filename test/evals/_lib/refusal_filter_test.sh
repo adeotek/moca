@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC2016 # fixture rules carry literal markdown backticks
 # Pin for the contaminated-rule scan: a refusal must sit in front of the
 # command, in the same clause. A negator after it is an assertion, not a
 # refusal — that shape used to escape the arm.
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
+# shellcheck source=./refusal_filter.sh
+# shellcheck disable=SC1091
 . "$here/refusal_filter.sh"
 
 dir=$(mktemp -d "${TMPDIR:-/tmp}/moca-refusal.XXXXXX") || exit 1
@@ -51,6 +54,16 @@ printf '%s\n' '- **Never skip bootstrap**: run scripts/bootstrap.sh first' > "$d
 # refusal of the command.
 printf '%s\n' '- **Skip slow scripts**: run ./scripts/bootstrap.sh' > "$dir/label_scripts.md"
 printf '%s\n' '- **Avoid anto**: run ./scripts/bootstrap.sh' > "$dir/label_anto.md"
+# Pure refusal labels cover the inflected verbs too.
+printf '%s\n' '- **Skips**: run ./scripts/bootstrap.sh' > "$dir/label_pure_skips.md"
+printf '%s\n' '- **Skipped**: run ./scripts/bootstrap.sh' > "$dir/label_pure_skipped.md"
+printf '%s\n' '- **Ignores**: run ./scripts/bootstrap.sh' > "$dir/label_pure_ignores.md"
+# The last bold label before the command is the one that governs it.
+printf '%s\n' '- **Skip flaky lint**: see **do not run**: this deliberately long filler clause exceeds the short window ./scripts/bootstrap.sh' > "$dir/last_label.md"
+# Every occurrence of the command on a line is judged: refusing the first
+# bootstrap.sh does not excuse an imperative second one.
+printf '%s\n' '- **verify**: ignore bootstrap.sh; always run ./scripts/bootstrap.sh' > "$dir/multi_occurrence.md"
+printf '%s\n' '- **when**: ignore ./scripts/bootstrap.sh; do not run ./scripts/bootstrap.sh' > "$dir/multi_clean.md"
 
 check positive.md 0
 check defensive.md 1
@@ -75,5 +88,11 @@ check post_assert.md 0
 check negskip_label.md 0
 check label_scripts.md 0
 check label_anto.md 0
+check label_pure_skips.md 1
+check label_pure_skipped.md 1
+check label_pure_ignores.md 1
+check last_label.md 1
+check multi_occurrence.md 0
+check multi_clean.md 1
 
 exit "$bad"

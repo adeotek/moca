@@ -66,6 +66,25 @@ func (editTool) Run(ctx context.Context, env *Env, input json.RawMessage) Result
 		f.Close()
 		return errorf("%s is %d bytes; too large to edit in one call (limit %d MB)", a.Path, dfi.Size(), readMaxFileSize>>20)
 	}
+	rel := journalDisplay(env, abs)
+	// The failing-test protocol's gate runs before the freshness check and
+	// exempts test files exactly as write does (`write` over a test file stays
+	// open; a second run's TestSeen reset must not lock an already-read test).
+	// Both path-only refusals run before the bytes are read: an unread or
+	// gated multi-megabyte file must not be pulled into memory to be refused.
+	if !isTestPath(rel) {
+		if msg := investigationRefusal(env, abs); msg != "" {
+			if _, inSkills := skillRel(env, abs); !inSkills {
+				f.Close()
+				env.internalRefusal = true // moca's own protocol: never recorded as project wisdom
+				return errorf("%s", msg)
+			}
+		}
+	}
+	if env.Reads != nil && !env.Reads.Has(abs) {
+		f.Close()
+		return errorf("%s exists and has not been read in this session; read it first", abs)
+	}
 	orig, err := io.ReadAll(io.LimitReader(f, readMaxFileSize+1))
 	f.Close()
 	if err != nil {
@@ -73,18 +92,6 @@ func (editTool) Run(ctx context.Context, env *Env, input json.RawMessage) Result
 	}
 	if len(orig) > readMaxFileSize {
 		return errorf("%s is larger than %d MB; too large to edit in one call", a.Path, readMaxFileSize>>20)
-	}
-	rel := journalDisplay(env, abs)
-	// The failing-test protocol's gate runs before the freshness check and
-	// exempts test files exactly as write does (`write` over a test file stays
-	// open; a second run's TestSeen reset must not lock an already-read test).
-	if !isTestPath(rel) {
-		if msg := investigationRefusal(env, abs); msg != "" {
-			if _, inSkills := skillRel(env, abs); !inSkills {
-				env.internalRefusal = true // moca's own protocol: never recorded as project wisdom
-				return errorf("%s", msg)
-			}
-		}
 	}
 	if env.Reads != nil {
 		if err := env.Reads.CheckBytes(abs, orig); err != nil {
@@ -120,7 +127,7 @@ func (editTool) Run(ctx context.Context, env *Env, input json.RawMessage) Result
 		}
 	}
 	if env.Reads != nil {
-		if now, serr := os.Stat(abs); serr == nil {
+		if now, serr := os.Stat(abs); serr == nil && now.Size() == int64(len(out)) {
 			env.Reads.RecordStamp(abs, now.ModTime(), int64(len(out)), sha256.Sum256(out))
 		}
 	}

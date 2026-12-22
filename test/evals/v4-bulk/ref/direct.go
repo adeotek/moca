@@ -8,7 +8,8 @@
 //
 // Every mutation goes through the product's own builtin `write` tool (read
 // guard, mode preservation, registry semantics) after a `read` of that exact
-// path, which is the route the model takes in the off arm. It exists to prove
+// path, the route the model takes through the ordinary eight-tool surface. It
+// exists to prove
 // the frozen fixture is solvable twice — once as a script (ref/script.py) and
 // once through the direct route — with byte-identical trees.
 package main

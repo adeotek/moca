@@ -357,6 +357,42 @@ func TestEditFuzzyReindentUnits(t *testing.T) {
 			t.Fatalf("got %q\nwant %q", got, want)
 		}
 	})
+	t.Run("uniform 6-space block in 2-space file", func(t *testing.T) {
+		file := "function f() {\n  if (a) {\n    if (b) {\n      doOne();\n      doTwo();\n    }\n  }\n}\n"
+		got := mustApply(t, file, "doOne();\ndoTwo();", "if (c) {\n  doOne();\n  doTwo();\n}", false)
+		want := "function f() {\n  if (a) {\n    if (b) {\n      if (c) {\n        doOne();\n        doTwo();\n      }\n    }\n  }\n}\n"
+		if got != want {
+			t.Fatalf("got %q\nwant %q", got, want)
+		}
+	})
+	t.Run("uniform 8-space block in 4-space file", func(t *testing.T) {
+		file := "class A:\n    def f(self):\n        doOne()\n        doTwo()\n"
+		got := mustApply(t, file, "doOne()\ndoTwo()", "if ok:\n    doOne()\n    doTwo()", false)
+		want := "class A:\n    def f(self):\n        if ok:\n            doOne()\n            doTwo()\n"
+		if got != want {
+			t.Fatalf("got %q\nwant %q", got, want)
+		}
+	})
+	t.Run("aligned block comment in tab file", func(t *testing.T) {
+		file := "func f() {\n\t/*\n\t * old\n\t * keep\n\t */\n}\n"
+		got := mustApply(t, file,
+			"     * old\n     * keep\n    */",
+			"     * new\n     * keep\n    */", false)
+		want := "func f() {\n\t/*\n\t * new\n\t * keep\n\t*/\n}\n"
+		if got != want {
+			t.Fatalf("got %q\nwant %q", got, want)
+		}
+	})
+	t.Run("aligned block comment dedent in tab file", func(t *testing.T) {
+		file := "func f() {\n\t/*\n\t * old\n\t * keep\n\t */\n}\n"
+		got := mustApply(t, file,
+			"     * old\n     * keep\n    */",
+			"     * new\n     * keep\n*/", false)
+		want := "func f() {\n\t/*\n\t * new\n\t * keep\n*/\n}\n"
+		if got != want {
+			t.Fatalf("got %q\nwant %q", got, want)
+		}
+	})
 }
 
 // TestEditNearestLineHint: a missed old_string names the closest matching
@@ -375,5 +411,17 @@ func TestEditNearestLineHint(t *testing.T) {
 	e = applyErr(t, many, "value = compute()\nmissing = 1\n", "x", false)
 	if strings.Contains(e, "closest line match") {
 		t.Fatalf("four matches must not produce a hint: %s", e)
+	}
+	// A drifted first line falls through to a later candidate and offsets
+	// the hint by that candidate's own index inside old_string.
+	var lines []string
+	for range 50 {
+		lines = append(lines, "// filler")
+	}
+	lines[39] = "return value"
+	e = applyErr(t, strings.Join(lines, "\n")+"\n",
+		"missing header line\nmissing middle line\nreturn value", "x", false)
+	if !strings.Contains(e, "closest line match near line(s) 40") || !strings.Contains(e, "offset=35") {
+		t.Fatalf("drifted first line must fall through to a later candidate: %s", e)
 	}
 }

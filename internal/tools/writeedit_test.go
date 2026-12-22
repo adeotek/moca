@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -365,5 +366,33 @@ func TestSessionAllowCoversAPromptsFileButNeverTheConfig(t *testing.T) {
 	}
 	if len(qs) != 2 || !qs[0].NoSession || !qs[1].NoSession {
 		t.Fatalf("an unresolvable config path must withhold the session answer: %+v", qs)
+	}
+}
+
+// TestEditRefusesUnreadLargeFileBeforeReading: an unread target is refused
+// from its stat alone — a multi-megabyte file must not be pulled into memory
+// just to return "read it first".
+func TestEditRefusesUnreadLargeFileBeforeReading(t *testing.T) {
+	env, root := testEnv(t)
+	const size = 64 << 20
+	p := filepath.Join(root, "large.txt")
+	f, err := os.Create(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(size); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	f.Close()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	r := run(t, editTool{}, env, map[string]any{"path": "large.txt", "old_string": "x", "new_string": "y"})
+	runtime.ReadMemStats(&after)
+	if !r.IsError || !strings.Contains(r.Content, "has not been read") {
+		t.Fatalf("expected the unread-file refusal, got: %q", r.Content)
+	}
+	if got := after.TotalAlloc - before.TotalAlloc; got > 8<<20 {
+		t.Fatalf("edit allocated %d bytes before refusing an unread 64 MB file — check Reads.Has before reading", got)
 	}
 }
