@@ -91,6 +91,22 @@
   across 23 Go packages, net 0); SPECS.md and the self-knowledge mirror are byte-identical.
 The `docs/reviews/` reports were removed before release; findings live in SPECS §15 and this changelog.
 
+### Seeded skills re-checked: rtk 1.4.0 and graphify 0.9.132
+
+rtk's latest stable is 1.4.0 (released 2026-12-16; the installed CLI matches):
+its full `--help` text is byte-identical to 1.3.0's, so no subcommand was added,
+renamed or removed and the analyser's class capture is recorded as 1.4.0 (no
+class moved; the execution probes re-run). 1.4.0 itself is the `init` guided
+agent/pipeline menu, telemetry/tracking internals and bug fixes. The seed skill
+bumps its version line and names 1.4's wider `init` agent set; the rule that
+`rtk init` configures other agents and is not moca's setup stands.
+
+The graphify seed is unchanged: PyPI `graphifyy` 0.9.132 (released 2026-12-20)
+carries a `claude` bundle byte-identical to 0.9.130's (`SKILL.md` plus the eight
+`references/*.md`), and `graphify install --help` on 0.9.132 still lists no
+`moca` platform, so the manual copy route stands. Run `moca update skills` after
+upgrading to refresh an existing planted copy.
+
 ## v0.9.4 (2026-12-19)
 
 ### Context and tool efficiency
