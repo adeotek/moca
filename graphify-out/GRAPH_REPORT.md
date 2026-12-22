@@ -1,7 +1,7 @@
 # Graph Report - moca-dev  (2026-12-22)
 
 ## Corpus Check
-- 1068 files · ~1,018,664 words
+- 1068 files · ~1,020,346 words
 - Verdict: corpus is large enough that graph structure adds value.
 - Unclassified: 56 file(s) not represented in the graph (top: .jsonc 20, .jsonl 18, (none) 14)
 
@@ -11,7 +11,7 @@
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `113c1d1a`
+- Built from commit: `9909944f`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
@@ -898,12 +898,12 @@
 ## Surprising Connections (you probably didn't know these)
 - ``manifest-mixed-r2.json` — Phase 2 final gate (approved, tag `mixed-r2`; gate FAIL)` --references--> `model`  [INFERRED]
   test/evals/codemode-campaign/README.md → internal/tui/app.go
-- `Part 2A — 8-Tool & Harness Hardening (zero schema change)` --references--> `staleResults()`  [INFERRED]
-  docs/plans/codemode-removal-and-core-hardening-plan.md → internal/agent/elision.go
-- `7. Eval Verification & Ship Gates (Part 2)` --references--> `TestBuildSystemPromptLineBudget()`  [INFERRED]
-  docs/plans/codemode-removal-and-core-hardening-plan.md → internal/agent/prompt_test.go
-- `Part 2B — System Prompt Tightening & Solve-Rate Rules` --references--> `TestBuildSystemPromptLineBudget()`  [INFERRED]
-  docs/plans/codemode-removal-and-core-hardening-plan.md → internal/agent/prompt_test.go
+- `2.1 MUST STAY (preserved intact through Part 1 & Part 2)` --references--> `RawHeaderCodemodeKeys()`  [INFERRED]
+  docs/plans/codemode-removal-and-core-hardening-plan.md → internal/session/header.go
+- `2.1 MUST STAY (preserved intact through Part 1 & Part 2)` --references--> `Builtins()`  [INFERRED]
+  docs/plans/codemode-removal-and-core-hardening-plan.md → internal/tools/builtins.go
+- `2.1 MUST STAY (preserved intact through Part 1 & Part 2)` --references--> `Header`  [INFERRED]
+  docs/plans/codemode-removal-and-core-hardening-plan.md → internal/session/entry.go
 - `2.2 Hidden Coupling Traps (MUST extract BEFORE deleting codemode files)` --references--> `sumHex()`  [INFERRED]
   docs/plans/codemode-removal-and-core-hardening-plan.md → internal/tools/directjournal.go
 
@@ -3331,7 +3331,7 @@ Nodes (13): arg(), braceExpr(), closingBrace(), expand(), ExpandPrompt(), LoadPr
   AGENTS.md · relation: cites_deleted_docs
 
 ## Knowledge Gaps
-- **882 isolated node(s):** `moca execute`, `skills.PruneBuiltins`, `/builtin-skills/ (data dir)`, `login --api-key flag`, `login --no-browser flag` (+877 more)
+- **882 isolated node(s):** `PYTHONDONTWRITEBYTECODE`, `skills.PruneBuiltins`, `/builtin-skills/ (data dir)`, `login --api-key flag`, `login --no-browser flag` (+877 more)
   These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 3465 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
 - **440 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
 
@@ -3339,15 +3339,15 @@ Nodes (13): arg(), braceExpr(), closingBrace(), expand(), ExpandPrompt(), LoadPr
 _Questions this graph is uniquely positioned to answer:_
 
 - **Why does `Plan: Remove `codemode` & Harden the 8-Tool Core and System Prompt` connect `Plan: Remove `codemode` & Harden the 8-Tool Core and System Prompt` to `BASELINE.md`, `BuildSystemPrompt`, `Env`?**
-  _High betweenness centrality (0.157) - this node is a cross-community bridge._
+  _High betweenness centrality (0.176) - this node is a cross-community bridge._
 - **Are the 223 inferred relationships involving `newScript()` (e.g. with `TestACPBareRememberIsAnsweredNotForwarded()` and `TestACPRememberIntercepted()`) actually correct?**
   _`newScript()` has 223 INFERRED edges - model-reasoned connections that need verification._
-- **What connects `moca execute`, `skills.PruneBuiltins`, `/builtin-skills/ (data dir)` to the rest of the system?**
+- **What connects `PYTHONDONTWRITEBYTECODE`, `skills.PruneBuiltins`, `/builtin-skills/ (data dir)` to the rest of the system?**
   _882 weakly-connected nodes found - possible documentation gaps or missing edges._
 - **Should `model` be split into smaller, more focused modules?**
   _Cohesion score 0.06712433257055683 - nodes in this community are weakly interconnected._
 - **Why does `SPECS.md — moca normative spec (v0.5.0-beta)` connect `Registry` to `internal/provider/auth.go credential store — ~/.config/moca/auth.json (file 0600, dir 0700; the write forces 0600 even over a stale tmp file and the rename deliberately replaces a symlink rather than following it): providers.<name> holds the OAuth token (access/refresh, expiry, account/client id, id token, email, scopes) and apiKeys.<name> holds API keys from /login or moca login (validated: empty values and control bytes refused, so a credential can never smuggle a newline into a header); atomic writes (temp + rename)`, `Model`, `applog_test.go`, `registry_test.go`, `Agent`, `httpTransport`, `What You Must Do When Invoked`, `Event`, `§14 Agent loop`, `Slash commands list: model, effort, hard, yolo, plan, do, clear, resume, sessions, compact, cost, undo, copy, show, login, logout, help, exit with q and quit aliases; plus prompt templates where config moca prompts name md becomes slash name; typing slash opens a dropdown of every command and loaded template with up down pick tab complete enter run; the command echoes into the transcript like messages before its output; the first run drops a starter create-command template; bang command runs a command and feeds its output to the model and double bang runs it locally without telling the model; typing during a run steers it after the current tool results; slash plan with a request or plan flag turns a run into plan mode where the agent reads with shell, web and MCP stays available for investigation under their normal permission rules, writes an implementation plan under docs plans, and every write outside it is refused`, `12. Skills & project instructions`, `BASELINE.md`, `Writer`, `ToolSpec`, `§1 Overview`?**
-  _High betweenness centrality (0.145) - this node is a cross-community bridge._
+  _High betweenness centrality (0.161) - this node is a cross-community bridge._
 
 ### Low-confidence Hints
 _AMBIGUOUS edges — the extractor was unsure. Verify before acting on these._
