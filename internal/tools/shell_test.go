@@ -137,6 +137,10 @@ func TestFindTestFile(t *testing.T) {
 		{"spec/calc_spec.rb:4: failure", "spec/calc_spec.rb"},
 		{"--> tests/integration.rs:12:5", "tests/integration.rs"},
 		{"src/main.go:12: undefined: x", ""},
+		{"FAILED tests\\calc.rs:12", "tests\\calc.rs"},
+		{"src\\pkg\\calc_test.go:17: boom", "src\\pkg\\calc_test.go"},
+		{"src\\__tests__\\util.js:4: Expected true", "src\\__tests__\\util.js"},
+		{"tests\\helper.py:9: AssertionError", "tests\\helper.py"},
 	}
 	for _, c := range cases {
 		if got := findTestFile(c.out); got != c.want {
@@ -446,6 +450,11 @@ func TestIsTestPath(t *testing.T) {
 		{"CalcTest.php", true},
 		{"tests/integration.rs", true},
 		{"__tests__/sum.js", true},
+		{"Tests/Calculator.cs", true},
+		{"src/CalcTest.cs", true},
+		{"src/CalculatorTests.java", true},
+		{"spec/calc_test.rb", true},
+		{"__TESTS__/sum.js", true},
 		{"src/main.go", false},
 		{"src/calc.py", false},
 		{"src/app.ts", false},
@@ -630,5 +639,14 @@ func TestTmpBinaryRefusalHint(t *testing.T) {
 	r = run(t, shellTool{}, env, map[string]any{"command": "python x"})
 	if !r.IsError || strings.Contains(r.Content, "compiled binary under /tmp") {
 		t.Fatalf("hint must not fire on a non-temp name: %q", r.Content)
+	}
+	// A `..` segment that escapes /tmp must not still pass the prefix check
+	// and earn the misleading runner hint.
+	for _, cmd := range []string{"/tmp/../usr/bin/foo", "/tmp/sub/../../usr/bin/foo"} {
+		env.Commands = &fakeCmds{need: []string{cmd}}
+		r = run(t, shellTool{}, env, map[string]any{"command": cmd})
+		if !r.IsError || strings.Contains(r.Content, "compiled binary under /tmp") {
+			t.Fatalf("%q escapes /tmp and must not get the /tmp hint: %q", cmd, r.Content)
+		}
 	}
 }

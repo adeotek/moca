@@ -49,8 +49,9 @@ const (
 	// a second delete finishes the rename-and-remove, and recovery treats it
 	// as no evidence.
 	journalTombstoneSuffix = ".deleting"
-	// maxJournalBytes bounds what recovery will read from a sidecar. A batch
-	// holds at most 128 targets, so a larger file is not one of ours.
+	// maxJournalBytes bounds what recovery will read from a sidecar. A direct
+	// write/edit batch holds exactly one target and a shell/mcp live record
+	// carries none, so a larger file is not one of ours.
 	maxJournalBytes = 4 << 20
 )
 

@@ -326,6 +326,9 @@ func staleResults(live []compact.Entry) ([]string, int) {
 	for _, e := range live {
 		switch e.Kind {
 		case compact.KindToolUse:
+			if e.Call == nil {
+				continue
+			}
 			ci := elideCall{key: callKey(e.Call.Name, e.Call.Input), name: e.Call.Name}
 			// Decode the path on its own: tools.decode accepts string-encoded
 			// ints (coerceInputForStruct), so unmarshalling the whole input
@@ -369,8 +372,9 @@ func staleResults(live []compact.Entry) ([]string, int) {
 //   - a read was followed by a write of the whole file;
 //   - a read's returned line range (its footer, not the requested window) is
 //     covered by a later read of the same path; after an edit a later read
-//     supersedes an earlier read only when it covers that returned range or
-//     reads the whole file;
+//     supersedes an earlier read only when it covers that returned range
+//     (widened by the worst-case line shift when the file's line count moved)
+//     or reads the whole file;
 //   - an edit diff is superseded by a later write of the same path, or by
 //     three or more later edits to it (the latest three diffs stay live).
 //
@@ -398,9 +402,16 @@ func staleResult(r elideResult, later []elideResult) bool {
 			case "edit":
 				sawEdit = true
 			case "read":
-				if r.readRange && l.readRange &&
-					l.readStart <= r.readStart && l.readEnd >= r.readEnd {
-					return true
+				if r.readRange && l.readRange {
+					// After an edit the line count may have moved: lines the
+					// earlier read saw can shift by up to the size delta, so
+					// the later read must cover the shifted range, not merely
+					// the same absolute numbers.
+					growth := max(0, l.readTotal-r.readTotal)
+					shrink := max(0, r.readTotal-l.readTotal)
+					if l.readStart <= max(1, r.readStart-shrink) && l.readEnd >= min(l.readTotal, r.readEnd+growth) {
+						return true
+					}
 				}
 				if sawEdit && l.readRange && l.readStart == 1 && l.readEnd == l.readTotal {
 					return true // a whole-file re-read supersedes any earlier window

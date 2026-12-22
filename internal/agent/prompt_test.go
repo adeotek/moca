@@ -251,10 +251,10 @@ func TestPromptTemplateSlots(t *testing.T) {
 	}
 }
 
-// offPromptFixture exercises every appended section (skills, self-managed,
+// systemPromptFixture exercises every appended section (skills, self-managed,
 // MCP roster, project instructions) so the golden covers the whole builder,
 // not only the fixed text.
-func offPromptFixture() PromptInput {
+func systemPromptFixture() PromptInput {
 	return PromptInput{
 		Workdir: "/w", OS: "Linux", Arch: "x86_64", Date: "2026-11-30", Git: "branch main",
 		Version: "v0.8.5", RTK: true, Verify: "make test", VerifySource: "Makefile",
@@ -267,23 +267,23 @@ func offPromptFixture() PromptInput {
 	}
 }
 
-// TestOffPromptIsByteIdentical pins the whole built prompt (every appended
+// TestSystemPromptIsByteIdentical pins the whole built prompt (every appended
 // section, not only the fixed text) against a checked-in golden, so any
 // prompt edit lands as a reviewed golden diff.
-func TestOffPromptIsByteIdentical(t *testing.T) {
-	want, err := os.ReadFile("testdata/system-prompt-off.golden")
+func TestSystemPromptIsByteIdentical(t *testing.T) {
+	want, err := os.ReadFile("testdata/system-prompt.golden")
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := BuildSystemPrompt(offPromptFixture())
+	got := BuildSystemPrompt(systemPromptFixture())
 	if *updateGolden {
-		if err := os.WriteFile("testdata/system-prompt-off.golden", []byte(got), 0o644); err != nil {
+		if err := os.WriteFile("testdata/system-prompt.golden", []byte(got), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		return
 	}
 	if got != string(want) {
-		t.Fatalf("the off prompt changed; it must stay byte-identical (§2).\n--- got %d bytes ---\n%s", len(got), got)
+		t.Fatalf("the system prompt changed; it must stay byte-identical (§2).\n--- got %d bytes ---\n%s", len(got), got)
 	}
 }
 

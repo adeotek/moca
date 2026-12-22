@@ -26,6 +26,7 @@ func TestStaleResults(t *testing.T) {
 	}
 	big := strings.Repeat("x", 4000)
 	live := []compact.Entry{
+		{ID: "unil", Kind: compact.KindToolUse},                   // nil Call must not panic or match
 		use("1", "read", `{"path":"a.go"}`), res("1", big, false), // superseded by 3 (same call)
 		use("2", "read", `{"path":"b.go"}`), res("2", big, false), // superseded by the write of ./b.go
 		use("3", "read", `{"path": "a.go"}`), res("3", big, false), // newest: kept
@@ -161,6 +162,31 @@ func TestStaleResultsReadRanges(t *testing.T) {
 		}
 		if ids, _ := staleResults(live); strings.Join(ids, ",") != "r1" {
 			t.Fatalf("string-encoded offset/limit must keep path elision: ids=%v, want r1", ids)
+		}
+	})
+	t.Run("edit growth does not let a capped re-read elide an earlier full read", func(t *testing.T) {
+		live := []compact.Entry{
+			use("1", "read", `{"path":"a.go"}`), res("1", big+"\n[lines 1-120 of 120]", false),
+			use("2", "edit", `{"path":"a.go","old_string":"x","new_string":"y"}`), res("2", "diff", false),
+			use("3", "read", `{"path":"a.go","offset":1,"limit":120}`), res("3", big+"\n[lines 1-120 of 150]", false),
+		}
+		if ids, _ := staleResults(live); len(ids) != 0 {
+			t.Fatalf("capped re-read of a grown file must not elide the earlier full read: ids=%v", ids)
+		}
+	})
+	t.Run("edit growth keeps a shifted mid-file window live unless it spans the shift", func(t *testing.T) {
+		live := []compact.Entry{
+			use("1", "read", `{"path":"a.go","offset":50,"limit":51}`), res("1", big+"\n[lines 50-100 of 200]", false),
+			use("2", "edit", `{"path":"a.go","old_string":"x","new_string":"y"}`), res("2", "diff", false),
+			use("3", "read", `{"path":"a.go","offset":50,"limit":52}`), res("3", big+"\n[lines 50-100 of 260]", false),
+		}
+		if ids, _ := staleResults(live); len(ids) != 0 {
+			t.Fatalf("shifted mid-file window must stay live: ids=%v", ids)
+		}
+		wide := append(append([]compact.Entry{}, live[:4]...),
+			use("3", "read", `{"path":"a.go","offset":50,"limit":111}`), res("3", big+"\n[lines 50-160 of 260]", false))
+		if ids, _ := staleResults(wide); strings.Join(ids, ",") != "r1" {
+			t.Fatalf("a re-read spanning the worst-case shift must supersede: ids=%v, want r1", ids)
 		}
 	})
 }

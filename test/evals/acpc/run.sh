@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ACP rehearsal gate (P0b) — drives the built `moca acp` over stdio against a
-# scripted provider (hermetic: no key, no network) and grades the off arm with
+# scripted provider (hermetic: no key, no network) and grades the session with
 # the out-of-worktree v4-bulk / v4-triage oracles.
 #
 #   make build && bash test/evals/acpc/run.sh

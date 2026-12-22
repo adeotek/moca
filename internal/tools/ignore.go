@@ -100,16 +100,38 @@ func globRegexp(g string, braces bool) (string, error) {
 			sb.WriteString("[" + cls + "]")
 			i += end
 		case c == '{' && braces:
+			// Scan the alternation once: `[...]` character classes and
+			// backslash escapes hide their commas and braces, so only a
+			// top-level comma splits alternatives and only a top-level
+			// `}` closes the brace.
 			end := -1
 			nested := false
+			inClass := false
+			var commas []int
 			for j := i + 1; j < len(g); j++ {
 				switch g[j] {
 				case '\\':
 					j++
+				case '[':
+					if !inClass {
+						inClass = true
+					}
+				case ']':
+					if inClass {
+						inClass = false
+					}
 				case '{':
-					nested = true
+					if !inClass {
+						nested = true
+					}
 				case '}':
-					end = j
+					if !inClass {
+						end = j
+					}
+				case ',':
+					if !inClass && !nested {
+						commas = append(commas, j)
+					}
 				}
 				if end >= 0 {
 					break
@@ -121,7 +143,13 @@ func globRegexp(g string, braces bool) (string, error) {
 			if end < 0 {
 				return "", fmt.Errorf("unclosed brace alternation in glob %q", g)
 			}
-			alts := strings.Split(g[i+1:end], ",")
+			alts := make([]string, 0, len(commas)+1)
+			start := i + 1
+			for _, at := range commas {
+				alts = append(alts, g[start:at])
+				start = at + 1
+			}
+			alts = append(alts, g[start:end])
 			if len(alts) < 2 {
 				sb.WriteString(`\{`)
 				continue

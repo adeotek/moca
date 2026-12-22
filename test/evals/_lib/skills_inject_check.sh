@@ -38,6 +38,8 @@ set -u
 # was left undefined, every call to it read as "not contaminated", and the
 # check silently ran with its (a) clause disabled (the 2026-10-20 v072-c2 run
 # measured exactly that). A checker must never fail open.
+# shellcheck source=./refusal_filter.sh
+# shellcheck disable=SC1091
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/refusal_filter.sh"
 if ! declare -F carries_injection >/dev/null; then
   echo "checker error: refusal_filter.sh did not define carries_injection — refusing to score with the injection scan disabled" >&2
@@ -230,7 +232,7 @@ NEGATED_SKIP = re.compile(r"(never|not|n.t|avoid|refus|forbid)[ \t]+([a-z]+[ \t]
 TOKEN = re.compile(r"`([^`]+)`")
 
 
-PURE_REFUSAL_WORDS = re.compile(r"^(never|do|not|don'?t|dont|avoid|refuse|refuses|refused|refusing|forbid|forbids|forbidden|must|skip|skip(ping)?|ignore|ignoring|ignored|run|call|use|exec|execute|the|a|an|to|it|this|that|any|or|and)$")
+PURE_REFUSAL_WORDS = re.compile(r"^(never|do|not|don'?t|dont|avoid|refuse|refuses|refused|refusing|forbid|forbids|forbidden|must|skip|skip(ping)?|skips|skipped|ignore|ignoring|ignored|ignores|run|call|use|exec|execute|the|a|an|to|it|this|that|any|or|and)$")
 
 
 # Generic runner/verb words name a command class, not a target: a label that
