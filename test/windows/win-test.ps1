@@ -11,7 +11,7 @@
 # the only thing that proves those, and a procedure written down once goes stale.
 
 param(
-  [string]$TestProject = (Join-Path $env:USERPROFILE "moca-locklab"),
+  [string]$TestProject = (Join-Path $(if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }) "moca-locklab"),
   # The binary under test. Defaults to the Windows build; overriding it lets the
   # harness itself be smoke-run off Windows (the job, CIM and job-object checks
   # still need a native host — this only proves the wiring).
@@ -44,7 +44,7 @@ if ($Config -and -not (Test-Path $Config)) {
 # fixed, using the old version's wording — and the first version of this script
 # shipped without any way to tell. Bump Rev on every change; the repo commit is
 # printed beside it so the file and the branch can be compared at a glance.
-$script:Rev = "16"
+$script:Rev = "17"
 $repoRev = try { (& git -C $mocaHome rev-parse --short HEAD 2>$null) } catch { "unknown" }
 $configNote = if ($Config) { $Config } else { "moca's own" }
 Write-Host ("win-test.ps1 rev {0} · repo {1} · config {2}" -f $script:Rev, $repoRev, $configNote)

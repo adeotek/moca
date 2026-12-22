@@ -44,10 +44,25 @@ func (writeTool) Run(ctx context.Context, env *Env, input json.RawMessage) Resul
 	if bad != nil {
 		return *bad
 	}
-	prevLines, hasPrev := 0, false
+	prevLines, hasPrev, exists := 0, false, false
 	if fi, err := os.Stat(abs); err == nil && fi.Mode().IsRegular() {
+		exists = true
 		if n, err := countFileLines(abs); err == nil {
 			prevLines, hasPrev = n, true
+		}
+	}
+	// The failing-test protocol's gate applies to overwriting an existing
+	// non-test file too (edit's rule, §10): a blind whole-file rewrite is the
+	// same premature fix an edit would have refused. Creating new files and
+	// writing test files stay open.
+	if exists {
+		if rel := journalDisplay(env, abs); !isTestPath(rel) {
+			if msg := investigationRefusal(env, abs); msg != "" {
+				if _, inSkills := skillRel(env, abs); !inSkills {
+					env.internalRefusal = true // moca's own protocol: never recorded as project wisdom
+					return errorf("%s", msg)
+				}
+			}
 		}
 	}
 	w, err := prepareWrite(env, abs, []byte(a.Content))

@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"fmt"
 	"path"
 	"regexp"
 	"strings"
@@ -15,7 +16,8 @@ type ignoreRule struct {
 
 // parseIgnore implements the gitignore subset rg honours: comments, blank
 // lines, ! negation, trailing / (dirs only), leading or inner / (anchored to
-// base), * ? [..] and ** globs, and \ escapes for a leading # or !.
+// base), * ? [..] and ** globs, and \ escapes for a leading # or !. Braces
+// are literal characters, as in gitignore.
 func parseIgnore(base string, data []byte) []ignoreRule {
 	var rules []ignoreRule
 	for _, line := range strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n") {
@@ -48,7 +50,23 @@ func parseIgnore(base string, data []byte) []ignoreRule {
 	return rules
 }
 
+// globToRegexp translates a gitignore-style glob to RE2 syntax: ** crosses
+// directories, * and ? stay within one path segment, [...] is a class, and
+// braces are literal characters (gitignore semantics; search uses
+// searchGlobToRegexp for {a,b} alternation).
 func globToRegexp(g string) string {
+	expr, _ := globRegexp(g, false)
+	return expr
+}
+
+// searchGlobToRegexp is globToRegexp plus single-level brace alternation
+// ("*.{ts,tsx}"), returning an error for malformed globs instead of silently
+// compiling to a literal or truncated pattern.
+func searchGlobToRegexp(g string) (string, error) {
+	return globRegexp(g, true)
+}
+
+func globRegexp(g string, braces bool) (string, error) {
 	var sb strings.Builder
 	for i := 0; i < len(g); i++ {
 		c := g[i]
@@ -69,6 +87,9 @@ func globToRegexp(g string) string {
 		case c == '[':
 			end := strings.IndexByte(g[i:], ']')
 			if end < 0 {
+				if braces {
+					return "", fmt.Errorf("unclosed character class in glob %q", g)
+				}
 				sb.WriteString(`\[`)
 				continue
 			}
@@ -78,6 +99,46 @@ func globToRegexp(g string) string {
 			}
 			sb.WriteString("[" + cls + "]")
 			i += end
+		case c == '{' && braces:
+			end := -1
+			nested := false
+			for j := i + 1; j < len(g); j++ {
+				switch g[j] {
+				case '\\':
+					j++
+				case '{':
+					nested = true
+				case '}':
+					end = j
+				}
+				if end >= 0 {
+					break
+				}
+			}
+			if nested {
+				return "", fmt.Errorf("nested brace alternation in glob %q", g)
+			}
+			if end < 0 {
+				return "", fmt.Errorf("unclosed brace alternation in glob %q", g)
+			}
+			alts := strings.Split(g[i+1:end], ",")
+			if len(alts) < 2 {
+				sb.WriteString(`\{`)
+				continue
+			}
+			sb.WriteString("(?:")
+			for k, alt := range alts {
+				if k > 0 {
+					sb.WriteString("|")
+				}
+				a, err := globRegexp(alt, true)
+				if err != nil {
+					return "", err
+				}
+				sb.WriteString(a)
+			}
+			sb.WriteString(")")
+			i = end
 		case c == '\\' && i+1 < len(g):
 			i++
 			sb.WriteString(regexp.QuoteMeta(string(g[i])))
@@ -85,7 +146,7 @@ func globToRegexp(g string) string {
 			sb.WriteString(regexp.QuoteMeta(string(c)))
 		}
 	}
-	return sb.String()
+	return sb.String(), nil
 }
 
 func ignored(rules []ignoreRule, rel string, isDir bool) bool {

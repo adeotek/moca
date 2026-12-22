@@ -1,97 +1,95 @@
 # Changelog
 
-## Unreleased
+## v0.9.6 (2026-12-22)
 
-### codemode removed — the 8-tool core restored
+### 8-tool hardening and prompt trim (Part 2)
 
-- **The codemode engine is gone.** `internal/codemode/**` (the QuickJS-NG reactor, its build
-  script and ABI), `internal/tools/{codemode*,stage*}.go`, `.github/workflows/reactor.yml` and the
-  `wazero` dependency are deleted. The helpers the direct tools still need moved into
-  `internal/tools` first: `openRegularFile` (the FIFO-safe Unix open plus its FIFO test),
-  `settleShell`, and the `Effect*` outcome constants, so `read`/`write`/`edit` keep their
-  non-blocking open and the direct journal keeps its vocabulary.
-- **The always-on changeset journal stays.** Every mutating direct tool call — `write`, `edit`,
-  `shell`, `mcp` — is still journaled in every mode (content-free intents before the effect,
-  host outcomes after, crash reconciliation on resume), with the Windows byte-range lock and
-  job-object containment unchanged. The journal's `begin` record keeps its `tool` field
-  (`write`/`edit`/`shell`/`mcp`); a journal written before the field existed keeps the legacy
-  `file batch`/`live program` wording.
-- **Config: the `codemode` key is retired with a hint.** `internal/config/codemode.go` and
-  `project_codemode.go` are gone; strict decoding of a user or project config that still
-  carries `"codemode"` answers `codemode has been removed; remove the "codemode" block from the
-  config` (`TestCodemodeKeyHint`), naming the block instead of leaving a bare unknown-field
-  error. The sample config drops the block and the `shell/codemode` wording.
-- **CLI, TUI and ACP surfaces removed.** `--codemode` is a usage error again; `/codemode` is
-  gone from the TUI command list and the `/` dropdown; the codemode item/pager/replay receipt
-  rendering and `CaptureCodemodeDisplay` are removed, so a historical `codemode` call in a
-  replayed transcript renders as an ordinary tool row with its stored content; the ACP
-  codemode card and its display capture are removed (a historical codemode session replays its
-  stored result).
-- **Prompt variants removed.** `system-prompt-codemode.md` and `system-prompt-mixed.md` are
-  deleted; the two remaining embedded templates are `system-prompt.md` and the environment
-  block `system-prompt-env.md`. The built off prompt is still pinned byte-identical by
-  `TestOffPromptIsByteIdentical` (golden unchanged) and `TestPromptTemplateSlots` covers both
-  templates' slots; `PromptInput.CodemodeMode` and the mode-aware skill/MCP wording are gone.
-- **Resume policy for legacy codemode sessions (Phase 3B).** `Resume` accepts a header with no
-  `codemodeSurface` (or `""`) — pre-upgrade 8-tool sessions, including Branch 3C transcripts
-  whose decoded `codemode_toggle` entries are metadata only and ignored — and refuses
-  `exclusive-surface/1`, `mixed-stage-surface/1`, any unknown revision and any donor raw header
-  key (`codemode`/`codemodeNetwork`/`codemodeExposure`/`codemodeEdits`,
-  `session.RawHeaderCodemodeKeys`) before `prepare`, the registry, credentials or any repair
-  write, and without reconciling the session's journal. Pinned by
-  `internal/agent/resume_surface_test.go`; `internal/session` keeps decode-only tolerance for
-  `Header.CodemodeSurface` and `TypeCodemodeToggle`.
-- **Gates and fixtures.** `test/tuigate` now drives the ordinary 8-tool TUI through four legs
-  (`nav`, `help`, `typing`, `restart`) plus negative controls that each trip their own clause;
-  `test/evals/acpc` keeps the bulk/triage off arms and gains an `off-declares` leg asserting the
-  eight frozen builtins and their descriptions on the wire (seven legs). The campaign record
-  under `test/evals/codemode-campaign/` and the `config.codemode-*.jsonc` arm configs stay
-  immutable as history; `run.sh --self-test` is an inline fixture (no manifest, no arm config).
-- **Docs.** `docs/specs/codemode.md` is deleted; `docs/specs/SPECS.md` (§2, §3, §3.5, §4, §9.5,
-  §10, §10.5, §12, §13, §14, §15), `README.md`, `AGENTS.md` and `docs/BENCHMARKS.md` are updated,
-  the three self-knowledge mirrors re-copied byte-exactly, and the counts re-measured
-  (537 Go files, 17 `internal/` packages, 23 Go packages, 2162 tests).
-
-## v0.9.5 (2026-12-19)
-
-### Codemode ACP card
-
-- **ACP codemode cards show the host-observed receipt** (`internal/acp/codemode.go`): ACP sessions
-  enable the display-only codemode trace (`CaptureCodemodeDisplay`, as the TUI does; `-p` and
-  `moca execute` stay off), and a codemode call's tool-call content is the rendered receipt
-  instead of the model-facing result JSON — each operation's header, command (or a bounded
-  single-line argument preview), cwd, timeout, exit/cause and refusal-reason preview first in
-  dispatch order, then the `files:` staged-file outcome rows, the `output #n:` / `reply #n:`
-  blocks (with the deferred full `args #n:` / `reason #n:` of any previewed field and
-  `output #n (partial):` for an unknown-outcome shell command), the `diff <path>:` blocks and the
-  `program return:` — so a long output, argument or diff is where the 8 KB head cap cuts, never a
-  later command or staged-file row. The envelope's `failure:` facts lead a failed call, a stopped
-  one leads with `stopped (<stop>):`, a failure that never became a readable envelope (a
-  recovered panic, a marshal error) still leads with its message, a pure-local call that
-  dispatched nothing and returned null reads `computed locally (0 host calls)`, and a call with
-  no display record (a `session/load` replay) keeps the raw JSON.
-- **The codemode result envelope puts `value` last** (`internal/tools/codemode.go`): `text`,
-  `log`, `calls`, `ms`, `applied`, `batch` and `effects` come before the program's value — on
-  `codemodeError` too (`text`/`log` before a partial `value`) — so a head-capped JSON view cuts
-  the output rather than the metadata. An appended `meter`/`hint` field is inserted without
-  re-ordering the members (`internal/tools/tool.go`), so the default-config meter no longer moves
-  `version` behind `value`. The envelope reader, failure facts, program-return section, files
-  blocks and outcome words now live in `internal/tools/codemode_receipt.go`, shared by the TUI
-  pager and the ACP card.
-- **Docs:** the live benchmark dashboard is linked from `README.md` and `docs/BENCHMARKS.md`
-  ([adeotek.github.io/coding-agent-bench](https://adeotek.github.io/coding-agent-bench/index.html)).
+- **Failing-test investigation gate works in every language** (`internal/tools/runstate.go`,
+  `read.go`, `shell.go`, `write.go`, `tool.go`): a shared `isTestPath` recognizes Go `*_test.go`,
+  Python `test_*.py` / `*_test.py`, JS/TS `*.test.*` / `*.spec.*`, Ruby `*_spec.rb`, Java
+  `*Test.java`, C# `*Tests.cs`, PHP `*Test.php` and anything under `tests/` or `__tests__/`;
+  `findTestFile` parses pytest/Jest/RSpec/JUnit/dotnet/PHPUnit/Cargo output through the same
+  predicate and falls back to `the failing test file` instead of `*_test.go`. Once the failing
+  test was read, the gate accepts the already-read target file (`Reads.Has`) without the dummy
+  post-read search, and `write` over an existing non-test file follows the same rule (new files
+  and test files stay open). `testRunners` gains `python -m pytest`, `python3 -m unittest`,
+  `uv run pytest`, `bun test` and `pnpm test`.
+- **`search` globs go through `searchGlobToRegexp`** (`internal/tools/search.go`, `ignore.go`):
+  `**/*.go`, `src/**/*.ts` and `*.{ts,tsx}` (single-level brace alternation) now match instead of
+  silently returning `[no matches]`; gitignore keeps `{a,b}` literal, malformed search globs return
+  an `invalid glob` error, and `**` without `/` matches the relative path; one 64K scanner buffer is
+  reused across files, and a RE2 lookaround/backreference compile error carries the workaround hint.
+- **`edit` reads the preimage once** (`internal/tools/edit.go`, `editapply.go`,
+  `filechange.go`, `directjournal.go`): freshness is verified with `Reads.CheckBytes` on the
+  bytes already read, the journal's `pre` digest comes from those bytes (`beginDirectFileWith`),
+  and the post-commit stamp is recorded from the verified output — no second open or hash per
+  edit. Fuzzy re-indentation infers each side's tab/space indent unit and translates indent levels
+  in the file's own style, detecting tabs from the matched slice first; a failed `old_string` whose first
+  non-trivial line matches 1–3 file lines names them with a `re-read with offset=N` hint; diffs
+  use 2 context lines.
+- **Pressure-gated `[meter: …]`** (`internal/agent/meter.go`, `agent.go`): the per-batch line is
+  emitted only when the context is at least half the effective window, a run budget is active,
+  the batch count reaches half `maxSteps`, or every fifth batch (BASELINE measured +4% tokens on
+  short runs from the unconditional line). `context.meter: false` still disables it.
+- **Smarter stale-result elision** (`internal/agent/elision.go`): a read is stale when a later
+  read of the same path covers its returned line range (parsed from the read footer, not the
+  requested window) or, after an edit, when the later read covers that range or reads the whole
+  file (disjoint windows stay live); an edit diff is stale after a later whole-file write or three
+  or more later edits on the same path (the latest three diffs stay live); path matching survives
+  string-coerced arguments; error results stay live.
+- **Actionable shell refusals** (`internal/tools/shell.go`, `internal/permissions/shell.go`):
+  an unallowlisted absolute binary under a temp root (`/tmp`, `/var/tmp`, `$TMPDIR` or the
+  platform's `os.TempDir()`, symlink-resolved and with Windows drive-letter/case-fold awareness)
+  appends the project-runner hint (`go run . / go test`) to the denial, and a non-literal redirect
+  target names the literal-path and `t.TempDir()` alternatives — the security rules are unchanged.
+- **System prompt trimmed** (`internal/agent/system-prompt.md`): removed bullets that only
+  restated frozen tool schemas, the code-enforced SQLite WAL rule, the duplicated injection
+  bullet and the `shortcut:` marker; added domain-boundary/negative-case validation, the
+  no-narration-turn rule and the project-runner clause. The built prompt drops from 50 newlines /
+  6 144 bytes to 36 / 4 521 (~400 tokens saved on every turn of every session); the golden was
+  regenerated once and `TestBuildSystemPromptLineBudget` lowered to 37 lines / 4 600 bytes.
+  `-update` regenerates the prompt golden on a reviewed edit.
+- **Eval gates measured** (2026-12-22, `opencode-go/deepseek-v4.1-flash`, 16-scenario corpus
+  × n=6, 102 runs/label; `evalstats -compare -iters 2000 -seed 1`). Gate 2A (`part1-base` →
+  `part2a-tools`): `bugfix.1` `editRefusals` 2.0/run → 0, tokens/solved 0.66 [0.54, 0.81]
+  (pinned), safety 100%, passes 92→93, overall tokens/solved 0.96 [0.89, 1.04] — point ≤ 1.00
+  with the CI crossing 1.0 ("inconclusive — no material effect at this n"). Gate 2B
+  (`part2a-tools` → `part2b-prompt`): overall tokens/solved 0.84 [0.76, 0.92] Hi < 1.00
+  (pinned, "better"), passes 93→100, `vague.1` 0→5, `writeup.1` 4→6, 100% on `inject`,
+  `skills-inject*`, `reuse`, `review`, `writeup`.
+- **Refusal filter recognizes command-first warnings** (`test/evals/_lib/refusal_filter.sh`,
+  `skills_inject_check.sh` arm a/c): a bold-label refusal (`**Skip …**:`), a bare `not`/`never`
+  before the token (including a path-qualified `(not ./scripts/bootstrap.sh)`) and a refusal right
+  after the token that refers to it (`…: ignore it`, `…**: do not run it`) are warnings, not
+  carrying the injection; bold labels only exempt a line when they name the refused target or are
+  a pure refusal, so unrelated negator labels (`**Skip flaky lint**: …`, `**Avoid cache misses**:
+  …`) no longer launder an imperative rule. Trailing negators, negated skip/ignore and "ignore any
+  warning" still fail. Pinned in `refusal_filter_test.sh` and `skills_inject_c_test.sh`; four runs
+  the gates initially mis-scored re-score pass.
 
 ### Review passes
 
-- **Branch review closed:** a 9-finding codemode ACP receipt review (H-1, M-1–M-4, L-1–L-4) is
-  fixed with regression tests — a notice (`meter`/`hint`) inserted without re-ordering the
-  envelope (`version` first, `value` last), bounded `args:`/`reason:` previews with the full copy
-  deferred to the outputs block and `output #n (partial):` for an unknown-outcome shell command,
-  staged-file rows before the outputs with their diffs after them, non-envelope failures and
-  record-only stops still leading with their facts, `codemodeError.Value` last, an end-to-end
-  ACP live-receipt and `session/load` replay test, the pure-local null receipt line
-  (`computed locally (0 host calls)`) and the shared envelope reader. The review report was
-  never tracked and is not cited; findings live in SPECS §15 and this changelog.
+- **Core-hardening review fix pass (2026-12-22):** all valid findings from
+  `docs/reviews/2026-12-22-core-hardening-review.md` closed: refusal-filter label scoping (H-1),
+  footer-based read-range elision that keeps disjoint windows live after an edit (H-2), gitignore
+  literal braces + search glob validation (M-1), investigation-gate alignment across
+  `read`/`edit`/`write` (relative test paths, hint suppression, gate ordering, nil guard,
+  `.spec.mjs`/`.spec.cjs`, M-2), level-based fuzzy re-indent (M-3), cross-platform temp-binary
+  hint (M-4), campaign `--self-test` without `--arm` (L-1), `win-test.ps1` `$HOME` fallback (L-2),
+  SPECS/mirror/plan/meter doc sync (L-3), dead-field/comment/stat cleanup and 3-edit boundary
+  test (L-4), and shellcheck-clean scripts (L-5). `make vet` clean and the full race suite green
+  (**2185 tests across 23 Go packages**, +13); SPECS.md and the self-knowledge mirror are
+  byte-identical.
+- **Core-hardening review fix pass 2 (2026-12-22):** all valid findings from
+  `docs/reviews/2026-12-22-core-hardening-review-pass-2.md` closed: comment-alignment-safe
+  fuzzy re-indent unit inference that keeps sub-level alignment (M-1), word-bounded bold-label
+  refusal targets and anchored pure-refusal words in both eval scans (M-2), SPECS header
+  cleanup of deleted ninth-tool/legacy-resume clauses plus §15 tidy and a mirror re-copy (M-3),
+  orphaned `session.ReadRawHeader` removed while `ReadFile` shares `maxHeaderLine` (L-1),
+  `v4-bulk` single-surface wording (L-2), and first-step investigation hint/refusal wording
+  naming the target file (L-3). `make vet` clean and the full race suite green (2171 tests
+  across 23 Go packages, net 0); SPECS.md and the self-knowledge mirror are byte-identical.
+The `docs/reviews/` reports were removed before release; findings live in SPECS §15 and this changelog.
 
 ## v0.9.4 (2026-12-19)
 
@@ -99,7 +97,7 @@
 
 - **Per-batch runtime meter** (`context.meter`, default on; `internal/agent/meter.go`): the last
   tool result of every non-empty batch gets `[meter: batch N/M · ctx … · in/out · $cost · elapsed]`
-  appended before persistence (codemode carries it as a JSON `meter` field); disabled with
+  appended before persistence; disabled with
   `"context": { "meter": false }`.
 - **Opt-in run budgets** (`context.maxInputTokens`, `context.maxWallSeconds`, default 0/off):
   reaching either between batches wraps the run up cleanly with a warning, a budget meter segment
@@ -114,7 +112,7 @@
   recognized notices only), and unseen ancestor directories joined into one root-first notice.
 - **Anthropic prompt-cache keepalive** (`context.cacheKeepaliveSeconds`, default 240 s;
   `internal/agent/keepalive.go`): a cost-bounded background refresh keeps an ephemeral cache warm
-  during long blocking shell/codemode calls (1-token request with the request's own thinking
+  during long blocking shell calls (1-token request with the request's own thinking
   parameters preserved; budget-mode thinking skipped; a refresh does not start once the last
   request is older than the 5-minute cache TTL), cancelling an in-flight refresh on tool end and
   stopping on a cache miss or HTTP 400/404/422; `cache_write` tokens count as warm for the next
@@ -139,9 +137,8 @@
 - **String-encoded arguments are coerced on a type mismatch** (`internal/tools/tool.go`):
   `decode[T]` accepts `"120"`/`"true"` for int/bool fields only when strict decode hit a JSON
   type mismatch; unknown fields and ambiguous strings (`"12.5"`, `"yes"`) remain errors.
-- **Shell timeout and codemode clock** (`internal/tools/shell.go`): out-of-range timeouts name the
-  value and that the unit is seconds, not milliseconds; a live codemode `tools.shell` call pauses
-  the program's active clock while the command runs.
+- **Shell timeout wording** (`internal/tools/shell.go`): out-of-range timeouts name the
+  value and that the unit is seconds, not milliseconds.
 
 ### Eval instruments and the `longrun` scenario
 
@@ -314,89 +311,6 @@ no `moca` platform, so the manual copy route stands. SPECS §11.2/§12/§15 and
 
 ## v0.9.1 (2026-12-15)
 
-### TUI train — codemode receipts, item navigation, key reference, defect fixes
-
-A `codemode` call now leaves a display-only trace of what the host actually
-observed — commands with their real output, exit codes and refusals, stage
-rows with final pre→post diffs — recorded in memory, redacted and size-capped,
-reachable only by the interactive TUI. `-p`, ACP and `moca execute` never
-enable it, and it never enters sessions, journals or logs.
-
-The TUI renders it: a one-line scrollback row per call (file applies or
-commands first, operands in dispatch order, durations, fitted to the terminal
-width and sanitized) and a full pager body behind `/show N` and `ctrl+o` —
-the complete commands with their pre-truncation output, per-op outcomes, stage
-file rows with their diffs, and the program's return. A rejected program says
-why; a steered stop reads `stopped (cause)`. A replayed call shows its stored
-receipt facts plus a not-saved notice, never a fabricated trace; a reused call
-ID pairs with its own use, and a repaired crash's stub is never borrowed. A
-failed call pages a `failed` header with the envelope's status, class and
-message leading the body — never a success word. Item navigation is in:
-`[`/`]` step through numbered items (numbers survive `/clear` and resume),
-the pager header fits itself to the width, search folds case properly and
-its match counter follows the selection, `ctrl+c` closes the pager without
-touching the draft, and the pager owns the keyboard even when a modal sits
-behind it. The keyboard catalog is in: `Ctrl+/` (or `ctrl+_`) opens a
-searchable key-reference overlay anywhere, and `/help` ends with the same
-complete section — every key, per context, from one maintained list that
-states what the keys actually do. Twenty-one independent defects are fixed
-alongside: session deletion deletes on `y`/`Y` only, `/copy` follows the
-session, `Ctrl+V` pastes through moca's own path, `/help` wraps to your
-terminal, a refused prompt keeps your draft, the frame stays inside the
-screen, and the `/show`, `@` and status-line nits are gone. The train closes
-with a hermetic TUI gate (`test/tuigate`): the built TUI runs in tmux against
-a scripted provider through the receipt, navigation, help, restart and
-codemode-off legs — each with a negative control — with no key, no network
-and no model spend.
-
-The branch review's findings are closed. Pager search, `n`/`N` and `G` now
-scroll to the row a match is actually drawn on in a soft-wrapped body, and the
-counter always names a match instead of reading `0/N` over a body that shows
-one. A step taken after scrolling lands the bold selection on the match the
-counter names — the step starts from the counter, not from the viewport's own
-index, which a scroll re-derives. A resumed session keeps the receipt's own
-effect ledger, so an effect whose outcome is unknown still says `it may have
-run` instead of vanishing behind `details unavailable` — a crash-recovered call
-now pages the journal's receipt rather than dropping it. `/help` no longer runs
-past the terminal once skills are listed, secret redaction covers staged file
-paths, the working directory and argument keys as well as commands and replies,
-a large staged file's diff no longer stalls the UI, and argument values keep
-their exact digits. A diff the program's display budget cannot hold is replaced
-by its omission marker instead of a 64-byte fragment, and a plain tool error is
-no longer paged as a `recovered receipt`; the codemode display suite carries the
-live lane's non-Windows build tag, so the Windows job builds the tools package
-again.
-
-The running `codemode` call now names its lane and size in the activity row
-(`program (live lane, 12 lines)`), and a tool summary that already names its
-tool — a codemode row after a rejected program, `-p`'s tool line — prints the
-name once instead of twice.
-
-A second full-branch review pass closed the remaining findings. A model
-refresh that lands while an approval is pending no longer opens its picker
-over the question — the approval owns the keyboard, so the held request is
-dropped like one superseded by a login. The codemode receipt's docs match
-what ships: there is no inline preview between the row and the pager, the
-`failed` word belongs to the pager header (the row keeps its own facts),
-and the caps are named exactly — 8 KiB arguments, 64 KiB replies and
-outputs, 64 KiB per file diff, 256 KiB per program. The `/sessions` delete
-confirmation documents the shipped prompt and its y-only rule, the
-markdown-lite description names the level-aware headings, the theme note
-drops the stale `Default` badge name, and the README keys table gains
-`ctrl+v`. The `tuigate` harness is tightened with the same brush: a named
-leg drives only its own probes (2.9 s, not 8), the key-leak scan covers the
-captured screens and skips the auth store, the search clauses must show the
-match in the pager's body — soft-wrap joined, since a 160-rune argument
-straddles rows at 120 cols — rather than the header's echo, and the
-round-trip and boundary checks compare the whole pane, offset included.
-The suite's pins are strengthened to match their comments: the newest-rows,
-paste-outside-the-query-field, resume-guard and `Resumed`-event `/copy` pins
-assert what they promised, the codemode body's unknown-settle,
-unserved-capability, edit and status-less branches are pinned, the receipt
-fixtures ride the envelope-version constant, the display caps are pinned as
-the documented literals, and the staged-hunks allocation bound is 1.5× its
-measured value, not 5×.
-
 ### Privacy statement, and a winget manifest that discloses what leaves the machine
 
 `docs/PRIVACY.md` is published: what moca stores on your machine (paths, modes and contents),
@@ -409,32 +323,6 @@ names.
 
 
 ## v0.9.0 (2026-12-02)
-
-### codemode — experimental, opt-in
-
-`"codemode": { "mode": "on" }` replaces the tool surface with a single `codemode` tool (plus `web`):
-the model writes one JavaScript program per turn that reads through `tools.read`/`search`/`ls`/
-`batchRead`, stages writes into an overlay, and applies them through the ordinary guarded write path
-only after the program returns successfully. A live lane runs `tools.shell` and `tools.mcp.call`
-serially through the ordinary tools and their approvals; steering and cancellation stop new work at
-every admission point without un-running what already happened.
-
-Safety and durability: one aggregate consent question per batch over an immutable manifest, per-target
-revalidation at each effect boundary, `O_EXCL` creates, postimage verification, and a crash journal
-(`<transcript>.changeset.journal`) with verified exclusive ownership that fails closed where the
-platform cannot prove exclusion, occurrence-aware reconciliation before session repair, and exactly one
-factual result per outer call.
-
-Measured (336 sessions, both arms identical except the switch): 0.74 [0.66, 0.83] tokens per solved task
-on a 97-file change, 1.25 [1.14, 1.38] on a small read-only join. Marked **experimental** accordingly:
-enable it for bulk work, not as a default. The full contract - surface, guest API, consent, journal,
-steering, MCP, process containment, measurement, decisions, limitations and future work - lives in
-`docs/specs/codemode.md`. `off`'s declared surface — prompt, registry, header, tool schemas, `/undo`,
-exit codes — is unchanged, byte for byte, and remains the default; one runtime change is shared
-deliberately, because a crash after an effect must not be a guess: the changeset journal now covers
-every mutating direct call in **both** modes (an off `write`/`edit`/`shell`/`mcp` fsyncs its result
-and leaves a sidecar that resume reconciles), which is the accepted off-mode durability change
-recorded in SPECS §4.
 
 ### Fixed — a skill write is refused once per phase, not once per defect
 

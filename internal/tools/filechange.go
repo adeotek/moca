@@ -53,14 +53,26 @@ type preparedWrite struct {
 	mode    fs.FileMode
 	guarded bool // a skill file the guard accepted
 	created bool // a skill file that did not exist (counted after it lands)
+	// skipRecord skips the post-commit ReadTracker.Record reopen+hash: an edit
+	// already holds the written bytes and records its stamp from them (§14).
+	skipRecord bool
 }
 
 // prepareWrite runs every pre-commit check on the exact bytes that would land:
 // an existing target must have been read at this version, and the self-managed
 // skill contract (validating or refusing, §12) judges the post image.
 func prepareWrite(env *Env, abs string, data []byte) (*preparedWrite, error) {
-	if err := env.Reads.Check(abs); err != nil {
-		return nil, err
+	return prepareWriteWith(env, abs, data, true)
+}
+
+// prepareWriteWith is prepareWrite with the freshness check optional: edit
+// already verified the admitted preimage bytes with Reads.CheckBytes, so it
+// passes checkFresh=false and avoids a second open+hash of the same file.
+func prepareWriteWith(env *Env, abs string, data []byte, checkFresh bool) (*preparedWrite, error) {
+	if checkFresh {
+		if err := env.Reads.Check(abs); err != nil {
+			return nil, err
+		}
 	}
 	w := &preparedWrite{abs: abs, data: data, mode: 0o644}
 	// SkillGuard enforces the self-managed skill contract (§12) on the exact
@@ -112,6 +124,9 @@ func (w *preparedWrite) commit(env *Env) error {
 		// SKILL.md is an auto skill, so later runs of this session must not get
 		// the cold-repo nudge again.
 		env.SkillCold = false
+	}
+	if w.skipRecord {
+		return nil
 	}
 	return env.Reads.Record(w.abs)
 }

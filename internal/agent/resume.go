@@ -5,19 +5,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"github.com/adeotek/moca/internal/config"
 	"github.com/adeotek/moca/internal/llm"
 	"github.com/adeotek/moca/internal/provider"
 	"github.com/adeotek/moca/internal/session"
-)
-
-// The retired codemode surfaces a legacy session header may carry. Decode
-// tolerance only: resume refuses them (codemode has been removed).
-const (
-	legacySurfaceExclusive = "exclusive-surface/1"
-	legacySurfaceMixed     = "mixed-stage-surface/1"
 )
 
 // Resumed reports a session opened by --resume/--continue: the TUI prints it
@@ -60,32 +52,6 @@ func Resume(o StartOptions, path string) (*Agent, error) {
 			err = errors.New("not a directory")
 		}
 		return nil, fmt.Errorf("session workdir %s is not available: %w", h.Workdir, err)
-	}
-	// Legacy codemode sessions are refused before prepare opens a registry or
-	// writes a repair entry (§10.6, Phase 3B policy): a session whose stored
-	// prompt promised a surface this build no longer declares must not be
-	// "successfully" resumed into an 8-tool run. The typed decode drops the
-	// donor keys, so the raw header is the only place they are visible.
-	raw, err := session.ReadRawHeader(path)
-	if err != nil {
-		return nil, err
-	}
-	if keys := session.RawHeaderCodemodeKeys(raw); len(keys) > 0 {
-		return nil, fmt.Errorf("%s: a donor-marked codemode session (header keys: %s); this build has no codemode surface, so it cannot read that donor header. Resume it with the build that wrote it or start a new session",
-			filepath.Base(path), strings.Join(keys, ", "))
-	}
-	// Accept "" only: pre-upgrade 8-tool sessions (including Branch 3C
-	// transcripts carrying ignored codemode_toggle entries) resume normally.
-	// The retired surfaces and any unknown revision are refused outright.
-	switch h.CodemodeSurface {
-	case "":
-		// the ordinary 8-tool surface
-	case legacySurfaceExclusive, legacySurfaceMixed:
-		return nil, fmt.Errorf("%s: session froze the retired codemode surface %q; codemode has been removed, so this session cannot be resumed. Resume it with the build that wrote it or start a new session",
-			filepath.Base(path), h.CodemodeSurface)
-	default:
-		return nil, fmt.Errorf("%s: session froze codemode surface %q, which this build does not know (codemode has been removed); restore the build that wrote it or start a new session",
-			filepath.Base(path), h.CodemodeSurface)
 	}
 	stored, storedEffort := h.Model, llm.Effort(h.Effort)
 	for _, e := range head {

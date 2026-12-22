@@ -663,8 +663,8 @@ func checkTyping(o typingObs) []string {
 	if want := "▸ #2 shell " + typingShell + " [exit 0]"; !strings.Contains(o.pane, want) {
 		add("typing/rows", "the shell row is not the ordinary one (want %q): %q", want, firstLines(o.pane, 8))
 	}
-	if strings.Contains(o.pane, "codemode") {
-		add("typing/rows", "a retired codemode surface appears on the ordinary screen")
+	if strings.Contains(o.pane, "retired_tool") {
+		add("typing/rows", "a retired tool surface appears on the ordinary screen")
 	}
 	// The pager title echoes the item line, so a title-only match proves
 	// nothing about the body: require the pager's own header and the output
@@ -1323,10 +1323,10 @@ func negativeControls(t *testing.T, nav navObs, help helpObs, typing typingObs, 
 	stripped.pane = "▸ #1 read gate-read.txt\n▸ #2 shell\n"
 	requireClause(t, "row tails stripped", "typing/rows", checkTyping(stripped))
 
-	// 8. A retired codemode surface reappears on the ordinary screen.
-	codemodeLeft := typing
-	codemodeLeft.pane = strings.Replace(typing.pane, "▸ #2 shell", "▸ #2 codemode shell", 1)
-	requireClause(t, "codemode left on", "typing/rows", checkTyping(codemodeLeft))
+	// 8. A retired tool surface reappears on the ordinary screen.
+	retiredLeft := typing
+	retiredLeft.pane = strings.Replace(typing.pane, "▸ #2 shell", "▸ #2 retired_tool shell", 1)
+	requireClause(t, "retired tool left on", "typing/rows", checkTyping(retiredLeft))
 
 	// 9. The provider key persisted in the scanned files.
 	leaky := restart

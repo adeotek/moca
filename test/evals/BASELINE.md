@@ -1233,7 +1233,7 @@ No glm row is reproduced here: the numbers are not comparable and the file says 
 
 Baseline for any future change on `main`: **re-run with `-n 3` and compare against
 `test/evals/results/corpus-deepseek.jsonl`**, `go run ./test/evals/evalstats -compare`. A campaign
-configured per the codemode plan measures against **this** file, never against the glm tables.
+configured per the eval plan measures against **this** file, never against the glm tables.
 
 
 ## v094-instr baseline (2026-12-19) — PR A instruments and the new `longrun` scenario

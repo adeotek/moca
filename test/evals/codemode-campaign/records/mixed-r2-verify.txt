@@ -1,4 +1,0 @@
-off transcripts: 246 | off surface-not-omitted: 0 | off codemode calls: 0
-mixed transcripts: 246 | mixed surface mismatch: 0
-missing transcripts: 0
-mixed v4-bulk solved: 95 | solved with multi-target apply then verify.py: 90

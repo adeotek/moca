@@ -7,9 +7,10 @@ import (
 	"time"
 )
 
-// meterState is the per-batch runtime snapshot rendered into the last tool
-// result of every non-empty batch. It is appended before persistence so the
-// notice is replayed byte-identically on every later request (append-only).
+// meterState is the batch runtime snapshot rendered into the last tool result
+// of a non-empty batch when meterDue opens (pressure/cadence-gated). It is
+// appended before persistence so the notice is replayed byte-identically on
+// every later request (append-only).
 type meterState struct {
 	Batches   int
 	MaxSteps  int
@@ -81,4 +82,22 @@ func meterLine(st meterState) string {
 		parts = append(parts, "budget "+fmtBudgetPair(st.Elapsed, time.Duration(st.MaxWall)*time.Second))
 	}
 	return "[meter: " + strings.Join(parts, " · ") + "]"
+}
+
+// meterDue gates the per-batch [meter: …] notice. Emitting it on every batch
+// taxed runs that never approach context, step or budget pressure (BASELINE:
+// +4% tokens on short runs). The line is due when the context is at least
+// half the effective window, a run budget is active, the batch count has
+// reached half of MaxSteps, or every fifth batch as a periodic heartbeat.
+func meterDue(st meterState) bool {
+	if st.MaxInput > 0 || st.MaxWall > 0 {
+		return true
+	}
+	if st.CtxWindow > 0 && st.CtxTokens*2 >= st.CtxWindow {
+		return true
+	}
+	if st.MaxSteps > 0 && st.Batches*2 >= st.MaxSteps {
+		return true
+	}
+	return st.Batches > 0 && st.Batches%5 == 0
 }

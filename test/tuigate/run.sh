@@ -112,7 +112,7 @@ cd "$REPO" || exit 2
 # TUIGATE_LEG tells the parent body which leg's probes to drive: -run filters
 # subtests only, so without it a named leg would still run every other leg's
 # probe (and an unrelated failure would abort the selected one).
-GATE_DIR="$GATE_DIR" TUIGATE_LEG="$LEG" go test -tags tuigate -race -count=1 -v -timeout 900s -run "^$PATTERN$" \
+TUIGATE_LEG="$LEG" go test -tags tuigate -race -count=1 -v -timeout 900s -run "^$PATTERN$" \
   ./test/tuigate -args -moca "$MOCA" -gatedir "$GATE_DIR" 2>&1 | tee "$LOG"
 status=${PIPESTATUS[0]}
 

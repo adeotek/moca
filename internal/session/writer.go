@@ -267,7 +267,7 @@ func (w *Writer) appendEntry(e Entry, sync bool) (Entry, error) {
 // a goal snapshot appended before its first objective message does not
 // materialize a deferred session either (§8).
 func preConversation(t string) bool {
-	return t == TypeModelChange || t == TypePermissionMode || t == TypeGoal || t == TypeCodemodeToggle
+	return t == TypeModelChange || t == TypePermissionMode || t == TypeGoal
 }
 
 // materialize creates the session file (and its lock) and writes the header
@@ -379,7 +379,7 @@ func ReadFile(path string) ([]Entry, error) {
 	defer f.Close()
 	var out []Entry
 	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 1<<20), 64<<20)
+	sc.Buffer(make([]byte, 1<<20), maxHeaderLine)
 	for sc.Scan() {
 		var e Entry
 		if err := json.Unmarshal(sc.Bytes(), &e); err != nil || e.Type == "" {

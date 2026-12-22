@@ -15,6 +15,17 @@ import (
 	"github.com/adeotek/moca/internal/llm"
 )
 
+// backrefRe matches a backreference (\1..\9), which RE2 cannot compile.
+var backrefRe = regexp.MustCompile(`\\[1-9]`)
+
+// re2NeedsHint reports whether a pattern uses lookaround or a backreference —
+// the constructs models most often reach for and RE2 refuses — so the compile
+// error can carry the concrete workaround.
+func re2NeedsHint(p string) bool {
+	return strings.Contains(p, "(?=") || strings.Contains(p, "(?!") ||
+		strings.Contains(p, "(?<=") || strings.Contains(p, "(?<!") || backrefRe.MatchString(p)
+}
+
 const (
 	searchCap         = 100  // hits shown to the model
 	searchSpillCap    = 5000 // hits collected for the overflow file
@@ -50,7 +61,28 @@ func (searchTool) Run(ctx context.Context, env *Env, input json.RawMessage) Resu
 	if err != nil {
 		// T-5: an invalid pattern searched nothing — setting Searched here
 		// cleared the "look before you read" gate for the rest of the run.
-		return errorf("invalid pattern (Go RE2 syntax — no lookaround or backreferences): %v", err)
+		hint := ""
+		if re2NeedsHint(a.Pattern) {
+			hint = "; search the outer/positive pattern and filter with path/glob, or read the matching lines"
+		}
+		return errorf("invalid pattern (Go RE2 syntax — no lookaround or backreferences): %v%s", err, hint)
+	}
+	// The glob goes through searchGlobToRegexp: globToRegexp's gitignore
+	// semantics plus single-level {a,b} alternation, and a malformed pattern
+	// errors explicitly instead of silently matching nothing.
+	var globRe *regexp.Regexp
+	globPath := false
+	if a.Glob != "" {
+		globPath = strings.Contains(a.Glob, "/") || strings.Contains(a.Glob, "**")
+		expr, gerr := searchGlobToRegexp(a.Glob)
+		if gerr != nil {
+			return errorf("invalid glob %q: %v", a.Glob, gerr)
+		}
+		gre, gerr := regexp.Compile("^" + expr + "$")
+		if gerr != nil {
+			return errorf("invalid glob %q: %v", a.Glob, gerr)
+		}
+		globRe = gre
 	}
 	env.Searched = true
 	if a.Path == "" {
@@ -100,6 +132,9 @@ func (searchTool) Run(ctx context.Context, env *Env, input json.RawMessage) Resu
 		}
 		return abs
 	}
+	// One 64K scanner buffer for the whole walk: every candidate reuses it
+	// instead of allocating a fresh buffer per file.
+	scanBuf := make([]byte, 64<<10)
 	err = filepath.WalkDir(start, func(p string, d fs.DirEntry, err error) error {
 		if err != nil || ctx.Err() != nil {
 			return ctx.Err()
@@ -123,12 +158,12 @@ func (searchTool) Run(ctx context.Context, env *Env, input json.RawMessage) Resu
 			return nil
 		}
 		disp := display(p)
-		if a.Glob != "" {
+		if globRe != nil {
 			target := path.Base(disp)
-			if strings.Contains(a.Glob, "/") {
+			if globPath {
 				target = disp
 			}
-			if ok, _ := path.Match(a.Glob, target); !ok {
+			if !globRe.MatchString(target) {
 				return nil
 			}
 		}
@@ -150,7 +185,7 @@ func (searchTool) Run(ctx context.Context, env *Env, input json.RawMessage) Resu
 			return nil
 		}
 		sc := bufio.NewScanner(bytes.NewReader(data))
-		sc.Buffer(make([]byte, 64<<10), 4<<20)
+		sc.Buffer(scanBuf, 4<<20)
 		for n := 1; sc.Scan(); n++ {
 			line := sc.Text()
 			if !re.MatchString(line) {

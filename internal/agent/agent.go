@@ -1053,7 +1053,9 @@ func (a *Agent) run(ctx context.Context, prompt string, o RunOpts) (Outcome, err
 					MaxInput:  a.opts.Config.Context.MaxInputTokens,
 					MaxWall:   a.opts.Config.Context.MaxWallSeconds,
 				}
-				r = tools.AppendNotice(r, meterLine(st))
+				if meterDue(st) {
+					r = tools.AppendNotice(r, meterLine(st))
+				}
 			}
 			if err := a.resultWithJournal(call, r, j); err != nil {
 				return Outcome{}, err

@@ -443,7 +443,9 @@ one() {
     local s_added=0 s_removed=0 s_files=0 s_new=0
     read -r s_added s_removed s_files s_new <<<"$(size_of "$work" "$base")"
     local j=0
-    for f in $(ls -tr "$data"/moca/sessions/*.jsonl 2>/dev/null); do
+    local -a session_files=()
+    mapfile -t session_files < <(ls -tr "$data"/moca/sessions/*.jsonl 2>/dev/null)
+    for f in "${session_files[@]}"; do
       j=$((j + 1))
       local args=(-session "$f" -scenario "$s.$j" -label "$LABEL" -run "$n" -exit "$code"
         -added "$s_added" -removed "$s_removed" -files "$s_files" -newFiles "$s_new")

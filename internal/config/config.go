@@ -685,7 +685,7 @@ func Parse(data []byte) (Config, error) {
 	dec := json.NewDecoder(bytes.NewReader(std))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&c); err != nil {
-		return Config{}, removedCodemode(removedYolo(std, withPosition(data, err)))
+		return Config{}, removedYolo(std, withPosition(data, err))
 	}
 	// T-7: Decode reads one value and stops — `{...} {...}` or `{...} junk`
 	// used to parse as the first object with the rest silently dropped.
@@ -697,16 +697,6 @@ func Parse(data []byte) (Config, error) {
 		return Config{}, err
 	}
 	return c, nil
-}
-
-// removedCodemode completes strict decode's error for the top-level
-// `codemode` key the removal retired: "unknown field" alone does not say why
-// the block is gone or what to do about it.
-func removedCodemode(err error) error {
-	if !strings.HasSuffix(err.Error(), `unknown field "codemode"`) {
-		return err
-	}
-	return fmt.Errorf(`%w: codemode has been removed; remove the "codemode" block from the config`, err)
 }
 
 // removedYolo completes strict decode's error for the top-level `yolo` key

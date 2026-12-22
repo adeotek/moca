@@ -2,6 +2,7 @@ package tools
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -45,19 +46,9 @@ func (editTool) Run(ctx context.Context, env *Env, input json.RawMessage) Result
 	if bad != nil {
 		return *bad
 	}
-	fi, err := os.Stat(abs)
-	if err != nil {
-		return errorf("%v (edit changes existing files; use write to create one)", err)
-	}
-	if !fi.Mode().IsRegular() {
-		return errorf("%s is not a regular file (%s)", a.Path, fi.Mode().Type())
-	}
-	if fi.Size() > readMaxFileSize {
-		return errorf("%s is %d bytes; too large to edit in one call (limit %d MB)", a.Path, fi.Size(), readMaxFileSize>>20)
-	}
-	if err := env.Reads.Check(abs); err != nil {
-		return errorf("%v", err)
-	}
+	// One admitted descriptor reads the preimage: the freshness check and the
+	// journal's pre digest both come from these bytes, so the file is not
+	// opened and hashed again for each of those (§14).
 	f, err := openRegularFile(abs)
 	if err != nil {
 		return errorf("%v (edit changes existing files; use write to create one)", err)
@@ -71,6 +62,10 @@ func (editTool) Run(ctx context.Context, env *Env, input json.RawMessage) Result
 		f.Close()
 		return errorf("%s is not a regular file (%s)", a.Path, dfi.Mode().Type())
 	}
+	if dfi.Size() > readMaxFileSize {
+		f.Close()
+		return errorf("%s is %d bytes; too large to edit in one call (limit %d MB)", a.Path, dfi.Size(), readMaxFileSize>>20)
+	}
 	orig, err := io.ReadAll(io.LimitReader(f, readMaxFileSize+1))
 	f.Close()
 	if err != nil {
@@ -79,27 +74,40 @@ func (editTool) Run(ctx context.Context, env *Env, input json.RawMessage) Result
 	if len(orig) > readMaxFileSize {
 		return errorf("%s is larger than %d MB; too large to edit in one call", a.Path, readMaxFileSize>>20)
 	}
-	if msg := investigationRefusal(env); msg != "" {
-		if _, inSkills := skillRel(env, abs); !inSkills {
-			env.internalRefusal = true // moca's own protocol: never recorded as project wisdom
-			return errorf("%s", msg)
+	rel := journalDisplay(env, abs)
+	// The failing-test protocol's gate runs before the freshness check and
+	// exempts test files exactly as write does (`write` over a test file stays
+	// open; a second run's TestSeen reset must not lock an already-read test).
+	if !isTestPath(rel) {
+		if msg := investigationRefusal(env, abs); msg != "" {
+			if _, inSkills := skillRel(env, abs); !inSkills {
+				env.internalRefusal = true // moca's own protocol: never recorded as project wisdom
+				return errorf("%s", msg)
+			}
+		}
+	}
+	if env.Reads != nil {
+		if err := env.Reads.CheckBytes(abs, orig); err != nil {
+			return errorf("%v", err)
 		}
 	}
 	out, hunks, err := applyEdit(orig, a.OldString, a.NewString, a.ReplaceAll)
 	if err != nil {
 		return errorf("%s: %v", a.Path, err)
 	}
-	w, err := prepareWrite(env, abs, out)
+	w, err := prepareWriteWith(env, abs, out, false)
 	if err != nil {
 		return errorf("%v", err)
 	}
 	// The journal's begin and content-free intent are durable before the
 	// commit; a required journal that could not record them refuses here,
-	// when nothing has been written yet (P6b).
-	jt, jbad := beginDirectFile(env, "edit", journalDisplay(env, abs), abs, w.data)
+	// when nothing has been written yet (P6b). The preimage digest comes from
+	// the bytes read above, not a second open.
+	jt, jbad := beginDirectFileWith(env, "edit", rel, out, sumHex(orig), false)
 	if jbad != nil {
 		return *jbad
 	}
+	w.skipRecord = true // the post-commit RecordStamp below records the verified bytes
 	if err := w.commit(env); err != nil {
 		return errorf("%v", err)
 	}
@@ -109,6 +117,11 @@ func (editTool) Run(ctx context.Context, env *Env, input json.RawMessage) Result
 		}
 		if err := env.Journal.Landed(*jt); err != nil {
 			slog.Debug("edit: landed file could not be journaled; a resume reports it unknown", "path", a.Path, "err", err)
+		}
+	}
+	if env.Reads != nil {
+		if now, serr := os.Stat(abs); serr == nil {
+			env.Reads.RecordStamp(abs, now.ModTime(), int64(len(out)), sha256.Sum256(out))
 		}
 	}
 	if env.Plan {

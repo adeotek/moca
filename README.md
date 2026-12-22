@@ -19,9 +19,9 @@ moca is a coding agent for the terminal, inspired by Claude Code, OpenCode and P
 
 ### Why not OpenCode or Pi?
 
-Accuracy on the same model is no longer the gap it was in moca's early betas: on the [2026-12-17 Terminal-Bench 2.0 comparison](https://github.com/adeotek/coding-agent-bench/blob/main/docs/bench-2026-12-17-codemode-comparison.md) (25 scoreable cells × 3 attempts on `opencode-go/deepseek-v4.1-flash`), **moca v0.9.2** solved **81.3%** (95% CI 66.7–93.3%; the report also carries a since-removed experimental `codemode` arm) against **OpenCode 2.5.1** (**84.0%**, 73.3–93.3%) and **Pi 1.10.0** (**78.7%**, 64.0–92.0%), all within 1.6–1.8 min median agent time — every pairwise CI crosses zero, so none of the three separates on solve rate or speed at this power.
+Accuracy on the same model is no longer the gap it was in moca's early betas: on the [2026-12-17 Terminal-Bench 2.0 comparison](https://github.com/adeotek/coding-agent-bench) (25 scoreable cells × 3 attempts on `opencode-go/deepseek-v4.1-flash`), **moca v0.9.2** solved **81.3%** (95% CI 66.7–93.3%) against **OpenCode 2.5.1** (**84.0%**, 73.3–93.3%) and **Pi 1.10.0** (**78.7%**, 64.0–92.0%), all within 1.6–1.8 min median agent time — every pairwise CI crosses zero, so none of the three separates on solve rate or speed at this power.
 
-Each of the others still has real reasons to pick it: **OpenCode** emits 0.30× as many output tokens (the one token ratio that separated, 333 k total/solved vs moca's 374 k) alongside a wider feature surface; **Pi** was leanest per solved task (312 k tokens / $0.0135 vs moca's 374 k / $0.0145, within CI) with a plugin/extension model. And if you want subagents, hooks, LSP, voice or image tools, those are [explicit non-goals](#non-goals-v1-probably-forever) here. moca's case is the shape of the thing — one static binary with no runtime, eight tools whose schemas do not change under you, ~200 tokens of MCP no matter how many servers you have, skills that migrate unchanged, sessions you can read, and a codebase you can read in an afternoon — without giving up accuracy to get it. Earlier runs, losses included (plus the local `ollama/qwen4:35b-a3b` arm at 52.0% and 15.0 min median), are in [BENCHMARKS.md](docs/BENCHMARKS.md) and the [full report](https://github.com/adeotek/coding-agent-bench/blob/main/docs/bench-2026-12-17-codemode-comparison.md).
+Each of the others still has real reasons to pick it: **OpenCode** emits 0.30× as many output tokens (the one token ratio that separated, 333 k total/solved vs moca's 374 k) alongside a wider feature surface; **Pi** was leanest per solved task (312 k tokens / $0.0135 vs moca's 374 k / $0.0145, within CI) with a plugin/extension model. And if you want subagents, hooks, LSP, voice or image tools, those are [explicit non-goals](#non-goals-v1-probably-forever) here. moca's case is the shape of the thing — one static binary with no runtime, eight tools whose schemas do not change under you, ~200 tokens of MCP no matter how many servers you have, skills that migrate unchanged, sessions you can read, and a codebase you can read in an afternoon — without giving up accuracy to get it. Earlier runs, losses included (plus the local `ollama/qwen4:35b-a3b` arm at 52.0% and 15.0 min median), are in [BENCHMARKS.md](docs/BENCHMARKS.md) and the [full report](https://github.com/adeotek/coding-agent-bench).
 
 **Live comparison:** [adeotek.github.io/coding-agent-bench](https://adeotek.github.io/coding-agent-bench/index.html) — moca against OpenCode, Pi and Hermes Agent on Terminal-Bench 2.0 with the same model: solve rate with 95% confidence intervals, tokens and cost per solved task, every run browsable.
 
@@ -61,7 +61,7 @@ moca config sample    # print a complete, commented user config (every option, d
 moca config check     # validate your config and the project's .moca/config.jsonc, listing every issue
 ```
 
-`context.meter` (default on) appends a per-batch `[meter: …]` runtime line to the last tool result; `"context": { "meter": false }` disables it. Opt-in run ceilings `context.maxInputTokens` and `context.maxWallSeconds` (default 0/off) wrap a run up cleanly at the batch boundary and exit 3 in `-p`. `context.cacheKeepaliveSeconds` (default 240 s; 0 disables) keeps an Anthropic prompt cache warm during long `shell` calls. `moca config sample` is the full reference: copy it to `~/.config/moca/config.jsonc` and edit — the active values are the built-in defaults, so an unchanged copy behaves identically. `moca config check` reports unknown keys, malformed JSONC, rule syntax and `line:col` for each issue (exit 2 when there are any); the project file is only read for a trusted workdir and says so when it isn't.
+`context.meter` (default on) appends a `[meter: …]` runtime line to the last tool result when a pressure gate opens (context ≥ half the window, a budget active, half the step budget, or every fifth batch); `"context": { "meter": false }` disables it. Opt-in run ceilings `context.maxInputTokens` and `context.maxWallSeconds` (default 0/off) wrap a run up cleanly at the batch boundary and exit 3 in `-p`. `context.cacheKeepaliveSeconds` (default 240 s; 0 disables) keeps an Anthropic prompt cache warm during long `shell` calls. `moca config sample` is the full reference: copy it to `~/.config/moca/config.jsonc` and edit — the active values are the built-in defaults, so an unchanged copy behaves identically. `moca config check` reports unknown keys, malformed JSONC, rule syntax and `line:col` for each issue (exit 2 when there are any); the project file is only read for a trusted workdir and says so when it isn't.
 
 Each version extracts its built-in skills to its own directory under `~/.local/share/moca/builtin-skills/` and keeps the older ones, so a moca still running from the previous version is not pulled out from under. Once nothing older is running, `moca prune` removes every one but the current version's (`moca prune --dry-run` lists them first); sessions, snapshots, history and your config are never touched.
 
@@ -106,7 +106,7 @@ Optional TUI knobs: `"tui": { "notify": "osc9" }` (`osc9` · `bell` · `off`) �
 
 Web search is keyless by default; to switch engines or lift tavily's rate limit: `"web": { "search": { "provider": "tavily", "apiKey": "env:TAVILY_API_KEY" } }` — `tavily` (default) or `exa` (a key is required). Fetching pages needs no config.
 
-`codemode` was removed (2026-12): the Wasm engine, the ninth tool and its config key are gone, and a config that still carries a `"codemode"` block is rejected by strict decoding with a hint to remove it. The eight frozen tools are the whole surface; the always-on changeset journal for direct `write`/`edit`/`shell`/`mcp` is described in [SPECS §4](docs/specs/SPECS.md).
+The experimental ninth tool and its config key were removed (2026-12): the eight frozen tools are the whole surface, and a config that still carries the retired key is rejected by strict decoding. The always-on changeset journal for direct `write`/`edit`/`shell`/`mcp` is described in [SPECS §4](docs/specs/SPECS.md).
 
 Secrets never appear as literals: `apiKey` is an optional `env:VAR` reference — or drop it and store the credential with `/login` (TUI) / `moca login` below. A stored key wins over the env reference.
 
@@ -316,10 +316,10 @@ invent — `/review` re-reads the lines before writing a finding, `/audit` searc
 what it searched before calling anything dead, `/debt` never invents a trigger for a marker that names none.
 A `shortcut:` comment that names its limit is a decision, not a finding.
 
-**Where the markers come from.** The working style asks the agent to leave `shortcut: <the limit>, revisit when
-<trigger>` in the code it wrote; `/debt` harvests those. The rate is low — measured, 1 run of 42 emitted one,
-and it named no trigger — so `/debt` also reads the deferral words a repository already carries instead of
-pretending the marker is a census.
+**Where the markers come from.** The system prompt used to ask the agent to leave `shortcut: <the limit>, revisit when
+<trigger>` in the code it wrote — measured at 1 run of 42, with no trigger — so the ask was dropped and `/debt` reads
+the markers a repository already carries (and the `TODO`/`FIXME`/`HACK` words beside them) instead of pretending the
+marker is a census.
 
 **Headless too.** Since v0.8.2 `moca -p "/review src/store"` and an ACP `session/prompt` expand `/name` the
 way the TUI does — one rule (`skills.ExpandCommand`), not a second copy that drifts.

@@ -82,11 +82,10 @@ func (a Answer) Allows() bool {
 }
 
 // Question is an approval request. Kind is "shell", "mcp", "web" (a fetch of
-// a private address), "write" (a tool write outside the workdir: the global
-// prompt templates — slash commands the agent writes for the user) or
-// "changeset" (one multi-file stage: Subject is the file count, Detail the
-// complete manifest); Subject the command name, the server/tool or the path;
-// Detail the full command, the args or the reason.
+// a private address) or "write" (a tool write outside the workdir: the global
+// prompt templates — slash commands the agent writes for the user); Subject the
+// command name, the server/tool or the path; Detail the full command, the args
+// or the reason.
 type Question struct {
 	Kind, Subject, Detail string
 	CanAlways             bool
@@ -250,15 +249,11 @@ type Env struct {
 	// (overflow.go); empty SpillDir turns spilling off.
 	SpillDir    string
 	SpillPrefix string
-	// Trusted, Headless and Mode are the live session view a multi-file stage
-	// reads (never inferred from a non-nil Ask): project trust as the session
-	// was started with it, whether this is a one-shot -p run, and the current
-	// permission mode ("ask"|"auto"|"yolo"; "" in a hand-built Env reads as
-	// ask). applyMode rewrites Mode between runs; Trusted and Headless are
-	// session constants.
-	Trusted  bool
-	Headless bool
-	Mode     string
+	// Trusted is the project-trust view the session started with: the
+	// agent's progressive subdirectory hints and self-managed-skills
+	// resolution read it, and a hand-built Env reads false. (Headless and
+	// the current permission mode live on StartOptions/Agent, not here.)
+	Trusted bool
 	// Journal is the crash journal this call writes before its first change
 	// (P2b-2/P6b); nil when there is none. JournalRequired makes a missing
 	// journal a refusal: the agent sets it for every mutating direct call, so
@@ -297,15 +292,17 @@ type Env struct {
 	Unverified string
 	MaxRepeat  int
 	failures   map[string]int
-	// TestSeen/TestFailed/FailingTest/Searched drive the investigation hints:
-	// a failing test run sets TestFailed and FailingTest (the file name parsed
-	// from its output); reading any *_test.go sets TestSeen and clears
-	// FailingTest; a search call sets Searched; a green test run clears
-	// TestFailed/FailingTest (shell.go/read.go/search.go).
+	// TestSeen/TestFailed/FailingTest/Searched/TargetRead drive the
+	// investigation hints: a failing test run sets TestFailed and FailingTest
+	// (the file name parsed from its output); reading a test file
+	// (isTestPath) sets TestSeen and clears FailingTest; reading a non-test
+	// file after TestSeen sets TargetRead; a search call sets Searched; a
+	// green test run clears the failing state (shell.go/read.go/search.go).
 	TestSeen    bool
 	TestFailed  bool
 	FailingTest string
 	Searched    bool
+	TargetRead  bool
 	// copied holds the stateful files (abs paths) the run has byte-copied:
 	// the SQLite sidecar guard stops refusing their opens then (§10).
 	// Per-run (runstate.go, reset by BeginRun).
@@ -555,43 +552,55 @@ func runRecovered(ctx context.Context, t Tool, env *Env, call llm.ToolCall) (res
 // text (or shell out entirely with cat/sed) without reading the failing test
 // or locating the cause with search; the §14 demo requires both before the
 // fix. State: shell.go (TestFailed/FailingTest, cleared by a green run),
-// read.go (TestSeen/FailingTest), search.go (Searched).
+// read.go (TestSeen/FailingTest, any test path), search.go (Searched).
 func investigationHint(env *Env) string {
 	if env.Plan {
 		// Plan mode inspects, it does not fix: a failing test run during
 		// planning must not nag the fix-loop protocol on every result.
 		return ""
 	}
-	if env.FailingTest != "" {
-		return fmt.Sprintf("\n[hint: tests failed: (1) read the failing test file (%s) with the read tool, (2) locate the cause with the search tool, (3) only then edit]", env.FailingTest)
+	if env.Edited {
+		// A landed change already answered the protocol; do not keep
+		// appending the banner to its result or every later one.
+		return ""
 	}
-	if env.TestFailed && !env.Searched {
-		return "\n[hint: locate the cause with the search tool before editing]"
+	if env.FailingTest != "" {
+		return fmt.Sprintf("\n[hint: tests failed: (1) read the failing test file (%s) with the read tool, (2) read the file you are about to change or locate the cause with the search tool, (3) only then edit]", env.FailingTest)
+	}
+	if env.TestFailed && !env.Searched && !env.TargetRead {
+		return "\n[hint: read the file you are about to change or locate the cause with the search tool before editing]"
 	}
 	return ""
 }
 
 // investigationRefusal is the edit gate for the same protocol: while a
-// failing test run's investigation is incomplete the edit tool refuses —
-// weak models treat "read the file"/"locate the cause" as satisfied by
-// shell equivalents (cat/sed), so hints alone lose; the guard is what binds.
-func investigationRefusal(env *Env) string {
+// failing test run's investigation is incomplete the edit refuses — weak
+// models treat "read the file"/"locate the cause" as satisfied by shell
+// equivalents (cat/sed), so hints alone lose; the guard is what binds. Once
+// the failing test has been read (TestSeen), the protocol is satisfied when
+// the model either searched or already read the file it is about to change
+// (Reads.Has(abs)) — the second read makes the dummy post-read search the
+// earlier gate demanded unnecessary.
+func investigationRefusal(env *Env, abs string) string {
 	if env.Plan {
 		// Edits in plan mode can only touch docs/plans/*.md — the fix-loop
 		// protocol governs code edits and must not block plan updates.
 		return ""
 	}
-	if !env.TestFailed || (env.TestSeen && env.Searched) {
+	if !env.TestFailed {
+		return ""
+	}
+	if env.TestSeen && (env.Searched || (abs != "" && env.Reads != nil && env.Reads.Has(abs))) {
 		return ""
 	}
 	if !env.TestSeen {
 		name := env.FailingTest
 		if name == "" {
-			name = "*_test.go"
+			name = "the failing test file"
 		}
-		return fmt.Sprintf("refused: tests are failing — read the failing test file (%s) with the read tool and locate the cause with the search tool before editing", name)
+		return fmt.Sprintf("refused: tests are failing — read the failing test file (%s) with the read tool, then read the file you are about to change or locate the cause with the search tool before editing", name)
 	}
-	return "refused: tests are failing — locate the cause with the search tool before editing"
+	return "refused: tests are failing — read the file you are about to change or locate the cause with the search tool before editing"
 }
 
 // skillHintMark is the stable prefix of the skill-learning nudge's text (the

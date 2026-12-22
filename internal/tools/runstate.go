@@ -4,12 +4,48 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strings"
 
 	"github.com/adeotek/moca/internal/llm"
 )
+
+// isTestPath reports whether p names a test file in any language the
+// failing-test protocol covers: Go *_test.go, Python test_*.py / *_test.py,
+// JS/TS *.test.* and *.spec.*, Ruby *_spec.rb, Java *Test.java, C# *Tests.cs,
+// PHP *Test.php, and any file under a tests/ or __tests__/ directory.
+func isTestPath(p string) bool {
+	norm := strings.ReplaceAll(p, `\`, "/")
+	base := path.Base(norm)
+	lower := strings.ToLower(base)
+	switch {
+	case strings.HasSuffix(lower, "_test.go"),
+		strings.HasSuffix(lower, "_test.py"),
+		strings.HasPrefix(lower, "test_") && strings.HasSuffix(lower, ".py"),
+		strings.HasSuffix(lower, "_spec.rb"):
+		return true
+	case strings.HasSuffix(base, "Test.java"), strings.HasSuffix(base, "Tests.cs"), strings.HasSuffix(base, "Test.php"):
+		return true
+	}
+	switch path.Ext(lower) {
+	case ".js", ".ts", ".jsx", ".tsx":
+		if strings.Contains(lower, ".test.") || strings.Contains(lower, ".spec.") {
+			return true
+		}
+	case ".mjs", ".cjs":
+		if strings.Contains(lower, ".test.") || strings.Contains(lower, ".spec.") {
+			return true
+		}
+	}
+	for _, seg := range strings.Split(norm, "/") {
+		if seg == "tests" || seg == "__tests__" {
+			return true
+		}
+	}
+	return false
+}
 
 // Per-run state (§10/§14): what one agent run changed, whether it verified
 // the change since, and which calls keep failing identically. The agent calls
@@ -37,7 +73,7 @@ func (e *Env) BeginRun() {
 	// T-1: the investigation hints are per run. A search or a test read in run
 	// 1 used to satisfy run 2's "you have not looked yet" gate, so the hint
 	// never fired in a resumed session.
-	e.TestSeen, e.TestFailed, e.Searched = false, false, false
+	e.TestSeen, e.TestFailed, e.Searched, e.TargetRead = false, false, false, false
 	e.FailingTest = ""
 }
 

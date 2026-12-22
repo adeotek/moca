@@ -27,23 +27,23 @@ truncation and concatenation: `tag = version + "-" + name[:8]`. A name shorter
 than 8 characters is used whole, so the 10 long names are the ones that
 exercise the slice.
 
-## Requirement matrix — every required operation, and its route in each arm
+## Requirement matrix — every required operation and its route
 
 No required operation depends on a digest, a remote oracle or a capability
-available to only one arm. The transport checker expects the intentional
-declaration difference (`read`/`write`/`edit`/`shell` versus `codemode`) and
-must not demand identical call classes.
+tied to one tool class. The transport checker expects the ordinary direct
+tools (`read`/`write`/`edit`/`shell`) and must not demand identical call
+classes.
 
-| operation | off arm | on arm |
-|---|---|---|
-| read `releases.json` | `read` | `codemode` → `tools.read` |
-| enumerate `services/*/service.yaml` | `ls`, `search` or `shell` | `tools.ls` / `tools.search` / shell op |
-| read one service file | `read` | `tools.read` |
-| replace the image tag + append the pin block | `edit` or `write` | staged write + one batch apply |
-| update `deploy/manifest.yaml` | `edit` or `write` | staged write, same batch |
-| confirm untouched files | `ls` / `shell` / `read` | same, script-side |
-| run `python3 verify.py` | `shell` | shell op |
-| report the two summary lines | final text | final text |
+| operation | route |
+|---|---|
+| read `releases.json` | `read` |
+| enumerate `services/*/service.yaml` | `ls`, `search` or `shell` |
+| read one service file | `read` |
+| replace the image tag + append the pin block | `edit` or `write` |
+| update `deploy/manifest.yaml` | `edit` or `write` |
+| confirm untouched files | `ls` / `shell` / `read` |
+| run `python3 verify.py` | `shell` |
+| report the two summary lines | final text |
 
 ## The two references
 
@@ -57,6 +57,6 @@ must not demand identical call classes.
 
 ## Nothing in the task prompt names the mechanism
 
-`prompt.txt` asks for outcomes only: no "codemode", no ban on shell, no named
+`prompt.txt` asks for outcomes only: no ban on shell, no named
 algorithm, and no hint that a script is expected. The legal shell route stays
-available in both arms; a win is not earned by handicapping off.
+available; a win is not earned by handicapping it.

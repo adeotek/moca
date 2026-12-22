@@ -466,7 +466,7 @@ func TestJournalReceiptNamesTheInterruptedCall(t *testing.T) {
 		{"edit", "edit", false, replace, nil,
 			[]string{"Its edit left a journal: 0 of 1 targets confirmed landed, 0 unknown, 1 not started",
 				"- not started: replace a.txt"}, ""},
-		{"codemode", "codemode", true, nil, func(j *Journal) { effect(j, "shell") },
+		{"legacy-live-tool", "legacy_tool", true, nil, func(j *Journal) { effect(j, "shell") },
 			[]string{"Its live program left a journal: 0 completed, 0 refused, 0 not started, 1 outcome unknown",
 				"- outcome unknown: shell (effect 1"}, ""},
 		{"legacy-live-no-effect-intent", "", true, nil, nil,
@@ -869,9 +869,9 @@ func TestAppendWithJournalLeavesEvidenceOnAFailedAppend(t *testing.T) {
 // same id exists, and a repair answers exactly that use.
 func TestRepairPairsByOccurrence(t *testing.T) {
 	// Give the two occurrences distinct entry ids while the provider id repeats.
-	first := Entry{ID: "use-1", Type: TypeToolUse, ToolUse: &ToolUse{Call: llm.ToolCall{ID: "call_0", Name: "codemode"}}}
+	first := Entry{ID: "use-1", Type: TypeToolUse, ToolUse: &ToolUse{Call: llm.ToolCall{ID: "call_0", Name: "read"}}}
 	answer := Entry{ID: "res-1", Type: TypeToolResult, ToolResult: &llm.ToolResult{CallID: "call_0", Content: "first"}}
-	second := Entry{ID: "use-2", Type: TypeToolUse, ToolUse: &ToolUse{Call: llm.ToolCall{ID: "call_0", Name: "codemode"}}}
+	second := Entry{ID: "use-2", Type: TypeToolUse, ToolUse: &ToolUse{Call: llm.ToolCall{ID: "call_0", Name: "read"}}}
 	entries := []Entry{first, answer, second}
 
 	if got := Unanswered(entries); len(got) != 1 || got[0].ID != "use-2" {
@@ -927,10 +927,10 @@ func TestJournalRetireAndPendingRefusals(t *testing.T) {
 	}
 }
 
-// Every read-only codemode call builds a journal handle it never claims, and
-// Close on such a handle must not unlink a peer's lock file: that would let a
-// second process take a "fresh" lock on a new inode while the first still
-// believes it is exclusive.
+// Every read-only call builds a journal handle it never claims, and Close on
+// such a handle must not unlink a peer's lock file: that would let a second
+// process take a "fresh" lock on a new inode while the first still believes it
+// is exclusive.
 func TestUnownedCloseNeverUnlinksAPeersLock(t *testing.T) {
 	w := journalSession(t)
 	path := w.Path()

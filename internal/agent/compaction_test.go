@@ -511,8 +511,12 @@ func TestInternalSummarizerTimeoutFallsBack(t *testing.T) {
 		}}); err != nil {
 			t.Fatal(err)
 		}
+		// 4 × 12 000 chars leaves ~2 000 tokens of headroom over the 13 107
+		// ceiling: the system-prompt environment block differs between
+		// machines (CI's estimate ran 340 tokens below a local one at 4 ×
+		// 10 000, right under the ceiling).
 		if _, err := a.append(session.Entry{Type: session.TypeToolResult, ToolResult: &llm.ToolResult{
-			CallID: id, Content: strings.Repeat(string(rune('a'+i)), 10_000),
+			CallID: id, Content: strings.Repeat(string(rune('a'+i)), 12_000),
 		}}); err != nil {
 			t.Fatal(err)
 		}
