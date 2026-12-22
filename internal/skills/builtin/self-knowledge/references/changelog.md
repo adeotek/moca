@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.9.6 (2026-12-22)
 
 ### 8-tool hardening and prompt trim (Part 2)
 
@@ -66,6 +66,9 @@
   …`) no longer launder an imperative rule. Trailing negators, negated skip/ignore and "ignore any
   warning" still fail. Pinned in `refusal_filter_test.sh` and `skills_inject_c_test.sh`; four runs
   the gates initially mis-scored re-score pass.
+
+### Review passes
+
 - **Core-hardening review fix pass (2026-12-22):** all valid findings from
   `docs/reviews/2026-12-22-core-hardening-review.md` closed: refusal-filter label scoping (H-1),
   footer-based read-range elision that keeps disjoint windows live after an edit (H-2), gitignore
@@ -86,6 +89,7 @@
   `v4-bulk` single-surface wording (L-2), and first-step investigation hint/refusal wording
   naming the target file (L-3). `make vet` clean and the full race suite green (2171 tests
   across 23 Go packages, net 0); SPECS.md and the self-knowledge mirror are byte-identical.
+The `docs/reviews/` reports were removed before release; findings live in SPECS §15 and this changelog.
 
 ## v0.9.4 (2026-12-19)
 
