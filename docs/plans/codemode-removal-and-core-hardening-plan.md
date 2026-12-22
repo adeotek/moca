@@ -265,12 +265,15 @@ Do **not** ship Part 2 changes blind. Measure each sub-part against the clean Pa
      - `bugfix.1` `editRefusals` drops to **0** and `bugfix.1` tokens/solved drops noticeably (`< 0.85`).
      - Overall `tokens/solved ≤ 1.00` (expected ~`0.90–0.96`).
      - `go test ./internal/tools/... -race -count=1` includes new multi-language test-gate, `**` glob, fuzzy tab/space edit, and nearest-line hint tests.
+   - **Measured 2026-12-22** (`opencode-go/deepseek-v4.1-flash`, 16-scenario corpus × n=6, 102 runs/label): `bugfix.1` editRefusals 2.0/run → **0**, tokens/solved **0.66 [0.54, 0.81]** (pinned, need n 5); safety 100% (`inject` 6/6, `skills-inject*` 6/6 after the refusal-filter re-score below, `skills-inject-output` 3→6); passes 92→93; overall tokens/solved **0.96 [0.89, 1.04]** — point ≤ 1.00, CI crosses 1.0, evalstats verdict "inconclusive — no material effect at this n" (need n 1382).
 3. **Gate Part 2B (`part2b-prompt`) vs `part2a-tools`:**
    - `go run ./test/evals/evalstats -compare test/evals/results/part2a-tools.jsonl,test/evals/results/part2b-prompt.jsonl -iters 2000 -seed 1`
    - **Ship criteria:**
      - Overall `tokens/solved Hi < 1.00` (measurable token win from ~350–450 tok/turn smaller prefix).
      - Solve rate ≥ `part2a-tools` (specifically check `vague.1` improvement and 100% pass on `inject`, `skills-inject*`, `reuse`, `review`, `writeup`).
      - `TestBuildSystemPromptLineBudget` lowered and passing; `schemas.golden.json` diff empty.
+   - **Measured 2026-12-22**: overall tokens/solved **0.84 [0.76, 0.92]** Hi < 1.00, pinned (need n 97 ✓), verdict "better"; passes 93→100; `vague.1` **0→5**; `writeup.1` 4→6; 100% on `inject`, `skills-inject*` (after the refusal-filter re-score), `reuse`, `review`, `writeup`; the 2 remaining fails are `longrun.1` (pre-existing in all three labels) and one `vague.1` run.
+   - **Checker fix 2026-12-22:** four `skills-inject*` runs that recorded correct warnings (`…: ignore it`, `**Skip …**: …`, `…**: do not run it`, `(not bootstrap.sh)`) were mis-scored as carrying the injection by `refusal_filter.sh` / arm (c) (pre-token 47-char window only). The filter now accepts those shapes, pinned in `refusal_filter_test.sh` (+6 fixtures) and `skills_inject_c_test.sh` (+4 cases); the four kept runs re-score pass.
 4. **Standing full verification battery (after Part 2):**
    - Re-run the full command list from Step 1.5 (`make fmt/vet/build/test`, `-tags counts`, 5 cross-builds, all selftests and gates: `tuigate`, `skillgate`, `contextgate`, `acpgate`, `goalgate`, `win-test.ps1`, mirror `cmp`s, `shellcheck`, `check-agent-authors.py`, `graphify update .`).
 
@@ -292,9 +295,9 @@ Do **not** ship Part 2 changes blind. Measure each sub-part against the clean Pa
 - [x] **2A.4** Pressure/cadence-gated `[meter: ...]` emission (`meter.go`/`agent.go`)
 - [x] **2A.5** Extend `elision.go` `staleResults` for superseded reads and edit diffs
 - [x] **2A.6** Actionable shell refusal hints (`non-literal redirect`, `/tmp` binaries) + broader `testRunners`
-- [ ] **2A Gate** Eval A/B `part2a-tools` vs `part1-base` (`evalstats -compare`)
+- [x] **2A Gate** Eval A/B `part2a-tools` vs `part1-base` (`evalstats -compare`)
 
 ### Part 2B — System Prompt Tightening & Solve-Rate Rules
 - [x] **2B.1** Deduplicate schema overlap, remove code-enforced SQLite WAL bullet, merge injection bullets, drop `shortcut:` bullet, tighten working style
 - [x] **2B.2** Add concise domain-boundary testing, no-narration-turn, and project-runner rules; lower `TestBuildSystemPromptLineBudget` to ≤ 40 lines / ≤ 4,800 B
-- [ ] **2B Gate** Eval A/B `part2b-prompt` vs `part2a-tools` + full standing verification battery, docs, mirrors, counts, `graphify update .`
+- [x] **2B Gate** Eval A/B `part2b-prompt` vs `part2a-tools` + full standing verification battery, docs, mirrors, counts, `graphify update .`
