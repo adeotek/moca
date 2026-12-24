@@ -43,17 +43,30 @@ func tailBytes(s string, n int) string {
 // TransformHistory adapts stored history for the target model (§3): thinking
 // blocks replay unchanged only to the exact (qualified) model that produced
 // them; foreign thinking on older assistant messages is dropped, and on the
-// latest assistant message it becomes a bounded "[prior reasoning]" text block
-// (tail-capped at 1,500 bytes; empty and redacted ones are dropped); tool-call
-// ids are normalized consistently on both sides. The input is never mutated —
-// the transcript keeps the originals.
+// latest assistant message that carries foreign thinking it becomes a bounded
+// "[prior reasoning]" text block (tail-capped at 1,500 bytes; empty and
+// redacted ones are dropped); tool-call ids are normalized consistently on
+// both sides. Anchoring on the last foreign-thinking message keeps the
+// rendered prefix byte-stable after a /model or /hard switch: newer assistant
+// messages on the target model never retroactively drop the handoff block
+// (which would bust the prompt cache and mutate history behind a bound
+// thinking block). The input is never mutated — the transcript keeps the
+// originals.
 func TransformHistory(msgs []llm.Message, target string) []llm.Message {
-	// The latest assistant message is the one still steering the current turn;
-	// foreign reasoning older than it buys nothing on the new model.
-	lastAssistant := -1
+	// The latest assistant message carrying foreign reasoning is the handoff
+	// turn; foreign reasoning older than it buys nothing on the new model.
+	lastForeign := -1
 	for i := len(msgs) - 1; i >= 0; i-- {
-		if msgs[i].Role == llm.RoleAssistant && len(msgs[i].Content) > 0 {
-			lastAssistant = i
+		if msgs[i].Role != llm.RoleAssistant {
+			continue
+		}
+		for _, c := range msgs[i].Content {
+			if c.Type == llm.BlockThinking && c.Model != target && c.Text != "" && !c.Redacted {
+				lastForeign = i
+				break
+			}
+		}
+		if lastForeign >= 0 {
 			break
 		}
 	}
@@ -70,7 +83,7 @@ func TransformHistory(msgs []llm.Message, target string) []llm.Message {
 				if c.Text == "" || c.Redacted {
 					continue
 				}
-				if mi < lastAssistant {
+				if mi < lastForeign {
 					continue // older assistant turn: drop foreign reasoning
 				}
 				text := c.Text

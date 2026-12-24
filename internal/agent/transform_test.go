@@ -2,6 +2,7 @@ package agent
 
 import (
 	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -128,5 +129,58 @@ func TestTransformDropsRedactedForeignThinking(t *testing.T) {
 	got := TransformHistory(msgs, "opencode-go/glm-5.3")[1].Content
 	if len(got) != 1 || got[0].Text != "answer" {
 		t.Fatalf("foreign redacted thinking must be dropped: %+v", got)
+	}
+}
+
+// H-1: the [prior reasoning] handoff block on the last foreign-thinking
+// assistant message stays byte-stable when the target model answers and a tool
+// result returns: anchoring on the last assistant message instead dropped the
+// block on step 2, mutating the prefix right after paying the cache write.
+func TestTransformForeignHandoffStaysStableAcrossSteps(t *testing.T) {
+	msgs := []llm.Message{
+		{Role: llm.RoleUser, Content: []llm.ContentBlock{{Type: llm.BlockText, Text: "q1"}}},
+		{Role: llm.RoleAssistant, Content: []llm.ContentBlock{
+			{Type: llm.BlockThinking, Text: "first foreign thought", Model: "other/model"},
+			{Type: llm.BlockText, Text: "a1"}}},
+		{Role: llm.RoleUser, Content: []llm.ContentBlock{{Type: llm.BlockText, Text: "q2"}}},
+		{Role: llm.RoleAssistant, Content: []llm.ContentBlock{
+			{Type: llm.BlockThinking, Text: "handoff thought", Model: "other/model"},
+			{Type: llm.BlockText, Text: "a2"}}},
+		{Role: llm.RoleUser, Content: []llm.ContentBlock{{Type: llm.BlockText, Text: "q3"}}},
+	}
+	first := TransformHistory(msgs, "target/model")
+	// A1's older foreign reasoning is dropped; A2 is the handoff turn whose
+	// bounded prior reasoning block is kept.
+	for _, b := range first[1].Content {
+		if strings.Contains(b.Text, "prior reasoning") {
+			t.Fatalf("older foreign reasoning must stay dropped: %+v", first[1].Content)
+		}
+	}
+	var handoff string
+	for _, b := range first[3].Content {
+		if strings.Contains(b.Text, "prior reasoning") {
+			handoff = b.Text
+		}
+	}
+	if handoff != "[prior reasoning]\nhandoff thought" {
+		t.Fatalf("handoff prior reasoning = %q", handoff)
+	}
+	// Step 2: the target model answered and the tool result came back. The
+	// rendered prefix through the pre-existing messages must be byte-identical.
+	next := append(append([]llm.Message{}, msgs...),
+		llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{
+			{Type: llm.BlockThinking, Text: "target thought", Model: "target/model"},
+			{Type: llm.BlockToolUse, ToolCall: &llm.ToolCall{ID: "c1", Name: "ls", Input: json.RawMessage(`{}`)}}}},
+		llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{
+			{Type: llm.BlockToolResult, ToolResult: &llm.ToolResult{CallID: "c1", Content: "out"}}}},
+	)
+	second := TransformHistory(next, "target/model")
+	if len(second) < len(first) {
+		t.Fatalf("step 2 history lost messages: %d < %d", len(second), len(first))
+	}
+	for i := range first {
+		if !reflect.DeepEqual(first[i], second[i]) {
+			t.Fatalf("prefix message %d changed on step 2: %+v != %+v", i, first[i], second[i])
+		}
 	}
 }

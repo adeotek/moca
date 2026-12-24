@@ -116,6 +116,9 @@ type ErrorState struct {
 	Tool     string `json:"tool,omitempty"`
 	Text     string `json:"text"`
 	Artifact string `json:"artifact,omitempty"`
+	// Command is the shell command that produced the error: a later successful
+	// run of the same command clears it across chained compactions (M-3).
+	Command string `json:"command,omitempty"`
 }
 
 // SummaryState is the deterministic state block carried on a compaction.

@@ -185,32 +185,31 @@ func messages(entries []Entry, extra func(Entry) []llm.ContentBlock, keepTailThi
 	// A persisted StripThinkingBeforeID boundary (cold-cache fold or
 	// compaction on a ReplayReasoning route) strips thinking from completed
 	// turns strictly before the active user turn; the request view only, so
-	// the audit view keeps the full history.
+	// the audit view keeps the full history. Resolve every marker and take the
+	// monotonic maximum: a later unresolvable or older ID must never shadow an
+	// earlier valid boundary (L-6).
 	stripBeforeIdx := -1
 	if request {
-		beforeID := ""
-		selfIdx := -1
+		idxOf := make(map[string]int, len(entries))
+		for i, e := range entries {
+			if e.ID != "" {
+				if _, seen := idxOf[e.ID]; !seen {
+					idxOf[e.ID] = i
+				}
+			}
+		}
 		for i, e := range entries {
 			if e.Type != TypeElision || e.Elision == nil {
 				continue
 			}
-			if e.Elision.StripThinkingBeforeID != "" {
-				beforeID = e.Elision.StripThinkingBeforeID
-			}
-			if e.Elision.StripThinkingUpToSelf {
-				selfIdx = i
-			}
-		}
-		if beforeID != "" {
-			for i, e := range entries {
-				if e.ID == beforeID {
-					stripBeforeIdx = i
-					break
+			if id := e.Elision.StripThinkingBeforeID; id != "" {
+				if at, ok := idxOf[id]; ok && at > stripBeforeIdx {
+					stripBeforeIdx = at
 				}
 			}
-		}
-		if selfIdx > stripBeforeIdx {
-			stripBeforeIdx = selfIdx
+			if e.Elision.StripThinkingUpToSelf && i > stripBeforeIdx {
+				stripBeforeIdx = i
+			}
 		}
 	}
 	assistantIdx := map[string]int{}

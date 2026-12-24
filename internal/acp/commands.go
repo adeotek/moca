@@ -194,8 +194,11 @@ type expandResult struct {
 // becomes its load-and-follow message, `/remember`, `/fold` and `/compact` are
 // reserved (handled by the prompt handler without a run), `//` escapes, and
 // anything else is sent as written (the model sees an unknown /word as text).
-func (s *session) expand(text string) expandResult {
-	if t := strings.TrimSpace(text); strings.HasPrefix(t, "/") && !strings.HasPrefix(t, "//") {
+// The reserved /fold and /compact commands are classified from the typed text
+// blocks only (typed): a resource-only prompt whose flattened mentionPath
+// happens to start with "/compact …" is an attachment, not a command (L-1).
+func (s *session) expand(text, typed string) expandResult {
+	if t := strings.TrimSpace(typed); strings.HasPrefix(t, "/") && !strings.HasPrefix(t, "//") {
 		if name, _ := skills.SplitCommand(t); name == "fold" || name == "compact" {
 			if name == "fold" {
 				return expandResult{text: text, kind: cmdFold}

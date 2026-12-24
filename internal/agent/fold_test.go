@@ -675,3 +675,31 @@ func TestFoldBetweenTurnsStripsCompletedThinking(t *testing.T) {
 		t.Fatalf("completed turn thinking survived a between-turns fold: %q", kept)
 	}
 }
+
+// H-2: an incomplete turn between two completed turns is never folded even
+// though its entries lie inside the selected completed span: only results of
+// the selected completed turns fold.
+func TestFoldSkipsIncompleteTurnBetweenCompletedTurns(t *testing.T) {
+	a, _ := foldAgent(t, "", "")
+	appendUser(t, a, "t1")
+	r1 := appendToolResult(t, a, "one", strings.Repeat("a", 8000), "done one")
+	appendUser(t, a, "t2")
+	r2 := appendToolResult(t, a, "two", strings.Repeat("b", 8000), "") // no final reply: incomplete
+	appendUser(t, a, "t3")
+	r3 := appendToolResult(t, a, "three", strings.Repeat("c", 8000), "done three")
+
+	n, saved, err := a.FoldCompletedTurns(1)
+	if err != nil || n != 2 || saved <= 0 {
+		t.Fatalf("FoldCompletedTurns = %d, %d, %v; want the two completed turns folded", n, saved, err)
+	}
+	stubs := foldStubs(a)
+	if _, ok := stubs[r1.ID]; !ok {
+		t.Fatalf("completed turn 1 result must fold: %v", stubs)
+	}
+	if _, ok := stubs[r3.ID]; !ok {
+		t.Fatalf("completed turn 3 result must fold: %v", stubs)
+	}
+	if _, ok := stubs[r2.ID]; ok {
+		t.Fatal("an incomplete turn between completed turns must not be folded")
+	}
+}

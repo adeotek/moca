@@ -37,6 +37,10 @@ type ErrorState struct {
 	Tool     string
 	Text     string
 	Artifact string
+	// Command is the shell command that produced the error, when known: a
+	// later successful run of the same command clears it across chained
+	// compactions (M-3).
+	Command string
 }
 
 // State is the deterministic state a compaction carries forward.
@@ -102,24 +106,56 @@ func intOfInput(raw json.RawMessage, key string) (int, bool) {
 	return 0, false
 }
 
-// spillArtifact extracts the spill path a result or stub names, or "". The
+// spillArtifact extracts the spill path a result or stub names, or "". It
+// anchors on moca's own spill-note prefixes ("[output saved to " from
+// tools.Spill, "full output saved to " from noisy-runner compression, "full
+// text saved to " from oversized-prompt trim) so ordinary prose or source
+// code containing "saved to " is never harvested as a pointer (M-5). The
 // path may contain spaces (common on macOS/Windows), so it runs from the
-// "saved to " marker to the first note separator (" — ", " …", "]", a line
-// break) rather than a whitespace-delimited token.
+// rightmost prefix to the first note delimiter (" — ", " …", "]", a line
+// break) rather than a whitespace-delimited token; format-verb strings
+// (e.g. a Go source literal "%s") are rejected.
 func spillArtifact(content string) string {
-	const marker = "saved to "
-	i := strings.LastIndex(content, marker)
-	if i < 0 {
+	markers := [...]string{"[output saved to ", "full output saved to ", "full text saved to "}
+	start, markerLen := -1, 0
+	for _, m := range markers {
+		if i := strings.LastIndex(content, m); i > start {
+			start, markerLen = i, len(m)
+		}
+	}
+	if start < 0 {
 		return ""
 	}
-	rest := content[i+len(marker):]
+	rest := content[start+markerLen:]
 	cut := len(rest)
 	for _, sep := range []string{" — ", " …", "]", "\n", "\r"} {
 		if j := strings.Index(rest, sep); j >= 0 && j < cut {
 			cut = j
 		}
 	}
-	return strings.TrimSpace(rest[:cut])
+	p := strings.TrimSpace(rest[:cut])
+	if p == "" || hasFormatVerb(p) {
+		return ""
+	}
+	return p
+}
+
+// hasFormatVerb reports whether s looks like a printf format string (%s, %d,
+// %+v, %% …) rather than a real path.
+func hasFormatVerb(s string) bool {
+	for i := 0; i+1 < len(s); i++ {
+		if s[i] != '%' {
+			continue
+		}
+		j := i + 1
+		for j < len(s) && strings.ContainsRune("+#- 0.123456789", rune(s[j])) {
+			j++
+		}
+		if j < len(s) && (s[j] == '%' || (s[j] >= 'a' && s[j] <= 'z') || (s[j] >= 'A' && s[j] <= 'Z')) {
+			return true
+		}
+	}
+	return false
 }
 
 // headText bounds a string to n runes (runes so a multibyte error is not cut
@@ -174,7 +210,6 @@ func BuildState(es []Entry, prev State) State {
 		}
 	}
 	errors := slices.Clone(st.Errors)
-	errCmd := make([]string, len(errors)) // per-error command, "" for carried errors
 	artifacts := slices.Clone(st.Artifacts)
 	addArtifact := func(p string) {
 		if p == "" || slices.Contains(artifacts, p) {
@@ -186,32 +221,29 @@ func BuildState(es []Entry, prev State) State {
 			artifacts = artifacts[len(artifacts)-stateArtifactsCap:]
 		}
 	}
-	addError := func(e ErrorState, cmd string) {
+	addError := func(e ErrorState) {
 		if slices.Contains(errors, e) {
 			return
 		}
 		errors = append(errors, e)
-		errCmd = append(errCmd, cmd)
 		if len(errors) > stateErrorsCap {
 			st.Omitted += len(errors) - stateErrorsCap
 			errors = errors[len(errors)-stateErrorsCap:]
-			errCmd = errCmd[len(errCmd)-stateErrorsCap:]
 		}
 	}
 	clearCommandErrors := func(cmd string) {
 		if cmd == "" {
 			return
 		}
+		key := headText(cmd, 200)
 		kept := errors[:0]
-		keptCmd := errCmd[:0]
-		for i, e := range errors {
-			if errCmd[i] == cmd && e.Tool == "shell" {
+		for _, e := range errors {
+			if e.Tool == "shell" && e.Command != "" && e.Command == key {
 				continue
 			}
 			kept = append(kept, e)
-			keptCmd = append(keptCmd, errCmd[i])
 		}
-		errors, errCmd = kept, keptCmd
+		errors = kept
 	}
 
 	type callMeta struct {
@@ -277,7 +309,11 @@ func BuildState(es []Entry, prev State) State {
 				}
 			}
 			if e.Result.IsError {
-				addError(ErrorState{Tool: cm.name, Text: headText(content, stateErrorTextMax), Artifact: spillArtifact(content)}, cm.cmd)
+				es := ErrorState{Tool: cm.name, Text: headText(content, stateErrorTextMax), Artifact: spillArtifact(content)}
+				if cm.name == "shell" && cm.cmd != "" {
+					es.Command = headText(cm.cmd, 200)
+				}
+				addError(es)
 			}
 		}
 	}

@@ -272,17 +272,13 @@ func (a *Agent) Compact(ctx context.Context) error {
 	return a.CompactWithOptions(ctx, CompactOpts{})
 }
 
-// CompactWithOptions is Compact with the /compact options (§14.2).
+// CompactWithOptions is Compact with the /compact options (§14.2). Nothing is
+// mutated before the compaction is committed: a summarizer failure or
+// ErrNothingToCompact leaves the transcript and the accumulated PrunedTokens
+// telemetry untouched. Superseded and aged results are elided only after the
+// compaction entry is appended (H-2); those savings accrue to the next
+// compaction's PrunedTokens.
 func (a *Agent) CompactWithOptions(ctx context.Context, o CompactOpts) error {
-	// The cache is reset by this compaction anyway: prune superseded and
-	// older completed results (with verified spill pointers) before building
-	// the summary payload, so stale output is not paid for in the summary
-	// request too. HistoryBound routes never rewrite history in place (the
-	// forced elide is a no-op there), so nothing is persisted on failure.
-	if err := a.elide(true); err != nil {
-		return err
-	}
-	pruned := a.takeElideSaved()
 	live, prev := a.liveEntries()
 	a.applyGoalState(&prev.State)
 	sum, capChars, cheap, err := a.summarizer()
@@ -301,11 +297,15 @@ func (a *Agent) CompactWithOptions(ctx context.Context, o CompactOpts) error {
 	u := r.Usage
 	cost := cheap.CostOf(u)
 	after := a.projectedCompactionTokens(r.Summary, r.FirstKept)
+	pruned := a.takeElideSaved()
 	st := r.State
 	if _, err := a.append(session.Entry{Type: session.TypeCompaction, Usage: &u, Cost: cost, Compaction: &session.Compaction{
 		Summary: r.Summary, FirstKeptEntryID: r.FirstKept, TokensBefore: before, TokensAfter: after, Usage: u,
 		ReadFiles: r.Read, ModifiedFiles: r.Modified, SummaryState: toSessionSummaryState(st),
 		PrunedTokens: pruned, SummaryTokens: compact.Tokens(len(r.Summary))}}); err != nil {
+		a.mu.Lock()
+		a.lastElideSaved += pruned
+		a.mu.Unlock()
 		return err
 	}
 	a.markPriorThinkingStrip()
@@ -317,8 +317,17 @@ func (a *Agent) CompactWithOptions(ctx context.Context, o CompactOpts) error {
 	a.anchorValid = false
 	a.batchesSinceWarmElide = 0
 	a.mu.Unlock()
+	// The cache is reset by this compaction anyway: prune superseded and older
+	// completed results (with verified spill pointers) now that the entry is
+	// committed. Their savings accumulate into the next compaction's
+	// PrunedTokens, like compactDeterministic's post-compaction elide.
+	if err := a.elide(true); err != nil {
+		return err
+	}
 	a.summaryFails, a.summaryCooldownUntil = 0, time.Time{}
-	a.emit(Compacted{TokensBefore: before, TokensAfter: after, Reason: o.Reason})
+	// Reported after the post-compaction elide and thinking-strip marker so
+	// the TUI/ACP see the actual next-request size, matching compactDeterministic.
+	a.emit(Compacted{TokensBefore: before, TokensAfter: a.ContextTokens(), Reason: o.Reason})
 	return nil
 }
 
@@ -761,7 +770,15 @@ func (a *Agent) compactDeterministic() error {
 	}
 	a.mu.Lock()
 	a.anchorValid = false
+	a.batchesSinceWarmElide = 0
 	a.mu.Unlock()
+	// A ReplayReasoning fallback is still a compaction boundary: persist the
+	// thinking-strip marker (M-2), and run the post-compaction elide whose
+	// savings belong to the next compaction's lastElideSaved. The emitted
+	// TokensAfter is measured after both (the actual next-request size,
+	// matching CompactWithOptions); the persisted Compaction.TokensAfter stays
+	// the projected next-request estimate written on the entry.
+	a.markPriorThinkingStrip()
 	if err := a.elide(true); err != nil {
 		return err
 	}
@@ -787,7 +804,7 @@ func toSessionSummaryState(st compact.State) *session.SummaryState {
 		out.Commands = append(out.Commands, session.CommandState{Command: c.Command, Exit: c.Exit, Verified: c.Verified})
 	}
 	for _, e := range st.Errors {
-		out.Errors = append(out.Errors, session.ErrorState{Tool: e.Tool, Text: e.Text, Artifact: e.Artifact})
+		out.Errors = append(out.Errors, session.ErrorState{Tool: e.Tool, Text: e.Text, Artifact: e.Artifact, Command: e.Command})
 	}
 	return out
 }
@@ -814,7 +831,7 @@ func fromSessionSummaryState(st *session.SummaryState) compact.State {
 		out.Commands = append(out.Commands, compact.CommandState{Command: c.Command, Exit: c.Exit, Verified: c.Verified})
 	}
 	for _, e := range st.Errors {
-		out.Errors = append(out.Errors, compact.ErrorState{Tool: e.Tool, Text: e.Text, Artifact: e.Artifact})
+		out.Errors = append(out.Errors, compact.ErrorState{Tool: e.Tool, Text: e.Text, Artifact: e.Artifact, Command: e.Command})
 	}
 	return out
 }

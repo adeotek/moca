@@ -231,3 +231,32 @@ func TestMessagesAllCompactionEmptyBoundary(t *testing.T) {
 		t.Fatalf("--all rebuild: %+v", m)
 	}
 }
+
+// L-6: the thinking-strip boundary is the monotonic maximum index over every
+// marker: a later unresolvable StripThinkingBeforeID must not shadow an
+// earlier valid boundary.
+func TestMessagesStripThinkingBoundaryTakesMaxResolvedIndex(t *testing.T) {
+	asst := func(id, text string) Entry {
+		return Entry{ID: id, Type: TypeMessage, Message: &llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{
+			{Type: llm.BlockThinking, Text: "think " + id}, {Type: llm.BlockText, Text: text}}}}
+	}
+	es := []Entry{
+		{ID: "u1", Type: TypeMessage, Message: txt(llm.RoleUser, "go")},
+		asst("a1", "one"),
+		{ID: "e1", Type: TypeElision, Elision: &Elision{StripThinkingBeforeID: "a2"}},
+		asst("a2", "two"),
+		{ID: "e2", Type: TypeElision, Elision: &Elision{StripThinkingBeforeID: "gone"}},
+		asst("a3", "three"),
+	}
+	var kept []string
+	for _, m := range MessagesRequest(es, nil, false) {
+		for _, c := range m.Content {
+			if c.Type == llm.BlockThinking {
+				kept = append(kept, c.Text)
+			}
+		}
+	}
+	if strings.Join(kept, ",") != "think a2,think a3" {
+		t.Fatalf("thinking kept = %v, want a1 stripped and a2/a3 kept", kept)
+	}
+}

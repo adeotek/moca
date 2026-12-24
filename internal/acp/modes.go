@@ -8,6 +8,7 @@ import (
 
 	"github.com/adeotek/moca/internal/agent"
 	"github.com/adeotek/moca/internal/compact"
+	"github.com/adeotek/moca/internal/config"
 	"github.com/adeotek/moca/internal/llm"
 	"github.com/adeotek/moca/internal/provider"
 )
@@ -310,7 +311,12 @@ func (srv *Server) setConfigOption(params json.RawMessage) (any, error) {
 			return err
 		}
 	case "context_profile":
-		apply = func() error { return s.agent.SetContextProfile(value) }
+		apply = func() error {
+			if !slices.Contains(config.ContextProfiles, value) {
+				return fmt.Errorf("context profile %q is not one of %s", value, strings.Join(config.ContextProfiles, ", "))
+			}
+			return s.agent.SetContextProfile(value)
+		}
 	default:
 		return nil, invalidParams("unknown config option %q", req.ConfigID)
 	}

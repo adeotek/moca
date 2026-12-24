@@ -326,8 +326,12 @@ func TestTrimOversizedInstructions(t *testing.T) {
 	if !strings.HasPrefix(got, "instruction line\n") || !strings.HasSuffix(got, "instruction line\n") {
 		t.Fatalf("trim window lost its head or tail")
 	}
-	if ents, err := os.ReadDir(dir); err != nil || len(ents) != 1 {
+	ents, err := os.ReadDir(dir)
+	if err != nil || len(ents) != 1 {
 		t.Fatalf("full text must spill to the spill dir: %v (%v)", ents, err)
+	}
+	if name := ents[0].Name(); !strings.HasPrefix(name, "instr-") || strings.Contains(name, "instr-instr") {
+		t.Fatalf("instruction spill file name = %q, want a single instr- prefix", name)
 	}
 	if in[0].Content != big {
 		t.Fatal("input slice must not be mutated")

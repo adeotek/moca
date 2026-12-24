@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -1019,5 +1020,91 @@ func TestAgedResultsFailedWriteDoesNotModifyPath(t *testing.T) {
 	}
 	if !got["re"] {
 		t.Fatalf("a failed write must not pin e.go as modified; the older read of e.go must stay prunable: got %v", got)
+	}
+}
+
+// M-4: paths whose newest result is already elided must not consume
+// LatestPathLRU slots, or folded turns starve live reads of their pin.
+func TestAgedResultsElidedPathsDoNotConsumeLatestPathLRU(t *testing.T) {
+	pol := compact.ResolvePolicy("compact", 32_000, 0, 8192, 0, 24_000)
+	if pol.LatestPathLRU != 3 {
+		t.Fatalf("setup: LatestPathLRU = %d, want 3", pol.LatestPathLRU)
+	}
+	big := strings.Repeat("x", 20_000)
+	build := func(extraRead bool) []compact.Entry {
+		var live []compact.Entry
+		live = append(live, compact.Entry{ID: "t0", Kind: compact.KindUser, Msg: userText("go")})
+		add := func(id, name, in, content string, elided bool) {
+			live = append(live,
+				compact.Entry{ID: "u" + id, Kind: compact.KindToolUse, Call: &llm.ToolCall{ID: id, Name: name, Input: json.RawMessage(in)}},
+				compact.Entry{ID: "r" + id, Kind: compact.KindToolResult, Result: &llm.ToolResult{CallID: id, Content: content}, Elided: elided},
+			)
+		}
+		// Three edited files from an earlier folded turn: their newest results
+		// are already elided.
+		add("m1", "edit", `{"path":"a.go","old_string":"a","new_string":"b"}`, "diff a", true)
+		add("m2", "edit", `{"path":"b.go","old_string":"a","new_string":"b"}`, "diff b", true)
+		add("m3", "edit", `{"path":"c.go","old_string":"a","new_string":"b"}`, "diff c", true)
+		add("d", "read", `{"path":"d.go"}`, big, false)
+		add("e", "read", `{"path":"e.go"}`, big, false)
+		add("f", "read", `{"path":"f.go"}`, big, false)
+		if extraRead {
+			add("g", "read", `{"path":"g.go"}`, big, false)
+		}
+		// Newer batches push the reads past the half-life and protected suffix.
+		for i := 0; i < 4; i++ {
+			id := fmt.Sprintf("s%d", i)
+			add(id, "shell", fmt.Sprintf(`{"command":"echo %d"}`, i), "ok\n[exit 0]", false)
+		}
+		return live
+	}
+	cands, _ := agedResults(build(false), pol)
+	if len(cands) != 0 {
+		ids := make([]string, 0, len(cands))
+		for _, c := range cands {
+			ids = append(ids, c.id)
+		}
+		t.Fatalf("live reads of d/e/f must stay pinned; elided paths consumed the LRU slots: %v", ids)
+	}
+	// A fourth live read evicts the oldest read, proving the reads were
+	// otherwise eligible candidates.
+	cands, _ = agedResults(build(true), pol)
+	if len(cands) != 1 || cands[0].id != "rd" {
+		ids := make([]string, 0, len(cands))
+		for _, c := range cands {
+			ids = append(ids, c.id)
+		}
+		t.Fatalf("candidates = %v, want only the evicted oldest read rd", ids)
+	}
+}
+
+// L-5: the last-resort prune never rewrites history on a HistoryBound route:
+// prepareRequest fails cleanly with errContextCannotFit instead of emitting an
+// invalid prefix-binding request.
+func TestPruneProtectedRefusesHistoryBoundRoute(t *testing.T) {
+	s := newScript(t)
+	a, _, _ := startTestWith(t, s, "", smallModel)
+	a.opts.Env.Commands = allowAll{}
+	a.model.ThinkingMode = "adaptive"
+	if !a.model.HistoryBound() {
+		t.Fatal("setup: adaptive thinking must be HistoryBound")
+	}
+	appendUser(t, a, "go")
+	appendToolResult(t, a, "big", strings.Repeat("x", 120_000), "")
+	if err := a.pruneProtected(); err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range a.entries {
+		if e.Type == session.TypeElision {
+			t.Fatalf("pruneProtected on HistoryBound wrote an elision: %+v", e.Elision)
+		}
+	}
+	if err := a.prepareRequest(context.Background(), false); !errors.Is(err, errContextCannotFit) {
+		t.Fatalf("prepareRequest = %v, want errContextCannotFit", err)
+	}
+	for _, e := range a.entries {
+		if e.Type == session.TypeElision {
+			t.Fatalf("prepareRequest on HistoryBound wrote an elision: %+v", e.Elision)
+		}
 	}
 }

@@ -486,7 +486,7 @@ func (srv *Server) prompt(ctx context.Context, params json.RawMessage) (any, err
 	// `resource` blocks as fenced text, so the joined string cannot serve
 	// (Decision 15).
 	typedSrc := textBlocks(req.Prompt)
-	exp := s.expand(text)
+	exp := s.expand(text, typedSrc)
 	switch exp.kind {
 	case cmdFold:
 		return s.foldPrompt()

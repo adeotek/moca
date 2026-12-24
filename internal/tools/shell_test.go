@@ -681,6 +681,14 @@ func TestIsNoisyRunnerFinalCmd(t *testing.T) {
 		{"go test `echo ./...`", false},
 		{"bash -c 'go test ./...'", false},
 		{"echo 'unterminated", false},
+		{"cd dir && go test ./...", true},
+		{"export FOO=1; go test ./...", true},
+		{"FOO=1 go test ./...", true},
+		{"cd a && export FOO=1 && go build ./...", true},
+		{"git diff && go test ./...", false},
+		{"cat report.txt; go test ./...", false},
+		{"go test ./... && go build ./...", false},
+		{"echo hi && go test ./...", false},
 	} {
 		if got := isNoisyRunnerFinalCmd(tc.cmd); got != tc.want {
 			t.Errorf("isNoisyRunnerFinalCmd(%q) = %v, want %v", tc.cmd, got, tc.want)
@@ -830,5 +838,46 @@ func TestShellCompressedOutputRespectsSmallCap(t *testing.T) {
 	}
 	if len(r.Content) > env.MaxResultBytes+16 {
 		t.Fatalf("compressed result is %d bytes, over the %d-byte cap: %q", len(r.Content), env.MaxResultBytes, r.Content[:min(len(r.Content), 200)])
+	}
+}
+
+// L-4: the notice length is part of the savings and cap math — a slightly
+// over-threshold output never expands, and a deep spill dir fits a reduced
+// Env.ResultCap.
+func TestCompressNoisyRunnerNeverExpandsOrExceedsCap(t *testing.T) {
+	env, _ := shellNoisyEnv(t)
+	env.SpillDir = filepath.Join(t.TempDir(), strings.Repeat("d", 120), strings.Repeat("e", 120))
+	env.MaxResultBytes = 4096
+	for _, n := range []int{4001, 4032, 4050, 4200, 5000, 9000} {
+		output := strings.Repeat("line of passing output\n", n/22+1)[:n]
+		comp, ok := compressNoisyRunner(env, "go test ./...", output, 0, false)
+		if !ok {
+			continue
+		}
+		if len(comp) >= len(output) {
+			t.Fatalf("output of %d bytes compressed to %d bytes (expanded)", len(output), len(comp))
+		}
+		if len(comp) > env.MaxResultBytes {
+			t.Fatalf("output of %d bytes compressed to %d bytes, over the %d-byte cap", len(output), len(comp), env.MaxResultBytes)
+		}
+		if !strings.Contains(comp, "full output saved to ") {
+			t.Fatalf("compressed output lost its spill notice: %q", comp[:min(len(comp), 120)])
+		}
+	}
+}
+
+// L-4: a deep spill dir makes the notice longer than the old fixed reserve;
+// the shell result still fits a scaled-down Env.ResultCap.
+func TestShellCompressedOutputRespectsSmallCapWithDeepSpillDir(t *testing.T) {
+	env, _ := shellNoisyEnv(t)
+	env.SpillDir = filepath.Join(t.TempDir(), strings.Repeat("d", 120), strings.Repeat("e", 120))
+	env.MaxResultBytes = 4096
+	stubPath(t, env, map[string]string{"go": noisyStub("exit 0")})
+	r := run(t, shellTool{}, env, map[string]any{"command": "go test ./..."})
+	if !strings.Contains(r.Content, "bytes of passing command output omitted; full output saved to") {
+		t.Fatalf("output was not compressed: %q", r.Content[:min(len(r.Content), 200)])
+	}
+	if len(r.Content) > env.MaxResultBytes+16 {
+		t.Fatalf("compressed result is %d bytes, over the %d-byte cap", len(r.Content), env.MaxResultBytes)
 	}
 }

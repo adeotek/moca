@@ -395,3 +395,37 @@ func TestACPReservedCommandsLeaveExpandCommandAlone(t *testing.T) {
 		}
 	}
 }
+
+// L-1: a resource-only prompt whose URI flattens to a mention starting with
+// "/compact …" is an attachment, never the reserved /compact command: it
+// reaches the model.
+func TestACPResourceOnlyPromptIsNotAReservedCommand(t *testing.T) {
+	s := newScript(t, textTurn("noted"))
+	c := startClient(t, testOptions(t, s))
+	sid := c.newSession(t.TempDir())
+	notes := "important notes from the attachment"
+	res, err := c.call("session/prompt", PromptRequest{SessionID: sid, Prompt: []ContentBlock{
+		{Type: "resource", Resource: &EmbeddedResource{URI: "file:///compact%20notes.txt", MimeType: "text/plain", Text: &notes}},
+	}})
+	if err != nil {
+		t.Fatalf("prompt: %v", err.Message)
+	}
+	var pr PromptResponse
+	json.Unmarshal(res, &pr)
+	if pr.StopReason != stopEndTurn {
+		t.Fatalf("stopReason = %q, want end_turn", pr.StopReason)
+	}
+	s.mu.Lock()
+	n := len(s.bodies)
+	var body string
+	if n > 0 {
+		body = mustJSON(s.bodies[n-1])
+	}
+	s.mu.Unlock()
+	if n != 1 {
+		t.Fatalf("a resource-only prompt must reach the model, got %d request(s)", n)
+	}
+	if !strings.Contains(body, notes) {
+		t.Fatalf("attached resource text missing from the request: %s", body)
+	}
+}

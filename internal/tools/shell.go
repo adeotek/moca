@@ -505,20 +505,36 @@ func compressNoisyRunner(env *Env, command, output string, exit int, timedOut bo
 	if path == "" {
 		return "", false
 	}
-	// The model-facing result cap may be scaled down by the compact profile
-	// (Env.ResultCap): keep the tail inside the remaining room so the
-	// compressed body plus its spill notice fits the cap.
-	tailLen := noisyRunnerTail
-	if maxOut := env.ResultCap(shellMaxOutput); maxOut < shellMaxOutput {
-		tailLen = min(noisyRunnerTail, max(500, maxOut-noisyRunnerHead-256))
-	}
 	head := prefixRunesBytes(output, noisyRunnerHead)
+	// Format the middle notice before sizing the tail: both the cap math and
+	// the savings check must count its real length (a deep spill dir makes it
+	// longer than any fixed reserve), and an output barely over the threshold
+	// must never expand (L-4).
+	notice := func(omitted int) string {
+		return fmt.Sprintf("\n[… %d bytes of passing command output omitted; full output saved to %s …]\n", omitted, path)
+	}
+	// omitted can never exceed len(output), so this reservation is an upper
+	// bound on the real notice's length.
+	worstNotice := len(notice(len(output)))
+	tailLen := min(noisyRunnerTail, len(output)-len(head)-worstNotice-1)
+	// The model-facing result cap may be scaled down by the compact profile
+	// (Env.ResultCap): keep the head, notice and tail inside the cap.
+	if maxOut := env.ResultCap(shellMaxOutput); maxOut < shellMaxOutput {
+		tailLen = min(tailLen, maxOut-len(head)-worstNotice)
+	}
+	if tailLen < 0 {
+		tailLen = 0
+	}
 	tail := suffixRunesBytes(output, tailLen)
-	if len(head)+len(tail) >= len(output) {
+	omitted := len(output) - len(head) - len(tail)
+	if omitted <= 0 {
 		return "", false
 	}
-	omitted := len(output) - len(head) - len(tail)
-	return head + fmt.Sprintf("\n[… %d bytes of passing command output omitted; full output saved to %s …]\n", omitted, path) + tail, true
+	mid := notice(omitted)
+	if len(head)+len(mid)+len(tail) >= len(output) {
+		return "", false
+	}
+	return head + mid + tail, true
 }
 
 // spillPathOf extracts the saved file path from a tools.Spill note.
@@ -559,14 +575,23 @@ func suffixRunesBytes(s string, n int) string {
 // isNoisyRunnerFinalCmd reports whether the command's LAST simple command is a
 // noisy runner (a test runner or a known build/install command), unwrapping
 // pipelines and &&/|| to their right-hand side and env/time/nice/timeout/
-// command wrappers. A parse error or any dynamic word fails closed (false);
-// an rtk-prefixed command is already compressed by rtk and returns false.
+// command wrappers. Every earlier statement (and the left side of a &&/||/|
+// chain) must be a plain setup command (cd/export/unset/assignment): an
+// arbitrary earlier command's stdout is captured too and must not be
+// compressed into the runner's head+tail (L-4). A parse error or any dynamic
+// word fails closed (false); an rtk-prefixed command is already compressed by
+// rtk and returns false.
 func isNoisyRunnerFinalCmd(command string) bool {
 	f, err := syntax.NewParser().Parse(strings.NewReader(command), "")
 	if err != nil || len(f.Stmts) == 0 {
 		return false
 	}
-	call := finalCallExpr(f.Stmts[len(f.Stmts)-1])
+	for _, st := range f.Stmts[:len(f.Stmts)-1] {
+		if !setupOnlyStmt(st) {
+			return false
+		}
+	}
+	call := noisyRunnerCall(f.Stmts[len(f.Stmts)-1])
 	if call == nil || len(call.Args) == 0 {
 		return false
 	}
@@ -646,9 +671,11 @@ done:
 	return false
 }
 
-// finalCallExpr returns the last simple command of a statement, following
-// pipelines and &&/|| to their right-hand side and unwrapping a time clause.
-func finalCallExpr(st *syntax.Stmt) *syntax.CallExpr {
+// noisyRunnerCall returns the final simple command of a statement, following
+// pipelines and &&/|| to their right-hand side and unwrapping a time clause,
+// only when every earlier simple command in the chain is a plain setup command
+// (so the captured output belongs to the runner alone, L-4).
+func noisyRunnerCall(st *syntax.Stmt) *syntax.CallExpr {
 	if st == nil {
 		return nil
 	}
@@ -656,11 +683,43 @@ func finalCallExpr(st *syntax.Stmt) *syntax.CallExpr {
 	case *syntax.CallExpr:
 		return c
 	case *syntax.BinaryCmd:
-		return finalCallExpr(c.Y)
+		if !setupOnlyStmt(c.X) {
+			return nil
+		}
+		return noisyRunnerCall(c.Y)
 	case *syntax.TimeClause:
-		return finalCallExpr(c.Stmt)
+		return noisyRunnerCall(c.Stmt)
 	}
 	return nil
+}
+
+// setupOnlyStmt reports whether st (and every command chained with it) is a
+// plain setup command: cd/export/unset or a bare variable assignment.
+func setupOnlyStmt(st *syntax.Stmt) bool {
+	if st == nil {
+		return false
+	}
+	switch c := st.Cmd.(type) {
+	case *syntax.CallExpr:
+		if len(c.Args) == 0 {
+			return len(c.Assigns) > 0
+		}
+		w := guardWordOf(c.Args[0])
+		if !w.literal {
+			return false
+		}
+		switch filepath.Base(w.lit) {
+		case "cd", "export", "unset":
+			return true
+		}
+		return false
+	case *syntax.DeclClause:
+		// `export FOO=1` parses as a declaration clause, not a call.
+		return c.Variant != nil && c.Variant.Value == "export"
+	case *syntax.BinaryCmd:
+		return setupOnlyStmt(c.X) && setupOnlyStmt(c.Y)
+	}
+	return false
 }
 
 // testRunners identify a test run from its command line (case-insensitive).

@@ -154,7 +154,18 @@ func (a *Agent) foldTurns(minSavings, keepLastN int, manual, stripBoundary bool)
 		return 0, 0, nil
 	}
 	selected := completed[:len(completed)-keepLastN]
-	selStart, selEnd := selected[0].start, selected[len(selected)-1].end
+	selEnd := selected[len(selected)-1].end
+	// A result only folds when its turn was selected: an incomplete turn that
+	// sits between two completed turns is never folded even though its entries
+	// lie inside the selected span (H-2).
+	inSelected := func(idx int) bool {
+		for _, t := range selected {
+			if idx >= t.start && idx < t.end {
+				return true
+			}
+		}
+		return false
+	}
 
 	elided := session.ElidedIDs(entries)
 	stubs := session.ElidedStubs(entries)
@@ -230,7 +241,7 @@ func (a *Agent) foldTurns(minSavings, keepLastN int, manual, stripBoundary bool)
 				input json.RawMessage
 			}{e.ToolUse.Call.Name, e.ToolUse.Call.Input}
 		case session.TypeToolResult:
-			if i < selStart || e.ToolResult == nil {
+			if !inSelected(i) || e.ToolResult == nil {
 				continue
 			}
 			if e.ToolResult.IsError || e.ToolResult.Content == "" {

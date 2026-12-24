@@ -237,9 +237,11 @@ func TestContextProfileOption(t *testing.T) {
 		strings.Contains(opt.Description, "target") {
 		t.Fatalf("full description: %+v", opt)
 	}
-	// Invalid values are rejected with invalidParams.
-	if _, err := c.call("session/set_config_option", map[string]any{"sessionId": r.SessionID, "configId": "context_profile", "value": "turbo"}); err == nil || err.Code != codeInvalidParams {
-		t.Fatalf("invalid context_profile: %+v", err)
+	// Invalid values (including empty/whitespace) are rejected with invalidParams.
+	for _, bad := range []string{"turbo", "", "   "} {
+		if _, err := c.call("session/set_config_option", map[string]any{"sessionId": r.SessionID, "configId": "context_profile", "value": bad}); err == nil || err.Code != codeInvalidParams {
+			t.Fatalf("invalid context_profile %q: %+v", bad, err)
+		}
 	}
 	// Switching to a 32K model updates the description to compact.
 	res, err = c.call("session/set_config_option", map[string]any{"sessionId": r.SessionID, "configId": "model", "value": "fake/m32"})

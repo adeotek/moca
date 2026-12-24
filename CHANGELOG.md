@@ -38,18 +38,20 @@
   summarizer's focus instruction.
 - **Clean-pass noisy-runner shell compression** (`internal/tools/shell.go`): passing exit-0 runs
   of noisy test/build/install runners (excluding `rtk`-prefixed commands) over 4 000 bytes
-  collapse before the generic spill to a 500-byte head + spill pointer + 3 500-byte tail (scaled
-  to `Env.ResultCap`; suppressed on `FAIL`, `panic:`, `ERROR:`, or `error[E` signals), while the
-  TUI detail keeps the untruncated capture.
+  collapse before the generic spill to a 500-byte head + spill pointer + 3 500-byte tail (notice
+  length counted in the cap and savings math, earlier statements restricted to setup commands;
+  scaled to `Env.ResultCap`; suppressed on `FAIL`, `panic:`, `ERROR:`, or `error[E` signals),
+  while the TUI detail keeps the untruncated capture.
 - **Deterministic `SummaryState` and compaction telemetry** (`internal/compact/state.go`,
   `internal/session/entry.go`): LLM and deterministic compactions persist `SummaryState` (read and
   modified files, latest read windows, verified command states, unresolved errors, spill artifacts,
   and active/paused goal) rendered as a `<session-state>` block carried across chained compactions,
-  plus `tokensAfter`, `prunedTokens` (accumulating prior folds/sweeps and pre-compaction elision),
+  plus `tokensAfter`, `prunedTokens` (accumulating prior folds/sweeps and earlier compactions' post-append elisions),
   and `summaryTokens`.
 - **Bounded foreign reasoning and leaner skill index** (`internal/agent/transform.go`,
   `internal/skills/builtin/`): cross-provider transforms keep a 1 500-byte `[prior reasoning]`
-  tail only on the latest assistant message (dropping older foreign reasoning), and built-in skill
+  tail only on the last foreign-thinking assistant message (dropping older foreign reasoning;
+  the handoff block stays byte-stable as the new model's replies append), and built-in skill
   descriptions are trimmed by 198 bytes on every request.
 
 ### ACP context parity
@@ -80,6 +82,43 @@
 
 ### Review pass
 
+- **Context-optimization review pass, round 2 (2026-12-24):** all 14 findings
+  (H-1–H-2, M-1–M-5, L-1–L-7; report not tracked) closed with regression tests:
+  H-1 `TransformHistory` anchors `[prior reasoning]` on the last foreign-thinking
+  assistant message so the prefix stays byte-stable across steps and switches
+  (`TestTransformForeignHandoffStaysStableAcrossSteps`); H-2 `foldTurns` folds
+  only results of the selected completed turns, never an incomplete turn
+  between them (`TestFoldSkipsIncompleteTurnBetweenCompletedTurns`); M-1/M-2
+  compaction writes nothing on a refusal or failed summarizer, keeps
+  `lastElideSaved` intact, elides only after the compaction entry is appended,
+  and the deterministic fallback persists the thinking-strip marker, resets
+  `batchesSinceWarmElide` and emits the post-elision `TokensAfter` measured
+  after its post-compaction elide
+  (`TestCompactNothingToCompactLeavesElisionAndSavedIntact`,
+  `TestCompactSummarizerFailurePreservesSavedTelemetry`,
+  `TestCompactionPrunedTokensAccumulatesFoldsAndElision`,
+  `TestCompactDeterministicPersistsStripMarkerAndResetsBatches`); M-3 carried
+  shell errors record their command so a later verified run clears them
+  (`TestBuildStateChainedCompactionClearsCarriedShellError`); M-4 already-elided
+  paths take no latest-path LRU slot
+  (`TestAgedResultsElidedPathsDoNotConsumeLatestPathLRU`); M-5 spill artifacts
+  anchor on moca's own spill-note prefixes and reject format-verb strings
+  (`TestBuildStateSpillArtifactAnchorsOwnNotes`); L-1 ACP classifies `/fold` and
+  `/compact` from typed text only (`TestACPResourceOnlyPromptIsNotAReservedCommand`);
+  L-2 ACP `context_profile` rejects empty/whitespace values
+  (`TestContextProfileOption`); L-3 instruction spills use a single `instr-`
+  prefix (`TestTrimOversizedInstructions`); L-4 noisy-runner compression counts
+  the notice in its cap/savings math and restricts earlier commands to setup
+  statements (`TestIsNoisyRunnerFinalCmd`,
+  `TestCompressNoisyRunnerNeverExpandsOrExceedsCap`,
+  `TestShellCompressedOutputRespectsSmallCapWithDeepSpillDir`); L-5
+  `pruneProtected` is a no-op on `HistoryBound` routes
+  (`TestPruneProtectedRefusesHistoryBoundRoute`); L-6 the thinking-strip
+  boundary takes the monotonic maximum resolved index
+  (`TestMessagesStripThinkingBoundaryTakesMaxResolvedIndex`); L-7 SPECS §15
+  refreshed. `make vet` clean and the full race suite green (**2279 tests
+  across 23 Go packages**, +13); SPECS.md, README.md, CHANGELOG.md and the
+  self-knowledge mirrors are byte-identical.
 - **Context-optimization review pass (2026-12-24):** all 14 findings (H-1–H-2, M-1–M-7, L-1–L-5;
   report not tracked) closed with regression tests: `turnComplete` checks every turn for open
   `TypeToolUse` and ignores mid-turn host nudges (H-1); `HistoryBound` routes refuse forced

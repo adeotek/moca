@@ -137,3 +137,51 @@ func TestBuildStateExitLastMatchAndSpillPathSpaces(t *testing.T) {
 		}
 	}
 }
+
+// M-3: a carried shell error records its command, so a later successful run of
+// the same command clears it across chained compactions.
+func TestBuildStateChainedCompactionClearsCarriedShellError(t *testing.T) {
+	st1 := BuildState([]Entry{
+		{ID: "u0", Kind: KindUser, Msg: &llm.Message{Role: llm.RoleUser}},
+		stateUse("1", "shell", `{"command":"go test ./..."}`),
+		stateRes("1", "FAIL\n[exit 1]", true),
+	}, State{})
+	if len(st1.Errors) != 1 || st1.Errors[0].Command != "go test ./..." {
+		t.Fatalf("first compaction error state = %+v", st1.Errors)
+	}
+	st2 := BuildState([]Entry{
+		{ID: "u1", Kind: KindUser, Msg: &llm.Message{Role: llm.RoleUser}},
+		stateUse("2", "shell", `{"command":"go test ./..."}`),
+		stateRes("2", "ok\n[exit 0]", false),
+	}, st1)
+	if len(st2.Errors) != 0 {
+		t.Fatalf("carried shell error must clear on a later successful run of the same command: %+v", st2.Errors)
+	}
+	if len(st2.Commands) != 1 || !st2.Commands[0].Verified {
+		t.Fatalf("commands = %+v", st2.Commands)
+	}
+}
+
+// M-5: spillArtifact anchors on moca's own spill-note prefixes and rejects
+// format strings, so prose or Go source containing "saved to " is not
+// harvested as a fake artifact.
+func TestBuildStateSpillArtifactAnchorsOwnNotes(t *testing.T) {
+	es := []Entry{
+		{ID: "u0", Kind: KindUser, Msg: &llm.Message{Role: llm.RoleUser}},
+		stateUse("1", "read", `{"path":"a.go"}`), stateRes("1", "Report saved to out.csv", false),
+		stateUse("2", "read", `{"path":"b.go"}`), stateRes("2", "fmt.Sprintf(\"[output saved to %s — read it]\")", false),
+		stateUse("3", "read", `{"path":"c.go"}`), stateRes("3", "log\n[output saved to /tmp/my dir/real.txt — read it with offset/limit]", false),
+		stateUse("4", "shell", `{"command":"go test"}`), stateRes("4", "head\n[… 4000 bytes of passing command output omitted; full output saved to /tmp/shell out.txt …]\ntail", false),
+		stateUse("5", "read", `{"path":"e.go"}`), stateRes("5", "[prompt trimmed to fit the context; full text saved to /tmp/trimmed.txt — read it with offset/limit]", false),
+	}
+	st := BuildState(es, State{})
+	want := []string{"/tmp/my dir/real.txt", "/tmp/shell out.txt", "/tmp/trimmed.txt"}
+	if strings.Join(st.Artifacts, ",") != strings.Join(want, ",") {
+		t.Fatalf("artifacts = %v, want %v", st.Artifacts, want)
+	}
+	for _, fake := range []string{"Report saved to out.csv", "fmt.Sprintf(\"[output saved to %s — read it]\")", "full output saved to %s …]"} {
+		if got := spillArtifact(fake); got != "" {
+			t.Fatalf("spillArtifact(%q) = %q, want empty", fake, got)
+		}
+	}
+}

@@ -789,7 +789,7 @@ func trimOversizedInstructions(instr []skills.Instruction, spillDir string) []sk
 		tail := trimRunesSuffix(c, 1_000)
 		note := "[… instruction trimmed to fit the context …]"
 		if spillDir != "" {
-			if n, err := tools.Spill(&tools.Env{SpillDir: spillDir, SpillPrefix: "instr-"}, "instr", c); err == nil && n != "" {
+			if n, err := tools.Spill(&tools.Env{SpillDir: spillDir}, "instr", c); err == nil && n != "" {
 				note = n
 			}
 		}

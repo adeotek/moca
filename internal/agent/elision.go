@@ -250,6 +250,11 @@ func agedResults(live []compact.Entry, pol compact.Policy) ([]agedCand, int) {
 		}
 		var mods, reads []pathAt
 		for p, at := range newestAt {
+			// A path whose newest result is already elided pins nothing: it
+			// must not consume an LRU slot and starve live reads (M-4).
+			if live[at].Elided {
+				continue
+			}
 			if modifiedPaths[p] {
 				mods = append(mods, pathAt{p, at})
 			} else {
@@ -648,6 +653,12 @@ func (a *Agent) elide(force bool) error {
 // ceiling is otherwise unreachable, even the working set and the latest
 // results are stubbed, but only with a verified spill pointer. Errors stay.
 func (a *Agent) pruneProtected() error {
+	// HistoryBound routes never rewrite history in place: even the last-resort
+	// prune would mutate the prefix behind bound adaptive-thinking blocks, so
+	// prepareRequest fails cleanly with errContextCannotFit instead (L-5).
+	if a.model.HistoryBound() {
+		return nil
+	}
 	if a.opts.Env == nil {
 		return nil
 	}
