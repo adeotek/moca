@@ -1,7 +1,7 @@
 # Graph Report - moca-dev  (2026-12-24)
 
 ## Corpus Check
-- 1057 files · ~1,009,747 words
+- 1057 files · ~1,009,811 words
 - Verdict: corpus is large enough that graph structure adds value.
 - Unclassified: 39 file(s) not represented in the graph (top: .jsonc 17, (none) 14, .jsonl 4)
 
@@ -11,7 +11,7 @@
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `4d652200`
+- Built from commit: `1212b4f7`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
@@ -656,16 +656,16 @@
 10. `Parse()` - 83 edges
 
 ## Surprising Connections (you probably didn't know these)
-- `The leanness contract (one prompt line)` --references--> `TestBuildSystemPromptLineBudget()`  [INFERRED]
-  CHANGELOG.md → internal/agent/prompt_test.go
-- `v0.8.1 — the release A/B: the shipped tree against `v0.8.0`` --references--> `TestBuildSystemPromptLineBudget()`  [INFERRED]
-  test/evals/BASELINE.md → internal/agent/prompt_test.go
-- `Review passes` --references--> `ReadFile()`  [INFERRED]
-  CHANGELOG.md → internal/session/writer.go
-- `Privacy statement, and a winget manifest that discloses what leaves the machine` --references--> `TestWingetManifestPrivacyUrl()`  [INFERRED]
-  CHANGELOG.md → cmd/moca/branding_test.go
-- `Context prune and stable spill (P1)` --references--> `Spill()`  [INFERRED]
-  CHANGELOG.md → internal/tools/overflow.go
+- `The release job that publishes it` --references--> `Release`  [INFERRED]
+  CHANGELOG.md → internal/update/update.go
+- ``/goal` — a bounded session objective` --references--> `model`  [INFERRED]
+  CHANGELOG.md → internal/tui/app.go
+- `Permissions` --references--> `model`  [INFERRED]
+  CHANGELOG.md → internal/tui/app.go
+- `Use` --references--> `model`  [INFERRED]
+  README.md → internal/tui/app.go
+- `Layout & dependency rules` --references--> `session`  [INFERRED]
+  AGENTS.md → internal/acp/session.go
 
 ## Import Cycles
 - None detected.
@@ -2852,16 +2852,16 @@ Nodes (3): Extend, Review, audit and debt — the three leanness skills, Self-ma
 ## Suggested Questions
 _Questions this graph is uniquely positioned to answer:_
 
-- **Why does `Agent` connect `Agent` to `go_pkg_strings`, `newScript`, `model`, `15. Verification status & known items`, `14. Agent loop`, `Sanitize`, `ToolCall`, `Create`, `Request`, `11.3 The classifier (`Env.Judge`)`, `newSubdirHintTracker`, `Model`, `encoding/json.RawMessage`, `11.0 Modes, rules, auto, classifier (v0.4.0-beta)`, `session`, `Resume`, `skills/autoskill_test.go`, `Env`, `Entry`, `time.Duration`, `setupModel`, `9.5 ACP server (`moca acp`)`, `Message`, `startOff`, `12. Skills & project instructions`, `session/journal.go`, `Parse`, `Config`, `sync.Mutex`, `Skill`, `moca — SPECS.md (current implemented state)`?**
-  _High betweenness centrality (0.033) - this node is a cross-community bridge._
+- **Why does `model` connect `model` to `go_pkg_strings`, `.Update`, `14. Agent loop`, `3.5 TUI (`moca`, no `-p`)`, `Sanitize`, `Agent`, `Registry`, `Create`, `11.3 The classifier (`Env.Judge`)`, `protocol.go`, `drained`, `4. Config`, `DefaultTheme`, `time.Duration`, `setupModel`, `PermMode`, `9.5 ACP server (`moca acp`)`, `pagerModel`, `RenderStatus`, `12. Skills & project instructions`, `branding_test.go`, `loginState`, `Input`, `.replay`, `Mo Coding Agent (moca)`, `Mo Coding Agent (moca)`, `Skill`, `wireModel`, `v0.8.0 (2026-11-13)`, `Client`, `v0.8.0 (2026-11-13)`, `v0.4.0-beta (2026-10-12)`, `v0.4.0-beta (2026-10-12)`?**
+  _High betweenness centrality (0.049) - this node is a cross-community bridge._
 - **Are the 287 inferred relationships involving `newScript()` (e.g. with `TestACPBareRememberIsAnsweredNotForwarded()` and `TestACPRememberIntercepted()`) actually correct?**
   _`newScript()` has 287 INFERRED edges - model-reasoned connections that need verification._
 - **What connects `PYTHONDONTWRITEBYTECODE`, `evalcalc`, `evalcold` to the rest of the system?**
   _19 weakly-connected nodes found - possible documentation gaps or missing edges._
 - **Should `go_pkg_strings` be split into smaller, more focused modules?**
   _Cohesion score 0.10221034321836155 - nodes in this community are weakly interconnected._
-- **Why does `model` connect `model` to `go_pkg_strings`, `.Update`, `14. Agent loop`, `3.5 TUI (`moca`, no `-p`)`, `Sanitize`, `Agent`, `Registry`, `Create`, `11.3 The classifier (`Env.Judge`)`, `protocol.go`, `drained`, `4. Config`, `DefaultTheme`, `time.Duration`, `setupModel`, `PermMode`, `9.5 ACP server (`moca acp`)`, `pagerModel`, `RenderStatus`, `12. Skills & project instructions`, `branding_test.go`, `loginState`, `Input`, `.replay`, `Mo Coding Agent (moca)`, `Mo Coding Agent (moca)`, `Skill`, `wireModel`, `v0.8.0 (2026-11-13)`, `Client`, `v0.8.0 (2026-11-13)`, `v0.4.0-beta (2026-10-12)`, `v0.4.0-beta (2026-10-12)`?**
-  _High betweenness centrality (0.032) - this node is a cross-community bridge._
+- **Why does `Agent` connect `Agent` to `go_pkg_strings`, `newScript`, `model`, `15. Verification status & known items`, `14. Agent loop`, `Sanitize`, `ToolCall`, `Create`, `Request`, `11.3 The classifier (`Env.Judge`)`, `newSubdirHintTracker`, `Model`, `encoding/json.RawMessage`, `11.0 Modes, rules, auto, classifier (v0.4.0-beta)`, `session`, `Resume`, `skills/autoskill_test.go`, `Env`, `Entry`, `time.Duration`, `setupModel`, `9.5 ACP server (`moca acp`)`, `Message`, `startOff`, `12. Skills & project instructions`, `session/journal.go`, `Parse`, `Config`, `sync.Mutex`, `Skill`, `moca — SPECS.md (current implemented state)`?**
+  _High betweenness centrality (0.025) - this node is a cross-community bridge._
 - **Are the 304 inferred relationships involving `15. Verification status & known items` (e.g. with `Notice` and `.ContextProfile()`) actually correct?**
   _`15. Verification status & known items` has 304 INFERRED edges - model-reasoned connections that need verification._
 - **Should `testing.T` be split into smaller, more focused modules?**
