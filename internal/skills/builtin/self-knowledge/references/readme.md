@@ -34,11 +34,14 @@ One command, no toolchain. The installer downloads the release package for your 
 | **macOS / Linux** | `curl -fsSL https://raw.githubusercontent.com/adeotek/moca/main/install.sh \| bash` |
 | **macOS / Linux (Homebrew)** | `brew install adeotek/tap/moca` |
 | **Windows** | `irm https://raw.githubusercontent.com/adeotek/moca/main/install.ps1 \| iex` |
+| **Windows (WinGet)** | `winget install adeotek.moca` |
 | **Any (with Go)** | `go install github.com/adeotek/moca/cmd/moca@latest` |
 
 Re-running is safe — an existing installation is updated in place, never an error. `--version vX.Y.Z` / `-Version` pins a release, `--dir <path>` / `-Dir` picks the target directory, `--help` / `-?` prints usage. Packages for **linux, darwin and windows on amd64 and arm64** are on the [releases page](https://github.com/adeotek/moca/releases), published by a manual **Release** workflow run (Actions → Release → Run workflow).
 
 **Homebrew** — [`adeotek/homebrew-tap`](https://github.com/adeotek/homebrew-tap) installs the same prebuilt tarball (`brew install adeotek/tap/moca`), rendered from the release's `checksums.txt` so the formula and the release cannot disagree. That copy updates with `brew upgrade moca`, not `moca update` — see below.
+
+**WinGet** — [`adeotek.moca`](https://github.com/microsoft/winget-pkgs/tree/master/manifests/a/adeotek/moca) installs the same prebuilt Windows zip (`winget install adeotek.moca`), rendered from the release's `checksums.txt` so the manifests and the release cannot disagree. That copy updates with `winget upgrade adeotek.moca` (and uninstalls with `winget uninstall adeotek.moca`), not `moca update` — see below.
 
 **Self-update** — an installed moca updates itself from the same releases:
 
@@ -171,7 +174,7 @@ No API key and no model list: moca asks the server (`/api/tags`, `/api/show`) wh
 
 VS Code (any ACP client extension) and Paseo take the same command line: `moca acp`. Optional flags apply to every session the editor opens: `--model provider/model`, `--effort <level>`, `--mode ask|auto|yolo|plan` (the legacy `default` is accepted as `ask`), `--approve` / `--no-approve`. By default a folder you already answered in moca's TUI trust prompt keeps that answer; any other folder the editor opens is trusted (project rules, AGENTS.md, project skills/prompts and project MCP servers apply).
 
-What you get: streamed replies and thinking, tool calls with diffs, approval prompts, cancel, the permission-mode picker, the model and effort pickers, your prompt templates and skills in the `/` menu, session titles, context-usage and compaction info, warnings as notices (where the editor supports them), and session history: reopen, resume, close and delete past moca sessions of the folder. Not supported: images, editor-provided MCP servers (configure them in moca), and TUI-only commands (`/compact`, `/undo`, …).
+What you get: streamed replies and thinking, tool calls with diffs, approval prompts, cancel, the permission-mode, model, effort and context-profile pickers, `/remember`, `/fold`, `/compact [--all] [focus]`, and your prompt templates and skills in the `/` menu, session titles, context-usage and compaction info (including target-driven compaction reasons), warnings as notices (where the editor supports them), and session history: reopen, resume, close and delete past moca sessions of the folder. Not supported: images, editor-provided MCP servers (configure them in moca), and TUI-only commands (`/undo`, `/goal`, …).
 
 ## Debugging / logs
 
