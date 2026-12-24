@@ -100,3 +100,40 @@ func TestBuildStateCapsAndCarries(t *testing.T) {
 		t.Fatalf("carried reads missing: %s", out)
 	}
 }
+
+// L-3: state extraction uses the last [exit N] (the footer the tool appends,
+// not an [exit N] inside command stdout) and extracts spill paths containing
+// spaces.
+func TestBuildStateExitLastMatchAndSpillPathSpaces(t *testing.T) {
+	es := []Entry{
+		{ID: "u0", Kind: KindUser, Msg: &llm.Message{Role: llm.RoleUser}},
+		stateUse("1", "shell", `{"command":"noisy"}`),
+		stateRes("1", "log line [exit 1]\n[exit 0]", false), // footer wins -> verified
+		stateUse("2", "shell", `{"command":"fails after a marker"}`),
+		stateRes("2", "text [exit 0]\n[exit 3]", true), // footer 3, not the earlier 0
+		stateUse("3", "shell", `{"command":"readme mentions exit"}`),
+		stateRes("3", "README says nothing about exit codes\nboom", true), // no marker: error fallback
+	}
+	st := BuildState(es, State{})
+	if len(st.Commands) != 3 {
+		t.Fatalf("commands = %+v", st.Commands)
+	}
+	if st.Commands[0].Exit != 0 || !st.Commands[0].Verified {
+		t.Fatalf("command 1 = %+v, want exit 0 verified (footer marker wins)", st.Commands[0])
+	}
+	if st.Commands[1].Exit != 3 || st.Commands[1].Verified {
+		t.Fatalf("command 2 = %+v, want exit 3 unverified", st.Commands[1])
+	}
+	if st.Commands[2].Exit != 1 || st.Commands[2].Verified {
+		t.Fatalf("command 3 = %+v, want exit 1 fallback", st.Commands[2])
+	}
+	for in, want := range map[string]string{
+		"[output saved to /tmp/my dir/out.txt — read it]": "/tmp/my dir/out.txt",
+		"full output saved to C:\\Users\\a b\\out.txt …]": "C:\\Users\\a b\\out.txt",
+		"no pointer": "",
+	} {
+		if got := spillArtifact(in); got != want {
+			t.Fatalf("spillArtifact(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

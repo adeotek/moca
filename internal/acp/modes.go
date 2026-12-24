@@ -139,11 +139,10 @@ func (s *session) contextProfileOption() ConfigOption {
 	o := ConfigOption{ID: "context_profile", Name: "Context", Category: "model_config", Type: "select",
 		Description: desc, CurrentValue: cur}
 	autoPol := s.agent.AutoPolicy()
+	balancePol := s.agent.PolicyFor("balanced")
 	balancedDesc := "Planned sweeps, cold-cache folding, and soft target"
-	if autoPol.Name == "balanced" && autoPol.SoftTarget > 0 {
-		balancedDesc += " (" + fmtWindowACP(autoPol.SoftTarget) + " target)"
-	} else if pol.Name == "balanced" && pol.SoftTarget > 0 {
-		balancedDesc += " (" + fmtWindowACP(pol.SoftTarget) + " target)"
+	if balancePol.SoftTarget > 0 {
+		balancedDesc += " (" + fmtWindowACP(balancePol.SoftTarget) + " target)"
 	}
 	o.Options = append(o.Options,
 		ConfigOptionValue{Value: "auto", Name: "Auto", Description: "Auto — " + profileSummary(autoPol, st)},

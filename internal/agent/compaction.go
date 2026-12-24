@@ -77,20 +77,17 @@ func (a *Agent) Budget() compact.Budget {
 func (a *Agent) Policy() compact.Policy {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.policyLocked()
+	return a.policyForLocked(a.contextProfileLocked())
 }
 
-// policyLocked resolves the policy; the caller holds a.mu.
-func (a *Agent) policyLocked() compact.Policy {
+// policyForLocked resolves the policy one profile would choose for the
+// active model/config pair; the caller holds a.mu. The trigger comes from the
+// resolved budget so a custom context.compactAtPercent decides whether a
+// soft target sits below it.
+func (a *Agent) policyForLocked(profile string) compact.Policy {
 	c := a.opts.Config.Context
 	b := a.Budget()
-	pol := compact.ResolvePolicy(a.contextProfileLocked(), b.Effective, a.model.Cost.CacheRead, b.KeepRecent, c.Target())
-	// A soft target at or above the actual trigger could never fire before
-	// compaction already does: it is inactive.
-	if pol.SoftTarget > 0 && pol.SoftTarget >= b.Trigger() {
-		pol.SoftTarget = 0
-	}
-	return pol
+	return compact.ResolvePolicy(profile, b.Effective, a.model.Cost.CacheRead, b.KeepRecent, c.Target(), b.Trigger())
 }
 
 // syncToolCaps pushes the policy's window-scaled tool caps into the tool env
@@ -280,12 +277,14 @@ func (a *Agent) CompactWithOptions(ctx context.Context, o CompactOpts) error {
 	// The cache is reset by this compaction anyway: prune superseded and
 	// older completed results (with verified spill pointers) before building
 	// the summary payload, so stale output is not paid for in the summary
-	// request too.
+	// request too. HistoryBound routes never rewrite history in place (the
+	// forced elide is a no-op there), so nothing is persisted on failure.
 	if err := a.elide(true); err != nil {
 		return err
 	}
 	pruned := a.takeElideSaved()
 	live, prev := a.liveEntries()
+	a.applyGoalState(&prev.State)
 	sum, capChars, cheap, err := a.summarizer()
 	if err != nil {
 		return err
@@ -303,9 +302,6 @@ func (a *Agent) CompactWithOptions(ctx context.Context, o CompactOpts) error {
 	cost := cheap.CostOf(u)
 	after := a.projectedCompactionTokens(r.Summary, r.FirstKept)
 	st := r.State
-	if g, ok := a.Goal(); ok {
-		st.GoalID, st.GoalStatus = g.ID, string(g.Status)
-	}
 	if _, err := a.append(session.Entry{Type: session.TypeCompaction, Usage: &u, Cost: cost, Compaction: &session.Compaction{
 		Summary: r.Summary, FirstKeptEntryID: r.FirstKept, TokensBefore: before, TokensAfter: after, Usage: u,
 		ReadFiles: r.Read, ModifiedFiles: r.Modified, SummaryState: toSessionSummaryState(st),
@@ -354,11 +350,25 @@ func (a *Agent) projectedCompactionTokens(summary, firstKept string) int {
 	return compact.TokensAt(compact.RequestChars(a.opts.System, a.opts.Tools.Specs(), TransformHistory(msgs, qual)), cpt)
 }
 
+// applyGoalState copies the session's current goal into st: an active or
+// paused goal is named, while an absent or finished (complete/cleared) goal
+// clears it so a stale goal never carries across compactions. Called before
+// the state is built so the model-facing <session-state> block and the
+// persisted SummaryState agree.
+func (a *Agent) applyGoalState(st *compact.State) {
+	st.GoalID, st.GoalStatus = "", ""
+	if g, ok := a.Goal(); ok && g.Status != session.GoalComplete && g.Status != session.GoalCleared {
+		st.GoalID, st.GoalStatus = g.ID, string(g.Status)
+	}
+}
+
 // markPriorThinkingStrip persists the StripThinkingBeforeID boundary after a
 // compaction on a non-HistoryBound ReplayReasoning route (§14.2): completed
-// turns before the active user message drop their reasoning_content, while the
-// active tool-call chain keeps its own. The marker is one append-only elision
-// entry, so later warm requests stay byte-identical.
+// turns before the active turn drop their reasoning_content, while the active
+// tool-call chain keeps its own. When no turn is active (compaction between
+// turns), the marker is a self-boundary so the kept tail's completed turns
+// drop their thinking too. The marker is one append-only elision entry, so
+// later warm requests stay byte-identical.
 func (a *Agent) markPriorThinkingStrip() {
 	if !a.model.ReplayReasoning || a.model.HistoryBound() {
 		return
@@ -367,10 +377,55 @@ func (a *Agent) markPriorThinkingStrip() {
 	entries := append([]session.Entry(nil), a.entries...)
 	a.mu.Unlock()
 	start := liveWindowStart(entries)
-	if id := lastUserEntryID(entries, start); id != "" {
-		if _, err := a.append(session.Entry{Type: session.TypeElision, Elision: &session.Elision{StripThinkingBeforeID: id}}); err != nil {
-			a.logger().Debug("thinking-strip marker not persisted", "err", err)
+	if start >= len(entries) {
+		return
+	}
+	el := &session.Elision{}
+	turns := foldTurnsOf(entries, start)
+	if len(turns) == 0 {
+		// The kept tail begins mid-turn (the cut split a turn whose user
+		// prompt was summarized) or holds no user turn. A mid-turn tail with
+		// an open tool call after its last assistant message is the active
+		// chain: boundary at the tail start, stripping nothing. A tail with
+		// no open tool call is a completed fragment, so the self-boundary
+		// strips its thinking.
+		lastAssistant := -1
+		for i := start; i < len(entries); i++ {
+			e := entries[i]
+			if e.Type == session.TypeMessage && e.Message != nil && e.Message.Role == llm.RoleAssistant {
+				lastAssistant = i
+			}
 		}
+		openTool := false
+		for i := max(start, lastAssistant+1); i < len(entries); i++ {
+			if entries[i].Type == session.TypeToolUse {
+				openTool = true
+				break
+			}
+		}
+		if openTool {
+			id := entries[start].ID
+			if id == "" {
+				return
+			}
+			el.StripThinkingBeforeID = id
+		} else {
+			el.StripThinkingUpToSelf = true
+		}
+	} else {
+		last := turns[len(turns)-1]
+		if !last.complete {
+			id := entries[last.start].ID
+			if id == "" {
+				return
+			}
+			el.StripThinkingBeforeID = id
+		} else {
+			el.StripThinkingUpToSelf = true
+		}
+	}
+	if _, err := a.append(session.Entry{Type: session.TypeElision, Elision: el}); err != nil {
+		a.logger().Debug("thinking-strip marker not persisted", "err", err)
 	}
 }
 
@@ -569,16 +624,7 @@ func (a *Agent) trimOversizedPrompts(b compact.Budget, unsentOnly bool) error {
 	if cpt <= 0 {
 		cpt = 4
 	}
-	start := 0
-	if c, idx := session.LatestCompaction(a.entries); c != nil {
-		start = idx
-		for i, e := range a.entries {
-			if e.ID == c.FirstKeptEntryID {
-				start = i
-				break
-			}
-		}
-	}
+	start := liveWindowStart(a.entries)
 	if unsentOnly {
 		for i := len(a.entries) - 1; i >= start; i-- {
 			e := a.entries[i]
@@ -664,11 +710,8 @@ func spillPath(note string) string {
 // with a bounded, model-free recap. It is used only when a summary is
 // unavailable or did not get the request under the hard ceiling.
 func (a *Agent) compactDeterministic() error {
-	if err := a.elide(true); err != nil {
-		return err
-	}
-	pruned := a.takeElideSaved()
 	live, prev := a.liveEntries()
+	a.applyGoalState(&prev.State)
 	cut, _, ok := compact.FindCut(live, a.Budget().KeepRecent)
 	if !ok {
 		return ErrNothingToCompact
@@ -693,9 +736,6 @@ func (a *Agent) compactDeterministic() error {
 		}
 	}
 	st := compact.BuildState(live[:cut], prev.State)
-	if g, ok := a.Goal(); ok {
-		st.GoalID, st.GoalStatus = g.ID, string(g.Status)
-	}
 	recap += "\n\n" + compact.FormatState(st)
 	recap += fmt.Sprintf("\n[deterministic recap: %d entries replaced; exact detail may be recovered from the session transcript]", cut)
 	span := 0
@@ -711,6 +751,7 @@ func (a *Agent) compactDeterministic() error {
 		return ErrNothingToCompact
 	}
 	after := a.projectedCompactionTokens(recap, live[cut].ID)
+	pruned := a.takeElideSaved()
 	if _, err := a.append(session.Entry{Type: session.TypeCompaction, Compaction: &session.Compaction{
 		Summary: recap, FirstKeptEntryID: live[cut].ID, TokensBefore: before, TokensAfter: after,
 		ReadFiles: st.ReadFiles, ModifiedFiles: st.ModifiedFiles, SummaryState: toSessionSummaryState(st),
@@ -721,6 +762,9 @@ func (a *Agent) compactDeterministic() error {
 	a.mu.Lock()
 	a.anchorValid = false
 	a.mu.Unlock()
+	if err := a.elide(true); err != nil {
+		return err
+	}
 	a.emit(Compacted{TokensBefore: before, TokensAfter: a.ContextTokens()})
 	return nil
 }

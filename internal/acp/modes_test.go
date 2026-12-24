@@ -301,3 +301,34 @@ func TestContextProfileBusyMidRun(t *testing.T) {
 	close(release)
 	<-done
 }
+
+// L-5: with profile=compact on a 64K window, auto resolves compact; the
+// Balanced option in the picker still names the target it would configure
+// when selected (from the balanced policy, not from auto/the current one).
+func TestContextProfileBalancedOptionTargetOnCompactWindow(t *testing.T) {
+	s := newScript(t)
+	cfg := `{"model":"fake/m","context":{"profile":"compact","targetTokens":32000},
+		"providers":{"fake":{"baseUrl":%q,"protocol":"openai-completions","auth":"api_key","apiKey":"env:MOCA_T_KEY",
+		"models":{"m":{"contextWindow":65536}}}}}`
+	c := startClient(t, testOptionsWith(t, s, cfg, s.srv.URL))
+	res, err := c.call("session/new", NewSessionRequest{Cwd: t.TempDir(), MCPServers: []json.RawMessage{}})
+	if err != nil {
+		t.Fatal(err.Message)
+	}
+	var r NewSessionResponse
+	json.Unmarshal(res, &r)
+	opt := optionOf(t, r.ConfigOptions, "context_profile")
+	if opt.CurrentValue != "compact" {
+		t.Fatalf("CurrentValue = %q, want compact", opt.CurrentValue)
+	}
+	byVal := map[string]ConfigOptionValue{}
+	for _, v := range opt.Options {
+		byVal[v.Value] = v
+	}
+	if !strings.Contains(byVal["balanced"].Description, "32k target") {
+		t.Fatalf("balanced option must resolve its own target when auto is compact: %q", byVal["balanced"].Description)
+	}
+	if strings.Contains(byVal["compact"].Description, "target") {
+		t.Fatalf("compact option has no soft target: %q", byVal["compact"].Description)
+	}
+}

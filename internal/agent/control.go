@@ -160,13 +160,17 @@ func (a *Agent) SetContextProfile(profile string) error {
 func (a *Agent) AutoPolicy() compact.Policy {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	c := a.opts.Config.Context
-	b := a.Budget()
-	pol := compact.ResolvePolicy(config.DefaultContextProfile, b.Effective, a.model.Cost.CacheRead, b.KeepRecent, c.Target())
-	if pol.SoftTarget > 0 && pol.SoftTarget >= b.Trigger() {
-		pol.SoftTarget = 0
-	}
-	return pol
+	return a.policyForLocked(config.DefaultContextProfile)
+}
+
+// PolicyFor resolves the policy one profile selection would choose for the
+// active model/config pair without switching to it; "" and "auto" resolve
+// from the window. Front ends use it to describe an option that is not the
+// current one (the ACP context_profile Balanced entry).
+func (a *Agent) PolicyFor(profile string) compact.Policy {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.policyForLocked(profile)
 }
 
 // SetModel switches model (and effort; "" = the model's default) for the next
@@ -397,7 +401,7 @@ func (a *Agent) Status() Status {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	b := a.Budget()
-	pol := a.policyLocked()
+	pol := a.policyForLocked(a.contextProfileLocked())
 	return Status{Model: a.model, Effort: a.effort, ContextTokens: a.contextTokensLocked(), Window: a.model.ContextWindow,
 		EffectiveWindow: b.Effective, Trigger: b.Trigger(), Target: pol.SoftTarget,
 		Usage: a.usage, Cost: a.cost, Sub: a.opts.Config.Providers[a.model.Provider].Auth == "oauth", Hard: a.hard != nil, Yolo: a.mode == ModeYolo, Plan: a.plan}

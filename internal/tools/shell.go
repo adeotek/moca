@@ -392,18 +392,25 @@ func (shellTool) run(ctx context.Context, env *Env, input json.RawMessage, befor
 		// failed cp leaves the refusal in place.
 		env.markCopied(copies...)
 	}
-	cap := env.ResultCap(shellMaxOutput)
-	body := Truncate(out.Output, cap)
-	if len(out.Output) > cap {
-		if note, _ := Spill(env, "shell", out.Output); note != "" {
-			body += "\n" + note + "\n"
-		}
-	}
+	maxOut := env.ResultCap(shellMaxOutput)
 	// Clean-pass noisy-runner compression (§10): a passing build/install/test
 	// run's verbose output is mostly noise; keep a head + tail and a spill
-	// pointer when the full pre-truncation output passed every guard.
+	// pointer when the full pre-truncation output passed every guard. Runs
+	// before the generic truncate + spill so a compressed result never spills
+	// twice.
+	body := ""
 	if comp, ok := compressNoisyRunner(env, a.Command, out.Output, out.ExitCode, out.TimedOut); ok {
 		body = comp
+	} else {
+		body = Truncate(out.Output, maxOut)
+		if len(out.Output) > maxOut {
+			if note, _ := Spill(env, "shell", out.Output); note != "" {
+				if body != "" && !strings.HasSuffix(body, "\n") {
+					body += "\n"
+				}
+				body += note + "\n"
+			}
+		}
 	}
 	if body != "" && !strings.HasSuffix(body, "\n") {
 		body += "\n"
@@ -483,7 +490,7 @@ func compressNoisyRunner(env *Env, command, output string, exit int, timedOut bo
 	if testRunFailed(command, output, exit, timedOut) {
 		return "", false
 	}
-	if strings.Contains(output, "\nFAIL") || strings.Contains(output, "panic:") ||
+	if strings.HasPrefix(output, "FAIL") || strings.Contains(output, "\nFAIL") || strings.Contains(output, "panic:") ||
 		strings.Contains(output, "ERROR:") || strings.Contains(output, "error[E") {
 		return "", false
 	}
@@ -498,8 +505,15 @@ func compressNoisyRunner(env *Env, command, output string, exit int, timedOut bo
 	if path == "" {
 		return "", false
 	}
+	// The model-facing result cap may be scaled down by the compact profile
+	// (Env.ResultCap): keep the tail inside the remaining room so the
+	// compressed body plus its spill notice fits the cap.
+	tailLen := noisyRunnerTail
+	if maxOut := env.ResultCap(shellMaxOutput); maxOut < shellMaxOutput {
+		tailLen = min(noisyRunnerTail, max(500, maxOut-noisyRunnerHead-256))
+	}
 	head := prefixRunesBytes(output, noisyRunnerHead)
-	tail := suffixRunesBytes(output, noisyRunnerTail)
+	tail := suffixRunesBytes(output, tailLen)
 	if len(head)+len(tail) >= len(output) {
 		return "", false
 	}

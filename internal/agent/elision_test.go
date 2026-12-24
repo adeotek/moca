@@ -269,8 +269,8 @@ func TestOverflowIsPerSession(t *testing.T) {
 }
 
 // TestShouldElide (B1.2): the elision decision — forced elisions need some
-// savings, a history-bound route never elides unforced, and every other route
-// needs the threshold.
+// savings, a history-bound route never elides in place even when forced, and
+// every other route needs the threshold.
 func TestShouldElide(t *testing.T) {
 	for _, tc := range []struct {
 		saved  int
@@ -280,8 +280,8 @@ func TestShouldElide(t *testing.T) {
 	}{
 		{9000, false, false, true},
 		{100, false, false, false},
-		{9000, false, true, false}, // history-bound: never rewrite unforced
-		{1, true, true, true},      // a compaction resets the cache anyway
+		{9000, false, true, false}, // history-bound: never rewrite in place
+		{1, true, true, false},     // a force flag never overrides prefix binding
 		{0, true, false, false},    // nothing stale: no entry
 		{6000, false, false, true}, // the threshold itself counts
 	} {
@@ -554,7 +554,7 @@ func TestAgedResultsFiresInSingleUserPromptRun(t *testing.T) {
 				Result: &llm.ToolResult{CallID: cid, Content: big}},
 		)
 	}
-	cands, saved := agedResults(live, compact.ResolvePolicy("full", 200_000, 0.1, 4096, 0))
+	cands, saved := agedResults(live, compact.ResolvePolicy("full", 200_000, 0.1, 4096, 0, 150_000))
 	if len(cands) == 0 || saved < 9000 {
 		t.Fatalf("single-prompt aged results = %d cands, %d saved; want the oldest batches eligible", len(cands), saved)
 	}
@@ -772,7 +772,7 @@ func TestAgedResultsTracksLatestPathAcrossSuffixAndReusedCallIDs(t *testing.T) {
 		res("r4", "call_2", strings.Repeat("d", 90_000)),
 		usr("t3"),
 	}
-	cands, _ := agedResults(live, compact.ResolvePolicy("full", 200_000, 0.1, 4096, 0))
+	cands, _ := agedResults(live, compact.ResolvePolicy("full", 200_000, 0.1, 4096, 0, 150_000))
 	got := map[string]bool{}
 	for _, c := range cands {
 		got[c.id] = true
@@ -869,7 +869,7 @@ func TestAgedResultsBoundedLatestPathLRU(t *testing.T) {
 	add("c", "read", `{"path":"c.go"}`, big)
 	add("d", "read", `{"path":"d.go"}`, big)
 	add("e", "write", `{"path":"e.go","content":"x"}`, "ok")
-	pol := compact.ResolvePolicy("compact", 32_000, 0, 8192, 0) // LatestPathLRU 3
+	pol := compact.ResolvePolicy("compact", 32_000, 0, 8192, 0, 24_000) // LatestPathLRU 3
 	cands, _ := agedResults(live, pol)
 	got := map[string]bool{}
 	for _, c := range cands {
@@ -893,5 +893,131 @@ func TestAgedResultsBoundedLatestPathLRU(t *testing.T) {
 		if c.id == "re" {
 			t.Fatalf("modified path e.go must stay pinned: %v", cands2)
 		}
+	}
+}
+
+// M-2: a resumed session's first request is cold even when its stored last
+// turn sits inside the 5-minute cold-cache TTL, so the warm cooldown must not
+// suppress the cold-cache sweep.
+func TestResumedColdElisionSkipsWarmCooldown(t *testing.T) {
+	a, _, _ := startTestWith(t, newScript(t), "", "")
+	if a.Policy().WarmCooldownBatches == 0 {
+		t.Fatalf("setup: policy %q has no warm cooldown", a.Policy().Name)
+	}
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	a.now = func() time.Time { return now }
+	a.lastTurnAt = now.Add(-time.Minute)
+	appendUser(t, a, "go")
+	for i := 0; i < 5; i++ {
+		id := fmt.Sprintf("c%d", i)
+		if _, err := a.append(session.Entry{Type: session.TypeToolUse, ToolUse: &session.ToolUse{
+			MessageID: "m", Call: llm.ToolCall{ID: id, Name: "shell", Input: json.RawMessage(fmt.Sprintf(`{"command":"cmd %d"}`, i))},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.append(session.Entry{Type: session.TypeToolResult, ToolResult: &llm.ToolResult{
+			CallID: id, Content: strings.Repeat("x", 12_000),
+		}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hasElision := func() bool {
+		for _, e := range a.entries {
+			if e.Type == session.TypeElision && e.Elision != nil && len(e.Elision.IDs) > 0 {
+				return true
+			}
+		}
+		return false
+	}
+	a.batchesSinceWarmElide = 0
+	if err := a.elide(false); err != nil {
+		t.Fatal(err)
+	}
+	if hasElision() {
+		t.Fatal("setup: a warm cache without cooldown batches elapsed must suppress the sweep")
+	}
+	a.resumed, a.turnsThisProcess = true, 0
+	if err := a.elide(false); err != nil {
+		t.Fatal(err)
+	}
+	if !hasElision() {
+		t.Fatal("a resumed session's first request is cold: aged pruning must fire at the cold gate despite the warm cooldown")
+	}
+}
+
+// L-2: the unforced sweep gate counts stale and aged savings together: aged
+// candidates below the gate alone can still fire when combined with stale
+// savings that are themselves below ElideMinTokens.
+func TestWarmGateCountsStaleAndAgedSavings(t *testing.T) {
+	a, _, _ := startTestWith(t, newScript(t),
+		`"model":"fake/m2"`,
+		`"m2":{"contextWindow":200000,"maxOutputTokens":4096,"cost":{"input":1,"output":3,"cacheRead":0.1,"cacheWrite":0}}`)
+	if a.Policy().Name != "balanced" {
+		t.Fatalf("setup: policy %q, want balanced", a.Policy().Name)
+	}
+	appendUser(t, a, "go")
+	r1 := appendToolResult(t, a, "old", strings.Repeat("a", 8800)+"\n[exit 0]", "")
+	appendToolResult(t, a, "repeat", strings.Repeat("b", 21_000)+"\n[exit 0]", "")
+	appendToolResult(t, a, "repeat", strings.Repeat("c", 21_000)+"\n[exit 0]", "")
+	appendToolResult(t, a, "filler", strings.Repeat("d", 40_000)+"\n[exit 0]", "")
+	live, _ := a.liveEntries()
+	pol := a.Policy()
+	ids, saved := staleResults(live)
+	if len(ids) == 0 {
+		t.Fatal("setup: no stale results")
+	}
+	stale := map[string]bool{}
+	for _, id := range ids {
+		stale[id] = true
+	}
+	raw, _ := agedResults(live, pol)
+	agedSaved := 0
+	for _, c := range raw {
+		if !stale[c.id] {
+			agedSaved += max(0, c.tokens-80)
+		}
+	}
+	if saved >= pol.ElideMinTokens {
+		t.Fatalf("setup: stale saved %d must be below ElideMinTokens %d", saved, pol.ElideMinTokens)
+	}
+	if agedSaved >= pol.AgedGateCold || saved+agedSaved < pol.AgedGateCold {
+		t.Fatalf("setup: saved %d + aged %d vs cold gate %d", saved, agedSaved, pol.AgedGateCold)
+	}
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	a.now = func() time.Time { return now }
+	a.lastTurnAt = now.Add(-10 * time.Minute) // cold cache: AgedGateCold applies
+	if err := a.elide(false); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := session.ElidedStubs(a.entries)[r1.ID]; !ok {
+		t.Fatalf("combined savings %d (stale %d + aged %d) must cross the cold gate %d and prune the aged result",
+			saved+agedSaved, saved, agedSaved, pol.AgedGateCold)
+	}
+}
+
+// L-5: a failed write/edit result must not mark its path as modified for the
+// latest[path] LRU — the path is still a plain read and can be evicted.
+func TestAgedResultsFailedWriteDoesNotModifyPath(t *testing.T) {
+	live := []compact.Entry{{ID: "t0", Kind: compact.KindUser, Msg: userText("go")}}
+	add := func(id, name, in, content string, isErr bool) {
+		live = append(live,
+			compact.Entry{ID: "u" + id, Kind: compact.KindToolUse, Call: &llm.ToolCall{ID: id, Name: name, Input: json.RawMessage(in)}},
+			compact.Entry{ID: "r" + id, Kind: compact.KindToolResult, Result: &llm.ToolResult{CallID: id, Content: content, IsError: isErr}},
+		)
+	}
+	big := strings.Repeat("x", 20_000)
+	add("e", "read", `{"path":"e.go"}`, big, false)
+	add("w", "write", `{"path":"e.go","content":"x"}`, "refused", true)
+	add("a", "read", `{"path":"a.go"}`, big, false)
+	add("b", "read", `{"path":"b.go"}`, big, false)
+	add("c", "read", `{"path":"c.go"}`, big, false)
+	pol := compact.ResolvePolicy("compact", 32_000, 0, 8192, 0, 24_000) // LatestPathLRU 3
+	cands, _ := agedResults(live, pol)
+	got := map[string]bool{}
+	for _, c := range cands {
+		got[c.id] = true
+	}
+	if !got["re"] {
+		t.Fatalf("a failed write must not pin e.go as modified; the older read of e.go must stay prunable: got %v", got)
 	}
 }

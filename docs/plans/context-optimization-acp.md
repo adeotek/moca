@@ -149,20 +149,20 @@ Audit `s.replay(ctx)` in `internal/acp/history.go` against all new transcript st
 
 ### Phase 1 — Shared Agent Support & ACP Commands (`/fold`, `/compact`)
 
-- [ ] **1.1 Add `Agent.ContextProfile`, `Agent.SetContextProfile`, and `agent.ParseCompactArgs`** (`internal/agent/control.go`, `internal/agent/compaction.go`, `internal/tui/app.go`, `internal/agent/control_test.go`):
+- [x] **1.1 Add `Agent.ContextProfile`, `Agent.SetContextProfile`, and `agent.ParseCompactArgs`** (`internal/agent/control.go`, `internal/agent/compaction.go`, `internal/tui/app.go`, `internal/agent/control_test.go`):
   - Implement `profileOverride`, `ContextProfile()`, `SetContextProfile(profile string) error`, and wire `Policy()` to use `ContextProfile()`.
   - Ensure `SetContextProfile` re-syncs `a.opts.Env.MaxResultBytes` and `ReadDefaultLines`.
   - Add `agent.ParseCompactArgs(args string) CompactOpts` and reuse it in `internal/tui/app.go`.
   - Add unit tests for `SetContextProfile` (valid/invalid values, immediate `Policy()` + `Env` cap updates) and `ParseCompactArgs` (`""`, `"--all"`, `"focus on auth"`, `"--all focus on auth"`).
 
-- [ ] **1.2 Reserve, advertise & dispatch `/fold` and `/compact` in ACP** (`internal/acp/commands.go`, `internal/acp/server.go`, `internal/acp/session.go`):
+- [x] **1.2 Reserve, advertise & dispatch `/fold` and `/compact` in ACP** (`internal/acp/commands.go`, `internal/acp/server.go`, `internal/acp/session.go`):
   - Add `fold` and `compact` to `buildCommands` right after `remember`.
   - Parse `/fold` and `/compact` in `session.expand` before calling `skills.ExpandCommand` (leaving `moca -p` untouched).
   - Dispatch `cmdFold` and `cmdCompact` in `Server.prompt`, sending concise `agent_message_chunk` results for no-ops/refusals, calling `s.sendUsage()` on success, and skipping `s.sendInfo`.
   - Extract `s.sendUsage()` in `internal/acp/session.go`.
   - Update `internal/acp/commands_test.go` and add unit tests covering `/fold` (success, nothing to fold, `HistoryBound()` hint), `/compact` (default, `--all`, focus text, nothing to compact, cancel), and ensuring `moca -p` / `skills.ExpandCommand` is unaffected.
 
-- [ ] **1.3 Phase 1 verification:**
+- [x] **1.3 Phase 1 verification:**
   ```bash
   make vet && go test ./internal/agent ./internal/acp ./internal/tui -race -count=1
   ```
@@ -171,26 +171,26 @@ Audit `s.replay(ctx)` in `internal/acp/history.go` against all new transcript st
 
 ### Phase 2 — ACP Target Transparency (`context_profile` Option & `Compacted.Reason`) & Replay
 
-- [ ] **2.1 Expose `context_profile` ConfigOption in ACP** (`internal/acp/modes.go`, `internal/acp/modes_test.go`, `internal/acp/protocol_test.go`):
+- [x] **2.1 Expose `context_profile` ConfigOption in ACP** (`internal/acp/modes.go`, `internal/acp/modes_test.go`, `internal/acp/protocol_test.go`):
   - Add `contextProfileOption()` to `buildConfigOptions()` with `ID: "context_profile"`, `Category: "model_config"`, dynamic description showing resolved profile + active soft target (e.g. `120k target`), and the four options (`auto`, `compact`, `balanced`, `full`).
   - Handle `case "context_profile":` in `Server.setConfigOption` (between runs via `s.idle`, rejecting invalid values with `invalidParams`, refreshing `ConfigOptions`).
   - Verify `internal/acp/schema_test.go` passes with the new `ConfigOption`.
   - Add tests in `internal/acp/modes_test.go`: default `auto` on 1M model reports `120k target`, switching to `full` clears target from description, switching to a 32K model via `model` option updates `context_profile` description to `compact`, invalid value rejected, mid-run switch rejected with `busy`.
 
-- [ ] **2.2 Surface `Compacted.Reason` in ACP** (`internal/acp/session.go`, `internal/acp/updates_test.go`):
+- [x] **2.2 Surface `Compacted.Reason` in ACP** (`internal/acp/session.go`, `internal/acp/updates_test.go`):
   - Pass `e.Reason` from `case agent.Compacted:` into `s.compacted(...)`.
   - Emit info `Notice` with `Reason` when `reason != ""` and client supports `notices`; include ` · <reason>` in fallback thought line when `compaction` capability is absent.
   - Keep existing behavior byte-identical when `reason == ""` (`TestCompactedUpdates` stays green).
   - Add tests in `internal/acp/updates_test.go` for `Reason != ""` with and without `compaction` / `notices` capabilities.
 
-- [ ] **2.3 Multi-prompt ACP replay & end-to-end gate** (`internal/acp/history.go`, `internal/acp/history_test.go`, `test/acpgate/`):
+- [x] **2.3 Multi-prompt ACP replay & end-to-end gate** (`internal/acp/history.go`, `internal/acp/history_test.go`, `test/acpgate/`):
   - Audit and test `s.replay(ctx)` on sessions containing:
     1. Folded turns (`TypeElision` with `Stubs`), followed by a resumed prompt verifying folded stubs stay active on the wire.
     2. `/compact --all` (compaction summary with zero kept trailing messages).
     3. Automatic `120K` (or configured `targetTokens`) escalation across multiple ACP prompts.
   - Extend `test/acpgate/` with a leg driving `/fold`, `/compact --all`, and `set_config_option` (`context_profile`) over real stdio JSON-RPC on the built binary.
 
-- [ ] **2.4 Phase 2 verification:**
+- [x] **2.4 Phase 2 verification:**
   ```bash
   make vet && make test && make build && bash test/acpgate/run.sh
   ```
@@ -199,7 +199,7 @@ Audit `s.replay(ctx)` in `internal/acp/history.go` against all new transcript st
 
 ### Phase 3 — Docs, Mirrors & Full Gate Verification
 
-- [ ] **3.1 Update docs & byte-identical mirrors:**
+- [x] **3.1 Update docs & byte-identical mirrors:**
   - Update `docs/specs/SPECS.md`:
     - §9.5 (ACP server): document reserved `/fold` and `/compact [--all] [focus]` commands in `available_commands_update`, the `context_profile` `ConfigOption` (displaying resolved profile & soft target), immediate `UsageUpdate` after `/fold`/`/compact`, and `Compacted.Reason` surfacing; re-state that `/goal` remains TUI-only.
     - §15: update verification status and re-measured test counts.
@@ -211,7 +211,7 @@ Audit `s.replay(ctx)` in `internal/acp/history.go` against all new transcript st
     cp CHANGELOG.md internal/skills/builtin/self-knowledge/references/changelog.md
     ```
 
-- [ ] **3.2 Run full verification suite:**
+- [x] **3.2 Run full verification suite:**
   ```bash
   make vet
   make test

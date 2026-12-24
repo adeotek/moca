@@ -94,7 +94,7 @@ func TestCompactWithAllAndFocus(t *testing.T) {
 	if r.FirstKept != "" {
 		t.Fatalf("All must keep nothing: FirstKept=%q", r.FirstKept)
 	}
-	if len(f.calls) != 1 || !strings.Contains(f.calls[0], "Focus instructions from the user: keep x") || !strings.Contains(f.calls[0], "next") {
+	if len(f.calls) != 1 || !strings.Contains(f.calls[0], "\n\nFocus instructions from the user: keep x\n") || !strings.Contains(f.calls[0], "next") {
 		t.Fatalf("All must summarize the whole window with the focus: %q", f.calls)
 	}
 }

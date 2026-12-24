@@ -157,6 +157,11 @@ type Elision struct {
 	// chain keeps its own (append-only: the marker persists, so later warm
 	// requests stay byte-identical).
 	StripThinkingBeforeID string `json:"stripThinkingBeforeId,omitempty"`
+	// StripThinkingUpToSelf extends that boundary to every assistant entry
+	// strictly before this elision entry itself: written when a clean-boundary
+	// fold or compaction leaves no later user turn to anchor on, so every
+	// completed turn's thinking drops while entries appended later keep theirs.
+	StripThinkingUpToSelf bool `json:"stripThinkingUpToSelf,omitempty"`
 }
 
 type ModelChange struct {

@@ -210,9 +210,6 @@ func agedResults(live []compact.Entry, pol compact.Policy) ([]agedCand, int) {
 			if json.Unmarshal(e.Call.Input, &in) == nil && in.Path != "" {
 				p = filepath.Clean(in.Path)
 			}
-			if p != "" && (e.Call.Name == "write" || e.Call.Name == "edit") {
-				modifiedPaths[p] = true
-			}
 			calls[e.Call.ID] = callMeta{path: p, name: e.Call.Name, input: e.Call.Input}
 		case compact.KindToolResult:
 			if e.Result != nil {
@@ -220,6 +217,9 @@ func agedResults(live []compact.Entry, pol compact.Policy) ([]agedCand, int) {
 				resultPath[i] = cm.path
 				resultName[i] = cm.name
 				resultInput[i] = cm.input
+				if !e.Result.IsError && cm.path != "" && (cm.name == "write" || cm.name == "edit") {
+					modifiedPaths[cm.path] = true
+				}
 			}
 		}
 	}
@@ -503,14 +503,14 @@ func callKey(name string, input json.RawMessage) string {
 // earlier messages at all. force: right after a compaction, which resets the
 // cache anyway — whatever is stale goes. historyBound: a preserved-thinking
 // route binds the history to the exact prefix its thinking was produced
-// against, so an unforced elision (a rewrite) is never worth it there (§14).
+// against, so no in-place elision (forced or not) is ever allowed there (§14).
 // minTokens is the policy's stale threshold (compact.Policy.ElideMinTokens).
 func shouldElide(saved, minTokens int, force, historyBound bool) bool {
-	if force {
-		return saved > 0
-	}
 	if historyBound {
 		return false
+	}
+	if force {
+		return saved > 0
 	}
 	return saved >= minTokens
 }
@@ -521,9 +521,9 @@ func shouldElide(saved, minTokens int, force, historyBound bool) bool {
 // pruned against the resolved policy's gates (§14.2): the warm gate is
 // AgedGateWarm (balanced/full add ctx/4), a cold cache lowers it to
 // AgedGateCold, and an unforced warm pass waits out WarmCooldownBatches since
-// the last elision.
+// the last elision. HistoryBound routes never persist an in-place rewrite.
 func (a *Agent) elide(force bool) error {
-	if !force && a.model.HistoryBound() {
+	if a.model.HistoryBound() {
 		return nil
 	}
 	pol := a.Policy()
@@ -557,8 +557,10 @@ func (a *Agent) elide(force bool) error {
 	}
 	// Planned warm sweeps wait out the cooldown: rewriting earlier messages
 	// mid-run forfeits the warm prompt cache, so the pass spaces out. A
-	// session with no request yet has no cache to forfeit.
-	warmCache := !lastTurn.IsZero() && a.clock()().Sub(lastTurn) < coldCacheTTL
+	// session with no request yet has no cache to forfeit, and a cold cache
+	// (including a resumed session's first request) is not warm: the sweep
+	// must not wait out a cooldown there.
+	warmCache := !cold && !lastTurn.IsZero() && a.clock()().Sub(lastTurn) < coldCacheTTL
 	if !force && warmCache && pol.WarmCooldownBatches > 0 && sinceWarm < pol.WarmCooldownBatches {
 		return nil
 	}
@@ -593,7 +595,7 @@ func (a *Agent) elide(force bool) error {
 		if cold {
 			gate = pol.AgedGateCold
 		}
-		if !force && agedSaved < gate {
+		if !force && saved+agedSaved < gate {
 			cands, agedSaved = nil, 0
 		}
 	}
@@ -637,7 +639,7 @@ func (a *Agent) elide(force bool) error {
 	a.mu.Lock()
 	a.anchorValid = false // the next request differs from what the anchor measured
 	a.batchesSinceWarmElide = 0
-	a.lastElideSaved = saved
+	a.lastElideSaved += saved
 	a.mu.Unlock()
 	return nil
 }

@@ -803,3 +803,32 @@ func TestShellNoisyRunnerNotCompressedOnFailureSignals(t *testing.T) {
 		}
 	})
 }
+
+// M-5: a passing build whose very first line is FAIL is a failure marker too
+// (`FAIL` alone / at line start, not only after a newline).
+func TestShellNoisyRunnerLineOneFailSuppressesCompression(t *testing.T) {
+	env, _ := shellNoisyEnv(t)
+	stubPath(t, env, map[string]string{"make": "echo FAIL\n" + noisyStub("exit 0")})
+	r := run(t, shellTool{}, env, map[string]any{"command": "make build"})
+	if strings.Contains(r.Content, "omitted") {
+		t.Fatalf("a FAIL on line 1 must suppress compression: %q", r.Content[:min(len(r.Content), 160)])
+	}
+	if !strings.Contains(r.Content, "compile pkg/file200.go") {
+		t.Fatal("uncompressed output must keep its full middle")
+	}
+}
+
+// M-5: the compressed head+tail must fit a scaled-down Env.ResultCap — the
+// tail shrinks to leave room for the head and the spill notice.
+func TestShellCompressedOutputRespectsSmallCap(t *testing.T) {
+	env, _ := shellNoisyEnv(t)
+	env.MaxResultBytes = 4096
+	stubPath(t, env, map[string]string{"go": noisyStub("exit 0")})
+	r := run(t, shellTool{}, env, map[string]any{"command": "go test ./..."})
+	if !strings.Contains(r.Content, "bytes of passing command output omitted; full output saved to") {
+		t.Fatalf("output was not compressed: %q", r.Content[:min(len(r.Content), 200)])
+	}
+	if len(r.Content) > env.MaxResultBytes+16 {
+		t.Fatalf("compressed result is %d bytes, over the %d-byte cap: %q", len(r.Content), env.MaxResultBytes, r.Content[:min(len(r.Content), 200)])
+	}
+}

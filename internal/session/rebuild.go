@@ -189,9 +189,16 @@ func messages(entries []Entry, extra func(Entry) []llm.ContentBlock, keepTailThi
 	stripBeforeIdx := -1
 	if request {
 		beforeID := ""
-		for _, e := range entries {
-			if e.Type == TypeElision && e.Elision != nil && e.Elision.StripThinkingBeforeID != "" {
+		selfIdx := -1
+		for i, e := range entries {
+			if e.Type != TypeElision || e.Elision == nil {
+				continue
+			}
+			if e.Elision.StripThinkingBeforeID != "" {
 				beforeID = e.Elision.StripThinkingBeforeID
+			}
+			if e.Elision.StripThinkingUpToSelf {
+				selfIdx = i
 			}
 		}
 		if beforeID != "" {
@@ -201,6 +208,9 @@ func messages(entries []Entry, extra func(Entry) []llm.ContentBlock, keepTailThi
 					break
 				}
 			}
+		}
+		if selfIdx > stripBeforeIdx {
+			stripBeforeIdx = selfIdx
 		}
 	}
 	assistantIdx := map[string]int{}

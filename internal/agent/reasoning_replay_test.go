@@ -17,7 +17,9 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/adeotek/moca/internal/config"
@@ -160,5 +162,66 @@ func TestKeptTailThinkingFollowsTheRoute(t *testing.T) {
 				t.Fatalf("kept tail thinking kept = %v, want %v", kept, tc.keep)
 			}
 		})
+	}
+}
+
+// M-3: a compaction between turns whose kept tail is a completed turn must
+// still strip that turn's thinking (the boundary is a self-boundary when no
+// active user turn anchors it). Before the fix the marker pointed at the kept
+// turn's own user message (index start), stripping nothing in the kept tail.
+func TestCompactionBetweenTurnsStripsKeptTailThinking(t *testing.T) {
+	s := newScript(t, textTurn("## Goal\nS"), textTurn("## Turn\nT"))
+	a := startReasoning(t, s)
+	qual := a.model.Qualified()
+	appendUser(t, a, "old")
+	if _, err := a.append(session.Entry{Type: session.TypeMessage, Message: &llm.Message{Role: llm.RoleAssistant,
+		Content: []llm.ContentBlock{
+			{Type: llm.BlockThinking, Model: qual, Text: "old reasoning", Signature: "sig"},
+			{Type: llm.BlockToolUse, ToolCall: &llm.ToolCall{ID: "c1", Name: "shell", Input: json.RawMessage(`{"command":"run old"}`)}},
+		}}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.append(session.Entry{Type: session.TypeToolUse, ToolUse: &session.ToolUse{
+		Call: llm.ToolCall{ID: "c1", Name: "shell", Input: json.RawMessage(`{"command":"run old"}`)}}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.append(session.Entry{Type: session.TypeToolResult, ToolResult: &llm.ToolResult{
+		CallID: "c1", Content: strings.Repeat("x", 300_000)}}); err != nil {
+		t.Fatal(err)
+	}
+	appendFinalText(t, a, "done old")
+	// The kept tail: a completed turn with its own thinking.
+	appendUser(t, a, "kept question")
+	if _, err := a.append(session.Entry{Type: session.TypeMessage, Message: &llm.Message{Role: llm.RoleAssistant,
+		Content: []llm.ContentBlock{
+			{Type: llm.BlockThinking, Model: qual, Text: "kept reasoning", Signature: "sig"},
+			{Type: llm.BlockText, Text: "kept answer"},
+		}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.CompactWithOptions(context.Background(), CompactOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	var self bool
+	for _, e := range a.entries {
+		if e.Type == session.TypeElision && e.Elision != nil && e.Elision.StripThinkingUpToSelf {
+			self = true
+		}
+	}
+	if !self {
+		t.Fatal("a between-turns compaction must persist a self-boundary thinking-strip marker")
+	}
+	var kept []string
+	for _, m := range a.request(llm.ToolChoiceAuto).Messages {
+		for _, b := range m.Content {
+			if b.Type == llm.BlockThinking {
+				kept = append(kept, b.Text)
+			}
+		}
+	}
+	for _, text := range kept {
+		if strings.Contains(text, "kept reasoning") || strings.Contains(text, "old reasoning") {
+			t.Fatalf("completed turn thinking survived the between-turns compaction: %q", kept)
+		}
 	}
 }

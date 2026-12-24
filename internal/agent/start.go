@@ -708,7 +708,7 @@ func Start(o StartOptions) (*Agent, error) {
 	// a large share of the window; spill it in full and keep a head + tail
 	// window instead. balanced/full keep their instructions byte-identical.
 	if b := compact.NewBudget(m.ContextWindow, cfg.Context.MaxWindow(), cfg.Context.CompactPercent(), cfg.Context.ReserveTokens, cfg.Context.KeepRecentTokens); b.Effective <= 32_000 {
-		pol := compact.ResolvePolicy(cfg.Context.EffectiveProfile(), b.Effective, m.Cost.CacheRead, b.KeepRecent, cfg.Context.Target())
+		pol := compact.ResolvePolicy(cfg.Context.EffectiveProfile(), b.Effective, m.Cost.CacheRead, b.KeepRecent, cfg.Context.Target(), b.Trigger())
 		if pol.Name == "compact" {
 			instr = trimOversizedInstructions(instr, st.spillDir)
 		}

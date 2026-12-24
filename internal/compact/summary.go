@@ -82,7 +82,7 @@ func CompactWith(ctx context.Context, es []Entry, prev Prev, keepRecent, inputCa
 	}
 	focusBlock := ""
 	if o.Focus != "" {
-		focusBlock = "Focus instructions from the user: " + o.Focus + "\n\n"
+		focusBlock = "\n\nFocus instructions from the user: " + o.Focus + "\n"
 	}
 	prevBlock := ""
 	if prev.Summary != "" {

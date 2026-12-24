@@ -1368,6 +1368,7 @@ func (m *model) runCommand(c Parsed) tea.Cmd {
 		case n == 0:
 			return m.printlnMuted("nothing to fold")
 		}
+		m.refreshStatus()
 		return m.printlnContent(fmt.Sprintf("folded %d tool results (~%s tokens saved)", n, FmtTokens(saved)))
 	case "cost":
 		u := st.Usage

@@ -226,34 +226,34 @@ In `prepareRequest(ctx, allowCompact)`:
 
 ### Phase 1 — Config, Policy Engine, Status Bar & Local-Model Rescue
 
-- [ ] **1.1 Config keys & validation** (`internal/config/config.go`, `internal/config/config_test.go`, `internal/config/sample.jsonc`, `internal/config/testdata/example.jsonc`):
+- [x] **1.1 Config keys & validation** (`internal/config/config.go`, `internal/config/config_test.go`, `internal/config/sample.jsonc`, `internal/config/testdata/example.jsonc`):
   - Add `Profile string` and `TargetTokens *int` to `ContextConfig` with `DefaultContextProfile`, `ContextProfiles`, `DefaultTargetTokens = 120_000`, `EffectiveProfile()`, and `Target()`.
   - Validate both keys in `Config.Validate()`.
   - Update `sample.jsonc` and `testdata/example.jsonc` with comments explaining `profile` and `targetTokens`.
   - Add unit tests for defaults, valid values (`auto`/`compact`/`balanced`/`full`, `0`, `16000`, `120000`), and invalid rejections (`"invalid"`, `-1`, `8000`).
 
-- [ ] **1.2 Pure policy resolver** (`internal/compact/policy.go`, `internal/compact/policy_test.go`):
+- [x] **1.2 Pure policy resolver** (`internal/compact/policy.go`, `internal/compact/policy_test.go`):
   - Implement `compact.Policy` and `compact.ResolvePolicy(...)` matching the §3.2 table.
   - Add table-driven tests covering: 16K/32K/64K local Ollama (`auto` → `compact`), 128K uncached local (`auto` → `compact`), 200K/1M cloud (`auto` → `balanced` with `SoftTarget = 120_000`), 128K cloud where `Trigger = 96K < 120K` (`SoftTarget = 0`), explicit `full` (`SoftTarget = 0`), and explicit `targetTokens = 0`.
 
-- [ ] **1.3 Status bar `tgt` segment & pressure** (`internal/agent/control.go`, `internal/tui/status.go`, `internal/tui/app.go`, `internal/tui/status_test.go`):
+- [x] **1.3 Status bar `tgt` segment & pressure** (`internal/agent/control.go`, `internal/tui/status.go`, `internal/tui/app.go`, `internal/tui/status_test.go`):
   - Expose `Agent.Policy() compact.Policy` and add `Target int` to `agent.Status` and `tui.StatusInfo`.
   - Wire `m.status.Target = st.Target` in `model.refreshStatus()`.
   - Implement `targetSegment(s)`, `percentDivisor()`, and target-aware `pressure()` in `internal/tui/status.go` per §3.3.
   - Add tests: `TestRenderStatusTarget`, `TestRenderStatusTargetOutlivesInOut`, `TestRenderStatusCapAndTarget`, `TestRenderStatusTargetDisabled`, and verify `TestStatusBarKeepsTheAdvertisedWindow` passes.
 
-- [ ] **1.4 Window-scaled pruning floors, bounded `latest[path]` LRU & tool caps** (`internal/agent/elision.go`, `internal/agent/elision_test.go`, `internal/tools/tool.go`, `internal/tools/read.go`, `internal/tools/shell.go`, `internal/tools/web.go`, `internal/mcp/tool.go`, `internal/agent/agent.go`, `internal/agent/control.go`, `internal/agent/start.go`):
+- [x] **1.4 Window-scaled pruning floors, bounded `latest[path]` LRU & tool caps** (`internal/agent/elision.go`, `internal/agent/elision_test.go`, `internal/tools/tool.go`, `internal/tools/read.go`, `internal/tools/shell.go`, `internal/tools/web.go`, `internal/mcp/tool.go`, `internal/agent/agent.go`, `internal/agent/control.go`, `internal/agent/start.go`):
   - Update `agedResults` and `elide` to read `ProtectTokens`, `ElideMinTokens`, `AgedGateWarm`, `AgedGateCold`, `LatestPathLRU`, and tool half-life from `a.Policy()`.
   - Add `MaxResultBytes` and `ReadDefaultLines` to `tools.Env`; sync them from `a.Policy()` in `agent.New` and `applyModel`.
   - Apply `MaxResultBytes` / `ReadDefaultLines` in `read.go`, `shell.go`, `web.go`, and `mcp/tool.go` (preserving overflow spilling).
   - Add small-window (`compact` + `Effective <= 32K`) oversized `AGENTS.md` spill/trim in `start.go` / `prompt.go`.
   - Add tests proving a 32K model triggers aged pruning well before 24K compaction, caps single `read` output to ~16 KB / 150 lines, and evicts read-only paths past the LRU while keeping modified paths pinned.
 
-- [ ] **1.5 Bound foreign `[prior reasoning]`** (`internal/agent/transform.go`, `internal/agent/transform_test.go`):
+- [x] **1.5 Bound foreign `[prior reasoning]`** (`internal/agent/transform.go`, `internal/agent/transform_test.go`):
   - Drop foreign `BlockThinking` on older turns; cap the latest foreign thinking block to 1,500 bytes (rune-safe).
   - Update/add unit tests in `internal/agent/transform_test.go`.
 
-- [ ] **1.6 Phase 1 verification:**
+- [x] **1.6 Phase 1 verification:**
   ```bash
   make vet && make test
   ```
@@ -262,27 +262,27 @@ In `prepareRequest(ctx, allowCompact)`:
 
 ### Phase 2 — Deterministic Turn Folding, `/fold`, `/compact [--all] [focus]` & Planned Warm Sweeps
 
-- [ ] **2.1 Deterministic Turn Folding engine** (`internal/agent/fold.go`, `internal/agent/fold_test.go`, `internal/session/entry.go`, `internal/session/rebuild.go`):
+- [x] **2.1 Deterministic Turn Folding engine** (`internal/agent/fold.go`, `internal/agent/fold_test.go`, `internal/session/entry.go`, `internal/session/rebuild.go`):
   - Implement completed-turn detection and `Agent.FoldCompletedTurns(minSavings int, keepLastN int) (foldedCount, savedTokens int, err error)` using `session.TypeElision` + `tools.Spill` + `formatPrunedStub`.
   - Guard `HistoryBound()` routes cleanly (no in-place rewrite; return typed sentinel `ErrFoldHistoryBound` so `/fold` can show a helpful message).
   - Add optional `StripThinkingBeforeID string` on `session.Elision` (`omitempty`) and honor it in `session.MessagesRequest` for non-`HistoryBound()` routes (including `ReplayReasoning` routes, stripping `BlockThinking` strictly before that ID so active tool-call chains are untouched and warm caches stay append-only).
   - Add unit tests: completed vs active turn detection, `compact` Turn `N-2` rule (Turn `N-1` preserved on warm follow-up), cold-cache fold, `HistoryBound()` refusal, `ReplayReasoning` active-turn preservation, and resume byte-identity.
 
-- [ ] **2.2 Planned warm sweeps, cooldown & `SoftTarget` escalation** (`internal/agent/elision.go`, `internal/agent/compaction.go`, `internal/agent/agent.go`, `internal/agent/goal_run.go`):
+- [x] **2.2 Planned warm sweeps, cooldown & `SoftTarget` escalation** (`internal/agent/elision.go`, `internal/agent/compaction.go`, `internal/agent/agent.go`, `internal/agent/goal_run.go`):
   - Track `batchesSinceWarmElide` on `Agent` and enforce `pol.WarmCooldownBatches` + 25% payoff gate on warm sweeps.
   - Wire `SoftTarget` escalation (Sweep → Fold → Compact with reason) in `prepareRequest`, and surface `Compacted.Reason` in `internal/tui/app.go` scrollback print.
   - Wire automatic cold-cache folding and `compact` Turn `N-2` folding in `prepareRequest` / `elide`.
   - Wire `/goal` round-boundary folding after `CONTINUE` in `internal/agent/goal_run.go`.
   - Add unit tests for cooldown suppression, 25% warm sweep firing, `SoftTarget` sweep-avoids-compaction path, `SoftTarget` sweep-then-compact path (with reason), `HistoryBound()` direct-to-compact at `SoftTarget`, and `/goal` round folding.
 
-- [ ] **2.3 `/fold` and `/compact [--all] [focus]` TUI commands** (`internal/agent/compaction.go`, `internal/compact/cut.go`, `internal/compact/summary.go`, `internal/session/rebuild.go`, `internal/tui/commands.go`, `internal/tui/app.go`, `internal/tui/compact_test.go`):
+- [x] **2.3 `/fold` and `/compact [--all] [focus]` TUI commands** (`internal/agent/compaction.go`, `internal/compact/cut.go`, `internal/compact/summary.go`, `internal/session/rebuild.go`, `internal/tui/commands.go`, `internal/tui/app.go`, `internal/tui/compact_test.go`):
   - Add `CompactOpts{All bool, Focus string, Reason string}` and `Agent.CompactWithOptions(ctx, opts)` (keep `Agent.Compact(ctx)` calling it with zero opts).
   - Ensure `All == true` handles `FirstKeptEntryID` cleanly in both `session.Messages` and `liveEntries()` (starts *after* the compaction entry so zero old messages leak back).
   - Add `/fold` to `BuiltinCommands`, `builtinHelp`, and `app.go` dispatch.
   - Update `/compact` parsing in `app.go` to accept `--all` and optional `focus` text.
   - Add TUI tests in `internal/tui/compact_test.go` and `internal/tui/commands_test.go` (help alignment, picker discovery, `/fold` output, `/compact --all focus ...` mid-run refusal & success).
 
-- [ ] **2.4 Phase 2 verification:**
+- [x] **2.4 Phase 2 verification:**
   ```bash
   make vet && make test && make build && bash test/contextgate/run.sh && bash test/goalgate/run.sh && bash test/tuigate/run.sh
   ```
@@ -292,21 +292,21 @@ In `prepareRequest(ctx, allowCompact)`:
 
 ### Phase 3 — Capture-Time Hygiene & `SummaryState`
 
-- [ ] **3.1 Clean-pass noisy-runner `shell` compression** (`internal/tools/shell.go`, `internal/tools/shell_test.go`):
+- [x] **3.1 Clean-pass noisy-runner `shell` compression** (`internal/tools/shell.go`, `internal/tools/shell_test.go`):
   - Implement `isNoisyRunnerFinalCmd(command string) bool` using `mvdan.cc/sh/v3/syntax` (final simple command, skips `rtk` prefix, matches `testRunners` + build/install list, fails closed to `false` on parse error).
   - Apply `noisyRunnerCap = 4_000` (500 B head + 3,500 B tail + spill pointer) ONLY when `exit == 0 && !timedOut && !testRunFailed(...)` and no failure/panic marker in full output.
   - Add comprehensive unit tests: passing `go test -v` (>4 KB) compressed + spilled, failing `go test` kept full 12 KB, piped `go test | tee` with `FAIL` and exit 0 kept full 12 KB, `go test && git diff` NOT compressed, `rtk test ...` NOT double-compressed, `git diff` (>4 KB) NOT compressed, TUI `res.Output` detail preserved intact.
 
-- [ ] **3.2 Wire up `session.SummaryState` & compaction telemetry** (`internal/compact/state.go`, `internal/compact/state_test.go`, `internal/compact/summary.go`, `internal/agent/compaction.go`, `internal/agent/compaction_test.go`):
+- [x] **3.2 Wire up `session.SummaryState` & compaction telemetry** (`internal/compact/state.go`, `internal/compact/state_test.go`, `internal/compact/summary.go`, `internal/agent/compaction.go`, `internal/agent/compaction_test.go`):
   - Implement `compact.State`, `BuildState`, and `FormatState` per §3.8 (preserving `<read-files>` and `<modified-files>` compatibility).
   - Persist `SummaryState`, `TokensAfter`, `PrunedTokens`, and `SummaryTokens` on `session.Compaction` (both LLM and deterministic fallback paths).
   - Carry prior `SummaryState` across chained compactions; test that modified files, verified commands, and unresolved errors survive 2+ consecutive compactions without decay.
 
-- [ ] **3.3 Tighten built-in skill descriptions** (`internal/skills/builtin/*/SKILL.md`):
+- [x] **3.3 Tighten built-in skill descriptions** (`internal/skills/builtin/*/SKILL.md`):
   - Trim verbose phrasing in the 6 built-in `SKILL.md` `description:` lines while preserving every trigger keyword.
   - Verify `go test ./internal/agent -run TestTheSkillIndexFitsItsBudget -v` and `go test ./internal/skills -race -count=1`.
 
-- [ ] **3.4 Phase 3 verification:**
+- [x] **3.4 Phase 3 verification:**
   ```bash
   make vet && make test && make build && bash test/skillgate/run.sh && bash test/acpgate/run.sh && bash test/evals/replay/run.sh
   ```
@@ -315,7 +315,7 @@ In `prepareRequest(ctx, allowCompact)`:
 
 ### Phase 4 — Docs, Mirrors, Counts & Full Gate Verification
 
-- [ ] **4.1 Update normative docs & mirrors:**
+- [x] **4.1 Update normative docs & mirrors:**
   - Update `docs/specs/SPECS.md`:
     - §3.5: document `/fold`, `/compact [--all] [focus]`, and the `tgt` status-bar segment.
     - §4: document `context.profile` and `context.targetTokens` (defaults, validation, interaction with `maxWindowTokens`).
@@ -332,7 +332,7 @@ In `prepareRequest(ctx, allowCompact)`:
     cp CHANGELOG.md internal/skills/builtin/self-knowledge/references/changelog.md
     ```
 
-- [ ] **4.2 Run complete verification suite:**
+- [x] **4.2 Run complete verification suite:**
   ```bash
   make vet
   make test

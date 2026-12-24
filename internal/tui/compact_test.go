@@ -2,6 +2,10 @@ package tui
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -213,5 +217,42 @@ func TestFoldCommandAndCompactAllRefusal(t *testing.T) {
 	_, cmd = m.Update(key("enter"))
 	if out, _ := simulate(m, cmd); !strings.Contains(out, "finish or interrupt the run first") {
 		t.Fatalf("/compact --all mid-run refusal: %q", out)
+	}
+}
+
+// toolCallTurn scripts one streaming tool call (openai-completions deltas).
+func toolCallTurn(id, name, args string) string {
+	a, _ := json.Marshal(args)
+	return fmt.Sprintf("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":%q,"+
+		"\"type\":\"function\",\"function\":{\"name\":%q,\"arguments\":%s}}]}}]}\n\n"+
+		"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n",
+		id, name, a)
+}
+
+// M-1: /fold drops context tokens, so the status bar must refresh right away
+// instead of waiting for the next run's event.
+func TestFoldRefreshesStatusBar(t *testing.T) {
+	work := t.TempDir()
+	big := strings.Repeat(strings.Repeat("x", 99)+"\n", 400)
+	if err := os.WriteFile(filepath.Join(work, "big.txt"), []byte(big), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s := newGoalServer(t, toolCallTurn("c1", "read", `{"path":"big.txt"}`), goalTextTurn("read it"))
+	m, _ := newGoalModel(t, s, work)
+	if _, err := m.agent.Run(context.Background(), "read big.txt"); err != nil {
+		t.Fatal(err)
+	}
+	m.refreshStatus()
+	m.input.SetBuffer("/fold")
+	m.syncTextarea()
+	_, cmd := m.Update(key("enter"))
+	out, _ := simulate(m, cmd)
+	if !strings.Contains(out, "folded 1 tool results") {
+		t.Fatalf("/fold output: %q", out)
+	}
+	// /fold resets the usage anchor, so the live estimate changes while the
+	// status bar still holds the old value unless the command refreshes it.
+	if want := m.agent.Status().ContextTokens; m.status.Used != want {
+		t.Fatalf("/fold left the status bar stale: Used %d, agent has %d", m.status.Used, want)
 	}
 }

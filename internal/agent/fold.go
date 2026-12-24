@@ -49,15 +49,19 @@ func liveWindowStart(entries []session.Entry) int {
 }
 
 // foldTurnsOf splits the live window into user turns and marks which are
-// completed. Any turn before a later user message is completed (a newer prompt
-// exists); the final turn is completed only once an assistant message with no
-// open tool call after it ends the turn — a run in progress keeps its turn
-// active and foldable never.
+// completed. Host-generated nudges are part of the turn they answered, never
+// a new user turn: a progress or verify nudge after a tool batch must not
+// split the active turn. A turn is completed when its last assistant message
+// has no open tool call after it — a run in progress keeps its turn active
+// and foldable never, even when a later user message arrives first.
 func foldTurnsOf(entries []session.Entry, start int) []foldTurn {
 	var turns []foldTurn
 	cur := -1
 	for i := start; i < len(entries); i++ {
 		e := entries[i]
+		if e.Nudge != "" {
+			continue
+		}
 		if e.Type == session.TypeMessage && e.Message != nil && e.Message.Role == llm.RoleUser {
 			if cur >= 0 {
 				turns = append(turns, foldTurn{start: cur, end: i})
@@ -69,13 +73,12 @@ func foldTurnsOf(entries []session.Entry, start int) []foldTurn {
 		turns = append(turns, foldTurn{start: cur, end: len(entries)})
 	}
 	for i := range turns {
-		last := i == len(turns)-1
-		turns[i].complete = turnComplete(entries, turns[i].start, turns[i].end, last)
+		turns[i].complete = turnComplete(entries, turns[i].start, turns[i].end)
 	}
 	return turns
 }
 
-func turnComplete(entries []session.Entry, start, end int, last bool) bool {
+func turnComplete(entries []session.Entry, start, end int) bool {
 	lastAssistant := -1
 	for i := start; i < end; i++ {
 		e := entries[i]
@@ -85,9 +88,6 @@ func turnComplete(entries []session.Entry, start, end int, last bool) bool {
 	}
 	if lastAssistant < 0 {
 		return false
-	}
-	if !last {
-		return true // a later user message starts the next turn
 	}
 	for i := lastAssistant + 1; i < end; i++ {
 		if entries[i].Type == session.TypeToolUse {
@@ -267,11 +267,16 @@ func (a *Agent) foldTurns(minSavings, keepLastN int, manual, stripBoundary bool)
 	el := &session.Elision{IDs: ids, Tokens: saved, Stubs: stubMap}
 	// On a ReplayReasoning route, a fold is the clean boundary that lets
 	// completed turns stop replaying their reasoning_content (§14.2): the
-	// boundary is the latest user message, so the active tool-call chain
-	// (after it) keeps its thinking.
+	// boundary is the start of the turn after the folded ones (the active
+	// turn when one exists), or this elision entry itself when the folded
+	// turns reach the end of the transcript.
 	if stripBoundary && a.model.ReplayReasoning && !a.model.HistoryBound() {
-		if id := lastUserEntryID(entries, start); id != "" {
-			el.StripThinkingBeforeID = id
+		if selEnd < len(entries) {
+			if entries[selEnd].ID != "" {
+				el.StripThinkingBeforeID = entries[selEnd].ID
+			}
+		} else {
+			el.StripThinkingUpToSelf = true
 		}
 	}
 	if _, err := a.append(session.Entry{Type: session.TypeElision, Elision: el}); err != nil {
@@ -284,17 +289,4 @@ func (a *Agent) foldTurns(minSavings, keepLastN int, manual, stripBoundary bool)
 	a.lastElideSaved += saved
 	a.mu.Unlock()
 	return len(ids), saved, nil
-}
-
-// lastUserEntryID is the newest user message entry id at or after start, the
-// boundary a thinking-strip marker points at.
-func lastUserEntryID(entries []session.Entry, start int) string {
-	id := ""
-	for i := start; i < len(entries); i++ {
-		e := entries[i]
-		if e.Type == session.TypeMessage && e.Message != nil && e.Message.Role == llm.RoleUser {
-			id = e.ID
-		}
-	}
-	return id
 }

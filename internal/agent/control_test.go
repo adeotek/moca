@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/adeotek/moca/internal/compact"
 	"github.com/adeotek/moca/internal/llm"
 	"github.com/adeotek/moca/internal/session"
 )
@@ -300,6 +301,31 @@ func TestParseCompactArgs(t *testing.T) {
 	} {
 		if got := ParseCompactArgs(tc.in); got != tc.want {
 			t.Errorf("ParseCompactArgs(%q) = %+v, want %+v", tc.in, got, tc.want)
+		}
+	}
+}
+
+// M-7: a custom context.compactAtPercent moves the trigger that decides
+// whether the soft target is active (Agent.Policy/AutoPolicy/PolicyFor).
+func TestSoftTargetHonorsCompactAtPercent(t *testing.T) {
+	a, _, _ := startTestWith(t, newScript(t),
+		`"model":"fake/m2"`,
+		`"m2":{"contextWindow":150000,"maxOutputTokens":4096,"cost":{"input":1,"output":3,"cacheRead":0.1,"cacheWrite":0}}`)
+	if got := a.Policy().SoftTarget; got != 0 {
+		t.Fatalf("default 75%% trigger (112500) with a 120000 target: SoftTarget = %d, want 0", got)
+	}
+	pct := 85 // trigger 127500: the 120000 target becomes active
+	a.opts.Config.Context.CompactAtPercent = &pct
+	for _, tc := range []struct {
+		name string
+		pol  compact.Policy
+	}{
+		{"Policy", a.Policy()},
+		{"AutoPolicy", a.AutoPolicy()},
+		{"PolicyFor(balanced)", a.PolicyFor("balanced")},
+	} {
+		if tc.pol.SoftTarget != 120_000 {
+			t.Fatalf("%s.SoftTarget = %d at 85%% compactAtPercent (trigger 127500), want 120000", tc.name, tc.pol.SoftTarget)
 		}
 	}
 }

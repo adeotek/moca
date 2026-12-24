@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/adeotek/moca/internal/compact"
 	"github.com/adeotek/moca/internal/config"
 	"github.com/adeotek/moca/internal/llm"
 	"github.com/adeotek/moca/internal/session"
@@ -762,5 +763,166 @@ func TestSummaryStateCarriesAcrossCompactions(t *testing.T) {
 	}
 	if c2.TokensAfter <= 0 || c2.SummaryTokens <= 0 {
 		t.Fatalf("second telemetry: after=%d summary=%d", c2.TokensAfter, c2.SummaryTokens)
+	}
+}
+
+// H-2: a HistoryBound route never rewrites history in place. A SoftTarget
+// escalation whose compaction returns ErrNothingToCompact must leave no
+// TypeElision behind.
+func TestHistoryBoundSoftTargetCompactionFailureWritesNoElision(t *testing.T) {
+	s := newScript(t, textTurn("## Goal\nS"))
+	a, _, _ := startTestWith(t, s, `"model":"fake/m2"`,
+		`"m2":{"contextWindow":200000,"maxOutputTokens":4096,"cost":{"input":1,"output":3,"cacheRead":0.1,"cacheWrite":0}}`)
+	a.opts.Env.Commands = allowAll{}
+	a.model.ThinkingMode = "adaptive" // HistoryBound
+	if !a.model.HistoryBound() || a.Policy().Name != "balanced" {
+		t.Fatalf("setup: HistoryBound=%v policy=%q", a.model.HistoryBound(), a.Policy().Name)
+	}
+	appendUser(t, a, "go")
+	appendToolResult(t, a, "read one", strings.Repeat("a", 30_000), "")
+	appendToolResult(t, a, "read one", strings.Repeat("b", 30_000), "")
+	live, _ := a.liveEntries()
+	if _, _, ok := compact.FindCut(live, a.Budget().KeepRecent); ok {
+		t.Fatal("setup: the live window must fit keepRecent so FindCut refuses")
+	}
+	tgt := a.ContextTokens() - 1 // below the estimate, so SoftTarget escalates
+	a.opts.Config.Context.TargetTokens = &tgt
+	if err := a.prepareRequest(context.Background(), true); err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range a.entries {
+		if e.Type == session.TypeElision {
+			t.Fatalf("HistoryBound SoftTarget compaction failure left an elision: %+v", e.Elision)
+		}
+	}
+	if s.bodyCount() != 0 {
+		t.Fatalf("FindCut should refuse before any summarizer request: %d", s.bodyCount())
+	}
+}
+
+// The deterministic fallback must not persist a pre-cut elision when it
+// returns ErrNothingToCompact (previously the forced elide ran first and was
+// left behind).
+func TestCompactDeterministicNothingToCompactWritesNoElision(t *testing.T) {
+	a, _, _ := startTestWith(t, newScript(t), "", "")
+	a.opts.Env.Commands = allowAll{}
+	appendUser(t, a, "go")
+	appendToolResult(t, a, "read one", strings.Repeat("a", 20_000), "")
+	appendToolResult(t, a, "read one", strings.Repeat("b", 20_000), "")
+	live, _ := a.liveEntries()
+	if _, _, ok := compact.FindCut(live, a.Budget().KeepRecent); ok {
+		t.Fatal("setup: the live window must fit keepRecent so FindCut refuses")
+	}
+	if err := a.compactDeterministic(); err != ErrNothingToCompact {
+		t.Fatalf("compactDeterministic = %v, want ErrNothingToCompact", err)
+	}
+	for _, e := range a.entries {
+		if e.Type == session.TypeElision {
+			t.Fatalf("failed deterministic compaction left an elision: %+v", e.Elision)
+		}
+	}
+}
+
+// M-4: the goal state is set before BuildState/FormatState so it reaches the
+// model-facing summary text, and a finished (complete/cleared) goal is
+// cleared instead of carrying forward across compactions.
+func TestCompactionSummaryStateGoal(t *testing.T) {
+	s := newScript(t, textTurn("## Goal\nS1"), textTurn("## Goal\nS2"), textTurn("## Turn\nT"))
+	a, _, _ := startTestWith(t, s, "", bigWindowModel)
+	a.opts.Env.Commands = allowAll{}
+	a.opts.Config.Context.KeepRecentTokens = 4096
+	g, err := a.setGoal("ship the fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	appendUser(t, a, "first")
+	appendCallResult(t, a, "read", `{"path":"a.go"}`, strings.Repeat("r", 60_000))
+	appendFinalText(t, a, "done one")
+	if err := a.Compact(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	entries, _ := session.ReadFile(a.Session().Path())
+	c1, _ := session.LatestCompaction(entries)
+	if c1 == nil || c1.SummaryState == nil {
+		t.Fatalf("first compaction missing SummaryState: %+v", c1)
+	}
+	if c1.SummaryState.GoalID != g.ID || c1.SummaryState.GoalStatus != string(session.GoalActive) {
+		t.Fatalf("first SummaryState goal = %q/%q, want %q/active", c1.SummaryState.GoalID, c1.SummaryState.GoalStatus, g.ID)
+	}
+	if !strings.Contains(c1.Summary, "goal: "+g.ID+" (active)") {
+		t.Fatalf("first compaction summary text omits the goal line: %q", c1.Summary)
+	}
+	if err := a.completeGoal(g.ID); err != nil {
+		t.Fatal(err)
+	}
+	appendUser(t, a, "second")
+	appendCallResult(t, a, "read", `{"path":"b.go"}`, strings.Repeat("s", 60_000))
+	appendFinalText(t, a, "done two")
+	if err := a.Compact(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	entries, _ = session.ReadFile(a.Session().Path())
+	c2, _ := session.LatestCompaction(entries)
+	if c2 == nil || c2.SummaryState == nil {
+		t.Fatalf("second compaction missing SummaryState: %+v", c2)
+	}
+	if c2.SummaryState.GoalID != "" || c2.SummaryState.GoalStatus != "" {
+		t.Fatalf("finished goal carried into the next SummaryState: %q/%q",
+			c2.SummaryState.GoalID, c2.SummaryState.GoalStatus)
+	}
+	if strings.Contains(c2.Summary, "goal:") {
+		t.Fatalf("finished goal still rendered in the summary text: %q", c2.Summary)
+	}
+}
+
+// M-6: lastElideSaved accumulates across a fold and the pre-compaction
+// forced elision, so Compaction.PrunedTokens reports the sum.
+func TestCompactionPrunedTokensAccumulatesFoldsAndElision(t *testing.T) {
+	s := newScript(t, textTurn("## Goal\nS"))
+	a, _, _ := startTestWith(t, s, "", smallModel)
+	a.opts.Env.Commands = allowAll{}
+	appendUser(t, a, "t1")
+	appendToolResult(t, a, "one", strings.Repeat("a", 40_000), "done one")
+	n, folded, err := a.FoldCompletedTurns(1)
+	if err != nil || n != 1 || folded <= 0 {
+		t.Fatalf("FoldCompletedTurns = %d, %d, %v", n, folded, err)
+	}
+	appendUser(t, a, "t2")
+	appendToolResult(t, a, "again", strings.Repeat("b", 40_000), "")
+	appendToolResult(t, a, "again", strings.Repeat("c", 40_000), "")
+	live, _ := a.liveEntries()
+	ids, preSaved := staleResults(live)
+	if len(ids) == 0 || preSaved <= 0 {
+		t.Fatalf("setup: staleResults = %v, %d", ids, preSaved)
+	}
+	if err := a.CompactWithOptions(context.Background(), CompactOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	entries, _ := session.ReadFile(a.Session().Path())
+	c, _ := session.LatestCompaction(entries)
+	if c == nil {
+		t.Fatal("no compaction persisted")
+	}
+	if want := folded + preSaved; c.PrunedTokens != want {
+		t.Fatalf("PrunedTokens = %d, want %d (fold %d + elide %d)", c.PrunedTokens, want, folded, preSaved)
+	}
+}
+
+// L-1: trimOversizedPrompts starts after an --all compaction, never rewinding
+// to an earlier entry that happens to have an empty ID.
+func TestTrimOversizedPromptsAllBoundary(t *testing.T) {
+	a, _, _ := startTestWith(t, newScript(t), "", "")
+	huge := strings.Repeat("x", 200_000)
+	a.entries = append(a.entries,
+		session.Entry{ID: "", Type: session.TypeMessage, Message: userText(huge)},
+		session.Entry{ID: "c1", Type: session.TypeCompaction, Compaction: &session.Compaction{Summary: "S", FirstKeptEntryID: ""}},
+	)
+	if err := a.trimOversizedPrompts(a.Budget(), true); err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range a.entries {
+		if e.Type == session.TypeTrim {
+			t.Fatal("a prompt before the --all compaction must not be trimmed as an unsent prompt")
+		}
 	}
 }

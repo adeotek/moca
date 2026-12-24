@@ -548,3 +548,130 @@ func TestCompactWarmFoldDoesNotStripReasoning(t *testing.T) {
 		}
 	}
 }
+
+// Mid-turn steering, a progress nudge, or a `!` note lands after a tool
+// batch's results but before the model has read them: the active turn is not
+// complete and its unread results stay live.
+func TestFoldNeverFoldsUnreadToolResults(t *testing.T) {
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	makeAgent := func(t *testing.T) (*Agent, session.Entry) {
+		t.Helper()
+		a, _ := foldAgent(t, "", "")
+		a.now = func() time.Time { return now }
+		a.lastTurnAt = now.Add(-10 * time.Minute) // cold: elide(false) folds
+		appendUser(t, a, "t1")
+		r := appendToolResult(t, a, "one", strings.Repeat("a", 12_000), "")
+		return a, r
+	}
+	elided := func(a *Agent, id string) bool {
+		if _, ok := foldStubs(a)[id]; ok {
+			return true
+		}
+		return session.ElidedIDs(a.entries)[id]
+	}
+	t.Run("steer", func(t *testing.T) {
+		a, r := makeAgent(t)
+		appendUser(t, a, "steer now") // applySteering appends a plain user message
+		if n, _, err := a.FoldCompletedTurns(1); err != nil || n != 0 {
+			t.Fatalf("FoldCompletedTurns = %d, %v; want the unread result kept", n, err)
+		}
+		if elided(a, r.ID) {
+			t.Fatal("steering after a tool batch folded the unread result")
+		}
+		if err := a.elide(false); err != nil {
+			t.Fatal(err)
+		}
+		if elided(a, r.ID) {
+			t.Fatal("cold elide folded an unread result after steering")
+		}
+	})
+	t.Run("progress nudge", func(t *testing.T) {
+		a, r := makeAgent(t)
+		if err := a.nudge("progress", "act on what you know"); err != nil {
+			t.Fatal(err)
+		}
+		if n, _, err := a.FoldCompletedTurns(1); err != nil || n != 0 {
+			t.Fatalf("FoldCompletedTurns = %d, %v; want the unread result kept", n, err)
+		}
+		if elided(a, r.ID) {
+			t.Fatal("a progress nudge let the unread result fold")
+		}
+		// The nudge belongs to the same turn: once the model answers it, the
+		// completed turn folds normally.
+		if _, err := a.append(session.Entry{Type: session.TypeMessage, Message: &llm.Message{
+			Role: llm.RoleAssistant, Content: []llm.ContentBlock{{Type: llm.BlockText, Text: "answered"}}}}); err != nil {
+			t.Fatal(err)
+		}
+		if n, _, err := a.FoldCompletedTurns(1); err != nil || n != 1 {
+			t.Fatalf("FoldCompletedTurns after the reply = %d, %v; want 1", n, err)
+		}
+		if _, ok := foldStubs(a)[r.ID]; !ok {
+			t.Fatal("the completed turn's result must fold once the nudge was answered")
+		}
+	})
+	t.Run("note", func(t *testing.T) {
+		a, r := makeAgent(t)
+		if err := a.AddNote("ls output"); err != nil {
+			t.Fatal(err)
+		}
+		if n, _, err := a.FoldCompletedTurns(1); err != nil || n != 0 {
+			t.Fatalf("FoldCompletedTurns = %d, %v; want the unread result kept", n, err)
+		}
+		if elided(a, r.ID) {
+			t.Fatal("a `!` note let the unread result fold")
+		}
+	})
+}
+
+// Between turns (no new user prompt yet), /fold must still strip the
+// completed turn's reasoning_content: the boundary is a self-boundary when no
+// later user turn anchors it.
+func TestFoldBetweenTurnsStripsCompletedThinking(t *testing.T) {
+	s := newScript(t)
+	a, _, _ := startTestWith(t, s, "", "")
+	a.opts.Env.Commands = allowAll{}
+	a.model.ThinkingMode = "openai"
+	a.model.ReplayReasoning = true
+	qual := a.model.Qualified()
+	appendUser(t, a, "first")
+	if _, err := a.append(session.Entry{Type: session.TypeMessage, Message: &llm.Message{Role: llm.RoleAssistant,
+		Content: []llm.ContentBlock{
+			{Type: llm.BlockThinking, Model: qual, Text: "completed reasoning"},
+			{Type: llm.BlockToolUse, ToolCall: &llm.ToolCall{ID: "c1", Name: "shell", Input: json.RawMessage(`{"command":"run"}`)}},
+		}}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.append(session.Entry{Type: session.TypeToolUse, ToolUse: &session.ToolUse{
+		Call: llm.ToolCall{ID: "c1", Name: "shell", Input: json.RawMessage(`{"command":"run"}`)}}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.append(session.Entry{Type: session.TypeToolResult, ToolResult: &llm.ToolResult{
+		CallID: "c1", Content: strings.Repeat("x", 12_000)}}); err != nil {
+		t.Fatal(err)
+	}
+	appendFinalText(t, a, "done one")
+
+	if n, _, err := a.FoldCompletedTurns(1); err != nil || n != 1 {
+		t.Fatalf("fold = %d, %v; want 1", n, err)
+	}
+	var self bool
+	for _, e := range a.entries {
+		if e.Type == session.TypeElision && e.Elision != nil && e.Elision.StripThinkingUpToSelf {
+			self = true
+		}
+	}
+	if !self {
+		t.Fatal("a between-turns fold must persist a self-boundary thinking strip")
+	}
+	var kept []string
+	for _, m := range a.request(llm.ToolChoiceAuto).Messages {
+		for _, b := range m.Content {
+			if b.Type == llm.BlockThinking {
+				kept = append(kept, b.Text)
+			}
+		}
+	}
+	if len(kept) != 0 {
+		t.Fatalf("completed turn thinking survived a between-turns fold: %q", kept)
+	}
+}

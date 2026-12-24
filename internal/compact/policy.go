@@ -51,11 +51,13 @@ const (
 // (read's 50 000 bytes): the compact profile scales down from it, never up.
 const toolResultCap = 50_000
 
-// ResolvePolicy resolves the context-hygiene policy for one model/config pair
-// (§14.2). configuredProfile is context.profile ("" or "auto" resolves from
-// the window: compact for a <=64K window or an unpriced <=128K one, balanced
-// otherwise). keepRecent and targetTokens are the resolved config values.
-func ResolvePolicy(configuredProfile string, effectiveWindow int, cacheReadCost float64, keepRecent, targetTokens int) Policy {
+// ResolvePolicy resolves the context-hygiene policy for one model/config
+// pair (§14.2). configuredProfile is context.profile ("" or "auto" resolves
+// from the window: compact for a <=64K window or an unpriced <=128K one,
+// balanced otherwise). keepRecent and targetTokens are the resolved config
+// values and trigger is the actual operating trigger (from compact.Budget):
+// the soft target is active only while below it.
+func ResolvePolicy(configuredProfile string, effectiveWindow int, cacheReadCost float64, keepRecent, targetTokens, trigger int) Policy {
 	profile := configuredProfile
 	if profile == "" || profile == "auto" {
 		if effectiveWindow <= 64_000 || (cacheReadCost <= 0 && effectiveWindow <= 128_000) {
@@ -67,9 +69,6 @@ func ResolvePolicy(configuredProfile string, effectiveWindow int, cacheReadCost 
 	if effectiveWindow < 0 {
 		effectiveWindow = 0
 	}
-	// The soft target applies only below the nominal 75% trigger: a target
-	// above the trigger would never fire before compaction already does.
-	trigger := effectiveWindow * 75 / 100
 	switch profile {
 	case "compact":
 		readLines := 200

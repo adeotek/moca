@@ -64,8 +64,7 @@ const (
 )
 
 var (
-	stateExitRe      = regexp.MustCompile(`\[exit (\d+)\]`)
-	stateSpillPathRe = regexp.MustCompile(`saved to ([^\s\]]+)`)
+	stateExitRe = regexp.MustCompile(`\[exit (\d+)\]`)
 )
 
 // pathOfInput extracts and cleans the "path" argument from a tool call input.
@@ -103,12 +102,24 @@ func intOfInput(raw json.RawMessage, key string) (int, bool) {
 	return 0, false
 }
 
-// spillArtifact extracts the spill path a result or stub names, or "".
+// spillArtifact extracts the spill path a result or stub names, or "". The
+// path may contain spaces (common on macOS/Windows), so it runs from the
+// "saved to " marker to the first note separator (" — ", " …", "]", a line
+// break) rather than a whitespace-delimited token.
 func spillArtifact(content string) string {
-	if m := stateSpillPathRe.FindStringSubmatch(content); m != nil {
-		return m[1]
+	const marker = "saved to "
+	i := strings.LastIndex(content, marker)
+	if i < 0 {
+		return ""
 	}
-	return ""
+	rest := content[i+len(marker):]
+	cut := len(rest)
+	for _, sep := range []string{" — ", " …", "]", "\n", "\r"} {
+		if j := strings.Index(rest, sep); j >= 0 && j < cut {
+			cut = j
+		}
+	}
+	return strings.TrimSpace(rest[:cut])
 }
 
 // headText bounds a string to n runes (runes so a multibyte error is not cut
@@ -252,8 +263,10 @@ func BuildState(es []Entry, prev State) State {
 			}
 			if cm.name == "shell" && cm.cmd != "" {
 				exit := 0
-				if m := stateExitRe.FindStringSubmatch(content); m != nil {
-					exit, _ = strconv.Atoi(m[1])
+				if m := stateExitRe.FindAllStringSubmatch(content, -1); len(m) > 0 {
+					// The footer the tool appends is the last status marker;
+					// command output earlier may legitimately contain one too.
+					exit, _ = strconv.Atoi(m[len(m)-1][1])
 				} else if e.Result.IsError {
 					exit = 1
 				}

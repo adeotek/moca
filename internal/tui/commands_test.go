@@ -607,3 +607,23 @@ func TestHelpTextEndsWithTheKeyBindings(t *testing.T) {
 		t.Fatalf("styled /help must strip back to the plain listing:\n%q\n---\n%q", got, plain)
 	}
 }
+
+// /fold is a listed built-in with help and `/` picker discovery: it parses as
+// a command, appears in /help, and the `commandHints` list offers it.
+func TestFoldCommandIsListed(t *testing.T) {
+	if !slices.Contains(BuiltinCommands, "fold") || builtinHelp["fold"] == "" {
+		t.Fatal("/fold missing from BuiltinCommands or builtinHelp")
+	}
+	p, err := ParseInput("/fold extra args", nil, nil)
+	if err != nil || p.Kind != KindCommand || p.Name != "fold" || p.Args != "extra args" {
+		t.Fatalf("ParseInput(/fold extra args) = %+v, %v", p, err)
+	}
+	h := HelpText(nil, nil)
+	if !strings.Contains(h, "/fold") || !strings.Contains(h, builtinHelp["fold"]) {
+		t.Fatalf("/help lacks the /fold entry: %q", h)
+	}
+	m := newTestModel()
+	if !slices.ContainsFunc(m.commandHints(), func(d dropItem) bool { return d.name == "fold" }) {
+		t.Fatal("the `/` picker must offer /fold")
+	}
+}
