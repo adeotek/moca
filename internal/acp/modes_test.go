@@ -2,6 +2,8 @@ package acp
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -36,7 +38,7 @@ func TestNewSessionAdvertisesModesAndModels(t *testing.T) {
 	if r.Modes == nil || r.Modes.CurrentModeID != "auto" || len(r.Modes.AvailableModes) != 4 {
 		t.Fatalf("modes %+v", r.Modes)
 	}
-	if len(r.ConfigOptions) != 2 {
+	if len(r.ConfigOptions) != 3 {
 		t.Fatalf("config options %+v", r.ConfigOptions)
 	}
 	// The modes API and the "mode" config option carry the same state.
@@ -180,4 +182,122 @@ func TestSetModeReportsTheConfigOption(t *testing.T) {
 	if n := len(c.updatesOf(updConfigOptions)) - before; n != 0 {
 		t.Fatalf("a repeated set_mode sent %d updates", n)
 	}
+}
+
+const bigModelsCfg = `{"model":"fake/m","context":{"maxSteps":40},
+	"providers":{"fake":{"baseUrl":%q,"protocol":"openai-completions","auth":"api_key","apiKey":"env:MOCA_T_KEY",
+	"models":{"m":{"contextWindow":1000000},"m32":{"contextWindow":32000}}}}}`
+
+// The context_profile option reports the resolved profile and its soft target,
+// updates live on profile and model switches, and rejects invalid values.
+func TestContextProfileOption(t *testing.T) {
+	s := newScript(t)
+	c := startClient(t, testOptionsWith(t, s, bigModelsCfg, s.srv.URL))
+	res, err := c.call("session/new", NewSessionRequest{Cwd: t.TempDir(), MCPServers: []json.RawMessage{}})
+	if err != nil {
+		t.Fatal(err.Message)
+	}
+	var r NewSessionResponse
+	json.Unmarshal(res, &r)
+	conform(t, "NewSessionResponse", r)
+	opt := optionOf(t, r.ConfigOptions, "context_profile")
+	if opt.Category != "model_config" || opt.Type != "select" || opt.Name != "Context" ||
+		opt.CurrentValue != "auto" || len(opt.Options) != 4 {
+		t.Fatalf("context_profile option: %+v", opt)
+	}
+	if !strings.Contains(opt.Description, "Active: balanced · 120k target") ||
+		!strings.Contains(opt.Description, "sweep → fold → compact") {
+		t.Fatalf("default description: %q", opt.Description)
+	}
+	byVal := map[string]ConfigOptionValue{}
+	for _, v := range opt.Options {
+		byVal[v.Value] = v
+	}
+	if !strings.Contains(byVal["auto"].Description, "balanced · 120k target") {
+		t.Fatalf("auto option must name what auto resolves to: %q", byVal["auto"].Description)
+	}
+	if !strings.Contains(byVal["balanced"].Description, "120k target") {
+		t.Fatalf("balanced option must name the target: %q", byVal["balanced"].Description)
+	}
+	if byVal["full"].Name != "Full" || byVal["compact"].Name != "Compact" {
+		t.Fatalf("option names: %+v", byVal)
+	}
+	conform(t, "SessionNotification", SessionNotification{SessionID: r.SessionID,
+		Update: ConfigOptionUpdate{SessionUpdate: updConfigOptions, ConfigOptions: r.ConfigOptions}})
+
+	// Switching to full clears the target from the description.
+	res, err = c.call("session/set_config_option", map[string]any{"sessionId": r.SessionID, "configId": "context_profile", "value": "full"})
+	if err != nil {
+		t.Fatal(err.Message)
+	}
+	var set SetConfigOptionResponse
+	json.Unmarshal(res, &set)
+	opt = optionOf(t, set.ConfigOptions, "context_profile")
+	if opt.CurrentValue != "full" || !strings.Contains(opt.Description, "Active: full · 1M window") ||
+		strings.Contains(opt.Description, "target") {
+		t.Fatalf("full description: %+v", opt)
+	}
+	// Invalid values are rejected with invalidParams.
+	if _, err := c.call("session/set_config_option", map[string]any{"sessionId": r.SessionID, "configId": "context_profile", "value": "turbo"}); err == nil || err.Code != codeInvalidParams {
+		t.Fatalf("invalid context_profile: %+v", err)
+	}
+	// Switching to a 32K model updates the description to compact.
+	res, err = c.call("session/set_config_option", map[string]any{"sessionId": r.SessionID, "configId": "model", "value": "fake/m32"})
+	if err != nil {
+		t.Fatal(err.Message)
+	}
+	json.Unmarshal(res, &set)
+	opt = optionOf(t, set.ConfigOptions, "context_profile")
+	if opt.CurrentValue != "full" || !strings.Contains(opt.Description, "Active: full · 32k window") {
+		t.Fatalf("full on 32k: %+v", opt)
+	}
+	// Back to auto on the 32K model: compact, 32k window.
+	res, err = c.call("session/set_config_option", map[string]any{"sessionId": r.SessionID, "configId": "context_profile", "value": "auto"})
+	if err != nil {
+		t.Fatal(err.Message)
+	}
+	json.Unmarshal(res, &set)
+	opt = optionOf(t, set.ConfigOptions, "context_profile")
+	if !strings.Contains(opt.Description, "Active: compact · 32k window") {
+		t.Fatalf("auto on 32k: %+v", opt)
+	}
+	for _, v := range opt.Options {
+		if v.Value == "auto" && !strings.Contains(v.Description, "compact · 32k window") {
+			t.Fatalf("auto option on 32k: %+v", v)
+		}
+	}
+	conform(t, "SessionNotification", SessionNotification{SessionID: r.SessionID,
+		Update: ConfigOptionUpdate{SessionUpdate: updConfigOptions, ConfigOptions: set.ConfigOptions}})
+}
+
+// A context_profile switch during a running prompt is refused as busy.
+func TestContextProfileBusyMidRun(t *testing.T) {
+	work := t.TempDir()
+	if err := os.WriteFile(filepath.Join(work, "victim.txt"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s := newScript(t, toolTurn([2]string{"shell", `{"command":"rm victim.txt"}`}), textTurn("done"))
+	c := startClient(t, askOptions(t, s))
+	sid := c.newSession(work)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	c.onPermission = func(RequestPermissionRequest) RequestPermissionResponse {
+		close(entered)
+		<-release
+		return selected(optAllowOnce)
+	}
+	done := make(chan struct{})
+	go func() {
+		c.prompt(sid, "delete it")
+		close(done)
+	}()
+	<-entered
+	_, err := c.call("session/set_config_option", map[string]any{"sessionId": sid, "configId": "context_profile", "value": "full"})
+	if err == nil || err.Code != codeInvalidRequest || !strings.Contains(err.Message, "wait for the current prompt") {
+		close(release)
+		<-done
+		t.Fatalf("mid-run context_profile switch: %+v", err)
+	}
+	close(release)
+	<-done
 }

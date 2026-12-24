@@ -245,7 +245,7 @@ func (s *session) replayMessages(ctx context.Context, msgs []llm.Message, nudges
 			case b.Type == llm.BlockText && m.Role == llm.RoleUser:
 				if strings.HasPrefix(strings.TrimSpace(b.Text), msession.SummaryPrefix) {
 					if _, ok := s.srv.clientSupports(); ok {
-						s.compacted(summaryOf(b.Text), 0, 0)
+						s.compacted(summaryOf(b.Text), 0, 0, "")
 					} else {
 						s.send(s.chunk(updAgentMessage, "_(earlier conversation was summarized)_\n\n"))
 					}

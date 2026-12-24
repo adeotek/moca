@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -65,7 +66,7 @@ func TestWarningAndRetryNotices(t *testing.T) {
 
 func TestCompactedUpdates(t *testing.T) {
 	s, ups := bareSession(t, false, true)
-	s.compacted("the summary", 90000, 12000)
+	s.compacted("the summary", 90000, 12000, "")
 	got := ups()
 	if len(got) != 2 || got[0]["sessionUpdate"] != updCompactionChunk || got[1]["sessionUpdate"] != updCompaction ||
 		got[1]["status"] != "completed" || got[0]["compactionId"] != got[1]["compactionId"] ||
@@ -76,7 +77,7 @@ func TestCompactedUpdates(t *testing.T) {
 		conform(t, "SessionNotification", SessionNotification{SessionID: s.id, Update: u})
 	}
 	s2, ups2 := bareSession(t, false, false)
-	s2.compacted("the summary", 90000, 12000)
+	s2.compacted("the summary", 90000, 12000, "")
 	if got := ups2(); len(got) != 1 || got[0]["sessionUpdate"] != updThought || !strings.Contains(mustJSON(got[0]), "90000 → 12000") {
 		t.Fatalf("without the capability: %v", got)
 	}
@@ -209,5 +210,43 @@ func TestConfigOptionUpdateWhenCredentialAppears(t *testing.T) {
 	ups := c.updatesOf(updConfigOptions)
 	if len(ups) != 1 || !strings.Contains(mustJSON(ups[0]), "other/x") {
 		t.Fatalf("%v", ups)
+	}
+}
+
+// Compacted.Reason: with compaction+notices an info Notice follows the
+// compaction update; without notices no Notice; without compaction the
+// fallback thought line carries the reason; an empty reason stays byte-
+// identical to the pre-v0.9.7 line.
+func TestCompactedReason(t *testing.T) {
+	s, ups := bareSession(t, true, true)
+	s.compacted("the summary", 90000, 12000, "target 120k")
+	got := ups()
+	if len(got) != 3 || got[0]["sessionUpdate"] != updCompactionChunk || got[1]["sessionUpdate"] != updCompaction ||
+		got[2]["sessionUpdate"] != updNotice || got[2]["severity"] != "info" ||
+		got[2]["title"] != "Context compacted (target 120k)" || got[2]["description"] != "90000 → 12000 tokens" {
+		t.Fatalf("reason with compaction+notices: %v", got)
+	}
+	for _, u := range got {
+		conform(t, "SessionNotification", SessionNotification{SessionID: s.id, Update: u})
+	}
+
+	s2, ups2 := bareSession(t, false, true)
+	s2.compacted("the summary", 90000, 12000, "target 120k")
+	if got := ups2(); len(got) != 2 || got[1]["sessionUpdate"] != updCompaction {
+		t.Fatalf("reason without notices must not emit a Notice: %v", got)
+	}
+
+	s3, ups3 := bareSession(t, true, false)
+	s3.compacted("the summary", 90000, 12000, "target 120k")
+	if got := ups3(); len(got) != 1 || got[0]["sessionUpdate"] != updThought ||
+		!strings.Contains(fmt.Sprint(got[0]["content"]), "90000 → 12000 tokens · target 120k") {
+		t.Fatalf("reason without compaction capability: %v", got)
+	}
+	// Empty reason without compaction: byte-identical to the old fallback line.
+	s4, ups4 := bareSession(t, false, false)
+	s4.compacted("the summary", 90000, 12000, "")
+	got4 := ups4()
+	if len(got4) != 1 || got4[0]["content"].(map[string]any)["text"] != "moca: context compacted (90000 → 12000 tokens)\n" {
+		t.Fatalf("empty reason fallback changed: %v", got4)
 	}
 }

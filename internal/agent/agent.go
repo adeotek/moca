@@ -227,6 +227,10 @@ type Agent struct {
 	// execPlan/execPlanRel: the plan file a RunPlan run executes (abs, display).
 	execPlan, execPlanRel string
 	hard                  *savedModel
+	// profileOverride is the session-local context.profile override set by
+	// ACP's context_profile option; empty uses the configured profile (§14.2).
+	// Written under mu.
+	profileOverride string
 	// mu guards the fields the TUI reads while a run is in progress from
 	// another goroutine: the steering queue, the transcript mirror, the
 	// usage/cost totals and the estimate anchor (Status/ContextTokens/

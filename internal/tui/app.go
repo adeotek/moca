@@ -1350,13 +1350,7 @@ func (m *model) runCommand(c Parsed) tea.Cmd {
 		if cmd, refused := m.refuseRunning(); refused {
 			return cmd
 		}
-		opts := agent.CompactOpts{}
-		args := strings.TrimSpace(c.Args)
-		if args == "--all" || strings.HasPrefix(args, "--all ") {
-			opts.All = true
-			args = strings.TrimSpace(strings.TrimPrefix(args, "--all"))
-		}
-		opts.Focus = args
+		opts := agent.ParseCompactArgs(c.Args)
 		m.compacting = true
 		// The activity row already says "compacting… · esc to cancel": a
 		// transient in the cost field would say it twice (Task 5 row 17).

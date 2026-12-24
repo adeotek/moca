@@ -3,6 +3,7 @@ package acp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -485,7 +486,22 @@ func (srv *Server) prompt(ctx context.Context, params json.RawMessage) (any, err
 	// `resource` blocks as fenced text, so the joined string cannot serve
 	// (Decision 15).
 	typedSrc := textBlocks(req.Prompt)
-	expanded, rem := s.expand(text)
+	exp := s.expand(text)
+	switch exp.kind {
+	case cmdFold:
+		return s.foldPrompt()
+	case cmdCompact:
+		// Focus comes from the typed text blocks only: an embedded resource
+		// must never supply compaction instructions (Decision 15).
+		args := ""
+		if typed := strings.TrimSpace(typedSrc); strings.HasPrefix(typed, "/") && !strings.HasPrefix(typed, "//") {
+			if name, a := skills.SplitCommand(typed); name == "compact" {
+				args = a
+			}
+		}
+		return s.compactPrompt(runCtx, agent.ParseCompactArgs(args))
+	}
+	expanded, rem := exp.text, exp.kind == cmdRemember
 	var out agent.Outcome
 	if rem {
 		// "/remember <args>" — the rule is the user's own text blocks, split the
@@ -509,4 +525,53 @@ func (srv *Server) prompt(ctx context.Context, params json.RawMessage) (any, err
 	}
 	s.reportConfig()
 	return s.stopReason(runCtx, out, err)
+}
+
+// foldPrompt runs the reserved /fold command: fold completed earlier turns'
+// intermediate tool results to spill-pointer stubs at $0 (§14.2). Refusals
+// and no-ops are a message and a normal end_turn, never an internal error;
+// sendInfo is skipped so an untitled session is not named "/fold".
+func (s *session) foldPrompt() (any, error) {
+	n, saved, err := s.agent.FoldCompletedTurns(1)
+	switch {
+	case errors.Is(err, agent.ErrFoldHistoryBound):
+		s.send(s.chunk(updAgentMessage, err.Error()))
+		s.nextMessage()
+		return PromptResponse{StopReason: stopEndTurn}, nil
+	case err != nil:
+		slog.Info("acp fold failed", "session", s.id)
+		return nil, &RPCError{Code: codeInternal, Message: err.Error()}
+	case n == 0:
+		s.send(s.chunk(updAgentMessage, "nothing to fold"))
+		s.nextMessage()
+		return PromptResponse{StopReason: stopEndTurn}, nil
+	}
+	s.send(s.chunk(updAgentMessage, fmt.Sprintf("folded %d tool results (~%s tokens saved)", n, fmtWindowACP(saved))))
+	s.nextMessage()
+	s.sendUsage()
+	s.reportConfig()
+	return PromptResponse{StopReason: stopEndTurn}, nil
+}
+
+// compactPrompt runs the reserved /compact [--all] [focus] command: a manual
+// compaction off the run loop, cancellable through session/cancel. The
+// Compacted event already streamed the summary/update (or a fallback line);
+// the UsageUpdate is sent again so the editor's context meter drops at once.
+func (s *session) compactPrompt(ctx context.Context, opts agent.CompactOpts) (any, error) {
+	err := s.agent.CompactWithOptions(ctx, opts)
+	if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+		return PromptResponse{StopReason: stopCancelled}, nil
+	}
+	if errors.Is(err, agent.ErrNothingToCompact) {
+		s.send(s.chunk(updAgentMessage, "nothing to compact"))
+		s.nextMessage()
+		return PromptResponse{StopReason: stopEndTurn}, nil
+	}
+	if err != nil {
+		slog.Info("acp compact failed", "session", s.id)
+		return nil, &RPCError{Code: codeInternal, Message: err.Error()}
+	}
+	s.sendUsage()
+	s.reportConfig()
+	return PromptResponse{StopReason: stopEndTurn}, nil
 }

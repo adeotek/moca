@@ -246,3 +246,60 @@ func TestCarryModel(t *testing.T) {
 		t.Fatalf("hard mode carries the saved pair, got %s %s", m, e)
 	}
 }
+
+// SetContextProfile overrides the profile per session, resolves Policy from
+// it and re-syncs the Env tool caps immediately; invalid values refuse and
+// leave the session unchanged.
+func TestSetContextProfile(t *testing.T) {
+	s := newScript(t)
+	a, _, _ := startTestWith(t, s, "", "")
+	if a.ContextProfile() != "auto" || a.Policy().Name != "compact" {
+		t.Fatalf("default: profile=%q policy=%q", a.ContextProfile(), a.Policy().Name)
+	}
+	// 65536 window on the compact profile: 200-line reads, 32768-byte cap.
+	if a.opts.Env.ReadDefaultLines != 200 || a.opts.Env.MaxResultBytes != 32768 {
+		t.Fatalf("compact caps not synced: lines=%d bytes=%d", a.opts.Env.ReadDefaultLines, a.opts.Env.MaxResultBytes)
+	}
+	if err := a.SetContextProfile("full"); err != nil {
+		t.Fatal(err)
+	}
+	if a.ContextProfile() != "full" || a.Policy().Name != "full" || a.opts.Env.ReadDefaultLines != 0 || a.opts.Env.MaxResultBytes != 0 {
+		t.Fatalf("full override: profile=%q policy=%q lines=%d bytes=%d", a.ContextProfile(), a.Policy().Name,
+			a.opts.Env.ReadDefaultLines, a.opts.Env.MaxResultBytes)
+	}
+	if err := a.SetContextProfile("balanced"); err != nil || a.Policy().Name != "balanced" {
+		t.Fatalf("balanced: %v %q", err, a.Policy().Name)
+	}
+	if err := a.SetContextProfile("turbo"); err == nil || !strings.Contains(err.Error(), "context profile") {
+		t.Fatalf("invalid profile accepted: %v", err)
+	}
+	if a.ContextProfile() != "balanced" {
+		t.Fatalf("an invalid value changed the profile: %q", a.ContextProfile())
+	}
+	if err := a.SetContextProfile(""); err != nil || a.ContextProfile() != "auto" || a.Policy().Name != "compact" {
+		t.Fatalf("empty normalizes to auto: %v %q %q", err, a.ContextProfile(), a.Policy().Name)
+	}
+	if a.opts.Env.ReadDefaultLines != 200 || a.opts.Env.MaxResultBytes != 32768 {
+		t.Fatalf("caps not restored after returning to auto: lines=%d bytes=%d", a.opts.Env.ReadDefaultLines, a.opts.Env.MaxResultBytes)
+	}
+}
+
+func TestParseCompactArgs(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		want CompactOpts
+	}{
+		{"", CompactOpts{}},
+		{"   ", CompactOpts{}},
+		{"--all", CompactOpts{All: true}},
+		{"  --all  ", CompactOpts{All: true}},
+		{"focus on auth", CompactOpts{Focus: "focus on auth"}},
+		{"--all focus on auth", CompactOpts{All: true, Focus: "focus on auth"}},
+		{"--all\tfocus\nnext", CompactOpts{All: true, Focus: "focus\nnext"}},
+		{"--almost focus", CompactOpts{Focus: "--almost focus"}},
+	} {
+		if got := ParseCompactArgs(tc.in); got != tc.want {
+			t.Errorf("ParseCompactArgs(%q) = %+v, want %+v", tc.in, got, tc.want)
+		}
+	}
+}

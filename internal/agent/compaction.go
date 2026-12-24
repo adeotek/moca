@@ -84,7 +84,7 @@ func (a *Agent) Policy() compact.Policy {
 func (a *Agent) policyLocked() compact.Policy {
 	c := a.opts.Config.Context
 	b := a.Budget()
-	pol := compact.ResolvePolicy(c.EffectiveProfile(), b.Effective, a.model.Cost.CacheRead, b.KeepRecent, c.Target())
+	pol := compact.ResolvePolicy(a.contextProfileLocked(), b.Effective, a.model.Cost.CacheRead, b.KeepRecent, c.Target())
 	// A soft target at or above the actual trigger could never fire before
 	// compaction already does: it is inactive.
 	if pol.SoftTarget > 0 && pol.SoftTarget >= b.Trigger() {
@@ -251,6 +251,21 @@ type CompactOpts struct {
 	// Reason names a non-default trigger (e.g. "target 120k"); it rides the
 	// Compacted event so the TUI note says why the compaction happened.
 	Reason string
+}
+
+// ParseCompactArgs parses a /compact argument string ("[--all] [focus...]")
+// into CompactOpts (§14.2). The TUI and ACP share this one parser so the
+// surfaces agree: a first whitespace-delimited token "--all" sets All and the
+// rest becomes Focus; otherwise the whole trimmed text is Focus.
+func ParseCompactArgs(args string) CompactOpts {
+	s := strings.TrimSpace(args)
+	if s == "" {
+		return CompactOpts{}
+	}
+	if rest, ok := strings.CutPrefix(s, "--all"); ok && (rest == "" || rest[0] == ' ' || rest[0] == '\t' || rest[0] == '\n' || rest[0] == '\r') {
+		return CompactOpts{All: true, Focus: strings.TrimSpace(rest)}
+	}
+	return CompactOpts{Focus: s}
 }
 
 // Compact is the manual (/compact) and automatic (threshold, overflow) path:

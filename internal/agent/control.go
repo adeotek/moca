@@ -3,6 +3,8 @@ package agent
 import (
 	"context"
 	"errors"
+	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/adeotek/moca/internal/compact"
@@ -114,6 +116,57 @@ func (a *Agent) recordModel() {
 	a.anchorValid = false
 	a.charsPerToken = 0
 	a.mu.Unlock()
+}
+
+// ContextProfile returns the session's configured context profile
+// ("auto"|"compact"|"balanced"|"full"): the session-local override when one
+// is set, else the configured context.profile (§14.2).
+func (a *Agent) ContextProfile() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.contextProfileLocked()
+}
+
+// contextProfileLocked resolves the session profile; the caller holds a.mu.
+func (a *Agent) contextProfileLocked() string {
+	if a.profileOverride != "" {
+		return a.profileOverride
+	}
+	return a.opts.Config.Context.EffectiveProfile()
+}
+
+// SetContextProfile sets a session-local context profile override and
+// re-syncs Env tool caps from the newly resolved Policy() (§14.2). It is a
+// between-runs setter like SetModel / SetEffort; callers refuse while a run is
+// in progress. An empty profile normalizes to "auto".
+func (a *Agent) SetContextProfile(profile string) error {
+	profile = strings.TrimSpace(profile)
+	if profile == "" {
+		profile = config.DefaultContextProfile
+	}
+	if !slices.Contains(config.ContextProfiles, profile) {
+		return fmt.Errorf("context profile %q is not one of %s", profile, strings.Join(config.ContextProfiles, ", "))
+	}
+	a.mu.Lock()
+	a.profileOverride = profile
+	a.mu.Unlock()
+	a.syncToolCaps()
+	return nil
+}
+
+// AutoPolicy resolves the policy `auto` would choose for the active model,
+// ignoring a session-local profile override: the ACP context_profile option
+// names what Auto currently resolves to (§9.5).
+func (a *Agent) AutoPolicy() compact.Policy {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	c := a.opts.Config.Context
+	b := a.Budget()
+	pol := compact.ResolvePolicy(config.DefaultContextProfile, b.Effective, a.model.Cost.CacheRead, b.KeepRecent, c.Target())
+	if pol.SoftTarget > 0 && pol.SoftTarget >= b.Trigger() {
+		pol.SoftTarget = 0
+	}
+	return pol
 }
 
 // SetModel switches model (and effort; "" = the model's default) for the next

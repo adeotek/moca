@@ -172,16 +172,7 @@ func (s *session) emit(e agent.Event) {
 		s.mu.Unlock()
 		s.nextMessage()
 		// TurnEnd is emitted outside a.mu (agent.go turn()), so Status is safe here.
-		if s.agent != nil {
-			st := s.agent.Status()
-			u := UsageUpdate{SessionUpdate: updUsage, Used: st.ContextTokens, Size: st.Window}
-			if st.Model.CostKnown {
-				// No price published, no cost claimed: an omitted cost, never
-				// an editor showing $0.00 (the TUI bar says `—`).
-				u.Cost = &Cost{Amount: st.Cost, Currency: "USD"}
-			}
-			s.send(u)
-		}
+		s.sendUsage()
 	case agent.ToolStart:
 		s.send(startUpdate(s.openTool(e.Call.ID), s.cwd, e.Call))
 	case agent.ToolEnd:
@@ -216,16 +207,35 @@ func (s *session) emit(e agent.Event) {
 	case agent.Compacted:
 		// Emitted outside a.mu (compaction.go): History is safe here.
 		if s.agent != nil {
-			s.compacted(summaryText(s.agent.History()), e.TokensBefore, e.TokensAfter)
+			s.compacted(summaryText(s.agent.History()), e.TokensBefore, e.TokensAfter, e.Reason)
 		}
 	}
 }
 
+// sendUsage sends a UsageUpdate for the current context state: after a turn
+// ends and immediately after /fold or /compact succeeds so the editor's
+// context meter drops without waiting for the next model turn (§9.5).
+func (s *session) sendUsage() {
+	if s.agent == nil {
+		return
+	}
+	st := s.agent.Status()
+	u := UsageUpdate{SessionUpdate: updUsage, Used: st.ContextTokens, Size: st.Window}
+	if st.Model.CostKnown {
+		// No price published, no cost claimed: an omitted cost, never an
+		// editor showing $0.00 (the TUI bar says `—`).
+		u.Cost = &Cost{Amount: st.Cost, Currency: "USD"}
+	}
+	s.send(u)
+}
+
 // compacted reports a finished compaction. With the client's compaction
 // extension: one summary chunk (moca's summarizer returns the summary whole;
-// the chunk opens the compaction) and a completed update. Without it: a
-// thought line (before/after <= 0: replay, sizes unknown — see replay).
-func (s *session) compacted(summary string, before, after int) {
+// the chunk opens the compaction) and a completed update, plus an info Notice
+// for a non-empty reason when the client also advertises notices. Without the
+// extension: a thought line (before/after <= 0: replay, sizes unknown — see
+// replay), carrying ` · reason` when present (v0.9.7).
+func (s *session) compacted(summary string, before, after int, reason string) {
 	if _, ok := s.srv.clientSupports(); ok {
 		id := newMessageID()
 		if summary != "" {
@@ -233,9 +243,21 @@ func (s *session) compacted(summary string, before, after int) {
 				Content: ContentBlock{Type: "text", Text: summary}})
 		}
 		s.send(CompactionUpdate{SessionUpdate: updCompaction, CompactionID: id, Status: "completed"})
+		if notices, _ := s.srv.clientSupports(); notices && reason != "" {
+			s.send(Notice{
+				SessionUpdate: updNotice,
+				Severity:      "info",
+				Title:         fmt.Sprintf("Context compacted (%s)", reason),
+				Description:   fmt.Sprintf("%d → %d tokens", before, after),
+			})
+		}
 		return
 	}
-	s.send(s.chunk(updThought, fmt.Sprintf("moca: context compacted (%d → %d tokens)\n", before, after)))
+	line := fmt.Sprintf("moca: context compacted (%d → %d tokens", before, after)
+	if reason != "" {
+		line += " · " + reason
+	}
+	s.send(s.chunk(updThought, line+")\n"))
 }
 
 // summaryOf strips the compaction summary message's prefix.
