@@ -311,3 +311,29 @@ func TestBuildSystemPromptFlattensSkillName(t *testing.T) {
 		}
 	}
 }
+
+// Oversized project instruction files are windowed under the compact profile
+// (small effective window) and left untouched otherwise.
+func TestTrimOversizedInstructions(t *testing.T) {
+	big := strings.Repeat("instruction line\n", 400) // 6800 bytes
+	in := []skills.Instruction{{Path: "AGENTS.md", Content: big}}
+	dir := t.TempDir()
+	out := trimOversizedInstructions(in, dir)
+	got := out[0].Content
+	if len(got) >= len(big) || !strings.Contains(got, "saved to") {
+		t.Fatalf("oversized instruction not trimmed: %d bytes", len(got))
+	}
+	if !strings.HasPrefix(got, "instruction line\n") || !strings.HasSuffix(got, "instruction line\n") {
+		t.Fatalf("trim window lost its head or tail")
+	}
+	if ents, err := os.ReadDir(dir); err != nil || len(ents) != 1 {
+		t.Fatalf("full text must spill to the spill dir: %v (%v)", ents, err)
+	}
+	if in[0].Content != big {
+		t.Fatal("input slice must not be mutated")
+	}
+	small := []skills.Instruction{{Path: "AGENTS.md", Content: "tiny"}}
+	if out := trimOversizedInstructions(small, dir); out[0].Content != "tiny" {
+		t.Fatalf("small instruction untouched: %q", out[0].Content)
+	}
+}

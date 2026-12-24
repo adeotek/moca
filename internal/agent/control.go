@@ -32,12 +32,16 @@ type Status struct {
 	Window          int
 	EffectiveWindow int
 	Trigger         int
-	Usage           llm.Usage
-	Cost            float64
-	Sub             bool
-	Hard            bool
-	Yolo            bool
-	Plan            bool
+	// Target is the active soft working-set target (context.profile balanced
+	// with a targetTokens below the trigger); 0 when inactive. The TUI shows
+	// it as the `tgt` segment and measures the percent against it.
+	Target int
+	Usage  llm.Usage
+	Cost   float64
+	Sub    bool
+	Hard   bool
+	Yolo   bool
+	Plan   bool
 }
 
 // Models lists the catalog for /model (sorted by qualified id).
@@ -160,6 +164,9 @@ func (a *Agent) applyModel(q string, e llm.Effort) error {
 	a.keepaliveSpent = 0
 	a.mu.Unlock()
 	a.recordModel()
+	// A model switch can change the resolved profile and window: the
+	// window-scaled tool caps follow the new model (§14.2).
+	a.syncToolCaps()
 	return nil
 }
 
@@ -337,7 +344,8 @@ func (a *Agent) Status() Status {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	b := a.Budget()
+	pol := a.policyLocked()
 	return Status{Model: a.model, Effort: a.effort, ContextTokens: a.contextTokensLocked(), Window: a.model.ContextWindow,
-		EffectiveWindow: b.Effective, Trigger: b.Trigger(),
+		EffectiveWindow: b.Effective, Trigger: b.Trigger(), Target: pol.SoftTarget,
 		Usage: a.usage, Cost: a.cost, Sub: a.opts.Config.Providers[a.model.Provider].Auth == "oauth", Hard: a.hard != nil, Yolo: a.mode == ModeYolo, Plan: a.plan}
 }

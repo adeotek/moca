@@ -122,7 +122,13 @@
     "meter": true, // pressure/cadence-gated [meter: …] runtime line on the last tool result; false disables
     "maxInputTokens": 0, // opt-in run ceiling: input tokens before a graceful wrap-up; 0 = off
     "maxWallSeconds": 0, // opt-in run ceiling: wall-clock seconds before a graceful wrap-up; 0 = off
-    "cacheKeepaliveSeconds": 240 // Anthropic cache refresh during a blocking shell call; 0 = off, must be < 300
+    "cacheKeepaliveSeconds": 240, // Anthropic cache refresh during a blocking shell call; 0 = off, must be < 300
+    // Context-hygiene strategy: "auto" (default: compact for small/uncached
+    // windows, balanced otherwise), "compact", "balanced", or "full".
+    "profile": "auto",
+    // Soft working-set ceiling for the "balanced" profile (a compaction
+    // target before the 75% trigger); 0 disables it. Must be >= 16000.
+    "targetTokens": 120000
   },
 
   // Pre-edit snapshots under the data dir; how long they are kept.

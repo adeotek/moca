@@ -157,10 +157,16 @@ func messages(entries []Entry, extra func(Entry) []llm.ContentBlock, keepTailThi
 	if c, idx := LatestCompaction(entries); c != nil {
 		compactionIdx = idx
 		found := false
-		for i, e := range entries {
-			if e.ID == c.FirstKeptEntryID {
-				start, found = i, true
-				break
+		if c.FirstKeptEntryID == "" {
+			// An --all compaction keeps nothing: the window starts after the
+			// compaction entry itself (§14.2).
+			start, found = idx+1, true
+		} else {
+			for i, e := range entries {
+				if e.ID == c.FirstKeptEntryID {
+					start, found = i, true
+					break
+				}
 			}
 		}
 		if !found {
@@ -176,6 +182,27 @@ func messages(entries []Entry, extra func(Entry) []llm.ContentBlock, keepTailThi
 	if stripThinking {
 		keepIdx = openToolTurn(entries, start, compactionIdx)
 	}
+	// A persisted StripThinkingBeforeID boundary (cold-cache fold or
+	// compaction on a ReplayReasoning route) strips thinking from completed
+	// turns strictly before the active user turn; the request view only, so
+	// the audit view keeps the full history.
+	stripBeforeIdx := -1
+	if request {
+		beforeID := ""
+		for _, e := range entries {
+			if e.Type == TypeElision && e.Elision != nil && e.Elision.StripThinkingBeforeID != "" {
+				beforeID = e.Elision.StripThinkingBeforeID
+			}
+		}
+		if beforeID != "" {
+			for i, e := range entries {
+				if e.ID == beforeID {
+					stripBeforeIdx = i
+					break
+				}
+			}
+		}
+	}
 	assistantIdx := map[string]int{}
 	elided := ElidedIDs(entries)
 	stubs := ElidedStubs(entries)
@@ -188,7 +215,7 @@ func messages(entries []Entry, extra func(Entry) []llm.ContentBlock, keepTailThi
 			}
 			if e.Message.Role == llm.RoleAssistant {
 				content := e.Message.Content
-				if stripThinking && i < compactionIdx && i != keepIdx {
+				if (stripThinking && i < compactionIdx && i != keepIdx) || (stripBeforeIdx >= 0 && i < stripBeforeIdx) {
 					content = withoutThinking(content)
 				}
 				out = append(out, llm.Message{Role: llm.RoleAssistant, Content: append([]llm.ContentBlock{}, content...)})

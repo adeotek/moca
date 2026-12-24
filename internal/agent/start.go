@@ -15,7 +15,9 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
+	"github.com/adeotek/moca/internal/compact"
 	"github.com/adeotek/moca/internal/config"
 	"github.com/adeotek/moca/internal/llm"
 	"github.com/adeotek/moca/internal/mcp"
@@ -697,6 +699,20 @@ func Start(o StartOptions) (*Agent, error) {
 	if err != nil {
 		return nil, &StartError{err}
 	}
+	m, _, err := reg.Resolve(cfg.Model)
+	if err != nil {
+		return nil, err
+	}
+	// Small-window rescue (§14.2): under the compact profile with an effective
+	// window at or below 32K, an oversized project instruction file would eat
+	// a large share of the window; spill it in full and keep a head + tail
+	// window instead. balanced/full keep their instructions byte-identical.
+	if b := compact.NewBudget(m.ContextWindow, cfg.Context.MaxWindow(), cfg.Context.CompactPercent(), cfg.Context.ReserveTokens, cfg.Context.KeepRecentTokens); b.Effective <= 32_000 {
+		pol := compact.ResolvePolicy(cfg.Context.EffectiveProfile(), b.Effective, m.Cost.CacheRead, b.KeepRecent, cfg.Context.Target())
+		if pol.Name == "compact" {
+			instr = trimOversizedInstructions(instr, st.spillDir)
+		}
+	}
 	var servers []ServerLine
 	for name, s := range cfg.MCP.Servers {
 		servers = append(servers, ServerLine{Name: name, Description: s.Description})
@@ -717,10 +733,6 @@ func Start(o StartOptions) (*Agent, error) {
 
 	session.Prune(filepath.Join(config.DataDir(), "snapshot"), cfg.RetentionDays())
 	pruneOverflow(cfg.RetentionDays())
-	m, _, err := reg.Resolve(cfg.Model)
-	if err != nil {
-		return nil, err
-	}
 	effort := startEffort(m, cfg, o.Effort)
 	slug := o.Slug
 	if slug == "" {
@@ -758,6 +770,55 @@ func Start(o StartOptions) (*Agent, error) {
 		return nil, err
 	}
 	return a, nil
+}
+
+// trimOversizedInstructions bounds oversized project instruction files (e.g. a
+// huge AGENTS.md) under the compact profile on a ≤32K window: each file over
+// 4,000 bytes is spilled in full and replaced by a 2,500-byte head plus a
+// 1,000-byte tail and a spill notice (§14.2). A spill failure still windows
+// the text (no pointer).
+func trimOversizedInstructions(instr []skills.Instruction, spillDir string) []skills.Instruction {
+	out := make([]skills.Instruction, len(instr))
+	copy(out, instr)
+	for i := range out {
+		c := out[i].Content
+		if len(c) <= 4_000 {
+			continue
+		}
+		head := trimRunesPrefix(c, 2_500)
+		tail := trimRunesSuffix(c, 1_000)
+		note := "[… instruction trimmed to fit the context …]"
+		if spillDir != "" {
+			if n, err := tools.Spill(&tools.Env{SpillDir: spillDir, SpillPrefix: "instr-"}, "instr", c); err == nil && n != "" {
+				note = n
+			}
+		}
+		out[i].Content = head + "\n" + note + "\n" + tail
+	}
+	return out
+}
+
+// trimRunesPrefix returns at most n leading bytes of s, snapped to a rune start.
+func trimRunesPrefix(s string, n int) string {
+	if n >= len(s) {
+		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
+}
+
+// trimRunesSuffix returns at most n trailing bytes of s, snapped to a rune start.
+func trimRunesSuffix(s string, n int) string {
+	if n >= len(s) {
+		return s
+	}
+	i := len(s) - n
+	for i < len(s) && !utf8.RuneStart(s[i]) {
+		i++
+	}
+	return s[i:]
 }
 
 // startEffort resolves a fresh session's effort (§4): --effort wins, else the

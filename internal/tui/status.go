@@ -14,10 +14,12 @@ import (
 
 // StatusInfo is the plain-text status bar content (§11); each field carries a
 // role (styled per theme by status_style.go). Line 1: version · cwd · branch.
-// Line 2: model · effort · ctx W [· cap C] · P% · in/out · cost — the caller
-// opens line 2 with the permission-mode badge, before the model. W is the
-// model's advertised window; cap C appears only when context.maxWindowTokens
-// lowers the working window, and P% is always of that effective window.
+// Line 2: model · effort · ctx W [· cap C] [· tgt T] · P% · in/out · cost —
+// the caller opens line 2 with the permission-mode badge, before the model.
+// W is the model's advertised window; cap C appears only when
+// context.maxWindowTokens lowers the working window; tgt T appears when the
+// balanced profile's soft target is active; P% is of the active divisor (the
+// target when shown, else the effective window).
 type StatusInfo struct {
 	Version      string
 	Cwd, Branch  string
@@ -39,6 +41,9 @@ type StatusInfo struct {
 	// Trigger is the context size at which auto-compaction fires (the
 	// window minus the reserve); the percent field turns red from there.
 	Trigger int
+	// Target is the active soft working-set target (context.profile balanced
+	// with a targetTokens below the trigger); 0 means no target.
+	Target int
 }
 
 // Context pressure levels of the percent field.
@@ -57,15 +62,38 @@ func (s StatusInfo) effectiveWindow() int {
 	return s.Window
 }
 
-// pressure rates how full the context is.
+// targetActive reports whether the soft target is in force: set and below the
+// effective window it refines.
+func (s StatusInfo) targetActive() bool {
+	return s.Target > 0 && s.Target < s.effectiveWindow()
+}
+
+// percentDivisor is the divisor the context percent and the warn pressure are
+// measured against: the active soft target when one is shown, else the
+// effective window.
+func (s StatusInfo) percentDivisor() int {
+	if s.targetActive() {
+		return s.Target
+	}
+	return s.effectiveWindow()
+}
+
+// pressure rates how full the context is: hot at the auto-compaction trigger
+// (or at the soft target, whichever is lower, when a target is active), warn
+// from 70% of the active divisor.
 func (s StatusInfo) pressure() int {
 	w := s.effectiveWindow()
-	switch {
-	case w <= 0 || s.Used <= 0:
+	if w <= 0 || s.Used <= 0 {
 		return pressureOK
-	case s.Trigger > 0 && s.Used >= s.Trigger:
+	}
+	hot := s.Trigger
+	if s.targetActive() && (hot <= 0 || s.Target < hot) {
+		hot = s.Target
+	}
+	if hot > 0 && s.Used >= hot {
 		return pressureHot
-	case s.Used*100 >= w*70:
+	}
+	if s.Used*100 >= s.percentDivisor()*70 {
 		return pressureWarn
 	}
 	return pressureOK
@@ -170,10 +198,23 @@ func RenderStatus(s StatusInfo, width int) (l1, l2 []segment) {
 	l2 = renderLine([]segment{
 		{text: s.Model, role: roleModel}, {text: string(AbbrevEffort(s.Effort)), role: roleEffort},
 		{text: "ctx " + FmtWindow(window), role: roleMuted}, {text: capSegment(s), role: roleMuted, drop: 3},
-		{text: FmtPercent(s.Used, s.effectiveWindow()), role: rolePct}, {text: hint, role: roleHint, drop: 2},
+		{text: targetSegment(s), role: roleMuted, drop: 3},
+		{text: FmtPercent(s.Used, s.percentDivisor()), role: rolePct}, {text: hint, role: roleHint, drop: 2},
 		{text: usage, role: roleMuted, drop: 2}, {text: cost, role: roleCost},
 	}, width, 0)
 	return l1, l2
+}
+
+// targetSegment labels the active soft working-set target: "tgt T" when the
+// balanced profile's targetTokens is below the effective window (and active),
+// empty (never rendered) otherwise. It shares the cap's shrink rank (drop 3):
+// the percent is measured against it, so it must outlive the telemetry the
+// percent explains.
+func targetSegment(s StatusInfo) string {
+	if s.targetActive() {
+		return "tgt " + FmtWindow(s.Target)
+	}
+	return ""
 }
 
 // capSegment labels the working-window cap: "cap C" when context.maxWindowTokens

@@ -263,12 +263,13 @@ func webFetch(ctx context.Context, env *Env, rawURL, format string, timeout *int
 	default:
 		return errorf("unsupported content type %q (%d bytes) — fetch serves text, html, json and xml; use shell curl for other types", ctype, len(body))
 	}
-	if n := len(out); n > webOutputMax {
+	maxOut := env.ResultCap(webOutputMax)
+	if n := len(out); n > maxOut {
 		note, _ := Spill(env, "web", out)
 		if note == "" {
 			note = "fetch a more specific URL if needed"
 		}
-		out = cutWeb(out, webOutputMax) + fmt.Sprintf("\n\n[… truncated: %d of %d chars shown]\n%s", webOutputMax, n, note)
+		out = cutWeb(out, maxOut) + fmt.Sprintf("\n\n[… truncated: %d of %d chars shown]\n%s", maxOut, n, note)
 	}
 	if capped {
 		out += fmt.Sprintf("\n\n[… the page exceeds the %s read cap; only its start was read]", webSize(webReadLimit))

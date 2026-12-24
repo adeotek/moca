@@ -1,6 +1,6 @@
 ---
 name: debt
-description: Harvest `shortcut:` and TODO/FIXME deferrals into a debt ledger, so a deferred limit cannot rot into "later means never".
+description: Harvest `shortcut:` and TODO/FIXME deferrals into a debt ledger so deferred limits don't rot.
 argument-hint: "[marker|word]  the deferral word to look for (default: shortcut, then TODO/FIXME/HACK)"
 ---
 <!-- built into moca: this copy follows the binary and an edit here does not survive an update. `moca skills fork debt` copies it into your own skills dir, where the copy shadows it. -->

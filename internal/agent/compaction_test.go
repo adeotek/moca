@@ -76,6 +76,8 @@ func TestAutoCompactionShrinksContext(t *testing.T) {
 	turns = append(turns, textTurn("## Goal\nsummary"), textTurn("done"))
 	s := newScript(t, turns...)
 	a, _, evs := startTestWith(t, s, "", smallModel)
+	a.opts.Config.Context.Profile = "full" // legacy gate assertions
+	a.syncToolCaps()
 	a.opts.Env.Commands = allowAll{}
 	out, err := a.Run(context.Background(), "make output")
 	if err != nil || out.Text != "done" {
@@ -111,6 +113,8 @@ func TestAutoCompactionShrinksContext(t *testing.T) {
 func TestProtectedPruneFitsAnOversizedEntry(t *testing.T) {
 	s := newScript(t, toolTurn([2]string{"read", `{"path":"dist/app.min.js","limit":2000}`}), textTurn("## Goal\ns"), textTurn("never"))
 	a, work, _ := startTestWith(t, s, "", minWindowModel)
+	a.opts.Config.Context.Profile = "full" // legacy 50K read cap and ceiling path
+	a.syncToolCaps()
 	// One read of a big file is capped at 50K chars ≈ 12k tokens: larger
 	// than keepRecent (4096) and, kept verbatim, still over the ceiling
 	// (13107). The last-resort prune must spill it and keep the run alive.
@@ -231,6 +235,8 @@ func TestAutoCompactionFallsBackToActiveModel(t *testing.T) {
 		t.Fatal(err)
 	}
 	a.opts.Env.Commands = allowAll{}
+	a.opts.Config.Context.Profile = "full" // legacy gate assertions
+	a.syncToolCaps()
 	if err := a.SetModel("fake/m", ""); err != nil { // active model: the keyed one
 		t.Fatal(err)
 	}
@@ -298,6 +304,8 @@ func TestManualCompactWritesEntryUsageAndRebuild(t *testing.T) {
 	turns = append(turns, textTurn("early done"), textTurn("## Goal\nmanual"), textTurn("after"))
 	s := newScript(t, turns...)
 	a, _, _ := startTestWith(t, s, "", smallModel)
+	a.opts.Config.Context.Profile = "full" // legacy gate assertions
+	a.syncToolCaps()
 	a.opts.Env.Commands = allowAll{}
 	if _, err := a.Run(context.Background(), "make output"); err != nil {
 		t.Fatal(err)
@@ -425,6 +433,8 @@ func TestCompactionFailureArmsCooldownAndFallsBack(t *testing.T) {
 	)
 	s := newScript(t, turns...)
 	a, _, evs := startTestWith(t, s, "", minWindowModel)
+	a.opts.Config.Context.Profile = "full" // legacy gate assertions
+	a.syncToolCaps()
 	a.opts.Env.Commands = allowAll{}
 	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
 	a.now = func() time.Time { return now }
@@ -492,6 +502,8 @@ func (d *deadlineSummarizer) Stream(context.Context, llm.Request, func(llm.Event
 
 func TestInternalSummarizerTimeoutFallsBack(t *testing.T) {
 	a, _, evs := startTestWith(t, newScript(t), "", minWindowModel)
+	a.opts.Config.Context.Profile = "full" // legacy gate assertions
+	a.syncToolCaps()
 	// An unresolvable summary model forces the active-model adapter fallback.
 	a.opts.Config.Context.SummaryModel = "nope/missing"
 	ad := &deadlineSummarizer{}
@@ -561,6 +573,8 @@ func TestRepeatedCompactionBuildsOnThePreviousOne(t *testing.T) {
 	turns = append(turns, textTurn("r2 done"), textTurn("## Goal\nS2marker"), textTurn("## Turn\nS2b"))
 	s := newScript(t, turns...)
 	a, work, _ := startTestWith(t, s, "", bigModel)
+	a.opts.Config.Context.Profile = "full" // legacy 20K protect-window assertions
+	a.syncToolCaps()
 	// Keep the kept tail smaller than the aged-elision protected window
 	// (20K): forced elision before Compact would otherwise leave the whole
 	// live window inside keepRecent and make the second compaction a no-op.
@@ -648,5 +662,105 @@ func TestStopLengthOverflowBooksUsageAndSurvivesResume(t *testing.T) {
 	u2, c2 := b.Totals()
 	if u2 != u1 || c2 != c1 {
 		t.Fatalf("resumed totals = %+v/%v, want %+v/%v", u2, c2, u1, c1)
+	}
+}
+
+// appendCallResult appends an assistant tool-calling message, its tool_use and
+// one result under a unique call id, returning the result entry.
+func appendCallResult(t *testing.T, a *Agent, name, input, content string) session.Entry {
+	t.Helper()
+	id := fmt.Sprintf("call-%d", len(a.entries))
+	if _, err := a.append(session.Entry{Type: session.TypeMessage, Message: &llm.Message{Role: llm.RoleAssistant,
+		Content: []llm.ContentBlock{{Type: llm.BlockText, Text: "calling " + name}, {Type: llm.BlockToolUse, ToolCall: &llm.ToolCall{ID: id, Name: name, Input: json.RawMessage(input)}}}}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.append(session.Entry{Type: session.TypeToolUse, ToolUse: &session.ToolUse{
+		MessageID: "m", Call: llm.ToolCall{ID: id, Name: name, Input: json.RawMessage(input)}}}); err != nil {
+		t.Fatal(err)
+	}
+	r, err := a.append(session.Entry{Type: session.TypeToolResult, ToolResult: &llm.ToolResult{CallID: id, Content: content}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+func appendFinalText(t *testing.T, a *Agent, text string) {
+	t.Helper()
+	if _, err := a.append(session.Entry{Type: session.TypeMessage, Message: &llm.Message{Role: llm.RoleAssistant,
+		Content: []llm.ContentBlock{{Type: llm.BlockText, Text: text}}}}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// SummaryState, telemetry fields and chained carry: facts from the first
+// compaction survive a second compaction whose own span never saw them.
+func TestSummaryStateCarriesAcrossCompactions(t *testing.T) {
+	s := newScript(t, textTurn("## Goal\nS1"), textTurn("## Goal\nS2"))
+	a, _, _ := startTestWith(t, s, "", bigWindowModel)
+	a.opts.Env.Commands = allowAll{}
+	a.opts.Config.Context.KeepRecentTokens = 4096
+
+	if _, err := a.append(session.Entry{Type: session.TypeMessage, Message: userText("first")}); err != nil {
+		t.Fatal(err)
+	}
+	appendCallResult(t, a, "read", `{"path":"a.go","offset":1,"limit":400}`, strings.Repeat("r", 60_000))
+	appendCallResult(t, a, "edit", `{"path":"x.go","old_string":"a","new_string":"b"}`, "diff")
+	appendCallResult(t, a, "shell", `{"command":"go test ./..."}`, "ok\n[exit 0]")
+	appendFinalText(t, a, "done one")
+
+	if err := a.Compact(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	entries, _ := session.ReadFile(a.Session().Path())
+	c1, _ := session.LatestCompaction(entries)
+	if c1 == nil || c1.SummaryState == nil {
+		t.Fatalf("first compaction must persist SummaryState: %+v", c1)
+	}
+	if len(c1.SummaryState.ReadFiles) == 0 || c1.SummaryState.ReadFiles[0] != "a.go" {
+		t.Fatalf("first SummaryState read files = %v", c1.SummaryState.ReadFiles)
+	}
+	if c1.TokensAfter <= 0 || c1.SummaryTokens <= 0 {
+		t.Fatalf("compaction telemetry not populated: after=%d summary=%d", c1.TokensAfter, c1.SummaryTokens)
+	}
+
+	// Second span: a duplicated call forces a forced elision before compaction
+	// (PrunedTokens) and the carried facts must survive.
+	if _, err := a.append(session.Entry{Type: session.TypeMessage, Message: userText("second")}); err != nil {
+		t.Fatal(err)
+	}
+	appendCallResult(t, a, "shell", `{"command":"go test -v"}`, strings.Repeat("v", 60_000)+"\n[exit 0]")
+	appendCallResult(t, a, "shell", `{"command":"go test -v"}`, strings.Repeat("v", 60_000)+"\n[exit 0]")
+	appendFinalText(t, a, "done two")
+
+	if err := a.Compact(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	entries, _ = session.ReadFile(a.Session().Path())
+	c2, _ := session.LatestCompaction(entries)
+	if c2 == nil || c2.SummaryState == nil {
+		t.Fatal("second compaction must persist SummaryState")
+	}
+	st := c2.SummaryState
+	if !slices.Contains(st.ReadFiles, "a.go") {
+		t.Fatalf("read-file fact decayed across compactions: %v", st.ReadFiles)
+	}
+	if !slices.Contains(st.ModifiedFiles, "x.go") {
+		t.Fatalf("modified-file fact lost across compactions: %v", st.ModifiedFiles)
+	}
+	var verified bool
+	for _, c := range st.Commands {
+		if c.Command == "go test ./..." && c.Verified {
+			verified = true
+		}
+	}
+	if !verified {
+		t.Fatalf("verified command lost across compactions: %+v", st.Commands)
+	}
+	if c2.PrunedTokens <= 0 {
+		t.Fatalf("PrunedTokens not populated on the second compaction: %+v", c2)
+	}
+	if c2.TokensAfter <= 0 || c2.SummaryTokens <= 0 {
+		t.Fatalf("second telemetry: after=%d summary=%d", c2.TokensAfter, c2.SummaryTokens)
 	}
 }

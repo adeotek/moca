@@ -22,19 +22,10 @@ import (
 // call) — are replaced with a one-line stub in requests. An elision entry
 // persists the choice, so resume rebuilds byte-identical requests.
 
-// elideMinTokens is the stale volume that justifies an elision between
-// compactions: stubbing rewrites earlier messages and forfeits the prompt
-// cache from the first one on, so small savings are not worth it.
-// Compaction resets the cache anyway and elides whatever is stale.
-const elideMinTokens = 8000
-
 // Cold-cache pruning: when no request has run for five minutes the prompt
-// cache is cold anyway, so an unforced elision can cross a lower aged gate
-// (16K instead of the 25K/25% normal gate).
-const (
-	coldCacheTTL       = 5 * time.Minute
-	coldCacheMinTokens = 16_000
-)
+// cache is cold anyway, so an unforced elision can cross the policy's lowered
+// cold-cache gate (§14.2).
+const coldCacheTTL = 5 * time.Minute
 
 // agedCand is one older completed tool result eligible for pruning with a
 // spill pointer, plus the call metadata its factual stub carries.
@@ -185,12 +176,15 @@ func lastPriorTurnAt(prior []session.Entry) time.Time {
 	return at
 }
 
-// agedResults returns older completed results beyond the protected suffix:
-// the newest min(20K, keepRecent, 40K) tool-output tokens, the last three
-// tool-result batches (single-prompt runs included), errors, and the latest
-// result per path stay. The saving estimate reserves the spill stub's own text.
-func agedResults(live []compact.Entry, keepRecent int) ([]agedCand, int) {
-	protect := max(20_000, min(keepRecent, 40_000))
+// agedResults returns older completed results beyond the policy's protected
+// window (§14.2): the newest pol.ProtectTokens tool-output tokens, the tool
+// half-life batches (short-lived ls/search/green shell for
+// ShortHalfLifeBatches, medium read/web/mcp/edit for MedHalfLifeBatches),
+// errors, and the latest result per pinned path stay. Pinned paths are
+// bounded by pol.LatestPathLRU (modified paths first, then most recently
+// read; 0 = unbounded). The saving estimate reserves the spill stub's text.
+func agedResults(live []compact.Entry, pol compact.Policy) ([]agedCand, int) {
+	protect := pol.ProtectTokens
 	// Pair each result with the call that preceded it (sequentially, because
 	// providers may reuse call IDs across turns).
 	resultPath := make([]string, len(live))
@@ -202,6 +196,7 @@ func agedResults(live []compact.Entry, keepRecent int) ([]agedCand, int) {
 		input json.RawMessage
 	}
 	calls := map[string]callMeta{}
+	modifiedPaths := map[string]bool{}
 	for i, e := range live {
 		switch e.Kind {
 		case compact.KindToolUse:
@@ -215,6 +210,9 @@ func agedResults(live []compact.Entry, keepRecent int) ([]agedCand, int) {
 			if json.Unmarshal(e.Call.Input, &in) == nil && in.Path != "" {
 				p = filepath.Clean(in.Path)
 			}
+			if p != "" && (e.Call.Name == "write" || e.Call.Name == "edit") {
+				modifiedPaths[p] = true
+			}
 			calls[e.Call.ID] = callMeta{path: p, name: e.Call.Name, input: e.Call.Input}
 		case compact.KindToolResult:
 			if e.Result != nil {
@@ -225,7 +223,57 @@ func agedResults(live []compact.Entry, keepRecent int) ([]agedCand, int) {
 			}
 		}
 	}
-	latest := map[string]bool{}
+	// Newest non-error result per path (anywhere in the live window,
+	// protected suffix included), and the pinned-path set from the bounded
+	// LRU: modified paths first, then the most recently read paths.
+	newestAt := map[string]int{}
+	for i := len(live) - 1; i >= 0; i-- {
+		e := live[i]
+		if e.Kind != compact.KindToolResult || e.Result == nil || e.Result.IsError {
+			continue
+		}
+		if p := resultPath[i]; p != "" {
+			if _, ok := newestAt[p]; !ok {
+				newestAt[p] = i
+			}
+		}
+	}
+	pinned := map[string]bool{}
+	if pol.LatestPathLRU <= 0 {
+		for p := range newestAt {
+			pinned[p] = true
+		}
+	} else {
+		type pathAt struct {
+			path string
+			at   int
+		}
+		var mods, reads []pathAt
+		for p, at := range newestAt {
+			if modifiedPaths[p] {
+				mods = append(mods, pathAt{p, at})
+			} else {
+				reads = append(reads, pathAt{p, at})
+			}
+		}
+		byRecency := func(ps []pathAt) {
+			for i := 1; i < len(ps); i++ {
+				for j := i; j > 0 && ps[j].at > ps[j-1].at; j-- {
+					ps[j], ps[j-1] = ps[j-1], ps[j]
+				}
+			}
+		}
+		byRecency(mods)
+		byRecency(reads)
+		for _, list := range [][]pathAt{mods, reads} {
+			for _, pa := range list {
+				if len(pinned) >= pol.LatestPathLRU {
+					break
+				}
+				pinned[pa.path] = true
+			}
+		}
+	}
 	tokens, toolBatches := 0, 0
 	inResultGroup := false
 	var out []agedCand
@@ -243,20 +291,17 @@ func agedResults(live []compact.Entry, keepRecent int) ([]agedCand, int) {
 		if e.Kind != compact.KindToolResult || e.Result == nil {
 			continue
 		}
-		// Track the newest non-error result per path before the protected-suffix
-		// skip, so a recent read in the suffix lets older reads of the same path
-		// be pruned instead of pinning them as "latest".
+		// Track the newest pinned result per path before the protected-suffix
+		// skip, so a recent read in the suffix lets older reads of the same
+		// path be pruned instead of pinning them as "latest".
 		path := resultPath[i]
-		isLatest := false
-		if path != "" && !e.Result.IsError && !latest[path] {
-			latest[path] = true
-			isLatest = true
-		}
+		isLatest := path != "" && pinned[path] && newestAt[path] == i
 		if e.Elided {
 			continue
 		}
 		tokens += compact.EntryTokens(e)
-		if toolBatches < 4 || tokens <= protect || e.Result.IsError || isLatest {
+		halfLife := halfLifeBatches(resultName[i], e.Result, pol)
+		if toolBatches <= halfLife || tokens <= protect || e.Result.IsError || isLatest {
 			continue
 		}
 		out = append(out, agedCand{id: e.ID, content: e.Result.Content, tokens: compact.EntryTokens(e),
@@ -264,6 +309,23 @@ func agedResults(live []compact.Entry, keepRecent int) ([]agedCand, int) {
 		saved += max(0, compact.EntryTokens(e)-80) // spill stub headroom
 	}
 	return out, saved
+}
+
+// halfLifeBatches is the number of newest tool-result batches a result is
+// protected by, by tool class: short-lived listings, searches and a green
+// shell result are protected less long than a file read or fetch (§14.2).
+func halfLifeBatches(name string, res *llm.ToolResult, pol compact.Policy) int {
+	switch name {
+	case "ls", "search":
+		return pol.ShortHalfLifeBatches
+	case "shell":
+		if res != nil && !res.IsError && strings.HasSuffix(strings.TrimSpace(stripTrailingNotices(res.Content)), "[exit 0]") {
+			return pol.ShortHalfLifeBatches
+		}
+		return pol.MedHalfLifeBatches
+	default:
+		return pol.MedHalfLifeBatches
+	}
 }
 
 // readRangeRe parses a read result's footer: `[lines A-B of TOTAL]` with an
@@ -442,24 +504,62 @@ func callKey(name string, input json.RawMessage) string {
 // cache anyway — whatever is stale goes. historyBound: a preserved-thinking
 // route binds the history to the exact prefix its thinking was produced
 // against, so an unforced elision (a rewrite) is never worth it there (§14).
-// The caller reads the active model at call time, so a /model switch takes
-// effect immediately.
-func shouldElide(saved int, force, historyBound bool) bool {
+// minTokens is the policy's stale threshold (compact.Policy.ElideMinTokens).
+func shouldElide(saved, minTokens int, force, historyBound bool) bool {
 	if force {
 		return saved > 0
 	}
 	if historyBound {
 		return false
 	}
-	return saved >= elideMinTokens
+	return saved >= minTokens
 }
 
 // elide persists an elision of the live window's stale results when they
 // are worth it (force: whatever is stale — right before or after a
 // compaction, which resets the cache anyway). Older completed results are
-// pruned only when forced and only with a verified spill pointer.
+// pruned against the resolved policy's gates (§14.2): the warm gate is
+// AgedGateWarm (balanced/full add ctx/4), a cold cache lowers it to
+// AgedGateCold, and an unforced warm pass waits out WarmCooldownBatches since
+// the last elision.
 func (a *Agent) elide(force bool) error {
 	if !force && a.model.HistoryBound() {
+		return nil
+	}
+	pol := a.Policy()
+	a.mu.Lock()
+	lastTurn := a.lastTurnAt
+	sinceWarm := a.batchesSinceWarmElide
+	resumed, turns := a.resumed, a.turnsThisProcess
+	a.mu.Unlock()
+	cold := !force && !lastTurn.IsZero() && a.clock()().Sub(lastTurn) >= coldCacheTTL
+	if !force && resumed && turns == 0 {
+		cold = true // a resumed session's first request has no live cache
+	}
+	// Turn Folding at clean boundaries (§14.2): a cold cache folds completed
+	// turns when the strategy allows; the compact profile folds Turn N-2 and
+	// older on every new prompt (keeping the most recent completed turn intact
+	// unless cache is cold or pressure is past half the effective window).
+	// Forced compaction summarizes rather than folding, so a compaction's cut
+	// still sees the full window it was asked to reduce.
+	if !force {
+		if cold && pol.FoldOldTurnsMode != compact.FoldManual {
+			_, _, _ = a.foldTurns(pol.AgedGateCold, 0, false, true)
+		} else if !cold && pol.FoldOldTurnsMode == compact.FoldOlderThanOne {
+			keepLast := 1
+			if a.ContextTokens() > a.Budget().Effective/2 {
+				keepLast = 0
+			}
+			if _, saved, err := a.foldTurns(1, keepLast, false, false); err == nil && saved > 0 {
+				return nil // the fold rewrote history this pass; requeue the sweep
+			}
+		}
+	}
+	// Planned warm sweeps wait out the cooldown: rewriting earlier messages
+	// mid-run forfeits the warm prompt cache, so the pass spaces out. A
+	// session with no request yet has no cache to forfeit.
+	warmCache := !lastTurn.IsZero() && a.clock()().Sub(lastTurn) < coldCacheTTL
+	if !force && warmCache && pol.WarmCooldownBatches > 0 && sinceWarm < pol.WarmCooldownBatches {
 		return nil
 	}
 	live, _ := a.liveEntries()
@@ -467,7 +567,7 @@ func (a *Agent) elide(force bool) error {
 	var cands []agedCand
 	agedSaved := 0
 	if a.opts.Env != nil {
-		raw, _ := agedResults(live, a.Budget().KeepRecent)
+		raw, _ := agedResults(live, pol)
 		if len(raw) > 0 {
 			stale := make(map[string]bool, len(ids))
 			for _, id := range ids {
@@ -485,25 +585,27 @@ func (a *Agent) elide(force bool) error {
 				agedSaved += est
 			}
 		}
-		// Mid-run pruning rewrites the prompt cache: only cross the 25K/25%
-		// gate when a summary will not reset it anyway. A forced pass (at a
+		// Mid-run pruning rewrites the prompt cache: only cross the warm gate
+		// when a summary will not reset it anyway. A forced pass (at a
 		// compaction boundary) takes everything eligible; a cold cache lowers
-		// the gate to 16K because there is no live prefix to protect.
-		gate := max(25_000, a.ContextTokens()/4)
-		a.mu.Lock()
-		lastTurn := a.lastTurnAt
-		a.mu.Unlock()
-		if !force && !lastTurn.IsZero() && a.clock()().Sub(lastTurn) >= coldCacheTTL {
-			gate = coldCacheMinTokens
+		// the gate because there is no live prefix to protect.
+		gate := pol.AgedGateWarmAt(a.ContextTokens())
+		if cold {
+			gate = pol.AgedGateCold
 		}
 		if !force && agedSaved < gate {
 			cands, agedSaved = nil, 0
 		}
 	}
-	if !shouldElide(saved+agedSaved, force, a.model.HistoryBound()) {
+	if force {
+		if saved+agedSaved == 0 {
+			return nil
+		}
+	} else if saved < pol.ElideMinTokens && agedSaved == 0 {
 		return nil
 	}
 	stubs := map[string]string{}
+	spilledAged := 0
 	for _, c := range cands {
 		note, err := tools.Spill(a.opts.Env, "prune", c.content)
 		if err != nil || note == "" {
@@ -513,8 +615,15 @@ func (a *Agent) elide(force bool) error {
 		stubs[c.id] = stub
 		ids = append(ids, c.id)
 		saved += max(0, c.tokens-compact.Tokens(len(stub)))
+		spilledAged++
 	}
-	if len(ids) == 0 || !shouldElide(saved, force, a.model.HistoryBound()) {
+	if len(ids) == 0 {
+		return nil
+	}
+	if !force && saved < pol.ElideMinTokens && spilledAged == 0 {
+		return nil
+	}
+	if !shouldElide(saved, pol.ElideMinTokens, force, a.model.HistoryBound()) && !(spilledAged > 0 && saved > 0) {
 		return nil
 	}
 	el := &session.Elision{IDs: ids, Tokens: saved}
@@ -527,6 +636,8 @@ func (a *Agent) elide(force bool) error {
 	a.logger().Info("elided", "results", len(ids), "saved", saved, "spilled", len(stubs))
 	a.mu.Lock()
 	a.anchorValid = false // the next request differs from what the anchor measured
+	a.batchesSinceWarmElide = 0
+	a.lastElideSaved = saved
 	a.mu.Unlock()
 	return nil
 }

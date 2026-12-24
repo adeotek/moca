@@ -1,6 +1,6 @@
 ---
 name: audit
-description: Audit the whole repository in the same four-bullet shape — what it does, the load it expects, and the findings that matter at scale.
+description: Audit the repository: what it does, the load it expects, and the findings that matter at scale.
 argument-hint: "[path|package|focus]"
 ---
 <!-- built into moca: this copy follows the binary and an edit here does not survive an update. `moca skills fork audit` copies it into your own skills dir, where the copy shadows it. -->

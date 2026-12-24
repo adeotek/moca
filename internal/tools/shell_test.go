@@ -650,3 +650,156 @@ func TestTmpBinaryRefusalHint(t *testing.T) {
 		}
 	}
 }
+
+func TestIsNoisyRunnerFinalCmd(t *testing.T) {
+	for _, tc := range []struct {
+		cmd  string
+		want bool
+	}{
+		{"go test ./...", true},
+		{"go test -v ./...", true},
+		{"go build ./...", true},
+		{"go vet ./...", true},
+		{"cargo build --release", true},
+		{"npm install", true},
+		{"pnpm install", true},
+		{"uv sync", true},
+		{"docker build .", true},
+		{"make", true},
+		{"make build", true},
+		{"env GOFLAGS=-mod=mod go test ./...", true},
+		{"time go test ./...", true},
+		{"nice -n 5 go build ./...", true},
+		{"timeout 60 go test ./...", true},
+		{"command go test ./...", true},
+		{"rtk test ./...", false},
+		{"go test ./... && git diff", false},
+		{"git diff", false},
+		{"go test ./... | tee out.txt", false},
+		{"go run main.go", false},
+		{"ls", false},
+		{"go test `echo ./...`", false},
+		{"bash -c 'go test ./...'", false},
+		{"echo 'unterminated", false},
+	} {
+		if got := isNoisyRunnerFinalCmd(tc.cmd); got != tc.want {
+			t.Errorf("isNoisyRunnerFinalCmd(%q) = %v, want %v", tc.cmd, got, tc.want)
+		}
+	}
+}
+
+// stub-BIN helper: writes executable sh scripts into a temp dir and prepends
+// it to the env's PATH.
+func stubPath(t *testing.T, env *Env, files map[string]string) {
+	t.Helper()
+	dir := t.TempDir()
+	for name, body := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var out []string
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(kv, "PATH=") {
+			out = append(out, kv)
+		}
+	}
+	env.ShellEnv = append(out, "PATH="+dir+":"+os.Getenv("PATH"))
+}
+
+func noisyStub(extra string) string {
+	return `i=1; while [ $i -le 400 ]; do echo "compile pkg/file$i.go"; i=$((i+1)); done` + "\n" + extra
+}
+
+func shellNoisyEnv(t *testing.T) (*Env, *fakeCmds) {
+	t.Helper()
+	env, _ := testEnv(t)
+	env.Commands = &fakeCmds{}
+	env.SpillDir = t.TempDir()
+	env.SpillPrefix = "t-"
+	env.ShellEnv = os.Environ()
+	return env, env.Commands.(*fakeCmds)
+}
+
+func TestShellCleanPassNoisyRunnerCompression(t *testing.T) {
+	env, _ := shellNoisyEnv(t)
+	stubPath(t, env, map[string]string{"go": noisyStub("exit 0")})
+	r := run(t, shellTool{}, env, map[string]any{"command": "go test ./..."})
+	if r.IsError {
+		t.Fatalf("passing go test errored: %s", r.Content)
+	}
+	if !strings.Contains(r.Content, "bytes of passing command output omitted; full output saved to") {
+		t.Fatalf("clean-pass output not compressed: %q", r.Content[:min(len(r.Content), 200)])
+	}
+	if !strings.Contains(r.Content, "compile pkg/file1.go") || !strings.Contains(r.Content, "compile pkg/file400.go") {
+		t.Fatal("compressed output must keep head and tail")
+	}
+	if strings.Contains(r.Content, "compile pkg/file200.go") {
+		t.Fatal("compressed output must omit the middle")
+	}
+	if !strings.Contains(r.Detail, "compile pkg/file200.go") {
+		t.Fatal("the TUI detail must keep the pre-truncation output intact")
+	}
+	ents, err := os.ReadDir(env.SpillDir)
+	if err != nil || len(ents) != 1 {
+		t.Fatalf("full output must spill once: %v (%v)", ents, err)
+	}
+	full, _ := os.ReadFile(filepath.Join(env.SpillDir, ents[0].Name()))
+	if !strings.Contains(string(full), "compile pkg/file200.go") {
+		t.Fatal("the spill file must carry the full output")
+	}
+}
+
+func TestShellNoisyRunnerNotCompressedOnFailureSignals(t *testing.T) {
+	t.Run("failing go test", func(t *testing.T) {
+		env, _ := shellNoisyEnv(t)
+		stubPath(t, env, map[string]string{"go": noisyStub("exit 1")})
+		r := run(t, shellTool{}, env, map[string]any{"command": "go test ./..."})
+		if !r.IsError || strings.Contains(r.Content, "omitted") || !strings.Contains(r.Content, "compile pkg/file200.go") {
+			t.Fatalf("failing test output must stay full: err=%v %q", r.IsError, r.Content[:min(len(r.Content), 160)])
+		}
+	})
+	t.Run("piped test with FAIL and exit 0", func(t *testing.T) {
+		env, _ := shellNoisyEnv(t)
+		stubPath(t, env, map[string]string{"go": noisyStub("echo FAIL TestX; exit 0")})
+		r := run(t, shellTool{}, env, map[string]any{"command": "go test ./..."})
+		if strings.Contains(r.Content, "omitted") || !strings.Contains(r.Content, "compile pkg/file200.go") {
+			t.Fatalf("a FAIL marker must suppress compression: %q", r.Content[:min(len(r.Content), 160)])
+		}
+	})
+	t.Run("go test && git diff", func(t *testing.T) {
+		env, _ := shellNoisyEnv(t)
+		stubPath(t, env, map[string]string{"go": noisyStub("exit 0"), "git": noisyStub("exit 0")})
+		r := run(t, shellTool{}, env, map[string]any{"command": "go test ./... && git diff"})
+		if strings.Contains(r.Content, "passing command output omitted") {
+			t.Fatalf("a command whose final program is git diff must not compress: %q", r.Content[:min(len(r.Content), 160)])
+		}
+		if !strings.Contains(r.Content, "compile pkg/file1.go") {
+			t.Fatal("uncompressed command output must keep its head")
+		}
+	})
+	t.Run("rtk test not double-compressed", func(t *testing.T) {
+		env, _ := shellNoisyEnv(t)
+		stubPath(t, env, map[string]string{"rtk": noisyStub("exit 0")})
+		r := run(t, shellTool{}, env, map[string]any{"command": "rtk test ./..."})
+		if strings.Contains(r.Content, "omitted") || !strings.Contains(r.Content, "compile pkg/file200.go") {
+			t.Fatalf("rtk output must not be re-compressed: %q", r.Content[:min(len(r.Content), 160)])
+		}
+	})
+	t.Run("git diff not compressed", func(t *testing.T) {
+		env, _ := shellNoisyEnv(t)
+		stubPath(t, env, map[string]string{"git": noisyStub("exit 0")})
+		r := run(t, shellTool{}, env, map[string]any{"command": "git diff"})
+		if strings.Contains(r.Content, "omitted") || !strings.Contains(r.Content, "compile pkg/file200.go") {
+			t.Fatalf("git diff must not be compressed: %q", r.Content[:min(len(r.Content), 160)])
+		}
+	})
+	t.Run("build error marker suppresses compression", func(t *testing.T) {
+		env, _ := shellNoisyEnv(t)
+		stubPath(t, env, map[string]string{"cargo": noisyStub("echo 'error[E0308]: mismatched types'; exit 0")})
+		r := run(t, shellTool{}, env, map[string]any{"command": "cargo build"})
+		if strings.Contains(r.Content, "omitted") {
+			t.Fatalf("an error marker must suppress compression: %q", r.Content[:min(len(r.Content), 160)])
+		}
+	})
+}

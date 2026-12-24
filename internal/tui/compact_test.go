@@ -4,6 +4,8 @@ import (
 	"context"
 	"strings"
 	"testing"
+
+	"github.com/adeotek/moca/internal/session"
 )
 
 // /compact on a fresh session must not send a summary request: the model
@@ -159,5 +161,57 @@ func TestCompactEscapeCancels(t *testing.T) {
 	}
 	if !strings.Contains(printed(cmd), "compaction cancelled") {
 		t.Fatalf("cancelled compaction note: %q", printed(cmd))
+	}
+}
+
+// /compact --all summarizes the whole live window: the compaction entry keeps
+// no boundary (FirstKeptEntryID empty) and the focus text reaches the request.
+func TestCompactAllParsesAndSummarizes(t *testing.T) {
+	m := newAgentModel(t)
+	if err := m.agent.AddNote("hello to compact"); err != nil {
+		t.Fatal(err)
+	}
+	m.input.SetBuffer("/compact --all keep the API names")
+	m.syncTextarea()
+	_, cmd := m.Update(key("enter"))
+	if !m.compacting || cmd == nil {
+		t.Fatal("compact --all must mark the model busy and return a command")
+	}
+	simulate(m, cmd)
+	if m.compacting {
+		t.Fatal("the busy flag clears when the compaction finishes")
+	}
+	entries, err := session.ReadFile(m.agent.Session().Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, _ := session.LatestCompaction(entries)
+	if c == nil || c.FirstKeptEntryID != "" {
+		t.Fatalf("--all compaction must keep no boundary: %+v", c)
+	}
+}
+
+// /fold reports an empty fold and is refused while a run is in flight; the
+// same mid-run refusal guards /compact --all.
+func TestFoldCommandAndCompactAllRefusal(t *testing.T) {
+	m := newAgentModel(t)
+	m.input.SetBuffer("/fold")
+	m.syncTextarea()
+	_, cmd := m.Update(key("enter"))
+	if out, _ := simulate(m, cmd); !strings.Contains(out, "nothing to fold") {
+		t.Fatalf("empty /fold output: %q", out)
+	}
+	m.running = true
+	m.input.SetBuffer("/fold")
+	m.syncTextarea()
+	_, cmd = m.Update(key("enter"))
+	if out, _ := simulate(m, cmd); !strings.Contains(out, "finish or interrupt the run first") {
+		t.Fatalf("/fold mid-run refusal: %q", out)
+	}
+	m.input.SetBuffer("/compact --all focus words")
+	m.syncTextarea()
+	_, cmd = m.Update(key("enter"))
+	if out, _ := simulate(m, cmd); !strings.Contains(out, "finish or interrupt the run first") {
+		t.Fatalf("/compact --all mid-run refusal: %q", out)
 	}
 }

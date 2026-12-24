@@ -402,6 +402,7 @@ func (m *model) refreshStatus() {
 		m.status.Window = st.EffectiveWindow
 	}
 	m.status.Trigger = st.Trigger
+	m.status.Target = st.Target
 	if m.status.Trigger == 0 {
 		m.status.Trigger = st.EffectiveWindow
 	}
@@ -1349,10 +1350,31 @@ func (m *model) runCommand(c Parsed) tea.Cmd {
 		if cmd, refused := m.refuseRunning(); refused {
 			return cmd
 		}
+		opts := agent.CompactOpts{}
+		args := strings.TrimSpace(c.Args)
+		if args == "--all" || strings.HasPrefix(args, "--all ") {
+			opts.All = true
+			args = strings.TrimSpace(strings.TrimPrefix(args, "--all"))
+		}
+		opts.Focus = args
 		m.compacting = true
 		// The activity row already says "compacting… · esc to cancel": a
 		// transient in the cost field would say it twice (Task 5 row 17).
-		return tea.Batch(m.compactCmd(), m.beginActivity())
+		return tea.Batch(m.compactCmd(opts), m.beginActivity())
+	case "fold":
+		if cmd, refused := m.refuseRunning(); refused {
+			return cmd
+		}
+		n, saved, err := m.agent.FoldCompletedTurns(1)
+		switch {
+		case errors.Is(err, agent.ErrFoldHistoryBound):
+			return m.printlnMuted("adaptive-thinking routes require /compact — /fold cannot rewrite history in place")
+		case err != nil:
+			return m.printlnError("error: " + err.Error())
+		case n == 0:
+			return m.printlnMuted("nothing to fold")
+		}
+		return m.printlnContent(fmt.Sprintf("folded %d tool results (~%s tokens saved)", n, FmtTokens(saved)))
 	case "cost":
 		u := st.Usage
 		cost := fmt.Sprintf("$%.4f", st.Cost)
@@ -1614,12 +1636,12 @@ func (m *model) reloadPrompts() {
 // compactCmd runs a manual compaction off the event loop. The Compacted
 // event (through the pipe) prints the result; the done message only reports
 // refusals and errors. esc/quit cancel it through compactCancel.
-func (m *model) compactCmd() tea.Cmd {
+func (m *model) compactCmd(opts agent.CompactOpts) tea.Cmd {
 	a := m.agent
 	ctx, cancel := context.WithCancel(context.Background())
 	m.compactCancel = cancel
 	return func() tea.Msg {
-		return compactDoneMsg{err: a.Compact(ctx)}
+		return compactDoneMsg{err: a.CompactWithOptions(ctx, opts)}
 	}
 }
 
@@ -1817,6 +1839,9 @@ func (m *model) handleAgent(e agent.Event) tea.Cmd {
 	case agent.Compacted:
 		m.status.Transient = ""
 		m.refreshStatus()
+		if e.Reason != "" {
+			return m.printlnMuted(fmt.Sprintf("⋯ compacted: %s → %s tokens (%s)", FmtTokens(e.TokensBefore), FmtTokens(e.TokensAfter), e.Reason))
+		}
 		return m.printlnMuted(fmt.Sprintf("⋯ compacted: %s → %s tokens", FmtTokens(e.TokensBefore), FmtTokens(e.TokensAfter)))
 	case agent.Resumed:
 		m.sessionUsed = true

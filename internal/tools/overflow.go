@@ -15,6 +15,16 @@ import (
 // of the jail (agent/start.go); files are named <SpillPrefix><kind>-*.txt and
 // pruned with the snapshot retention.
 
+// ResultCap is the model-facing output cap for a tool: its built-in default,
+// lowered by Env.MaxResultBytes when the context policy scales caps down (the
+// compact profile, §14.2).
+func (e *Env) ResultCap(defaultCap int) int {
+	if e != nil && e.MaxResultBytes > 0 && e.MaxResultBytes < defaultCap {
+		return e.MaxResultBytes
+	}
+	return defaultCap
+}
+
 // Spill saves full and returns the note naming the file. A nil error with an
 // empty note means spilling is off (no SpillDir); a non-nil error means the
 // note is empty and the cut output stands alone.

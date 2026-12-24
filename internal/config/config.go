@@ -538,6 +538,40 @@ type ContextConfig struct {
 	// CacheKeepaliveSeconds refreshes an Anthropic ephemeral cache during a
 	// long blocking shell call: nil = 240 s, 0 disables, valid 0..299.
 	CacheKeepaliveSeconds *int `json:"cacheKeepaliveSeconds"`
+	// Profile selects the context-hygiene strategy: "auto" (default),
+	// "compact", "balanced", or "full". Empty resolves to "auto".
+	Profile string `json:"profile"`
+	// TargetTokens is the soft working-set ceiling for the "balanced" profile
+	// (nil = DefaultTargetTokens = 120000; 0 disables the soft target; nonzero
+	// values must be >= 16000). Ignored in "full" and when >= Trigger().
+	TargetTokens *int `json:"targetTokens"`
+}
+
+// DefaultContextProfile is the resolved strategy when context.profile is
+// absent: the policy resolver picks compact or balanced from the window.
+const DefaultContextProfile = "auto"
+
+// ContextProfiles lists the accepted context.profile values.
+var ContextProfiles = []string{"auto", "compact", "balanced", "full"}
+
+// DefaultTargetTokens is the balanced profile's soft working-set target when
+// context.targetTokens is absent.
+const DefaultTargetTokens = 120_000
+
+// EffectiveProfile resolves the configured profile: an empty value is "auto".
+func (c ContextConfig) EffectiveProfile() string {
+	if c.Profile == "" {
+		return DefaultContextProfile
+	}
+	return c.Profile
+}
+
+// Target resolves the soft target: absent = DefaultTargetTokens, 0 = disabled.
+func (c ContextConfig) Target() int {
+	if c.TargetTokens == nil {
+		return DefaultTargetTokens
+	}
+	return *c.TargetTokens
 }
 
 // DefaultCacheKeepaliveSeconds is the cache keepalive interval when the key
@@ -877,6 +911,12 @@ func (c Config) Validate() error {
 	}
 	if p := c.Context.MaxWindowTokens; p != nil && *p != 0 && *p < 16000 {
 		return fmt.Errorf("context.maxWindowTokens must be 0 (advertised window) or at least 16000, got %d", *p)
+	}
+	if p := c.Context.Profile; p != "" && !slices.Contains(ContextProfiles, p) {
+		return fmt.Errorf("context.profile %q unknown (want %s)", p, strings.Join(ContextProfiles, "|"))
+	}
+	if p := c.Context.TargetTokens; p != nil && *p != 0 && *p < 16000 {
+		return fmt.Errorf("context.targetTokens must be 0 (disabled) or at least 16000, got %d", *p)
 	}
 	if m := c.Context.SummaryModel; m != "" {
 		p, _, err := SplitModel(m)

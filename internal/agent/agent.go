@@ -199,6 +199,18 @@ type Agent struct {
 	now                  func() time.Time
 	summaryCooldownUntil time.Time
 	summaryFails         int
+	// batchesSinceWarmElide counts completed tool batches since the last
+	// planned warm-cache elision (or compaction): the policy's
+	// WarmCooldownBatches gate reads it (§14.2). lastElideSaved carries the
+	// tokens the last elision persisted, for Compaction.PrunedTokens.
+	// Written under mu.
+	batchesSinceWarmElide int
+	lastElideSaved        int
+	// resumed marks a session restored from a stored transcript with prior
+	// turns: its first request has a cold cache even within the TTL.
+	// turnsThisProcess counts completed model turns since process start.
+	resumed          bool
+	turnsThisProcess int
 	// subdirHints delivers nested project instructions once per touched
 	// subdirectory without modifying the cached system prompt.
 	subdirHints *subdirHintTracker
@@ -273,6 +285,7 @@ func New(o Options) (*Agent, error) {
 		a.subdirHints.seedPrior(o.Prior)
 	}
 	a.lastTurnAt = lastPriorTurnAt(o.Prior)
+	a.resumed = len(o.Prior) > 0 && !a.lastTurnAt.IsZero()
 	// One Agent is one session: the "allow for this session" set lives in
 	// this wrapper, so /clear and /resume (a new Agent) start empty and
 	// /mode, /model and /effort keep it. nil in stays nil (-p denies).
@@ -289,6 +302,7 @@ func New(o Options) (*Agent, error) {
 	if err := a.setModel(o.Model, o.Effort); err != nil {
 		return nil, err
 	}
+	a.syncToolCaps()
 	for _, e := range o.Prior {
 		if e.Usage != nil {
 			a.usage = a.usage.Add(*e.Usage)
@@ -660,6 +674,7 @@ func (a *Agent) turn(ctx context.Context, choice llm.ToolChoice) (llm.Response, 
 		}
 	}
 	a.lastTurnAt = a.clock()()
+	a.turnsThisProcess++
 	a.keepaliveSpent = 0
 	a.mu.Unlock()
 	a.emit(TurnEnd{Message: resp.Message, Usage: resp.Usage, Cost: cost, Stop: resp.Stop})
@@ -1065,6 +1080,9 @@ func (a *Agent) run(ctx context.Context, prompt string, o RunOpts) (Outcome, err
 			a.abort(session.AbortedByUser)
 			return Outcome{}, ctx.Err()
 		}
+		a.mu.Lock()
+		a.batchesSinceWarmElide++
+		a.mu.Unlock()
 		if a.opts.Env.MaxRepeat >= tools.RepeatStopAt {
 			a.emit(Warning{fmt.Sprintf("run stopped: the same failing call repeated %d times", a.opts.Env.MaxRepeat)})
 			out, err := a.wrapUp(ctx, stuckText)

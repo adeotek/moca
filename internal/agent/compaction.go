@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -18,8 +19,12 @@ import (
 )
 
 // Compacted reports a completed compaction (§6): the context estimate before
-// and after, for the status line and the TUI's scrollback note.
-type Compacted struct{ TokensBefore, TokensAfter int }
+// and after, for the status line and the TUI's scrollback note. Reason names
+// the trigger when it is not the ordinary trigger (e.g. "target 120k").
+type Compacted struct {
+	TokensBefore, TokensAfter int
+	Reason                    string
+}
 
 func (Compacted) isEvent() {}
 
@@ -68,6 +73,38 @@ func (a *Agent) Budget() compact.Budget {
 	return compact.NewBudget(a.model.ContextWindow, c.MaxWindow(), c.CompactPercent(), c.ReserveTokens, c.KeepRecentTokens)
 }
 
+// Policy is the current model/config context-hygiene strategy (§14.2).
+func (a *Agent) Policy() compact.Policy {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.policyLocked()
+}
+
+// policyLocked resolves the policy; the caller holds a.mu.
+func (a *Agent) policyLocked() compact.Policy {
+	c := a.opts.Config.Context
+	b := a.Budget()
+	pol := compact.ResolvePolicy(c.EffectiveProfile(), b.Effective, a.model.Cost.CacheRead, b.KeepRecent, c.Target())
+	// A soft target at or above the actual trigger could never fire before
+	// compaction already does: it is inactive.
+	if pol.SoftTarget > 0 && pol.SoftTarget >= b.Trigger() {
+		pol.SoftTarget = 0
+	}
+	return pol
+}
+
+// syncToolCaps pushes the policy's window-scaled tool caps into the tool env
+// (§14.2): the compact profile scales read/shell/web/mcp caps down. Called at
+// startup and on every /model or /hard switch.
+func (a *Agent) syncToolCaps() {
+	if a.opts.Env == nil {
+		return
+	}
+	pol := a.Policy()
+	a.opts.Env.MaxResultBytes = pol.MaxToolResultBytes
+	a.opts.Env.ReadDefaultLines = pol.ReadDefaultLines
+}
+
 // liveEntries returns the transcript entries after the latest compaction's
 // first kept entry, as compact entries, plus the previous compaction state.
 func (a *Agent) liveEntries() ([]compact.Entry, compact.Prev) {
@@ -77,12 +114,22 @@ func (a *Agent) liveEntries() ([]compact.Entry, compact.Prev) {
 	var prev compact.Prev
 	start := 0
 	if c, idx := session.LatestCompaction(entries); c != nil {
-		prev = compact.Prev{Summary: c.Summary, Read: c.ReadFiles, Modified: c.ModifiedFiles}
+		st := fromSessionSummaryState(c.SummaryState)
+		if c.SummaryState == nil { // pre-SummaryState compactions: carry their file lists
+			st.ReadFiles, st.ModifiedFiles = c.ReadFiles, c.ModifiedFiles
+		}
+		prev = compact.Prev{Summary: c.Summary, Read: c.ReadFiles, Modified: c.ModifiedFiles, State: st}
 		found := false
-		for i, e := range entries {
-			if e.ID == c.FirstKeptEntryID {
-				start, found = i, true
-				break
+		if c.FirstKeptEntryID == "" {
+			// An --all compaction keeps nothing: the live window starts after
+			// the compaction entry itself (§14.2).
+			start, found = idx+1, true
+		} else {
+			for i, e := range entries {
+				if e.ID == c.FirstKeptEntryID {
+					start, found = i, true
+					break
+				}
 			}
 		}
 		if !found {
@@ -194,10 +241,27 @@ func (a *Agent) summarizer() (compact.Summarizer, int, provider.Model, error) {
 	return fn, capChars, m, nil
 }
 
+// CompactOpts tunes one compaction call (§14.2).
+type CompactOpts struct {
+	// All summarizes the entire live window and keeps nothing: the summary is
+	// the whole rebuilt context.
+	All bool
+	// Focus is a user focus instruction passed to the summarizer.
+	Focus string
+	// Reason names a non-default trigger (e.g. "target 120k"); it rides the
+	// Compacted event so the TUI note says why the compaction happened.
+	Reason string
+}
+
 // Compact is the manual (/compact) and automatic (threshold, overflow) path:
 // it summarizes the live window's older history into a compaction entry and
 // returns ErrNothingToCompact when there is nothing older than keepRecent.
 func (a *Agent) Compact(ctx context.Context) error {
+	return a.CompactWithOptions(ctx, CompactOpts{})
+}
+
+// CompactWithOptions is Compact with the /compact options (§14.2).
+func (a *Agent) CompactWithOptions(ctx context.Context, o CompactOpts) error {
 	// The cache is reset by this compaction anyway: prune superseded and
 	// older completed results (with verified spill pointers) before building
 	// the summary payload, so stale output is not paid for in the summary
@@ -205,13 +269,14 @@ func (a *Agent) Compact(ctx context.Context) error {
 	if err := a.elide(true); err != nil {
 		return err
 	}
+	pruned := a.takeElideSaved()
 	live, prev := a.liveEntries()
 	sum, capChars, cheap, err := a.summarizer()
 	if err != nil {
 		return err
 	}
 	before := a.ContextTokens()
-	r, ok, err := compact.Compact(ctx, live, prev, a.Budget().KeepRecent, capChars, sum)
+	r, ok, err := compact.CompactWith(ctx, live, prev, a.Budget().KeepRecent, capChars, sum, compact.Options{All: o.All, Focus: o.Focus})
 	if err != nil {
 		a.recordFailedCompaction(r.Usage, cheap, err)
 		return fmt.Errorf("compaction failed: %w", err)
@@ -221,21 +286,132 @@ func (a *Agent) Compact(ctx context.Context) error {
 	}
 	u := r.Usage
 	cost := cheap.CostOf(u)
+	after := a.projectedCompactionTokens(r.Summary, r.FirstKept)
+	st := r.State
+	if g, ok := a.Goal(); ok {
+		st.GoalID, st.GoalStatus = g.ID, string(g.Status)
+	}
 	if _, err := a.append(session.Entry{Type: session.TypeCompaction, Usage: &u, Cost: cost, Compaction: &session.Compaction{
-		Summary: r.Summary, FirstKeptEntryID: r.FirstKept, TokensBefore: before, Usage: u,
-		ReadFiles: r.Read, ModifiedFiles: r.Modified}}); err != nil {
+		Summary: r.Summary, FirstKeptEntryID: r.FirstKept, TokensBefore: before, TokensAfter: after, Usage: u,
+		ReadFiles: r.Read, ModifiedFiles: r.Modified, SummaryState: toSessionSummaryState(st),
+		PrunedTokens: pruned, SummaryTokens: compact.Tokens(len(r.Summary))}}); err != nil {
 		return err
 	}
+	a.markPriorThinkingStrip()
 	// The summary's own usage counts towards session totals (the entry above
 	// restores them on resume). The estimate anchor is dropped: the rebuilt
 	// request differs from everything the anchor measured.
 	a.mu.Lock()
 	a.usage, a.cost = a.usage.Add(u), a.cost+cost
 	a.anchorValid = false
+	a.batchesSinceWarmElide = 0
 	a.mu.Unlock()
 	a.summaryFails, a.summaryCooldownUntil = 0, time.Time{}
-	a.emit(Compacted{TokensBefore: before, TokensAfter: a.ContextTokens()})
+	a.emit(Compacted{TokensBefore: before, TokensAfter: after, Reason: o.Reason})
 	return nil
+}
+
+// takeElideSaved returns and resets the tokens elided/folded since the last
+// compaction (Compaction.PrunedTokens telemetry).
+func (a *Agent) takeElideSaved() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	n := a.lastElideSaved
+	a.lastElideSaved = 0
+	return n
+}
+
+// projectedCompactionTokens estimates the next request after a compaction
+// with this summary and kept boundary would be appended, using the same
+// chars-per-token math as ContextTokens (§6).
+func (a *Agent) projectedCompactionTokens(summary, firstKept string) int {
+	a.mu.Lock()
+	entries := append([]session.Entry(nil), a.entries...)
+	cpt := a.charsPerToken
+	qual := a.model.Qualified()
+	a.mu.Unlock()
+	if cpt <= 0 {
+		cpt = 4
+	}
+	probe := append(entries, session.Entry{ID: "\x00compaction-probe", Type: session.TypeCompaction,
+		Compaction: &session.Compaction{Summary: summary, FirstKeptEntryID: firstKept}})
+	msgs := session.MessagesRequest(probe, nil, a.model.KeepsTailThinking())
+	return compact.TokensAt(compact.RequestChars(a.opts.System, a.opts.Tools.Specs(), TransformHistory(msgs, qual)), cpt)
+}
+
+// markPriorThinkingStrip persists the StripThinkingBeforeID boundary after a
+// compaction on a non-HistoryBound ReplayReasoning route (§14.2): completed
+// turns before the active user message drop their reasoning_content, while the
+// active tool-call chain keeps its own. The marker is one append-only elision
+// entry, so later warm requests stay byte-identical.
+func (a *Agent) markPriorThinkingStrip() {
+	if !a.model.ReplayReasoning || a.model.HistoryBound() {
+		return
+	}
+	a.mu.Lock()
+	entries := append([]session.Entry(nil), a.entries...)
+	a.mu.Unlock()
+	start := liveWindowStart(entries)
+	if id := lastUserEntryID(entries, start); id != "" {
+		if _, err := a.append(session.Entry{Type: session.TypeElision, Elision: &session.Elision{StripThinkingBeforeID: id}}); err != nil {
+			a.logger().Debug("thinking-strip marker not persisted", "err", err)
+		}
+	}
+}
+
+// autoCompact runs one automatic compaction with the shared failure handling:
+// a success clears the failure cooldown, an unavailable summarizer warns, an
+// internal failure arms the escalating cooldown and falls back deterministically
+// (M-3), and a cancelled context surfaces the cancellation.
+func (a *Agent) autoCompact(ctx context.Context, o CompactOpts) error {
+	if !a.summaryCooldownUntil.IsZero() && a.clock()().Before(a.summaryCooldownUntil) {
+		slog.Debug("auto-compaction skipped: summary cooldown active", "until", a.summaryCooldownUntil)
+		return nil
+	}
+	err := a.CompactWithOptions(ctx, o)
+	switch {
+	case err == nil, errors.Is(err, ErrNothingToCompact):
+		a.summaryFails, a.summaryCooldownUntil = 0, time.Time{}
+	case summarizerUnavailable(err):
+		a.emit(Warning{Text: "auto-compaction skipped: " + err.Error()})
+	// Only the run's own context ending aborts the turn. An internal
+	// timeout inside Compact (an OAuth refresh's 30 s budget, a
+	// per-request client deadline) is a summarizer failure: arm the
+	// cooldown and fall back deterministically instead (M-3).
+	case ctx.Err() != nil:
+		return err
+	default:
+		a.armSummaryCooldown()
+		a.emit(Warning{Text: "auto-compaction failed (falling back if needed): " + err.Error()})
+	}
+	return nil
+}
+
+// foldAndPruneToTarget is the SoftTarget escalation's deterministic step
+// (§3.4): fold completed turns, then force the stale/aged prune, until the
+// estimate drops below the target or nothing more is eligible.
+func (a *Agent) foldAndPruneToTarget(pol compact.Policy) {
+	if a.model.HistoryBound() {
+		return
+	}
+	_, _, _ = a.foldTurns(1, 0, false, true)
+	if a.ContextTokens() > pol.SoftTarget {
+		_ = a.elide(true)
+	}
+}
+
+// fmtTokensShort renders a token count the way the status bar's target
+// segment does (120000 -> "120k") for the Compacted reason.
+func fmtTokensShort(n int) string {
+	switch {
+	case n >= 1_000_000 && n%1_000_000 == 0:
+		return strconv.Itoa(n/1_000_000) + "M"
+	case n >= 1000 && n%1000 == 0:
+		return strconv.Itoa(n/1000) + "k"
+	case n >= 1000:
+		return strconv.Itoa((n+500)/1000) + "k"
+	}
+	return strconv.Itoa(n)
 }
 
 // recordFailedCompaction books the tokens a failed summary spent (e.g. the
@@ -273,31 +449,31 @@ func (a *Agent) prepareRequest(ctx context.Context, allowCompact bool) error {
 		return err
 	}
 	est := a.ContextTokens()
+	// SoftTarget escalation (§3.4): below the compaction trigger but above the
+	// balanced profile's target, reduce deterministically first (fold + force
+	// prune) and compact with a reason only if that cannot reach the target.
+	// HistoryBound routes skip the in-place step and compact directly.
+	pol := a.Policy()
+	if pol.SoftTarget > 0 && est > pol.SoftTarget && !b.Over(est) {
+		if !a.model.HistoryBound() {
+			a.foldAndPruneToTarget(pol)
+			est = a.ContextTokens()
+		}
+		if est > pol.SoftTarget && allowCompact {
+			if err := a.autoCompact(ctx, CompactOpts{Reason: fmt.Sprintf("target %s", fmtTokensShort(pol.SoftTarget))}); err != nil {
+				return err
+			}
+			est = a.ContextTokens()
+		}
+	}
 	if !b.Over(est) {
 		return a.prepareOutput(est, b)
 	}
 	if allowCompact {
-		if !a.summaryCooldownUntil.IsZero() && a.clock()().Before(a.summaryCooldownUntil) {
-			slog.Debug("auto-compaction skipped: summary cooldown active", "until", a.summaryCooldownUntil)
-		} else {
-			err := a.Compact(ctx)
-			switch {
-			case err == nil, errors.Is(err, ErrNothingToCompact):
-				a.summaryFails, a.summaryCooldownUntil = 0, time.Time{}
-			case summarizerUnavailable(err):
-				a.emit(Warning{Text: "auto-compaction skipped: " + err.Error()})
-			// Only the run's own context ending aborts the turn. An internal
-			// timeout inside Compact (an OAuth refresh's 30 s budget, a
-			// per-request client deadline) is a summarizer failure: arm the
-			// cooldown and fall back deterministically instead (M-3).
-			case ctx.Err() != nil:
-				return err
-			default:
-				a.armSummaryCooldown()
-				a.emit(Warning{Text: "auto-compaction failed (falling back if needed): " + err.Error()})
-			}
-			est = a.ContextTokens()
+		if err := a.autoCompact(ctx, CompactOpts{}); err != nil {
+			return err
 		}
+		est = a.ContextTokens()
 	}
 	if est > b.Ceiling() {
 		// No summarizer (or no useful summary) left the request over the hard
@@ -473,6 +649,10 @@ func spillPath(note string) string {
 // with a bounded, model-free recap. It is used only when a summary is
 // unavailable or did not get the request under the hard ceiling.
 func (a *Agent) compactDeterministic() error {
+	if err := a.elide(true); err != nil {
+		return err
+	}
+	pruned := a.takeElideSaved()
 	live, prev := a.liveEntries()
 	cut, _, ok := compact.FindCut(live, a.Budget().KeepRecent)
 	if !ok {
@@ -497,6 +677,11 @@ func (a *Agent) compactDeterministic() error {
 			break
 		}
 	}
+	st := compact.BuildState(live[:cut], prev.State)
+	if g, ok := a.Goal(); ok {
+		st.GoalID, st.GoalStatus = g.ID, string(g.Status)
+	}
+	recap += "\n\n" + compact.FormatState(st)
 	recap += fmt.Sprintf("\n[deterministic recap: %d entries replaced; exact detail may be recovered from the session transcript]", cut)
 	span := 0
 	for _, e := range live[:cut] {
@@ -510,20 +695,69 @@ func (a *Agent) compactDeterministic() error {
 		// do not persist a compaction that cannot help.
 		return ErrNothingToCompact
 	}
-	read, mod := compact.TrackFiles(live[:cut], prev.Read, prev.Modified)
+	after := a.projectedCompactionTokens(recap, live[cut].ID)
 	if _, err := a.append(session.Entry{Type: session.TypeCompaction, Compaction: &session.Compaction{
-		Summary: recap, FirstKeptEntryID: live[cut].ID, TokensBefore: before, ReadFiles: read, ModifiedFiles: mod, Fallback: true,
+		Summary: recap, FirstKeptEntryID: live[cut].ID, TokensBefore: before, TokensAfter: after,
+		ReadFiles: st.ReadFiles, ModifiedFiles: st.ModifiedFiles, SummaryState: toSessionSummaryState(st),
+		PrunedTokens: pruned, SummaryTokens: recapTokens, Fallback: true,
 	}}); err != nil {
 		return err
 	}
 	a.mu.Lock()
 	a.anchorValid = false
 	a.mu.Unlock()
-	if err := a.elide(true); err != nil {
-		return err
-	}
 	a.emit(Compacted{TokensBefore: before, TokensAfter: a.ContextTokens()})
 	return nil
+}
+
+// toSessionSummaryState converts compact.State to the session wire shape (§14.2).
+func toSessionSummaryState(st compact.State) *session.SummaryState {
+	out := &session.SummaryState{
+		GoalID: st.GoalID, GoalStatus: st.GoalStatus,
+		ReadFiles: st.ReadFiles, ModifiedFiles: st.ModifiedFiles,
+		Decisions: st.Decisions, Omitted: st.Omitted,
+		Artifacts: st.Artifacts,
+	}
+	for _, c := range st.Constraints {
+		out.Constraints = append(out.Constraints, session.ConstraintRef{EntryID: c.EntryID, Tokens: c.Tokens})
+	}
+	for _, r := range st.Reads {
+		out.Reads = append(out.Reads, session.ReadWindow{Path: r.Path, Offset: r.Offset, Limit: r.Limit})
+	}
+	for _, c := range st.Commands {
+		out.Commands = append(out.Commands, session.CommandState{Command: c.Command, Exit: c.Exit, Verified: c.Verified})
+	}
+	for _, e := range st.Errors {
+		out.Errors = append(out.Errors, session.ErrorState{Tool: e.Tool, Text: e.Text, Artifact: e.Artifact})
+	}
+	return out
+}
+
+// fromSessionSummaryState converts the persisted state back for the next
+// compaction so facts never decay across chained compactions (§14.2).
+func fromSessionSummaryState(st *session.SummaryState) compact.State {
+	if st == nil {
+		return compact.State{}
+	}
+	out := compact.State{
+		GoalID: st.GoalID, GoalStatus: st.GoalStatus,
+		ReadFiles: st.ReadFiles, ModifiedFiles: st.ModifiedFiles,
+		Decisions: st.Decisions, Omitted: st.Omitted,
+		Artifacts: st.Artifacts,
+	}
+	for _, c := range st.Constraints {
+		out.Constraints = append(out.Constraints, compact.ConstraintRef{EntryID: c.EntryID, Tokens: c.Tokens})
+	}
+	for _, r := range st.Reads {
+		out.Reads = append(out.Reads, compact.ReadWindow{Path: r.Path, Offset: r.Offset, Limit: r.Limit})
+	}
+	for _, c := range st.Commands {
+		out.Commands = append(out.Commands, compact.CommandState{Command: c.Command, Exit: c.Exit, Verified: c.Verified})
+	}
+	for _, e := range st.Errors {
+		out.Errors = append(out.Errors, compact.ErrorState{Tool: e.Tool, Text: e.Text, Artifact: e.Artifact})
+	}
+	return out
 }
 
 // headRunes returns at most n runes of s, never splitting a UTF-8 sequence.

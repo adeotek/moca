@@ -29,16 +29,28 @@ const currentTurnNote = "This is the beginning of the CURRENT turn, still in pro
 type Summarizer func(ctx context.Context, system, user string) (string, llm.Usage, error)
 
 // Prev is the previous compaction's state; a repeated compaction updates its
-// summary instead of restarting from scratch.
+// summary instead of restarting from scratch. State is the carried
+// deterministic session state (BuildState merges the new span onto it).
 type Prev struct {
 	Summary        string
 	Read, Modified []string
+	State          State
 }
 
 type Result struct {
 	Summary, FirstKept string
 	Usage              llm.Usage
 	Read, Modified     []string
+	State              State
+}
+
+// Options tunes one compaction call (§14.2).
+type Options struct {
+	// All summarizes the entire live window and keeps nothing: the summary
+	// is the whole rebuilt context (FirstKept is empty).
+	All bool
+	// Focus is a user focus instruction appended to the summarizer payload.
+	Focus string
 }
 
 // Compact summarizes the part of es before the cut point. ok=false means
@@ -48,9 +60,29 @@ type Result struct {
 // inside a turn produces two summaries (prior history + the turn prefix)
 // merged into one.
 func Compact(ctx context.Context, es []Entry, prev Prev, keepRecent, inputCapChars int, sum Summarizer) (Result, bool, error) {
-	cut, turnStart, ok := FindCut(es, keepRecent)
+	return CompactWith(ctx, es, prev, keepRecent, inputCapChars, sum, Options{})
+}
+
+// CompactWith is Compact with the /compact options: All summarizes the whole
+// window (cut = len(es), FirstKept = ""), Focus appends the user's focus
+// instruction to every summarizer payload.
+func CompactWith(ctx context.Context, es []Entry, prev Prev, keepRecent, inputCapChars int, sum Summarizer, o Options) (Result, bool, error) {
+	var cut, turnStart int
+	var ok bool
+	if o.All {
+		if len(es) == 0 {
+			return Result{}, false, nil
+		}
+		cut, turnStart, ok = len(es), -1, true
+	} else {
+		cut, turnStart, ok = FindCut(es, keepRecent)
+	}
 	if !ok {
 		return Result{}, false, nil
+	}
+	focusBlock := ""
+	if o.Focus != "" {
+		focusBlock = "Focus instructions from the user: " + o.Focus + "\n\n"
 	}
 	prevBlock := ""
 	if prev.Summary != "" {
@@ -60,8 +92,8 @@ func Compact(ctx context.Context, es []Entry, prev Prev, keepRecent, inputCapCha
 	call := func(prefix, span string) (string, error) {
 		// Keep the previous summary out of the capped span: the span may be
 		// shortened, but cumulative memory is not the thing to drop.
-		room := max(0, inputCapChars-len(prefix))
-		s, u, err := sum(ctx, SummarySystem, prefix+CapChars(span, room))
+		room := max(0, inputCapChars-len(prefix)-len(focusBlock))
+		s, u, err := sum(ctx, SummarySystem, prefix+CapChars(span, room)+focusBlock)
 		usage = usage.Add(u)
 		return strings.TrimSpace(s), err
 	}
@@ -84,8 +116,19 @@ func Compact(ctx context.Context, es []Entry, prev Prev, keepRecent, inputCapCha
 	if err != nil {
 		return Result{Usage: usage}, false, err
 	}
-	read, mod := TrackFiles(es[:cut], prev.Read, prev.Modified)
-	summary += "\n\n<read-files>\n" + strings.Join(read, "\n") + "\n</read-files>\n<modified-files>\n" +
-		strings.Join(mod, "\n") + "\n</modified-files>"
-	return Result{Summary: summary, FirstKept: es[cut].ID, Usage: usage, Read: read, Modified: mod}, true, nil
+	prevState := prev.State
+	if len(prevState.ReadFiles) == 0 && len(prev.Read) > 0 {
+		prevState.ReadFiles = prev.Read
+	}
+	if len(prevState.ModifiedFiles) == 0 && len(prev.Modified) > 0 {
+		prevState.ModifiedFiles = prev.Modified
+	}
+	st := BuildState(es[:cut], prevState)
+	read, mod := st.ReadFiles, st.ModifiedFiles
+	summary = strings.TrimSpace(summary) + "\n\n" + FormatState(st)
+	firstKept := ""
+	if cut < len(es) {
+		firstKept = es[cut].ID
+	}
+	return Result{Summary: summary, FirstKept: firstKept, Usage: usage, Read: read, Modified: mod, State: st}, true, nil
 }

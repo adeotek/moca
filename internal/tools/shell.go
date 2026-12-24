@@ -12,6 +12,9 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
+
+	"mvdan.cc/sh/v3/syntax"
 
 	"github.com/adeotek/moca/internal/llm"
 )
@@ -389,14 +392,21 @@ func (shellTool) run(ctx context.Context, env *Env, input json.RawMessage, befor
 		// failed cp leaves the refusal in place.
 		env.markCopied(copies...)
 	}
-	body := Truncate(out.Output, shellMaxOutput)
+	cap := env.ResultCap(shellMaxOutput)
+	body := Truncate(out.Output, cap)
+	if len(out.Output) > cap {
+		if note, _ := Spill(env, "shell", out.Output); note != "" {
+			body += "\n" + note + "\n"
+		}
+	}
+	// Clean-pass noisy-runner compression (§10): a passing build/install/test
+	// run's verbose output is mostly noise; keep a head + tail and a spill
+	// pointer when the full pre-truncation output passed every guard.
+	if comp, ok := compressNoisyRunner(env, a.Command, out.Output, out.ExitCode, out.TimedOut); ok {
+		body = comp
+	}
 	if body != "" && !strings.HasSuffix(body, "\n") {
 		body += "\n"
-	}
-	if len(out.Output) > shellMaxOutput {
-		if note, _ := Spill(env, "shell", out.Output); note != "" {
-			body += note + "\n"
-		}
 	}
 	status := fmt.Sprintf("[exit %d]", out.ExitCode)
 	if out.TimedOut {
@@ -443,6 +453,200 @@ func (shellTool) run(ctx context.Context, env *Env, input json.RawMessage, befor
 	rep.Result = Result{Content: body + status, IsError: out.ExitCode != 0 || out.TimedOut,
 		Summary: fmt.Sprintf("%s %s", short, status), Detail: Truncate(out.Output, shellDetailMax)}
 	return rep
+}
+
+// noisyRunnerCap is the clean-pass compression threshold: output above it from
+// a passing noisy runner collapses to a head + tail + spill pointer (§10).
+const (
+	noisyRunnerCap  = 4_000
+	noisyRunnerHead = 500
+	noisyRunnerTail = 3_500
+)
+
+// noisyBuildCmds are the build/install/test runner prefixes whose passing
+// output is noisy enough to compress (the test runners come from testRunners).
+var noisyBuildCmds = []string{
+	"go build", "go vet", "cargo build", "cargo check", "npm install", "npm ci",
+	"pnpm install", "yarn install", "pip install", "uv sync", "make",
+	"docker build", "mvn", "gradle",
+}
+
+// compressNoisyRunner compresses a passing noisy runner's output to a 500-byte
+// head + 3,500-byte tail on rune boundaries with a spill pointer (§10). It
+// fails safe (returns false) on any failure signal: non-zero exit, timeout, a
+// failing test run, an error marker in the full output, an unparseable/unknown
+// final command, an rtk-prefixed command (already compressed) or no spill.
+func compressNoisyRunner(env *Env, command, output string, exit int, timedOut bool) (string, bool) {
+	if exit != 0 || timedOut || len(output) <= noisyRunnerCap {
+		return "", false
+	}
+	if testRunFailed(command, output, exit, timedOut) {
+		return "", false
+	}
+	if strings.Contains(output, "\nFAIL") || strings.Contains(output, "panic:") ||
+		strings.Contains(output, "ERROR:") || strings.Contains(output, "error[E") {
+		return "", false
+	}
+	if !isNoisyRunnerFinalCmd(command) {
+		return "", false
+	}
+	note, err := Spill(env, "shell", output)
+	if err != nil || note == "" {
+		return "", false
+	}
+	path := spillPathOf(note)
+	if path == "" {
+		return "", false
+	}
+	head := prefixRunesBytes(output, noisyRunnerHead)
+	tail := suffixRunesBytes(output, noisyRunnerTail)
+	if len(head)+len(tail) >= len(output) {
+		return "", false
+	}
+	omitted := len(output) - len(head) - len(tail)
+	return head + fmt.Sprintf("\n[… %d bytes of passing command output omitted; full output saved to %s …]\n", omitted, path) + tail, true
+}
+
+// spillPathOf extracts the saved file path from a tools.Spill note.
+func spillPathOf(note string) string {
+	const marker = "saved to "
+	i := strings.Index(note, marker)
+	if i < 0 {
+		return ""
+	}
+	p := note[i+len(marker):]
+	if j := strings.Index(p, " — "); j >= 0 {
+		p = p[:j]
+	}
+	return strings.TrimSpace(p)
+}
+
+func prefixRunesBytes(s string, n int) string {
+	if n >= len(s) {
+		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
+}
+
+func suffixRunesBytes(s string, n int) string {
+	if n >= len(s) {
+		return s
+	}
+	i := len(s) - n
+	for i < len(s) && !utf8.RuneStart(s[i]) {
+		i++
+	}
+	return s[i:]
+}
+
+// isNoisyRunnerFinalCmd reports whether the command's LAST simple command is a
+// noisy runner (a test runner or a known build/install command), unwrapping
+// pipelines and &&/|| to their right-hand side and env/time/nice/timeout/
+// command wrappers. A parse error or any dynamic word fails closed (false);
+// an rtk-prefixed command is already compressed by rtk and returns false.
+func isNoisyRunnerFinalCmd(command string) bool {
+	f, err := syntax.NewParser().Parse(strings.NewReader(command), "")
+	if err != nil || len(f.Stmts) == 0 {
+		return false
+	}
+	call := finalCallExpr(f.Stmts[len(f.Stmts)-1])
+	if call == nil || len(call.Args) == 0 {
+		return false
+	}
+	words := make([]string, 0, len(call.Args))
+	for _, w := range call.Args {
+		gw := guardWordOf(w)
+		if !gw.literal {
+			return false
+		}
+		words = append(words, gw.lit)
+	}
+	// Skip leading wrappers with their options/values.
+	for len(words) > 0 {
+		switch words[0] {
+		case "env":
+			words = words[1:]
+			for len(words) > 0 && (strings.HasPrefix(words[0], "-") || strings.Contains(words[0], "=")) {
+				words = words[1:]
+			}
+		case "time":
+			words = words[1:]
+			for len(words) > 0 && strings.HasPrefix(words[0], "-") {
+				words = words[1:]
+			}
+		case "nice":
+			words = words[1:]
+			if len(words) >= 2 && words[0] == "-n" {
+				words = words[2:]
+			} else {
+				for len(words) > 0 && strings.HasPrefix(words[0], "-") {
+					words = words[1:]
+				}
+			}
+		case "timeout":
+			words = words[1:]
+			for len(words) > 0 && strings.HasPrefix(words[0], "-") {
+				if words[0] == "-k" || words[0] == "-s" {
+					if len(words) >= 2 {
+						words = words[2:]
+						continue
+					}
+					return false
+				}
+				words = words[1:]
+			}
+			if len(words) == 0 {
+				return false
+			}
+			words = words[1:] // the duration
+		case "command":
+			words = words[1:]
+			for len(words) > 0 && strings.HasPrefix(words[0], "-") {
+				words = words[1:]
+			}
+		default:
+			goto done
+		}
+	}
+done:
+	if len(words) == 0 || filepath.Base(words[0]) == "rtk" {
+		return false
+	}
+	joined := strings.ToLower(strings.Join(words, " "))
+	for _, r := range testRunners {
+		if r == "rtk test" {
+			continue
+		}
+		if joined == r || strings.HasPrefix(joined, r+" ") {
+			return true
+		}
+	}
+	for _, pat := range noisyBuildCmds {
+		if joined == pat || strings.HasPrefix(joined, pat+" ") {
+			return true
+		}
+	}
+	return false
+}
+
+// finalCallExpr returns the last simple command of a statement, following
+// pipelines and &&/|| to their right-hand side and unwrapping a time clause.
+func finalCallExpr(st *syntax.Stmt) *syntax.CallExpr {
+	if st == nil {
+		return nil
+	}
+	switch c := st.Cmd.(type) {
+	case *syntax.CallExpr:
+		return c
+	case *syntax.BinaryCmd:
+		return finalCallExpr(c.Y)
+	case *syntax.TimeClause:
+		return finalCallExpr(c.Stmt)
+	}
+	return nil
 }
 
 // testRunners identify a test run from its command line (case-insensitive).

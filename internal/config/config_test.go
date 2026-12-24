@@ -825,3 +825,34 @@ func TestConfigL18Fixes(t *testing.T) {
 		t.Fatalf("ollama provider not opted in by permissions.auto.model: %+v", parsedAuto.Providers)
 	}
 }
+
+func TestContextProfileAndTarget(t *testing.T) {
+	var zero Config
+	if zero.Context.EffectiveProfile() != "auto" || zero.Context.Target() != 120_000 {
+		t.Fatalf("defaults: profile=%q target=%d", zero.Context.EffectiveProfile(), zero.Context.Target())
+	}
+	for _, p := range []string{"auto", "compact", "balanced", "full"} {
+		c, err := Parse([]byte(`{"context":{"profile":"` + p + `"}}`))
+		if err != nil || c.Context.EffectiveProfile() != p {
+			t.Fatalf("profile %q: err=%v got %q", p, err, c.Context.EffectiveProfile())
+		}
+	}
+	for _, tc := range []struct {
+		in   string
+		want int
+	}{{`{"context":{"targetTokens":0}}`, 0}, {`{"context":{"targetTokens":16000}}`, 16000}, {`{"context":{"targetTokens":120000}}`, 120000}} {
+		c, err := Parse([]byte(tc.in))
+		if err != nil || c.Context.Target() != tc.want {
+			t.Fatalf("%s: err=%v target=%d want %d", tc.in, err, c.Context.Target(), tc.want)
+		}
+	}
+	for _, tc := range []struct{ in, want string }{
+		{`{"context":{"profile":"invalid"}}`, "context.profile"},
+		{`{"context":{"targetTokens":-1}}`, "targetTokens"},
+		{`{"context":{"targetTokens":8000}}`, "targetTokens"},
+	} {
+		if _, err := Parse([]byte(tc.in)); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: err=%v want containing %q", tc.in, err, tc.want)
+		}
+	}
+}

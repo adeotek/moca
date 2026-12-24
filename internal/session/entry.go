@@ -150,6 +150,13 @@ type Elision struct {
 	IDs    []string          `json:"ids"`    // tool_result entry ids
 	Tokens int               `json:"tokens"` // estimated tokens saved
 	Stubs  map[string]string `json:"stubs,omitempty"`
+	// StripThinkingBeforeID is a request-rebuild boundary (§14.2): assistant
+	// messages strictly before that entry drop their thinking blocks. Written
+	// once on a cold-cache fold or compaction of a ReplayReasoning route so
+	// completed turns replay no stale reasoning while the active tool-call
+	// chain keeps its own (append-only: the marker persists, so later warm
+	// requests stay byte-identical).
+	StripThinkingBeforeID string `json:"stripThinkingBeforeId,omitempty"`
 }
 
 type ModelChange struct {

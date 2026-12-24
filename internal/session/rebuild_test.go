@@ -216,3 +216,18 @@ func TestApplyTrimClampsNegativeBounds(t *testing.T) {
 		t.Fatalf("ApplyTrim negative tail = %q, want %q", got3, "hello\n[cut]\n")
 	}
 }
+
+// An --all compaction keeps no boundary: the request starts after the
+// compaction entry itself with just the summary, and nothing old leaks back.
+func TestMessagesAllCompactionEmptyBoundary(t *testing.T) {
+	es := []Entry{
+		{ID: "u1", Type: TypeMessage, Message: txt(llm.RoleUser, "old")},
+		{ID: "a1", Type: TypeMessage, Message: txt(llm.RoleAssistant, "old answer")},
+		{ID: "cp", Type: TypeCompaction, Compaction: &Compaction{Summary: "S"}},
+		{ID: "u2", Type: TypeMessage, Message: txt(llm.RoleUser, "new")},
+	}
+	m := Messages(es)
+	if len(m) != 1 || m[0].Content[0].Text != "[Summary of earlier conversation]\nS" || m[0].Content[1].Text != "new" {
+		t.Fatalf("--all rebuild: %+v", m)
+	}
+}
