@@ -7,6 +7,8 @@ import (
 	"strings"
 
 	"github.com/adeotek/moca/internal/agent"
+	"github.com/adeotek/moca/internal/compact"
+	"github.com/adeotek/moca/internal/config"
 	"github.com/adeotek/moca/internal/llm"
 	"github.com/adeotek/moca/internal/provider"
 )
@@ -82,7 +84,74 @@ func (s *session) buildConfigOptions() []ConfigOption {
 	if e := effortOption(s.agent.Model(), s.agent.Effort()); e != nil {
 		opts = append(opts, *e)
 	}
+	opts = append(opts, s.contextProfileOption())
 	return opts
+}
+
+// fmtWindowACP renders a token count for the config-option text: 120000 →
+// "120k", 1000000 → "1M".
+func fmtWindowACP(n int) string {
+	switch {
+	case n <= 0:
+		return "0"
+	case n >= 1_000_000 && n%1_000_000 == 0:
+		return fmt.Sprintf("%dM", n/1_000_000)
+	case n >= 1_000_000:
+		return fmt.Sprintf("%.1fM", float64(n)/1_000_000)
+	case n >= 1000 && n%1000 == 0:
+		return fmt.Sprintf("%dk", n/1000)
+	case n%1024 == 0:
+		return fmt.Sprintf("%dk", n/1024)
+	case n >= 1000:
+		return fmt.Sprintf("%dk", (n+500)/1000)
+	}
+	return fmt.Sprintf("%d", n)
+}
+
+// profileSummary renders a resolved profile and its soft target or effective
+// window for the context_profile option description:
+// "balanced · 120k target" / "compact · 32k window" / "full · 1M window".
+func profileSummary(pol compact.Policy, st agent.Status) string {
+	switch pol.Name {
+	case "balanced":
+		if pol.SoftTarget > 0 {
+			return "balanced · " + fmtWindowACP(pol.SoftTarget) + " target"
+		}
+		return "balanced · " + fmtWindowACP(st.EffectiveWindow) + " window"
+	case "compact":
+		return "compact · " + fmtWindowACP(st.EffectiveWindow) + " window"
+	default:
+		return "full · " + fmtWindowACP(st.EffectiveWindow) + " window"
+	}
+}
+
+// contextProfileOption is the "context_profile" select (v0.9.7, §9.5): the
+// resolved context-hygiene strategy and its active soft target, reported in
+// the description so the editor shows what the model/window combination
+// actually runs. The Auto option names what `auto` currently resolves to.
+func (s *session) contextProfileOption() ConfigOption {
+	cur := s.agent.ContextProfile()
+	pol := s.agent.Policy()
+	st := s.agent.Status()
+	desc := "Active: " + profileSummary(pol, st)
+	if pol.SoftTarget > 0 {
+		desc += " (sweep → fold → compact)"
+	}
+	o := ConfigOption{ID: "context_profile", Name: "Context", Category: "model_config", Type: "select",
+		Description: desc, CurrentValue: cur}
+	autoPol := s.agent.AutoPolicy()
+	balancePol := s.agent.PolicyFor("balanced")
+	balancedDesc := "Planned sweeps, cold-cache folding, and soft target"
+	if balancePol.SoftTarget > 0 {
+		balancedDesc += " (" + fmtWindowACP(balancePol.SoftTarget) + " target)"
+	}
+	o.Options = append(o.Options,
+		ConfigOptionValue{Value: "auto", Name: "Auto", Description: "Auto — " + profileSummary(autoPol, st)},
+		ConfigOptionValue{Value: "compact", Name: "Compact", Description: "Tight caps and eager folding for small/local windows"},
+		ConfigOptionValue{Value: "balanced", Name: "Balanced", Description: balancedDesc},
+		ConfigOptionValue{Value: "full", Name: "Full", Description: "Keep history verbatim until 75% window compaction"},
+	)
+	return o
 }
 
 // modeOption is the "mode" config option: the permission modes and the plan
@@ -240,6 +309,13 @@ func (srv *Server) setConfigOption(params json.RawMessage) (any, error) {
 			}
 			_, err := s.agent.SetEffort(llm.Effort(value))
 			return err
+		}
+	case "context_profile":
+		apply = func() error {
+			if !slices.Contains(config.ContextProfiles, value) {
+				return fmt.Errorf("context profile %q is not one of %s", value, strings.Join(config.ContextProfiles, ", "))
+			}
+			return s.agent.SetContextProfile(value)
 		}
 	default:
 		return nil, invalidParams("unknown config option %q", req.ConfigID)

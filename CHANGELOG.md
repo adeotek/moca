@@ -1,5 +1,141 @@
 # Changelog
 
+## v0.9.7 (2026-12-24)
+
+### Context optimization
+
+- **Policy-driven context hygiene (`context.profile` & `context.targetTokens`)** (`internal/compact/policy.go`,
+  `internal/config/`): `context.profile` (`auto` | `compact` | `balanced` | `full`, default `auto`)
+  selects a resolved `compact.Policy` from the effective window, model cache-read price,
+  `keepRecentTokens`, `context.targetTokens` (default `120000`, `0` disables, nonzero ≥ `16000`),
+  and the budget's actual compaction trigger (`context.compactAtPercent`). `auto` picks `compact`
+  for effective windows ≤ 64K or unpriced windows ≤ 128K, and `balanced` otherwise; `full`
+  preserves pre-v0.9.7 behavior verbatim.
+- **Small-window scaling and oversized-instruction trim** (`internal/agent/`, `internal/tools/`):
+  `compact` scales `Env.MaxResultBytes` (`min(50000, max(4096, W/2))`) and the default `read`
+  window (200 lines; 150 at ≤ 32K) at start and on `/model`/`/hard` switches, trims oversized
+  instruction files, lowers elision floors/half-lives and latest-path LRU (3), and automatically
+  folds Turn N-2 and older.
+- **Soft working-set target and planned warm sweeps** (`internal/agent/compaction.go`,
+  `internal/agent/elision.go`, `internal/tui/status.go`): `balanced` adds a soft working-set
+  target (`tgt` segment in the TUI status bar, outliving `in/out` on narrow terminals and driving
+  `%`/pressure coloring while active), planned warm sweeps (5-batch cooldown; cold-cache bypass
+  for idle/resumed sessions; unforced gate sums stale + aged savings), latest-path LRU 8,
+  cold-cache and `/goal` round-boundary folding, and `SoftTarget` escalation
+  (`sweep → fold → compact`, annotating the compaction reason e.g. `target 120k`; `HistoryBound`
+  routes compact directly).
+- **Deterministic Turn Folding and `/fold`** (`internal/agent/fold.go`, `internal/tui/`):
+  collapses completed earlier turns' intermediate tool results to spill-pointer stubs in a
+  persisted `elision` entry at $0 while keeping prompts, final replies, errors and the newest edit
+  diff per path. Turns with open tool calls are never folded, and host nudges do not split turns.
+  `HistoryBound` (adaptive-thinking) routes refuse in-place elision and folding with
+  `ErrFoldHistoryBound` (pointing to `/compact`). Clean-boundary folds and compactions on
+  `ReplayReasoning` routes persist `stripThinkingBeforeId` / `stripThinkingUpToSelf` so completed
+  turns stop replaying `reasoning_content` while the active tool-call chain keeps its own.
+- **Enhanced `/compact [--all] [focus]`** (`internal/agent/compaction.go`, `internal/session/rebuild.go`):
+  `--all` summarizes the whole live window with no kept boundary (rebuild, `liveEntries`, and
+  oversized-prompt trimming all start after the compaction entry); remaining text is passed as the
+  summarizer's focus instruction.
+- **Clean-pass noisy-runner shell compression** (`internal/tools/shell.go`): passing exit-0 runs
+  of noisy test/build/install runners (excluding `rtk`-prefixed commands) over 4 000 bytes
+  collapse before the generic spill to a 500-byte head + spill pointer + 3 500-byte tail (notice
+  length counted in the cap and savings math, earlier statements restricted to setup commands;
+  scaled to `Env.ResultCap`; suppressed on `FAIL`, `panic:`, `ERROR:`, or `error[E` signals),
+  while the TUI detail keeps the untruncated capture.
+- **Deterministic `SummaryState` and compaction telemetry** (`internal/compact/state.go`,
+  `internal/session/entry.go`): LLM and deterministic compactions persist `SummaryState` (read and
+  modified files, latest read windows, verified command states, unresolved errors, spill artifacts,
+  and active/paused goal) rendered as a `<session-state>` block carried across chained compactions,
+  plus `tokensAfter`, `prunedTokens` (accumulating prior folds/sweeps and earlier compactions' post-append elisions),
+  and `summaryTokens`.
+- **Bounded foreign reasoning and leaner skill index** (`internal/agent/transform.go`,
+  `internal/skills/builtin/`): cross-provider transforms keep a 1 500-byte `[prior reasoning]`
+  tail only on the last foreign-thinking assistant message (dropping older foreign reasoning;
+  the handoff block stays byte-stable as the new model's replies append), and built-in skill
+  descriptions are trimmed by 198 bytes on every request.
+
+### ACP context parity
+
+- **Reserved `/fold` and `/compact [--all] [focus]` commands** (`internal/acp/commands.go`,
+  `internal/acp/server.go`): advertised after `/remember` in `available_commands_update`,
+  intercepted before `skills.ExpandCommand`, with typed-text-only focus, clean
+  `agent_message_chunk` + `end_turn` reporting for no-ops and adaptive-thinking refusals,
+  `session/cancel` support on `/compact`, immediate `usage_update` refresh, and skipped
+  `session_info_update` so untitled sessions are not renamed after the command.
+- **`context_profile` config option and compaction reasons** (`internal/acp/modes.go`,
+  `internal/acp/session.go`, `internal/agent/control.go`): session-local `context_profile`
+  (`Context`, `model_config` select over `auto|compact|balanced|full`) via
+  `Agent.SetContextProfile`, with live resolved policy descriptions updated on change and model
+  switches; `Compacted.Reason` surfaced via info `notice` (when `compaction` + `notices`
+  capabilities are advertised) or ` · <reason>` on the fallback thought line.
+- **Expanded gates**: `test/acpgate` drives `/fold`, `/compact --all` and
+  `set_config_option context_profile` over stdio; `test/contextgate` adds 32K small-window and
+  1M/120K soft-target legs.
+
+### Distribution & docs
+
+- **WinGet availability**: `moca` is now published in `microsoft/winget-pkgs` and installable via
+  `winget install adeotek.moca` (upgrade with `winget upgrade adeotek.moca`, uninstall with
+  `winget uninstall adeotek.moca`). `README.md` adds the WinGet install row and package-manager
+  note and updates the Editors (ACP) section for `/fold`, `/compact` and the context-profile
+  picker.
+
+### Review pass
+
+- **Context-optimization review pass, round 2 (2026-12-24):** all 14 findings
+  (H-1–H-2, M-1–M-5, L-1–L-7; report not tracked) closed with regression tests:
+  H-1 `TransformHistory` anchors `[prior reasoning]` on the last foreign-thinking
+  assistant message so the prefix stays byte-stable across steps and switches
+  (`TestTransformForeignHandoffStaysStableAcrossSteps`); H-2 `foldTurns` folds
+  only results of the selected completed turns, never an incomplete turn
+  between them (`TestFoldSkipsIncompleteTurnBetweenCompletedTurns`); M-1/M-2
+  compaction writes nothing on a refusal or failed summarizer, keeps
+  `lastElideSaved` intact, elides only after the compaction entry is appended,
+  and the deterministic fallback persists the thinking-strip marker, resets
+  `batchesSinceWarmElide` and emits the post-elision `TokensAfter` measured
+  after its post-compaction elide
+  (`TestCompactNothingToCompactLeavesElisionAndSavedIntact`,
+  `TestCompactSummarizerFailurePreservesSavedTelemetry`,
+  `TestCompactionPrunedTokensAccumulatesFoldsAndElision`,
+  `TestCompactDeterministicPersistsStripMarkerAndResetsBatches`); M-3 carried
+  shell errors record their command so a later verified run clears them
+  (`TestBuildStateChainedCompactionClearsCarriedShellError`); M-4 already-elided
+  paths take no latest-path LRU slot
+  (`TestAgedResultsElidedPathsDoNotConsumeLatestPathLRU`); M-5 spill artifacts
+  anchor on moca's own spill-note prefixes and reject format-verb strings
+  (`TestBuildStateSpillArtifactAnchorsOwnNotes`); L-1 ACP classifies `/fold` and
+  `/compact` from typed text only (`TestACPResourceOnlyPromptIsNotAReservedCommand`);
+  L-2 ACP `context_profile` rejects empty/whitespace values
+  (`TestContextProfileOption`); L-3 instruction spills use a single `instr-`
+  prefix (`TestTrimOversizedInstructions`); L-4 noisy-runner compression counts
+  the notice in its cap/savings math and restricts earlier commands to setup
+  statements (`TestIsNoisyRunnerFinalCmd`,
+  `TestCompressNoisyRunnerNeverExpandsOrExceedsCap`,
+  `TestShellCompressedOutputRespectsSmallCapWithDeepSpillDir`); L-5
+  `pruneProtected` is a no-op on `HistoryBound` routes
+  (`TestPruneProtectedRefusesHistoryBoundRoute`); L-6 the thinking-strip
+  boundary takes the monotonic maximum resolved index
+  (`TestMessagesStripThinkingBoundaryTakesMaxResolvedIndex`); L-7 SPECS §15
+  refreshed. `make vet` clean and the full race suite green (**2279 tests
+  across 23 Go packages**, +13); SPECS.md, README.md, CHANGELOG.md and the
+  self-knowledge mirrors are byte-identical.
+- **Context-optimization review pass (2026-12-24):** all 14 findings (H-1–H-2, M-1–M-7, L-1–L-5;
+  report not tracked) closed with regression tests: `turnComplete` checks every turn for open
+  `TypeToolUse` and ignores mid-turn host nudges (H-1); `HistoryBound` routes refuse forced
+  in-place elisions and both compaction paths elide only after appending the compaction entry
+  (H-2); TUI `/fold` refreshes the status bar (M-1); resumed cold-cache elision skips the warm
+  cooldown (M-2); between-turn thinking-strip boundaries use the next active turn or
+  `StripThinkingUpToSelf` (M-3); goal status resolves before state build/format and clears once
+  finished (M-4); shell compression runs before the generic spill, suppresses line-1 `FAIL` and
+  fits reduced `Env.ResultCap` (M-5); `lastElideSaved` accumulates into `PrunedTokens` (M-6);
+  `ResolvePolicy` uses the budget's actual `Trigger()` (M-7); oversized-prompt trimming respects
+  `--all` boundaries (L-1); the unforced gate sums stale + aged savings (L-2); state extraction
+  uses the last `[exit N]` and supports space-containing spill paths (L-3); focus blocks keep a
+  blank-line separator (L-4); Balanced ACP option targets, failed-write paths, ACP/TUI command
+  pins and per-leg `contextgate` assertions covered (L-5). `make vet` clean and the full race
+  suite green (**2266 tests across 23 Go packages**, +23); SPECS.md, README.md, CHANGELOG.md and
+  the self-knowledge mirrors are byte-identical.
+
 ## v0.9.6 (2026-12-22)
 
 ### Removal of experimental codemode

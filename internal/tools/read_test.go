@@ -190,3 +190,35 @@ func TestReadOutOfRangeOffsetDoesNotRecordStampOrTestSeen(t *testing.T) {
 		t.Fatalf("valid read must record matching stamp: %v", err)
 	}
 }
+
+// The compact profile's window-scaled caps: a lower default line window and a
+// tighter byte budget stop the read earlier than the tool's built-in 400/50K.
+func TestReadEnvScaledCaps(t *testing.T) {
+	env, root := testEnv(t)
+	env.ReadDefaultLines = 150
+	env.MaxResultBytes = 16_000
+	var sb strings.Builder
+	for i := 1; i <= 400; i++ {
+		fmt.Fprintf(&sb, "%03d|%s\n", i, strings.Repeat("x", 120))
+	}
+	os.WriteFile(filepath.Join(root, "big.txt"), []byte(sb.String()), 0o644)
+	r := run(t, readTool{}, env, map[string]any{"path": "big.txt"})
+	if r.IsError {
+		t.Fatalf("read failed: %s", r.Content)
+	}
+	if len(r.Content) > 17_000 {
+		t.Fatalf("byte budget not applied: %d bytes", len(r.Content))
+	}
+	if !strings.Contains(r.Content, "use offset=") {
+		t.Fatalf("capped read must carry a continuation footer: %q", r.Content[len(r.Content)-80:])
+	}
+	if strings.Contains(r.Content, "150|") {
+		t.Fatalf("byte cap should have stopped the read before line 150: %q", r.Content[len(r.Content)-120:])
+	}
+	// Without the byte budget the 150-line window applies.
+	env.MaxResultBytes = 0
+	r = run(t, readTool{}, env, map[string]any{"path": "big.txt"})
+	if !strings.Contains(r.Content, "[lines 1-150 of 400 — use offset=151") {
+		t.Fatalf("ReadDefaultLines override: %q", r.Content[len(r.Content)-90:])
+	}
+}

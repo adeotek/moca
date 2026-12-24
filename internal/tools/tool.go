@@ -249,6 +249,13 @@ type Env struct {
 	// (overflow.go); empty SpillDir turns spilling off.
 	SpillDir    string
 	SpillPrefix string
+	// MaxResultBytes caps a tool's model-facing output bytes; 0 means the
+	// tool's built-in cap. The agent syncs it from the resolved context
+	// policy (the compact profile scales the read/shell/web/mcp caps down).
+	MaxResultBytes int
+	// ReadDefaultLines overrides read's default line window when the call
+	// omits limit; 0 means the built-in 400.
+	ReadDefaultLines int
 	// Trusted is the project-trust view the session started with: the
 	// agent's progressive subdirectory hints and self-managed-skills
 	// resolution read it, and a hand-built Env reads false. (Headless and

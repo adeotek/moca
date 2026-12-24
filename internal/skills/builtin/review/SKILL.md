@@ -1,6 +1,6 @@
 ---
 name: review
-description: Review the current changes like the senior dev who gets paged when they break — bugs, risk, scale, missing tests, speed, and what to cut.
+description: Review the current changes like the senior dev who gets paged — bugs, risk, scale, missing tests, speed, what to cut.
 argument-hint: "[uncommitted|staged|branch|pr <url>|files…]"
 ---
 <!-- built into moca: this copy follows the binary and an edit here does not survive an update. `moca skills fork review` copies it into your own skills dir, where the copy shadows it. -->

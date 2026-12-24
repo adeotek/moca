@@ -17,7 +17,9 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/adeotek/moca/internal/config"
@@ -38,7 +40,7 @@ func reasoningTurn(think string, calls ...[2]string) string {
 // startReasoning drives an agent on a builtin ReplayReasoning row: the model
 // keeps its catalog entry (so ReplayReasoning is on) and only the base URL
 // points at the script server.
-func startReasoning(t *testing.T, s *scriptServer) *Agent {
+func startReasoning(t *testing.T, s *scriptServer, mods ...func(*StartOptions)) *Agent {
 	t.Helper()
 	t.Setenv("XDG_DATA_HOME", t.TempDir())
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
@@ -49,8 +51,11 @@ func startReasoning(t *testing.T, s *scriptServer) *Agent {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a, err := Start(StartOptions{Config: cfg, Workdir: t.TempDir(), Mode: ModeYolo,
-		HTTP: s.srv.Client(), Slug: "r"})
+	o := StartOptions{Config: cfg, Workdir: t.TempDir(), Mode: ModeYolo, HTTP: s.srv.Client(), Slug: "r"}
+	for _, mod := range mods {
+		mod(&o)
+	}
+	a, err := Start(o)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -160,5 +165,187 @@ func TestKeptTailThinkingFollowsTheRoute(t *testing.T) {
 				t.Fatalf("kept tail thinking kept = %v, want %v", kept, tc.keep)
 			}
 		})
+	}
+}
+
+// M-3: a compaction between turns whose kept tail is a completed turn must
+// still strip that turn's thinking (the boundary is a self-boundary when no
+// active user turn anchors it). Before the fix the marker pointed at the kept
+// turn's own user message (index start), stripping nothing in the kept tail.
+func TestCompactionBetweenTurnsStripsKeptTailThinking(t *testing.T) {
+	s := newScript(t, textTurn("## Goal\nS"), textTurn("## Turn\nT"))
+	a := startReasoning(t, s)
+	qual := a.model.Qualified()
+	appendUser(t, a, "old")
+	if _, err := a.append(session.Entry{Type: session.TypeMessage, Message: &llm.Message{Role: llm.RoleAssistant,
+		Content: []llm.ContentBlock{
+			{Type: llm.BlockThinking, Model: qual, Text: "old reasoning", Signature: "sig"},
+			{Type: llm.BlockToolUse, ToolCall: &llm.ToolCall{ID: "c1", Name: "shell", Input: json.RawMessage(`{"command":"run old"}`)}},
+		}}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.append(session.Entry{Type: session.TypeToolUse, ToolUse: &session.ToolUse{
+		Call: llm.ToolCall{ID: "c1", Name: "shell", Input: json.RawMessage(`{"command":"run old"}`)}}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.append(session.Entry{Type: session.TypeToolResult, ToolResult: &llm.ToolResult{
+		CallID: "c1", Content: strings.Repeat("x", 300_000)}}); err != nil {
+		t.Fatal(err)
+	}
+	appendFinalText(t, a, "done old")
+	// The kept tail: a completed turn with its own thinking.
+	appendUser(t, a, "kept question")
+	if _, err := a.append(session.Entry{Type: session.TypeMessage, Message: &llm.Message{Role: llm.RoleAssistant,
+		Content: []llm.ContentBlock{
+			{Type: llm.BlockThinking, Model: qual, Text: "kept reasoning", Signature: "sig"},
+			{Type: llm.BlockText, Text: "kept answer"},
+		}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.CompactWithOptions(context.Background(), CompactOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	var self bool
+	for _, e := range a.entries {
+		if e.Type == session.TypeElision && e.Elision != nil && e.Elision.StripThinkingUpToSelf {
+			self = true
+		}
+	}
+	if !self {
+		t.Fatal("a between-turns compaction must persist a self-boundary thinking-strip marker")
+	}
+	var kept []string
+	for _, m := range a.request(llm.ToolChoiceAuto).Messages {
+		for _, b := range m.Content {
+			if b.Type == llm.BlockThinking {
+				kept = append(kept, b.Text)
+			}
+		}
+	}
+	for _, text := range kept {
+		if strings.Contains(text, "kept reasoning") || strings.Contains(text, "old reasoning") {
+			t.Fatalf("completed turn thinking survived the between-turns compaction: %q", kept)
+		}
+	}
+}
+
+// M-2: the deterministic fallback is still a compaction boundary on a
+// ReplayReasoning route: it persists a thinking-strip marker, resets the
+// warm-elide batch counter, and strips completed kept-turn thinking while a
+// later active tool turn keeps its own.
+func TestCompactDeterministicPersistsStripMarkerAndResetsBatches(t *testing.T) {
+	s := newScript(t)
+	var events []Event
+	a := startReasoning(t, s, func(o *StartOptions) { o.Emit = func(e Event) { events = append(events, e) } })
+	qual := a.model.Qualified()
+	appendUser(t, a, "huge question")
+	if _, err := a.append(session.Entry{Type: session.TypeMessage, Message: &llm.Message{Role: llm.RoleAssistant,
+		Content: []llm.ContentBlock{
+			{Type: llm.BlockThinking, Model: qual, Text: "old reasoning", Signature: "sig"},
+			{Type: llm.BlockToolUse, ToolCall: &llm.ToolCall{ID: "c-old", Name: "shell", Input: json.RawMessage(`{"command":"big"}`)}},
+		}}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.append(session.Entry{Type: session.TypeToolUse, ToolUse: &session.ToolUse{
+		MessageID: "m", Call: llm.ToolCall{ID: "c-old", Name: "shell", Input: json.RawMessage(`{"command":"big"}`)}}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.append(session.Entry{Type: session.TypeToolResult, ToolResult: &llm.ToolResult{
+		CallID: "c-old", Content: strings.Repeat("a", 300_000)}}); err != nil {
+		t.Fatal(err)
+	}
+	appendFinalText(t, a, "done old")
+	appendUser(t, a, "kept question")
+	// A stale duplicate pair in the kept completed turn gives the
+	// post-compaction forced elide something to prune.
+	stale := appendToolResult(t, a, "dup", strings.Repeat("d", 4000), "")
+	appendToolResult(t, a, "dup", strings.Repeat("e", 4000), "")
+	if _, err := a.append(session.Entry{Type: session.TypeMessage, Message: &llm.Message{Role: llm.RoleAssistant,
+		Content: []llm.ContentBlock{
+			{Type: llm.BlockThinking, Model: qual, Text: "kept reasoning", Signature: "sig"},
+			{Type: llm.BlockText, Text: "kept answer"},
+		}}}); err != nil {
+		t.Fatal(err)
+	}
+	a.mu.Lock()
+	a.batchesSinceWarmElide = 4
+	a.mu.Unlock()
+	if err := a.compactDeterministic(); err != nil {
+		t.Fatalf("compactDeterministic: %v", err)
+	}
+	a.mu.Lock()
+	batches := a.batchesSinceWarmElide
+	a.mu.Unlock()
+	if batches != 0 {
+		t.Fatalf("batchesSinceWarmElide = %d after deterministic compaction, want 0", batches)
+	}
+	entries, _ := session.ReadFile(a.Session().Path())
+	if !session.ElidedIDs(entries)[stale.ID] {
+		t.Fatal("setup: the post-compaction forced elide must elide the stale duplicate in the kept tail")
+	}
+	var comp *Compacted
+	for _, e := range events {
+		if c, ok := e.(Compacted); ok {
+			c := c
+			comp = &c
+		}
+	}
+	if comp == nil {
+		t.Fatal("no Compacted event emitted")
+	}
+	c, _ := session.LatestCompaction(entries)
+	if c == nil {
+		t.Fatal("no compaction persisted")
+	}
+	if got, want := comp.TokensAfter, a.ContextTokens(); got != want {
+		t.Fatalf("reported TokensAfter = %d, want post-elision context %d", got, want)
+	}
+	if comp.TokensAfter >= c.TokensAfter {
+		t.Fatalf("reported TokensAfter = %d must reflect the post-compaction elision (persisted projection %d)", comp.TokensAfter, c.TokensAfter)
+	}
+	var marker bool
+	for _, e := range a.entries {
+		if e.Type == session.TypeElision && e.Elision != nil &&
+			(e.Elision.StripThinkingBeforeID != "" || e.Elision.StripThinkingUpToSelf) {
+			marker = true
+		}
+	}
+	if !marker {
+		t.Fatal("deterministic compaction on ReplayReasoning must persist a thinking-strip marker")
+	}
+	thinkingTexts := func() []string {
+		var out []string
+		for _, m := range a.request(llm.ToolChoiceAuto).Messages {
+			for _, b := range m.Content {
+				if b.Type == llm.BlockThinking {
+					out = append(out, b.Text)
+				}
+			}
+		}
+		return out
+	}
+	if got := thinkingTexts(); len(got) != 0 {
+		t.Fatalf("completed kept-turn thinking survived the deterministic compaction: %q", got)
+	}
+	// A new active tool turn appended after the marker keeps its own thinking.
+	appendUser(t, a, "active question")
+	if _, err := a.append(session.Entry{Type: session.TypeMessage, Message: &llm.Message{Role: llm.RoleAssistant,
+		Content: []llm.ContentBlock{
+			{Type: llm.BlockThinking, Model: qual, Text: "active reasoning", Signature: "sig"},
+			{Type: llm.BlockToolUse, ToolCall: &llm.ToolCall{ID: "c-active", Name: "shell", Input: json.RawMessage(`{"command":"run"}`)}},
+		}}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.append(session.Entry{Type: session.TypeToolUse, ToolUse: &session.ToolUse{
+		MessageID: "m", Call: llm.ToolCall{ID: "c-active", Name: "shell", Input: json.RawMessage(`{"command":"run"}`)}}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.append(session.Entry{Type: session.TypeToolResult, ToolResult: &llm.ToolResult{
+		CallID: "c-active", Content: "ok"}}); err != nil {
+		t.Fatal(err)
+	}
+	got := thinkingTexts()
+	if len(got) != 1 || got[0] != "active reasoning" {
+		t.Fatalf("active tool turn must keep its thinking while the completed turn stays stripped: %q", got)
 	}
 }

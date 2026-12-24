@@ -152,6 +152,10 @@ func (a *Agent) runGoalLoop(ctx context.Context, prompt string, o RunOpts) (out 
 		if ng.Stalls >= goalMaxStalls {
 			return out, a.pauseJoined(g.ID, fmt.Sprintf("the goal made no tool call in %d consecutive rounds — /goal resume continues from the current state", goalMaxStalls), err)
 		}
+		// Round boundary (§14.2): fold the completed round's tool scaffolding
+		// before the next round starts (a no-op on HistoryBound routes and the
+		// manual-only full profile).
+		a.autoFold(12_000)
 		out, err = round(goalContinueText, RunOpts{goalID: g.ID, goalNudge: goalNudgeContinue})
 	}
 }

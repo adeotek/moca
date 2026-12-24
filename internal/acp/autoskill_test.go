@@ -36,7 +36,7 @@ func TestACPCommandsReserveRememberAlways(t *testing.T) {
 	// listed (it is refused when typed), and a user template named `remember`
 	// can never shadow it.
 	off := buildCommands([]skills.Prompt{{Name: "remember", Description: "my own"}}, nil, false)
-	if len(off) != 1 || off[0].Description == "my own" {
+	if len(off) != 3 || off[0].Name != "remember" || off[0].Description == "my own" || off[1].Name != "fold" || off[2].Name != "compact" {
 		t.Fatalf("off: a prompt template named remember must not be advertised: %+v", off)
 	}
 	if !strings.Contains(off[0].Description, "off") {
@@ -46,11 +46,11 @@ func TestACPCommandsReserveRememberAlways(t *testing.T) {
 	on := buildCommands(
 		[]skills.Prompt{{Name: "remember", Description: "shadowed"}, {Name: "greet", Description: "hi"}},
 		[]skills.Skill{{Name: "deploy", Description: "d"}}, true)
-	if len(on) != 3 || on[0].Name != "remember" || on[0].Description != "record this as a project skill" ||
+	if len(on) != 5 || on[0].Name != "remember" || on[0].Description != "record this as a project skill" ||
 		on[0].Input == nil || on[0].Input.Hint != "rule text" {
 		t.Fatalf("on: %+v", on)
 	}
-	if on[1].Name != "greet" || on[2].Name != "deploy" {
+	if on[1].Name != "fold" || on[2].Name != "compact" || on[3].Name != "greet" || on[4].Name != "deploy" {
 		t.Fatalf("order: %+v", on)
 	}
 }
@@ -65,7 +65,7 @@ func TestACPAutoSkillsAreNotCommands(t *testing.T) {
 			t.Fatalf("an auto skill must never be advertised: %+v", got)
 		}
 	}
-	if len(got) != 2 || got[0].Name != "remember" || got[1].Name != "deploy" {
+	if len(got) != 4 || got[0].Name != "remember" || got[1].Name != "fold" || got[2].Name != "compact" || got[3].Name != "deploy" {
 		t.Fatalf("%+v", got)
 	}
 }

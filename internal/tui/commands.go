@@ -33,7 +33,7 @@ type Parsed struct {
 }
 
 // BuiltinCommands win over prompt templates on a name collision (§10).
-var BuiltinCommands = []string{"model", "effort", "hard", "mode", "plan", "goal", "execute", "remember", "clear", "resume", "sessions", "compact", "cost", "undo", "copy", "show", "login", "logout", "clear-models-cache", "help", "exit"}
+var BuiltinCommands = []string{"model", "effort", "hard", "mode", "plan", "goal", "execute", "remember", "clear", "resume", "sessions", "compact", "fold", "cost", "undo", "copy", "show", "login", "logout", "clear-models-cache", "help", "exit"}
 
 // builtinAliases resolve to their built-in unless a prompt template already
 // owns the name (`/q`, `/quit` → `/exit`) — only the full built-in names are
@@ -61,7 +61,8 @@ var builtinHelp = map[string]string{
 	"clear":              "start a new session (the old one stays resumable)",
 	"resume":             "[id]  pick an earlier session of this directory to continue",
 	"sessions":           "list, switch or delete this directory's sessions",
-	"compact":            "summarize older context now",
+	"compact":            "[--all] [focus]  summarize older context now (--all summarizes everything)",
+	"fold":               "collapse tool outputs from completed earlier turns (keeps prompts & replies, $0)",
 	"clear-models-cache": "delete the cached provider model lists and re-read the current model's provider now",
 	"cost":               "session token and cost detail",
 	"undo":               "revert the last write/edit of this session",

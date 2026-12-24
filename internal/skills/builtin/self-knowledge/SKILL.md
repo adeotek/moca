@@ -1,6 +1,6 @@
 ---
 name: self-knowledge
-description: Answer questions about moca itself — CLI flags and subcommands, config.jsonc keys and validation, permission modes and rules, slash commands, prompt/skill formats, release history, sessions, MCP, update and logs. Read the embedded references first; never answer from memory.
+description: Answer questions about moca itself — CLI flags/subcommands, config.jsonc keys, permission modes/rules, slash commands, prompt/skill formats, history, sessions, MCP, update, logs. Read the embedded references; never answer from memory.
 ---
 <!-- built into moca: this copy follows the binary and an edit here does not survive an update. `moca skills fork self-knowledge` copies it into your own skills dir, where the copy shadows it. -->
 

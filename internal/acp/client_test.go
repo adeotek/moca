@@ -48,6 +48,28 @@ func testOptions(t *testing.T, s *scriptServer) Options {
 	return Options{Config: cfg, Version: "test", HTTP: s.srv.Client()} // Trust nil: trusted
 }
 
+// testOptionsWith parses cfgFmt (fmt arguments) in the isolated test
+// environment instead of testOptions' default config; s supplies the HTTP
+// client for the scripted provider (nil leaves Options.HTTP nil for a caller
+// that sets its own transport).
+func testOptionsWith(t *testing.T, s *scriptServer, cfgFmt string, a ...any) Options {
+	t.Helper()
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	testenv.BlankKeys(t)
+	t.Setenv("MOCA_T_KEY", "k")
+	t.Setenv("MOCA_T_OTHER", "")
+	cfg, err := config.Parse([]byte(fmt.Sprintf(cfgFmt, a...)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := Options{Config: cfg, Version: "test"}
+	if s != nil {
+		o.HTTP = s.srv.Client()
+	}
+	return o
+}
+
 // askOptions is testOptions at the ask mode. The permission and lifecycle
 // tests need a command that ASKS — they hook session/request_permission — and
 // v0.7.2 made auto the product default, which runs `rm <file in the workdir>`

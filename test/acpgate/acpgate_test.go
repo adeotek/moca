@@ -170,7 +170,8 @@ func TestACPGate(t *testing.T) {
 	// A mixed composite: the real classifier yields need=[python3] and
 	// every=[rm], so this asks ONCE for the whole invocation (the old path
 	// asked twice). Python is a workflow prerequisite; rm deletes the victim.
-	llm := provider(t, text("Hello from the gate."), shell("python3 -c pass && rm victim.txt"), text("Deleted."), "BLOCK")
+	llm := provider(t, text("Hello from the gate."), shell("python3 -c pass && rm victim.txt"), text("Deleted."), "BLOCK",
+		shell("yes x | head -c 3000"), text("Done folding."), text("## Goal\nall summarized"))
 	os.MkdirAll(filepath.Join(cfgDir, "moca"), 0o700)
 	os.WriteFile(filepath.Join(cfgDir, "moca", "config.jsonc"), []byte(fmt.Sprintf(
 		`{"model":"fake/m","providers":{"fake":{"baseUrl":%q,"protocol":"openai-completions","auth":"api_key","apiKey":"env:ACPGATE_KEY","models":{"m":{"contextWindow":65536}}}}}`,
@@ -221,6 +222,46 @@ func TestACPGate(t *testing.T) {
 		t.Fatal("cancel did not end the turn")
 	}
 
+	// 3b. /fold, /compact --all and the context_profile option over stdio on
+	// a second session (the original session stays unsummarized for load).
+	rs, _ := p.call("session/new", map[string]any{"cwd": work, "mcpServers": []any{}}, allow)
+	sid2 := rs["result"].(map[string]any)["sessionId"].(string)
+	var ctxOpt map[string]any
+	for _, o := range rs["result"].(map[string]any)["configOptions"].([]any) {
+		if m := o.(map[string]any); m["id"] == "context_profile" {
+			ctxOpt = m
+		}
+	}
+	if ctxOpt == nil || ctxOpt["category"] != "model_config" || !strings.Contains(fmt.Sprint(ctxOpt["description"]), "compact") {
+		t.Fatalf("context_profile option: %v", ctxOpt)
+	}
+	prompt2 := func(s string) map[string]any {
+		return map[string]any{"sessionId": sid2, "prompt": []any{map[string]any{"type": "text", "text": s}}}
+	}
+	if r, _ := p.call("session/prompt", prompt2("run the noisy command"), allow); r["result"].(map[string]any)["stopReason"] != "end_turn" {
+		t.Fatalf("setup prompt on sid2: %v", r)
+	}
+	r, ups = p.call("session/prompt", prompt2("/fold"), allow)
+	if r["result"].(map[string]any)["stopReason"] != "end_turn" ||
+		!strings.Contains(fmt.Sprint(ups), "folded 1 tool results") || !strings.Contains(fmt.Sprint(ups), "usage_update") {
+		t.Fatalf("/fold over ACP: %v %v", r, kinds(ups))
+	}
+	r, ups = p.call("session/prompt", prompt2("/compact --all keep the API"), allow)
+	if r["result"].(map[string]any)["stopReason"] != "end_turn" ||
+		!strings.Contains(fmt.Sprint(ups), "context compacted") || !strings.Contains(fmt.Sprint(ups), "usage_update") {
+		t.Fatalf("/compact --all over ACP: %v %v", r, kinds(ups))
+	}
+	r, _ = p.call("session/set_config_option", map[string]any{"sessionId": sid2, "configId": "context_profile", "value": "full"}, allow)
+	var gotCtx map[string]any
+	for _, o := range r["result"].(map[string]any)["configOptions"].([]any) {
+		if m := o.(map[string]any); m["id"] == "context_profile" {
+			gotCtx = m
+		}
+	}
+	if gotCtx == nil || gotCtx["currentValue"] != "full" || !strings.Contains(fmt.Sprint(gotCtx["description"]), "Active: full") {
+		t.Fatalf("set context_profile full: %v (%v)", gotCtx, r)
+	}
+
 	// 4. stdin EOF → exit 0, quickly, with a silent stderr.
 	if err := p.exit(); err != nil {
 		t.Fatalf("exit: %v; stderr %q", err, p.stderr.String())
@@ -242,6 +283,9 @@ func TestACPGate(t *testing.T) {
 	}
 	if r, _ := q.call("session/delete", map[string]any{"sessionId": sid}, allow); r["error"] != nil {
 		t.Fatalf("delete: %v", r)
+	}
+	if r, _ := q.call("session/delete", map[string]any{"sessionId": sid2}, allow); r["error"] != nil {
+		t.Fatalf("delete sid2: %v", r)
 	}
 	r, _ = q.call("session/list", map[string]any{"cwd": work}, allow)
 	if n := len(r["result"].(map[string]any)["sessions"].([]any)); n != 0 {

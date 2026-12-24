@@ -157,10 +157,16 @@ func messages(entries []Entry, extra func(Entry) []llm.ContentBlock, keepTailThi
 	if c, idx := LatestCompaction(entries); c != nil {
 		compactionIdx = idx
 		found := false
-		for i, e := range entries {
-			if e.ID == c.FirstKeptEntryID {
-				start, found = i, true
-				break
+		if c.FirstKeptEntryID == "" {
+			// An --all compaction keeps nothing: the window starts after the
+			// compaction entry itself (§14.2).
+			start, found = idx+1, true
+		} else {
+			for i, e := range entries {
+				if e.ID == c.FirstKeptEntryID {
+					start, found = i, true
+					break
+				}
 			}
 		}
 		if !found {
@@ -176,6 +182,36 @@ func messages(entries []Entry, extra func(Entry) []llm.ContentBlock, keepTailThi
 	if stripThinking {
 		keepIdx = openToolTurn(entries, start, compactionIdx)
 	}
+	// A persisted StripThinkingBeforeID boundary (cold-cache fold or
+	// compaction on a ReplayReasoning route) strips thinking from completed
+	// turns strictly before the active user turn; the request view only, so
+	// the audit view keeps the full history. Resolve every marker and take the
+	// monotonic maximum: a later unresolvable or older ID must never shadow an
+	// earlier valid boundary (L-6).
+	stripBeforeIdx := -1
+	if request {
+		idxOf := make(map[string]int, len(entries))
+		for i, e := range entries {
+			if e.ID != "" {
+				if _, seen := idxOf[e.ID]; !seen {
+					idxOf[e.ID] = i
+				}
+			}
+		}
+		for i, e := range entries {
+			if e.Type != TypeElision || e.Elision == nil {
+				continue
+			}
+			if id := e.Elision.StripThinkingBeforeID; id != "" {
+				if at, ok := idxOf[id]; ok && at > stripBeforeIdx {
+					stripBeforeIdx = at
+				}
+			}
+			if e.Elision.StripThinkingUpToSelf && i > stripBeforeIdx {
+				stripBeforeIdx = i
+			}
+		}
+	}
 	assistantIdx := map[string]int{}
 	elided := ElidedIDs(entries)
 	stubs := ElidedStubs(entries)
@@ -188,7 +224,7 @@ func messages(entries []Entry, extra func(Entry) []llm.ContentBlock, keepTailThi
 			}
 			if e.Message.Role == llm.RoleAssistant {
 				content := e.Message.Content
-				if stripThinking && i < compactionIdx && i != keepIdx {
+				if (stripThinking && i < compactionIdx && i != keepIdx) || (stripBeforeIdx >= 0 && i < stripBeforeIdx) {
 					content = withoutThinking(content)
 				}
 				out = append(out, llm.Message{Role: llm.RoleAssistant, Content: append([]llm.ContentBlock{}, content...)})

@@ -3,6 +3,8 @@ package agent
 import (
 	"context"
 	"errors"
+	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/adeotek/moca/internal/compact"
@@ -32,12 +34,16 @@ type Status struct {
 	Window          int
 	EffectiveWindow int
 	Trigger         int
-	Usage           llm.Usage
-	Cost            float64
-	Sub             bool
-	Hard            bool
-	Yolo            bool
-	Plan            bool
+	// Target is the active soft working-set target (context.profile balanced
+	// with a targetTokens below the trigger); 0 when inactive. The TUI shows
+	// it as the `tgt` segment and measures the percent against it.
+	Target int
+	Usage  llm.Usage
+	Cost   float64
+	Sub    bool
+	Hard   bool
+	Yolo   bool
+	Plan   bool
 }
 
 // Models lists the catalog for /model (sorted by qualified id).
@@ -112,6 +118,61 @@ func (a *Agent) recordModel() {
 	a.mu.Unlock()
 }
 
+// ContextProfile returns the session's configured context profile
+// ("auto"|"compact"|"balanced"|"full"): the session-local override when one
+// is set, else the configured context.profile (§14.2).
+func (a *Agent) ContextProfile() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.contextProfileLocked()
+}
+
+// contextProfileLocked resolves the session profile; the caller holds a.mu.
+func (a *Agent) contextProfileLocked() string {
+	if a.profileOverride != "" {
+		return a.profileOverride
+	}
+	return a.opts.Config.Context.EffectiveProfile()
+}
+
+// SetContextProfile sets a session-local context profile override and
+// re-syncs Env tool caps from the newly resolved Policy() (§14.2). It is a
+// between-runs setter like SetModel / SetEffort; callers refuse while a run is
+// in progress. An empty profile normalizes to "auto".
+func (a *Agent) SetContextProfile(profile string) error {
+	profile = strings.TrimSpace(profile)
+	if profile == "" {
+		profile = config.DefaultContextProfile
+	}
+	if !slices.Contains(config.ContextProfiles, profile) {
+		return fmt.Errorf("context profile %q is not one of %s", profile, strings.Join(config.ContextProfiles, ", "))
+	}
+	a.mu.Lock()
+	a.profileOverride = profile
+	a.mu.Unlock()
+	a.syncToolCaps()
+	return nil
+}
+
+// AutoPolicy resolves the policy `auto` would choose for the active model,
+// ignoring a session-local profile override: the ACP context_profile option
+// names what Auto currently resolves to (§9.5).
+func (a *Agent) AutoPolicy() compact.Policy {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.policyForLocked(config.DefaultContextProfile)
+}
+
+// PolicyFor resolves the policy one profile selection would choose for the
+// active model/config pair without switching to it; "" and "auto" resolve
+// from the window. Front ends use it to describe an option that is not the
+// current one (the ACP context_profile Balanced entry).
+func (a *Agent) PolicyFor(profile string) compact.Policy {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.policyForLocked(profile)
+}
+
 // SetModel switches model (and effort; "" = the model's default) for the next
 // run/turn. The provider credential is checked first (an env lookup, or a stored
 // login for OAuth; never the network), so a missing key refuses the switch and nothing changes. Callers
@@ -160,6 +221,9 @@ func (a *Agent) applyModel(q string, e llm.Effort) error {
 	a.keepaliveSpent = 0
 	a.mu.Unlock()
 	a.recordModel()
+	// A model switch can change the resolved profile and window: the
+	// window-scaled tool caps follow the new model (§14.2).
+	a.syncToolCaps()
 	return nil
 }
 
@@ -337,7 +401,8 @@ func (a *Agent) Status() Status {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	b := a.Budget()
+	pol := a.policyForLocked(a.contextProfileLocked())
 	return Status{Model: a.model, Effort: a.effort, ContextTokens: a.contextTokensLocked(), Window: a.model.ContextWindow,
-		EffectiveWindow: b.Effective, Trigger: b.Trigger(),
+		EffectiveWindow: b.Effective, Trigger: b.Trigger(), Target: pol.SoftTarget,
 		Usage: a.usage, Cost: a.cost, Sub: a.opts.Config.Providers[a.model.Provider].Auth == "oauth", Hard: a.hard != nil, Yolo: a.mode == ModeYolo, Plan: a.plan}
 }

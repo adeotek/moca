@@ -83,3 +83,18 @@ func TestCompactCapsInput(t *testing.T) {
 		t.Fatal(len(f.calls[0]))
 	}
 }
+
+func TestCompactWithAllAndFocus(t *testing.T) {
+	f := &fakeSum{}
+	es := []Entry{u("u1", k), a("a1", "ok"), u("u2", "next"), a("a2", "fine")}
+	r, ok, err := CompactWith(context.Background(), es, Prev{Summary: "old"}, 1000, 1<<20, f.fn, Options{All: true, Focus: "keep x"})
+	if err != nil || !ok {
+		t.Fatalf("ok=%v err=%v", ok, err)
+	}
+	if r.FirstKept != "" {
+		t.Fatalf("All must keep nothing: FirstKept=%q", r.FirstKept)
+	}
+	if len(f.calls) != 1 || !strings.Contains(f.calls[0], "\n\nFocus instructions from the user: keep x\n") || !strings.Contains(f.calls[0], "next") {
+		t.Fatalf("All must summarize the whole window with the focus: %q", f.calls)
+	}
+}

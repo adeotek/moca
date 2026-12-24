@@ -48,14 +48,31 @@ func sseTool(w http.ResponseWriter, id, name, args string) {
 	fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":%q,\"function\":{\"name\":%q,\"arguments\":%q}}]}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n", id, name, args)
 }
 
-// provider scripts three work turns: two reads and a final answer. Requests
-// without tools are summarizer calls.
-func provider(t *testing.T, rec *recorder, turns *int) *httptest.Server {
-	t.Helper()
-	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+// sseTools streams several tool calls in one assistant turn.
+func sseTools(w http.ResponseWriter, calls [][3]string) {
+	for i, c := range calls {
+		fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":%d,\"id\":%q,\"function\":{\"name\":%q,\"arguments\":%q}}]}}]}\n\n", i, c[0], c[1], c[2])
+	}
+	fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n")
+}
+
+// scriptProvider is the shared gateway: GET serves a model list, POST records
+// the body and hands it to work (which returns true when it answered). Work
+// requests without tools (summarizer) always get a fixed summary.
+type scriptProvider struct {
+	rec   *recorder
+	ctx   int
+	mu    sync.Mutex
+	works int
+	work  func(t *testing.T, w http.ResponseWriter, body []byte, workNo int) bool
+}
+
+func newProvider(t *testing.T, ctxWindow int, work func(t *testing.T, w http.ResponseWriter, body []byte, workNo int) bool) (*scriptProvider, *httptest.Server) {
+	p := &scriptProvider{rec: &recorder{}, ctx: ctxWindow, work: work}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet {
 			w.Header().Set("Content-Type", "application/json")
-			io.WriteString(w, `{"data":[{"id":"m","limit":{"context":65536,"output":4096}}]}`)
+			fmt.Fprintf(w, `{"data":[{"id":"m","limit":{"context":%d,"output":4096}}]}`, p.ctx)
 			return
 		}
 		body, err := io.ReadAll(r.Body)
@@ -64,27 +81,27 @@ func provider(t *testing.T, rec *recorder, turns *int) *httptest.Server {
 			http.Error(w, "body", http.StatusBadRequest)
 			return
 		}
-		rec.add(body)
+		p.rec.add(body)
 		var req struct {
 			Tools []json.RawMessage `json:"tools"`
 		}
 		json.Unmarshal(body, &req)
+		w.Header().Set("Content-Type", "text/event-stream")
 		if len(req.Tools) == 0 {
-			w.Header().Set("Content-Type", "text/event-stream")
 			sseText(w, "## Goal\ncompacted")
 			return
 		}
-		*turns++
-		w.Header().Set("Content-Type", "text/event-stream")
-		switch *turns {
-		case 1:
-			sseTool(w, "c1", "read", `{"path":"big1.txt","limit":2000}`)
-		case 2:
-			sseTool(w, "c2", "read", `{"path":"big2.txt","limit":2000}`)
-		default:
-			sseText(w, "done")
+		p.mu.Lock()
+		p.works++
+		n := p.works
+		p.mu.Unlock()
+		if p.work(t, w, body, n) {
+			return
 		}
+		sseText(w, "done")
 	}))
+	t.Cleanup(srv.Close)
+	return p, srv
 }
 
 func writeBig(t *testing.T, dir, name string) {
@@ -95,26 +112,15 @@ func writeBig(t *testing.T, dir, name string) {
 	}
 }
 
-func TestContextGate(t *testing.T) {
-	if *mocaBin == "" {
-		t.Fatal("usage: go test -tags contextgate ./test/contextgate -args -moca <binary>")
-	}
-	rec := &recorder{}
-	turns := 0
-	srv := provider(t, rec, &turns)
-	defer srv.Close()
-
+// runMoca runs moca -p in the workdir with the given config JSON.
+func runMoca(t *testing.T, srv *httptest.Server, work, cfg string) string {
+	t.Helper()
 	cfgDir := t.TempDir()
 	dataDir := t.TempDir()
-	work := t.TempDir()
-	writeBig(t, work, "big1.txt")
-	writeBig(t, work, "big2.txt")
 	if err := os.MkdirAll(filepath.Join(cfgDir, "moca"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	cfg := fmt.Sprintf(`{"model":"fake/m","context":{"maxWindowTokens":32000,"compactAtPercent":75},
-		"providers":{"fake":{"baseUrl":%q,"protocol":"openai-completions","auth":"api_key","apiKey":"env:MOCA_T_KEY",
-		"models":{"m":{"contextWindow":65536,"maxOutputTokens":4096}}}}}`, srv.URL)
+	cfg = strings.ReplaceAll(cfg, "SRVURL", srv.URL)
 	if err := os.WriteFile(filepath.Join(cfgDir, "moca", "config.jsonc"), []byte(cfg), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -130,18 +136,67 @@ func TestContextGate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("moca -p: %v\n%s", err, out)
 	}
-	if turns < 2 {
-		t.Fatalf("scripted work turns not reached: %d", turns)
-	}
+	return string(out)
+}
 
-	const ceiling = 32000 * 80 / 100
-	var summaries int
-	for i, body := range rec.all() {
+func cfgJSON() string {
+	return `{"model":"fake/m","context":{"maxWindowTokens":32000,"compactAtPercent":75},
+		"providers":{"fake":{"baseUrl":"SRVURL","protocol":"openai-completions","auth":"api_key","apiKey":"env:MOCA_T_KEY",
+		"models":{"m":{"contextWindow":65536,"maxOutputTokens":4096}}}}}`
+}
+
+func checkBodyCeiling(t *testing.T, bodies [][]byte, ceiling int) {
+	t.Helper()
+	for i, body := range bodies {
 		// The request body is JSON; chars/4 is a conservative independent
 		// estimate for the gate. The agent's own estimate is not trusted here.
 		if len(body)/4 > ceiling {
 			t.Fatalf("request %d is %d estimated tokens, above the %d ceiling", i, len(body)/4, ceiling)
 		}
+	}
+}
+
+func ToolGatePrereq(t *testing.T) {
+	if *mocaBin == "" {
+		t.Fatal("usage: go test -tags contextgate ./test/contextgate -args -moca <binary>")
+	}
+}
+
+// The classic 32K-capped leg: growing read history forces the compaction
+// trigger; every request stays under the 80% ceiling.
+func TestContextGate(t *testing.T) {
+	ToolGatePrereq(t)
+	p, srv := newProvider(t, 65536, func(t *testing.T, w http.ResponseWriter, body []byte, n int) bool {
+		switch n {
+		case 1:
+			sseTools(w, [][3]string{
+				{"c1", "read", `{"path":"big1.txt","limit":2000}`},
+				{"c2", "read", `{"path":"big2.txt","limit":2000}`},
+				{"c3", "read", `{"path":"big3.txt","limit":2000}`},
+			})
+			return true
+		case 2:
+			sseTools(w, [][3]string{
+				{"c4", "read", `{"path":"big4.txt","limit":2000}`},
+				{"c5", "read", `{"path":"big5.txt","limit":2000}`},
+				{"c6", "read", `{"path":"big6.txt","limit":2000}`},
+			})
+			return true
+		}
+		return false
+	})
+	work := t.TempDir()
+	for i := 1; i <= 6; i++ {
+		writeBig(t, work, fmt.Sprintf("big%d.txt", i))
+	}
+	out := runMoca(t, srv, work, cfgJSON())
+	if p.works < 2 {
+		t.Fatalf("scripted work turns not reached: %d", p.works)
+	}
+	const ceiling = 32000 * 80 / 100
+	checkBodyCeiling(t, p.rec.all(), ceiling)
+	var summaries int
+	for _, body := range p.rec.all() {
 		var req struct {
 			Tools []json.RawMessage `json:"tools"`
 		}
@@ -153,7 +208,102 @@ func TestContextGate(t *testing.T) {
 	if summaries == 0 {
 		t.Fatal("the compaction trigger must issue at least one summary request")
 	}
-	if strings.Contains(string(out), "MOCA_T_KEY") {
+	if strings.Contains(out, "MOCA_T_KEY") {
+		t.Fatal("the provider key leaked into the run output")
+	}
+}
+
+// The 32K small-window leg: the compact profile scales read's default window
+// (150 lines) and the tool caps down and keeps every request under the 80%
+// ceiling.
+func TestContextGateSmallWindow32K(t *testing.T) {
+	ToolGatePrereq(t)
+	p, srv := newProvider(t, 32000, func(t *testing.T, w http.ResponseWriter, body []byte, n int) bool {
+		switch n {
+		case 1:
+			sseTool(w, "c1", "read", `{"path":"big1.txt"}`)
+			return true
+		case 2:
+			sseTools(w, [][3]string{
+				{"c2", "read", `{"path":"big2.txt"}`},
+				{"c3", "read", `{"path":"big3.txt"}`},
+			})
+			return true
+		}
+		return false
+	})
+	work := t.TempDir()
+	for i := 1; i <= 3; i++ {
+		writeBig(t, work, fmt.Sprintf("big%d.txt", i))
+	}
+	cfg := `{"model":"fake/m","context":{"compactAtPercent":75},
+		"providers":{"fake":{"baseUrl":"SRVURL","protocol":"openai-completions","auth":"api_key","apiKey":"env:MOCA_T_KEY",
+		"models":{"m":{"contextWindow":32000,"maxOutputTokens":4096}}}}}` + "\n"
+	out := runMoca(t, srv, work, cfg)
+	if p.works < 2 {
+		t.Fatalf("scripted work turns not reached: %d", p.works)
+	}
+	checkBodyCeiling(t, p.rec.all(), 32000*80/100)
+	// The compact profile's 150-line read default is visible in a later
+	// request body (the first read result replayed).
+	var sawDefault bool
+	var footers []string
+	for _, body := range p.rec.all() {
+		if strings.Contains(string(body), "lines 1-150 of 2000") {
+			sawDefault = true
+		}
+		if i := strings.Index(string(body), "lines 1-"); i >= 0 {
+			footers = append(footers, string(body[i:min(len(body), i+40)]))
+		}
+	}
+	if !sawDefault {
+		t.Fatalf("compact profile at 32K must default read to 150 lines; footers seen: %v (bodies %d)", footers, len(p.rec.all()))
+	}
+	if strings.Contains(out, "MOCA_T_KEY") {
+		t.Fatal("the provider key leaked into the run output")
+	}
+}
+
+// The 120K soft-target leg: on a 1M window, crossing context.targetTokens
+// fires a compaction with a reason long before the 75% trigger.
+func TestContextGateSoftTarget120K(t *testing.T) {
+	ToolGatePrereq(t)
+	p, srv := newProvider(t, 1_000_000, func(t *testing.T, w http.ResponseWriter, body []byte, n int) bool {
+		if n == 1 {
+			var calls [][3]string
+			for i := 1; i <= 14; i++ {
+				calls = append(calls, [3]string{fmt.Sprintf("c%d", i), "read", fmt.Sprintf(`{"path":"big%d.txt"}`, i)})
+			}
+			sseTools(w, calls)
+			return true
+		}
+		return false
+	})
+	work := t.TempDir()
+	for i := 1; i <= 14; i++ {
+		writeBig(t, work, fmt.Sprintf("big%d.txt", i))
+	}
+	cfg := `{"model":"fake/m","providers":{"fake":{"baseUrl":"SRVURL","protocol":"openai-completions","auth":"api_key","apiKey":"env:MOCA_T_KEY",
+		"models":{"m":{"contextWindow":1000000,"maxOutputTokens":4096}}}}}`
+	out := runMoca(t, srv, work, cfg)
+	if p.works < 2 {
+		t.Fatalf("scripted work turns not reached: %d", p.works)
+	}
+	checkBodyCeiling(t, p.rec.all(), 1_000_000*80/100)
+	var summaries int
+	for _, body := range p.rec.all() {
+		var req struct {
+			Tools []json.RawMessage `json:"tools"`
+		}
+		json.Unmarshal(body, &req)
+		if len(req.Tools) == 0 {
+			summaries++
+		}
+	}
+	if summaries == 0 {
+		t.Fatal("crossing the 120K soft target must issue a compaction summary")
+	}
+	if strings.Contains(out, "MOCA_T_KEY") {
 		t.Fatal("the provider key leaked into the run output")
 	}
 }

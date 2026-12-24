@@ -116,6 +116,9 @@ type ErrorState struct {
 	Tool     string `json:"tool,omitempty"`
 	Text     string `json:"text"`
 	Artifact string `json:"artifact,omitempty"`
+	// Command is the shell command that produced the error: a later successful
+	// run of the same command clears it across chained compactions (M-3).
+	Command string `json:"command,omitempty"`
 }
 
 // SummaryState is the deterministic state block carried on a compaction.
@@ -150,6 +153,18 @@ type Elision struct {
 	IDs    []string          `json:"ids"`    // tool_result entry ids
 	Tokens int               `json:"tokens"` // estimated tokens saved
 	Stubs  map[string]string `json:"stubs,omitempty"`
+	// StripThinkingBeforeID is a request-rebuild boundary (§14.2): assistant
+	// messages strictly before that entry drop their thinking blocks. Written
+	// once on a cold-cache fold or compaction of a ReplayReasoning route so
+	// completed turns replay no stale reasoning while the active tool-call
+	// chain keeps its own (append-only: the marker persists, so later warm
+	// requests stay byte-identical).
+	StripThinkingBeforeID string `json:"stripThinkingBeforeId,omitempty"`
+	// StripThinkingUpToSelf extends that boundary to every assistant entry
+	// strictly before this elision entry itself: written when a clean-boundary
+	// fold or compaction leaves no later user turn to anchor on, so every
+	// completed turn's thinking drops while entries appended later keep theirs.
+	StripThinkingUpToSelf bool `json:"stripThinkingUpToSelf,omitempty"`
 }
 
 type ModelChange struct {

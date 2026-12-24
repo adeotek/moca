@@ -192,3 +192,100 @@ func TestStatusCostUnknownRendersDash(t *testing.T) {
 		t.Fatalf("sub wins over the unknown flag: %q", plainLine(l2))
 	}
 }
+
+// The balanced profile's soft target adds a `tgt T` segment, measures the
+// percent against the target when it is active, and turns the percent amber
+// from 70% of it and red at the target.
+func TestRenderStatusTarget(t *testing.T) {
+	s := full
+	s.Target, s.Trigger = 120_000, 750_000
+	s.Used = 30_000
+	_, l2 := RenderStatus(s, 200)
+	want := "opencode-go/glm-5.3-flash · med · ctx 1M · tgt 120k · 25% · 24k/6k · $0.0412"
+	if got := plainLine(l2); got != want {
+		t.Fatalf("got  %q\nwant %q", got, want)
+	}
+	if got := s.pressure(); got != pressureOK {
+		t.Fatalf("25%% of target pressure = %d, want OK", got)
+	}
+	s.Used = 90_000
+	_, l2 = RenderStatus(s, 200)
+	if got := plainLine(l2); !strings.Contains(got, "· tgt 120k · 75% ·") {
+		t.Fatalf("got %q", got)
+	}
+	if got := s.pressure(); got != pressureWarn {
+		t.Fatalf("75%% of target pressure = %d, want warn", got)
+	}
+	s.Used = 120_000
+	_, l2 = RenderStatus(s, 200)
+	if got := plainLine(l2); !strings.Contains(got, "· tgt 120k · 100% · /compact ·") {
+		t.Fatalf("got %q", got)
+	}
+	if got := s.pressure(); got != pressureHot {
+		t.Fatalf("100%% of target pressure = %d, want hot", got)
+	}
+	// Used at the target with a trigger below it still turns red at the lower
+	// boundary.
+	s.Trigger = 100_000
+	s.Used = 100_000
+	if got := s.pressure(); got != pressureHot {
+		t.Fatalf("trigger below target: pressure = %d, want hot", got)
+	}
+	if s.percentDivisor() != 120_000 {
+		t.Fatalf("percentDivisor = %d, want the target", s.percentDivisor())
+	}
+}
+
+// The target shares the cap's shrink rank: a narrow bar sheds in/out first so
+// the percent never loses its divisor.
+func TestRenderStatusTargetOutlivesInOut(t *testing.T) {
+	s := full
+	s.Target, s.Trigger, s.Used = 120_000, 750_000, 30_000
+	_, l2 := RenderStatus(s, 70)
+	got := plainLine(l2)
+	if !strings.Contains(got, "tgt 120k") || !strings.Contains(got, "25%") {
+		t.Fatalf("the target must outlive in/out so the percent keeps its divisor: %q", got)
+	}
+	if strings.Contains(got, "24k/6k") {
+		t.Fatalf("in/out should have dropped at 70 cells: %q", got)
+	}
+}
+
+// Both segments render side by side when maxWindowTokens caps the window and
+// the target sits below the cap.
+func TestRenderStatusCapAndTarget(t *testing.T) {
+	s := full
+	s.Effective, s.Trigger = 300_000, 225_000
+	s.Target, s.Used = 120_000, 60_000
+	_, l2 := RenderStatus(s, 200)
+	got := plainLine(l2)
+	want := "opencode-go/glm-5.3-flash · med · ctx 1M · cap 300k · tgt 120k · 50% · 24k/6k · $0.0412"
+	if got != want {
+		t.Fatalf("got  %q\nwant %q", got, want)
+	}
+}
+
+// targetTokens: 0 (or an inactive target) hides the segment and leaves every
+// existing percent/pressure rule on the effective window.
+func TestRenderStatusTargetDisabled(t *testing.T) {
+	s := full
+	s.Trigger = 750_000
+	_, l2 := RenderStatus(s, 200)
+	want := "opencode-go/glm-5.3-flash · med · ctx 1M · 23% · 24k/6k · $0.0412"
+	if got := plainLine(l2); got != want {
+		t.Fatalf("got  %q\nwant %q", got, want)
+	}
+	if s.percentDivisor() != 1_000_000 {
+		t.Fatalf("percentDivisor without target = %d, want the effective window", s.percentDivisor())
+	}
+	// A target at or above the effective window is inactive.
+	for _, tgt := range []int{0, 1_000_000, 2_000_000} {
+		s.Target = tgt
+		if targetSegment(s) != "" {
+			t.Fatalf("target %d must not render a tgt segment", tgt)
+		}
+		if s.percentDivisor() != 1_000_000 {
+			t.Fatalf("target %d changed the divisor to %d", tgt, s.percentDivisor())
+		}
+	}
+}

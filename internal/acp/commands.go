@@ -125,6 +125,11 @@ func buildCommands(prompts []skills.Prompt, sk []skills.Skill, remember bool) []
 		desc = "record this as a project skill (self-managed skills are off)"
 	}
 	add("remember", desc, "rule text")
+	// v0.9.7: /fold and /compact are reserved like /remember, after it in the
+	// same order the TUI's built-ins use, so no prompt template or skill named
+	// fold/compact can shadow them in ACP.
+	add("fold", "collapse tool outputs from completed earlier turns (keeps prompts & replies, $0)", "")
+	add("compact", "summarize older context now (--all summarizes everything)", "[--all] [focus]")
 	for _, p := range prompts {
 		add(p.Name, p.Description, p.ArgumentHint)
 	}
@@ -167,16 +172,47 @@ func (s *session) sendCommands() {
 	s.send(AvailableCommandsUpdate{SessionUpdate: updCommands, AvailableCommands: cmds})
 }
 
+// acpCmdKind is the reserved-command classification expand returns.
+type acpCmdKind int
+
+const (
+	cmdNone acpCmdKind = iota
+	cmdRemember
+	cmdFold
+	cmdCompact
+)
+
+// expandResult is the classified expansion: the text a run would receive (for
+// cmdNone) or the reserved command kind (cmdRemember / cmdFold / cmdCompact).
+type expandResult struct {
+	text string
+	kind acpCmdKind
+}
+
 // expand applies a leading /name the TUI's way, through skills.ExpandCommand
 // so the ACP surface and `moca -p` cannot drift: a template expands, a skill
-// becomes its load-and-follow message, `/remember` is reserved (the caller
-// starts an Agent.Remember run), `//` escapes, and anything else is sent as
-// written (the model sees an unknown /word as text). The second return marks
-// a /remember expansion: it starts a run of its own.
-func (s *session) expand(text string) (string, bool) {
+// becomes its load-and-follow message, `/remember`, `/fold` and `/compact` are
+// reserved (handled by the prompt handler without a run), `//` escapes, and
+// anything else is sent as written (the model sees an unknown /word as text).
+// The reserved /fold and /compact commands are classified from the typed text
+// blocks only (typed): a resource-only prompt whose flattened mentionPath
+// happens to start with "/compact …" is an attachment, not a command (L-1).
+func (s *session) expand(text, typed string) expandResult {
+	if t := strings.TrimSpace(typed); strings.HasPrefix(t, "/") && !strings.HasPrefix(t, "//") {
+		if name, _ := skills.SplitCommand(t); name == "fold" || name == "compact" {
+			if name == "fold" {
+				return expandResult{text: text, kind: cmdFold}
+			}
+			return expandResult{text: text, kind: cmdCompact}
+		}
+	}
 	s.cmdMu.Lock()
 	prompts, sk := s.prompts, s.agent.Skills()
 	s.cmdMu.Unlock()
 	out, _, kind := skills.ExpandCommand(text, prompts, sk)
-	return out, kind == skills.ExpandRemember
+	res := expandResult{text: out}
+	if kind == skills.ExpandRemember {
+		res.kind = cmdRemember
+	}
+	return res
 }

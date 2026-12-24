@@ -68,11 +68,18 @@ func (readTool) Run(_ context.Context, env *Env, input json.RawMessage) Result {
 		return *r
 	}
 	offset, limit := 1, readDefaultLines
+	if env.ReadDefaultLines > 0 {
+		limit = env.ReadDefaultLines
+	}
 	if a.Offset != nil {
 		offset = *a.Offset
 	}
 	if a.Limit != nil {
 		limit = min(*a.Limit, readMaxLines)
+	}
+	maxBytes := readMaxBytes
+	if env.MaxResultBytes > 0 && env.MaxResultBytes < maxBytes {
+		maxBytes = env.MaxResultBytes
 	}
 	if offset < 1 || limit < 1 {
 		return errorf("offset and limit must be >= 1")
@@ -149,7 +156,7 @@ func (readTool) Run(_ context.Context, env *Env, input json.RawMessage) Result {
 			line += "[… line truncated]"
 		}
 		entry := fmt.Sprintf("%d|%s\n", lineNo, line)
-		if sb.Len()+len(entry) > readMaxBytes && lineNo > offset {
+		if sb.Len()+len(entry) > maxBytes && lineNo > offset {
 			stoppedBytes = true
 			continue // keep scanning to report the real total
 		}

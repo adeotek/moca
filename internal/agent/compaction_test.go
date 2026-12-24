@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/adeotek/moca/internal/compact"
 	"github.com/adeotek/moca/internal/config"
 	"github.com/adeotek/moca/internal/llm"
 	"github.com/adeotek/moca/internal/session"
@@ -76,6 +77,8 @@ func TestAutoCompactionShrinksContext(t *testing.T) {
 	turns = append(turns, textTurn("## Goal\nsummary"), textTurn("done"))
 	s := newScript(t, turns...)
 	a, _, evs := startTestWith(t, s, "", smallModel)
+	a.opts.Config.Context.Profile = "full" // legacy gate assertions
+	a.syncToolCaps()
 	a.opts.Env.Commands = allowAll{}
 	out, err := a.Run(context.Background(), "make output")
 	if err != nil || out.Text != "done" {
@@ -111,6 +114,8 @@ func TestAutoCompactionShrinksContext(t *testing.T) {
 func TestProtectedPruneFitsAnOversizedEntry(t *testing.T) {
 	s := newScript(t, toolTurn([2]string{"read", `{"path":"dist/app.min.js","limit":2000}`}), textTurn("## Goal\ns"), textTurn("never"))
 	a, work, _ := startTestWith(t, s, "", minWindowModel)
+	a.opts.Config.Context.Profile = "full" // legacy 50K read cap and ceiling path
+	a.syncToolCaps()
 	// One read of a big file is capped at 50K chars ≈ 12k tokens: larger
 	// than keepRecent (4096) and, kept verbatim, still over the ceiling
 	// (13107). The last-resort prune must spill it and keep the run alive.
@@ -231,6 +236,8 @@ func TestAutoCompactionFallsBackToActiveModel(t *testing.T) {
 		t.Fatal(err)
 	}
 	a.opts.Env.Commands = allowAll{}
+	a.opts.Config.Context.Profile = "full" // legacy gate assertions
+	a.syncToolCaps()
 	if err := a.SetModel("fake/m", ""); err != nil { // active model: the keyed one
 		t.Fatal(err)
 	}
@@ -298,6 +305,8 @@ func TestManualCompactWritesEntryUsageAndRebuild(t *testing.T) {
 	turns = append(turns, textTurn("early done"), textTurn("## Goal\nmanual"), textTurn("after"))
 	s := newScript(t, turns...)
 	a, _, _ := startTestWith(t, s, "", smallModel)
+	a.opts.Config.Context.Profile = "full" // legacy gate assertions
+	a.syncToolCaps()
 	a.opts.Env.Commands = allowAll{}
 	if _, err := a.Run(context.Background(), "make output"); err != nil {
 		t.Fatal(err)
@@ -418,13 +427,26 @@ func TestSummarizerOverflowRetriesWithHalfThePayload(t *testing.T) {
 // above the hard ceiling falls back deterministically, emits a warning and
 // arms the cooldown; the next above-trigger preflight skips the summarizer.
 func TestCompactionFailureArmsCooldownAndFallsBack(t *testing.T) {
-	turns := append(bigToolTurns(2),
+	// Three ~2500-token results per turn (the 12K shell cap): two turns put
+	// the estimate ~4.5K tokens above the 13 107 ceiling. The prompt itself
+	// is not a fixed size — the rtk hint and the seeded tool skills appear
+	// only when those CLIs are on PATH (~250 tokens), and the setup paths
+	// vary by host — so the old two-call turns (~5K tokens) sat within that
+	// spread and landed under the ceiling on CI, skipping the fallback.
+	half := func(n int) [2]string {
+		return [2]string{"shell", fmt.Sprintf("{\"command\":\"head -c %d /dev/zero | tr '\\\\0' x\"}", n)}
+	}
+	turns := []string{
+		toolTurn(half(10002), half(10003), half(10004)),
+		toolTurn(half(10005), half(10006), half(10007)),
 		`HTTP400:{"error":{"message":"summarizer broken"}}`,
 		toolTurn([2]string{"ls", `{}`}),
 		textTurn("done"),
-	)
+	}
 	s := newScript(t, turns...)
 	a, _, evs := startTestWith(t, s, "", minWindowModel)
+	a.opts.Config.Context.Profile = "full" // legacy gate assertions
+	a.syncToolCaps()
 	a.opts.Env.Commands = allowAll{}
 	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
 	a.now = func() time.Time { return now }
@@ -492,6 +514,8 @@ func (d *deadlineSummarizer) Stream(context.Context, llm.Request, func(llm.Event
 
 func TestInternalSummarizerTimeoutFallsBack(t *testing.T) {
 	a, _, evs := startTestWith(t, newScript(t), "", minWindowModel)
+	a.opts.Config.Context.Profile = "full" // legacy gate assertions
+	a.syncToolCaps()
 	// An unresolvable summary model forces the active-model adapter fallback.
 	a.opts.Config.Context.SummaryModel = "nope/missing"
 	ad := &deadlineSummarizer{}
@@ -561,6 +585,8 @@ func TestRepeatedCompactionBuildsOnThePreviousOne(t *testing.T) {
 	turns = append(turns, textTurn("r2 done"), textTurn("## Goal\nS2marker"), textTurn("## Turn\nS2b"))
 	s := newScript(t, turns...)
 	a, work, _ := startTestWith(t, s, "", bigModel)
+	a.opts.Config.Context.Profile = "full" // legacy 20K protect-window assertions
+	a.syncToolCaps()
 	// Keep the kept tail smaller than the aged-elision protected window
 	// (20K): forced elision before Compact would otherwise leave the whole
 	// live window inside keepRecent and make the second compaction a no-op.
@@ -648,5 +674,379 @@ func TestStopLengthOverflowBooksUsageAndSurvivesResume(t *testing.T) {
 	u2, c2 := b.Totals()
 	if u2 != u1 || c2 != c1 {
 		t.Fatalf("resumed totals = %+v/%v, want %+v/%v", u2, c2, u1, c1)
+	}
+}
+
+// appendCallResult appends an assistant tool-calling message, its tool_use and
+// one result under a unique call id, returning the result entry.
+func appendCallResult(t *testing.T, a *Agent, name, input, content string) session.Entry {
+	t.Helper()
+	id := fmt.Sprintf("call-%d", len(a.entries))
+	if _, err := a.append(session.Entry{Type: session.TypeMessage, Message: &llm.Message{Role: llm.RoleAssistant,
+		Content: []llm.ContentBlock{{Type: llm.BlockText, Text: "calling " + name}, {Type: llm.BlockToolUse, ToolCall: &llm.ToolCall{ID: id, Name: name, Input: json.RawMessage(input)}}}}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.append(session.Entry{Type: session.TypeToolUse, ToolUse: &session.ToolUse{
+		MessageID: "m", Call: llm.ToolCall{ID: id, Name: name, Input: json.RawMessage(input)}}}); err != nil {
+		t.Fatal(err)
+	}
+	r, err := a.append(session.Entry{Type: session.TypeToolResult, ToolResult: &llm.ToolResult{CallID: id, Content: content}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+func appendFinalText(t *testing.T, a *Agent, text string) {
+	t.Helper()
+	if _, err := a.append(session.Entry{Type: session.TypeMessage, Message: &llm.Message{Role: llm.RoleAssistant,
+		Content: []llm.ContentBlock{{Type: llm.BlockText, Text: text}}}}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// SummaryState, telemetry fields and chained carry: facts from the first
+// compaction survive a second compaction whose own span never saw them.
+func TestSummaryStateCarriesAcrossCompactions(t *testing.T) {
+	s := newScript(t, textTurn("## Goal\nS1"), textTurn("## Goal\nS2"))
+	a, _, _ := startTestWith(t, s, "", bigWindowModel)
+	a.opts.Env.Commands = allowAll{}
+	a.opts.Config.Context.KeepRecentTokens = 4096
+
+	if _, err := a.append(session.Entry{Type: session.TypeMessage, Message: userText("first")}); err != nil {
+		t.Fatal(err)
+	}
+	appendCallResult(t, a, "read", `{"path":"a.go","offset":1,"limit":400}`, strings.Repeat("r", 60_000))
+	appendCallResult(t, a, "edit", `{"path":"x.go","old_string":"a","new_string":"b"}`, "diff")
+	appendCallResult(t, a, "shell", `{"command":"go test ./..."}`, "ok\n[exit 0]")
+	appendFinalText(t, a, "done one")
+
+	if err := a.Compact(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	entries, _ := session.ReadFile(a.Session().Path())
+	c1, _ := session.LatestCompaction(entries)
+	if c1 == nil || c1.SummaryState == nil {
+		t.Fatalf("first compaction must persist SummaryState: %+v", c1)
+	}
+	if len(c1.SummaryState.ReadFiles) == 0 || c1.SummaryState.ReadFiles[0] != "a.go" {
+		t.Fatalf("first SummaryState read files = %v", c1.SummaryState.ReadFiles)
+	}
+	if c1.TokensAfter <= 0 || c1.SummaryTokens <= 0 {
+		t.Fatalf("compaction telemetry not populated: after=%d summary=%d", c1.TokensAfter, c1.SummaryTokens)
+	}
+
+	// Second span: a duplicated call and the carried facts must survive the
+	// second compaction (the post-compaction elide savings belong to the next
+	// compaction's PrunedTokens).
+	if _, err := a.append(session.Entry{Type: session.TypeMessage, Message: userText("second")}); err != nil {
+		t.Fatal(err)
+	}
+	appendCallResult(t, a, "shell", `{"command":"go test -v"}`, strings.Repeat("v", 60_000)+"\n[exit 0]")
+	appendCallResult(t, a, "shell", `{"command":"go test -v"}`, strings.Repeat("v", 60_000)+"\n[exit 0]")
+	appendFinalText(t, a, "done two")
+
+	if err := a.Compact(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	entries, _ = session.ReadFile(a.Session().Path())
+	c2, _ := session.LatestCompaction(entries)
+	if c2 == nil || c2.SummaryState == nil {
+		t.Fatal("second compaction must persist SummaryState")
+	}
+	st := c2.SummaryState
+	if !slices.Contains(st.ReadFiles, "a.go") {
+		t.Fatalf("read-file fact decayed across compactions: %v", st.ReadFiles)
+	}
+	if !slices.Contains(st.ModifiedFiles, "x.go") {
+		t.Fatalf("modified-file fact lost across compactions: %v", st.ModifiedFiles)
+	}
+	var verified bool
+	for _, c := range st.Commands {
+		if c.Command == "go test ./..." && c.Verified {
+			verified = true
+		}
+	}
+	if !verified {
+		t.Fatalf("verified command lost across compactions: %+v", st.Commands)
+	}
+	if c2.TokensAfter <= 0 || c2.SummaryTokens <= 0 {
+		t.Fatalf("second telemetry: after=%d summary=%d", c2.TokensAfter, c2.SummaryTokens)
+	}
+}
+
+// H-2: a HistoryBound route never rewrites history in place. A SoftTarget
+// escalation whose compaction returns ErrNothingToCompact must leave no
+// TypeElision behind.
+func TestHistoryBoundSoftTargetCompactionFailureWritesNoElision(t *testing.T) {
+	s := newScript(t, textTurn("## Goal\nS"))
+	a, _, _ := startTestWith(t, s, `"model":"fake/m2"`,
+		`"m2":{"contextWindow":200000,"maxOutputTokens":4096,"cost":{"input":1,"output":3,"cacheRead":0.1,"cacheWrite":0}}`)
+	a.opts.Env.Commands = allowAll{}
+	a.model.ThinkingMode = "adaptive" // HistoryBound
+	if !a.model.HistoryBound() || a.Policy().Name != "balanced" {
+		t.Fatalf("setup: HistoryBound=%v policy=%q", a.model.HistoryBound(), a.Policy().Name)
+	}
+	appendUser(t, a, "go")
+	appendToolResult(t, a, "read one", strings.Repeat("a", 30_000), "")
+	appendToolResult(t, a, "read one", strings.Repeat("b", 30_000), "")
+	live, _ := a.liveEntries()
+	if _, _, ok := compact.FindCut(live, a.Budget().KeepRecent); ok {
+		t.Fatal("setup: the live window must fit keepRecent so FindCut refuses")
+	}
+	tgt := a.ContextTokens() - 1 // below the estimate, so SoftTarget escalates
+	a.opts.Config.Context.TargetTokens = &tgt
+	if err := a.prepareRequest(context.Background(), true); err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range a.entries {
+		if e.Type == session.TypeElision {
+			t.Fatalf("HistoryBound SoftTarget compaction failure left an elision: %+v", e.Elision)
+		}
+	}
+	if s.bodyCount() != 0 {
+		t.Fatalf("FindCut should refuse before any summarizer request: %d", s.bodyCount())
+	}
+}
+
+// The deterministic fallback must not persist a pre-cut elision when it
+// returns ErrNothingToCompact (previously the forced elide ran first and was
+// left behind).
+func TestCompactDeterministicNothingToCompactWritesNoElision(t *testing.T) {
+	a, _, _ := startTestWith(t, newScript(t), "", "")
+	a.opts.Env.Commands = allowAll{}
+	appendUser(t, a, "go")
+	appendToolResult(t, a, "read one", strings.Repeat("a", 20_000), "")
+	appendToolResult(t, a, "read one", strings.Repeat("b", 20_000), "")
+	live, _ := a.liveEntries()
+	if _, _, ok := compact.FindCut(live, a.Budget().KeepRecent); ok {
+		t.Fatal("setup: the live window must fit keepRecent so FindCut refuses")
+	}
+	if err := a.compactDeterministic(); err != ErrNothingToCompact {
+		t.Fatalf("compactDeterministic = %v, want ErrNothingToCompact", err)
+	}
+	for _, e := range a.entries {
+		if e.Type == session.TypeElision {
+			t.Fatalf("failed deterministic compaction left an elision: %+v", e.Elision)
+		}
+	}
+}
+
+// M-4: the goal state is set before BuildState/FormatState so it reaches the
+// model-facing summary text, and a finished (complete/cleared) goal is
+// cleared instead of carrying forward across compactions.
+func TestCompactionSummaryStateGoal(t *testing.T) {
+	s := newScript(t, textTurn("## Goal\nS1"), textTurn("## Goal\nS2"), textTurn("## Turn\nT"))
+	a, _, _ := startTestWith(t, s, "", bigWindowModel)
+	a.opts.Env.Commands = allowAll{}
+	a.opts.Config.Context.KeepRecentTokens = 4096
+	g, err := a.setGoal("ship the fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	appendUser(t, a, "first")
+	appendCallResult(t, a, "read", `{"path":"a.go"}`, strings.Repeat("r", 60_000))
+	appendFinalText(t, a, "done one")
+	if err := a.Compact(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	entries, _ := session.ReadFile(a.Session().Path())
+	c1, _ := session.LatestCompaction(entries)
+	if c1 == nil || c1.SummaryState == nil {
+		t.Fatalf("first compaction missing SummaryState: %+v", c1)
+	}
+	if c1.SummaryState.GoalID != g.ID || c1.SummaryState.GoalStatus != string(session.GoalActive) {
+		t.Fatalf("first SummaryState goal = %q/%q, want %q/active", c1.SummaryState.GoalID, c1.SummaryState.GoalStatus, g.ID)
+	}
+	if !strings.Contains(c1.Summary, "goal: "+g.ID+" (active)") {
+		t.Fatalf("first compaction summary text omits the goal line: %q", c1.Summary)
+	}
+	if err := a.completeGoal(g.ID); err != nil {
+		t.Fatal(err)
+	}
+	appendUser(t, a, "second")
+	appendCallResult(t, a, "read", `{"path":"b.go"}`, strings.Repeat("s", 60_000))
+	appendFinalText(t, a, "done two")
+	if err := a.Compact(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	entries, _ = session.ReadFile(a.Session().Path())
+	c2, _ := session.LatestCompaction(entries)
+	if c2 == nil || c2.SummaryState == nil {
+		t.Fatalf("second compaction missing SummaryState: %+v", c2)
+	}
+	if c2.SummaryState.GoalID != "" || c2.SummaryState.GoalStatus != "" {
+		t.Fatalf("finished goal carried into the next SummaryState: %q/%q",
+			c2.SummaryState.GoalID, c2.SummaryState.GoalStatus)
+	}
+	if strings.Contains(c2.Summary, "goal:") {
+		t.Fatalf("finished goal still rendered in the summary text: %q", c2.Summary)
+	}
+}
+
+// M-6/M-1: lastElideSaved accumulates folds and post-compaction elisions into
+// the next compaction's PrunedTokens; the compaction's own forced elide runs
+// only after the compaction entry is appended, so its savings land on the
+// following compaction.
+func TestCompactionPrunedTokensAccumulatesFoldsAndElision(t *testing.T) {
+	s := newScript(t, textTurn("## Goal\nS1"), textTurn("## Goal\nS2"))
+	a, _, evs := startTestWith(t, s, "", smallModel)
+	a.opts.Env.Commands = allowAll{}
+	appendUser(t, a, "t1")
+	appendToolResult(t, a, "one", strings.Repeat("a", 40_000), "done one")
+	n, folded, err := a.FoldCompletedTurns(1)
+	if err != nil || n != 1 || folded <= 0 {
+		t.Fatalf("FoldCompletedTurns = %d, %d, %v", n, folded, err)
+	}
+	// A completed second turn with big output forces a cut, and the trailing
+	// incomplete turn's duplicate small call survives in the kept tail so the
+	// post-compaction forced elide has something to prune.
+	appendUser(t, a, "t2")
+	appendToolResult(t, a, "huge", strings.Repeat("b", 60_000), "done two")
+	appendUser(t, a, "t3")
+	stale := appendToolResult(t, a, "again", strings.Repeat("c", 4000), "")
+	appendToolResult(t, a, "again", strings.Repeat("d", 4000), "")
+	if err := a.CompactWithOptions(context.Background(), CompactOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	entries, _ := session.ReadFile(a.Session().Path())
+	c1, idx1 := session.LatestCompaction(entries)
+	if c1 == nil {
+		t.Fatal("no first compaction persisted")
+	}
+	if c1.PrunedTokens != folded {
+		t.Fatalf("first compaction PrunedTokens = %d, want the prior fold's %d", c1.PrunedTokens, folded)
+	}
+	if !session.ElidedIDs(entries)[stale.ID] {
+		t.Fatal("the post-compaction forced elide must elide the stale duplicate in the kept tail")
+	}
+	a.mu.Lock()
+	postSaved := a.lastElideSaved
+	a.mu.Unlock()
+	if postSaved <= 0 {
+		t.Fatal("setup: post-compaction elision must accumulate savings for the next compaction")
+	}
+	// The emitted Compacted event is measured after the post-compaction elide
+	// (and thinking-strip marker), so the TUI/ACP report the real next-request
+	// size rather than the pre-elision projection persisted on the entry.
+	var comp *Compacted
+	for _, e := range *evs {
+		if c, ok := e.(Compacted); ok {
+			c := c
+			comp = &c
+		}
+	}
+	if comp == nil {
+		t.Fatal("no Compacted event emitted")
+	}
+	if got, want := comp.TokensAfter, a.ContextTokens(); got != want {
+		t.Fatalf("reported TokensAfter = %d, want post-elision context %d", got, want)
+	}
+	if comp.TokensAfter >= c1.TokensAfter {
+		t.Fatalf("reported TokensAfter = %d must reflect the post-compaction elision (persisted projection %d)", comp.TokensAfter, c1.TokensAfter)
+	}
+	// Another big turn makes a second compaction possible; its PrunedTokens
+	// carries the post-compaction elision savings.
+	appendUser(t, a, "t4")
+	appendToolResult(t, a, "huge2", strings.Repeat("e", 60_000), "done four")
+	if err := a.CompactWithOptions(context.Background(), CompactOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	entries, _ = session.ReadFile(a.Session().Path())
+	c2, idx2 := session.LatestCompaction(entries)
+	if c2 == nil || idx2 <= idx1 {
+		t.Fatal("no second compaction persisted")
+	}
+	if c2.PrunedTokens != postSaved {
+		t.Fatalf("second compaction PrunedTokens = %d, want the post-compaction elision savings %d", c2.PrunedTokens, postSaved)
+	}
+}
+
+// L-1: trimOversizedPrompts starts after an --all compaction, never rewinding
+// to an earlier entry that happens to have an empty ID.
+func TestTrimOversizedPromptsAllBoundary(t *testing.T) {
+	a, _, _ := startTestWith(t, newScript(t), "", "")
+	huge := strings.Repeat("x", 200_000)
+	a.entries = append(a.entries,
+		session.Entry{ID: "", Type: session.TypeMessage, Message: userText(huge)},
+		session.Entry{ID: "c1", Type: session.TypeCompaction, Compaction: &session.Compaction{Summary: "S", FirstKeptEntryID: ""}},
+	)
+	if err := a.trimOversizedPrompts(a.Budget(), true); err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range a.entries {
+		if e.Type == session.TypeTrim {
+			t.Fatal("a prompt before the --all compaction must not be trimmed as an unsent prompt")
+		}
+	}
+}
+
+// M-1(a): /compact with nothing older than keepRecent must not persist a
+// forced elision or reset the accumulated PrunedTokens telemetry.
+func TestCompactNothingToCompactLeavesElisionAndSavedIntact(t *testing.T) {
+	a, _, _ := startTestWith(t, newScript(t), "", bigWindowModel)
+	a.opts.Env.Commands = allowAll{}
+	appendUser(t, a, "go")
+	appendCallResult(t, a, "read", `{"path":"a.go"}`, strings.Repeat("x", 4000))
+	appendCallResult(t, a, "read", `{"path":"a.go"}`, strings.Repeat("y", 4000))
+	live, _ := a.liveEntries()
+	if ids, saved := staleResults(live); len(ids) == 0 || saved <= 0 {
+		t.Fatalf("setup: staleResults = %v, %d", ids, saved)
+	}
+	if _, _, ok := compact.FindCut(live, a.Budget().KeepRecent); ok {
+		t.Fatal("setup: the short window must fit keepRecent so FindCut refuses")
+	}
+	a.mu.Lock()
+	a.lastElideSaved = 4321
+	a.mu.Unlock()
+	if err := a.CompactWithOptions(context.Background(), CompactOpts{}); err != ErrNothingToCompact {
+		t.Fatalf("CompactWithOptions = %v, want ErrNothingToCompact", err)
+	}
+	for _, e := range a.entries {
+		if e.Type == session.TypeElision {
+			t.Fatalf("a refused compaction must not write an elision: %+v", e.Elision)
+		}
+	}
+	a.mu.Lock()
+	got := a.lastElideSaved
+	a.mu.Unlock()
+	if got != 4321 {
+		t.Fatalf("lastElideSaved = %d, want 4321 preserved across a refused compaction", got)
+	}
+}
+
+// M-1(b): a failing summarizer leaves the transcript and the accumulated
+// PrunedTokens telemetry intact; the next successful compaction records it.
+func TestCompactSummarizerFailurePreservesSavedTelemetry(t *testing.T) {
+	s := newScript(t, `HTTP400:{"error":{"message":"boom"}}`, textTurn("## Goal\nS"))
+	a, _, _ := startTestWith(t, s, "", smallModel)
+	a.opts.Env.Commands = allowAll{}
+	appendUser(t, a, "go")
+	appendToolResult(t, a, "huge", strings.Repeat("x", 60_000), "")
+	a.mu.Lock()
+	a.lastElideSaved = 777
+	a.mu.Unlock()
+	err := a.CompactWithOptions(context.Background(), CompactOpts{})
+	if err == nil {
+		t.Fatal("failing summarizer must return an error")
+	}
+	for _, e := range a.entries {
+		if e.Type == session.TypeElision {
+			t.Fatalf("a failed compaction must not write an elision: %+v", e.Elision)
+		}
+	}
+	a.mu.Lock()
+	got := a.lastElideSaved
+	a.mu.Unlock()
+	if got != 777 {
+		t.Fatalf("lastElideSaved = %d after summarizer failure, want 777 preserved", got)
+	}
+	if err := a.CompactWithOptions(context.Background(), CompactOpts{}); err != nil {
+		t.Fatalf("retry with a healthy summarizer: %v", err)
+	}
+	entries, _ := session.ReadFile(a.Session().Path())
+	c, _ := session.LatestCompaction(entries)
+	if c == nil || c.PrunedTokens != 777 {
+		t.Fatalf("successful compaction must record the preserved telemetry: %+v", c)
 	}
 }
