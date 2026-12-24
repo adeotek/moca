@@ -427,11 +427,22 @@ func TestSummarizerOverflowRetriesWithHalfThePayload(t *testing.T) {
 // above the hard ceiling falls back deterministically, emits a warning and
 // arms the cooldown; the next above-trigger preflight skips the summarizer.
 func TestCompactionFailureArmsCooldownAndFallsBack(t *testing.T) {
-	turns := append(bigToolTurns(2),
+	// Three ~2500-token results per turn (the 12K shell cap): two turns put
+	// the estimate ~4.5K tokens above the 13 107 ceiling. The prompt itself
+	// is not a fixed size — the rtk hint and the seeded tool skills appear
+	// only when those CLIs are on PATH (~250 tokens), and the setup paths
+	// vary by host — so the old two-call turns (~5K tokens) sat within that
+	// spread and landed under the ceiling on CI, skipping the fallback.
+	half := func(n int) [2]string {
+		return [2]string{"shell", fmt.Sprintf("{\"command\":\"head -c %d /dev/zero | tr '\\\\0' x\"}", n)}
+	}
+	turns := []string{
+		toolTurn(half(10002), half(10003), half(10004)),
+		toolTurn(half(10005), half(10006), half(10007)),
 		`HTTP400:{"error":{"message":"summarizer broken"}}`,
 		toolTurn([2]string{"ls", `{}`}),
 		textTurn("done"),
-	)
+	}
 	s := newScript(t, turns...)
 	a, _, evs := startTestWith(t, s, "", minWindowModel)
 	a.opts.Config.Context.Profile = "full" // legacy gate assertions
