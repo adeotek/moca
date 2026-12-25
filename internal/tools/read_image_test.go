@@ -303,3 +303,80 @@ func TestWriteImageAtomicReplacesAndCleansUp(t *testing.T) {
 		t.Fatalf("atomic write left temp files: %v", ents)
 	}
 }
+
+// L-2: the writeImageAtomic rename-failure fallback only treats an existing
+// regular file with identical bytes as an idempotent hit; a same-size corrupt
+// blob or a symlink is replaced instead of silently kept.
+func TestWriteImageAtomicFallbackKeepsOnlyIdenticalBlobs(t *testing.T) {
+	dir := t.TempDir()
+	data := []byte("12345678")
+	p := filepath.Join(dir, "blob.png")
+	if err := os.WriteFile(p, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !sameImageBlob(p, data) {
+		t.Fatal("identical regular blob must be an idempotent hit")
+	}
+	corrupt := []byte("87654321") // same size, different bytes
+	if err := os.WriteFile(p, corrupt, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if sameImageBlob(p, data) {
+		t.Fatal("same-size corrupt blob must not be kept")
+	}
+	link := filepath.Join(dir, "link.png")
+	if err := os.WriteFile(link, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sym := filepath.Join(dir, "sym.png")
+	if err := os.Symlink(link, sym); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	if sameImageBlob(sym, data) {
+		t.Fatal("a symlink must never count as the content-addressed regular file")
+	}
+}
+
+// L-2: readImage re-derives the dimensions from the bytes actually read, so an
+// over-cap WebP whose VP8X header sits past the 64 KiB stream probe is still
+// refused (the header probe cannot see it).
+func TestReadImageRechecksBufferedDims(t *testing.T) {
+	env, root := testEnv(t)
+	env.SupportsVision = true
+	env.SpillDir = t.TempDir()
+	raw := webpFarVP8X(5000, 40)
+	if err := os.WriteFile(filepath.Join(root, "far.webp"), raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r := run(t, readTool{}, env, map[string]any{"path": "far.webp"})
+	if !r.IsError || !strings.Contains(r.Content, "over the 4096 px passthrough limit") {
+		t.Fatalf("far-header WebP with 5000 px must be refused after the buffered recheck: %+v", r)
+	}
+	raw2 := webpFarVP8X(800, 600)
+	if err := os.WriteFile(filepath.Join(root, "ok.webp"), raw2, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r = run(t, readTool{}, env, map[string]any{"path": "ok.webp"})
+	if r.IsError || len(r.Images) != 1 || r.Images[0].Width != 800 || r.Images[0].Height != 600 {
+		t.Fatalf("far-header WebP under the cap must report the buffered dims: %+v", r)
+	}
+}
+
+// webpFarVP8X puts a >64 KiB JUNK chunk before the VP8X header: the stream
+// probe (a 64 KiB prefix) cannot see the dimensions, while the post-read
+// full-buffer recheck can (L-2).
+func webpFarVP8X(w, h int) []byte {
+	junk := 70_000
+	vp8x := webpVP8X(w, h, 30)
+	var b bytes.Buffer
+	b.WriteString("RIFF")
+	binary.Write(&b, binary.LittleEndian, uint32(0)) // patched below
+	b.WriteString("WEBP")
+	b.WriteString("JUNK")
+	binary.Write(&b, binary.LittleEndian, uint32(junk))
+	b.Write(make([]byte, junk))
+	b.Write(vp8x[12:]) // VP8X chunk onwards
+	raw := b.Bytes()
+	binary.LittleEndian.PutUint32(raw[4:8], uint32(len(raw)-8))
+	return raw
+}

@@ -100,7 +100,12 @@ func (a *anthropicAdapter) body(req llm.Request) map[string]any {
 			case llm.BlockToolResult:
 				content := any(c.ToolResult.Content)
 				if imgs := usableImages(c.ToolResult.Images); len(imgs) > 0 {
-					parts := []map[string]any{{"type": "text", "text": c.ToolResult.Content}}
+					// Anthropic rejects an empty text block (HTTP 400): only
+					// prepend the text part when the result carries one (L-4).
+					var parts []map[string]any
+					if c.ToolResult.Content != "" {
+						parts = append(parts, map[string]any{"type": "text", "text": c.ToolResult.Content})
+					}
 					for _, img := range imgs {
 						parts = append(parts, map[string]any{"type": "image",
 							"source": map[string]any{"type": "base64", "media_type": img.MediaType, "data": img.Data}})

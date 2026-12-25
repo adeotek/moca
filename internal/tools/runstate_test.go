@@ -245,6 +245,12 @@ func TestInlineShellScriptDetection(t *testing.T) {
 		`perl -e '` + long + `'`,
 		`ruby -e "` + long + `"`,
 		`bash -c "` + long + `"`,
+		`bash -lc "` + long + `"`,
+		`bash -ec "` + long + `"`,
+		`bash -o pipefail -c "` + long + `"`,
+		`python3 -u -c "` + long + `"`,
+		`python3 -W ignore -c "` + long + `"`,
+		`env -u VAR python3 -c "` + long + `"`,
 		"python3 - <<'PY'\n" + long + "\nPY\n",
 	} {
 		if !inlineShellScript(c) {
@@ -255,6 +261,11 @@ func TestInlineShellScriptDetection(t *testing.T) {
 		`python3 -c "short"`,
 		`go test ./...`,
 		`python3 script.py --long-arg ` + long,
+		// L-1: a reusable script invocation whose own arguments include -c/-e
+		// is not an inline interpreter run (the script path stops the scan).
+		`python3 scripts/bench.py --output /really/long/path/to/results.json -c configs/prod.yaml ` + long,
+		`bash scripts/deploy.sh --region us-east-1 -e staging --verbose ` + long,
+		`python3 -m pytest -q tests/ ` + long,
 		`make build ` + long,
 	} {
 		if inlineShellScript(c) {

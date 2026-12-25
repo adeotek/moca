@@ -99,7 +99,9 @@ func TestFetchVisionCapabilities(t *testing.T) {
 			{"id":"cap-bool","capabilities":{"input":{"image":true}}},
 			{"id":"cap-obj","capabilities":{"input":{"image":{"supported":true}}}},
 			{"id":"img-input","capabilities":{"image_input":{"supported":true}}},
+			{"id":"img-input-bare","capabilities":{"image_input":true}},
 			{"id":"img-input-false","capabilities":{"image_input":{"supported":false}}},
+			{"id":"img-input-false-bare","capabilities":{"image_input":false}},
 			{"id":"none"}]}`
 	})
 	got, err := fetchOpenAICompatibleModels(context.Background(), compat.Client(), compat.URL, http.Header{})
@@ -110,7 +112,8 @@ func TestFetchVisionCapabilities(t *testing.T) {
 	for _, m := range got {
 		byID[m.ID] = m
 	}
-	want := map[string]bool{"mod": true, "cap-bool": true, "cap-obj": true, "img-input": true, "img-input-false": false, "none": false}
+	want := map[string]bool{"mod": true, "cap-bool": true, "cap-obj": true,
+		"img-input": true, "img-input-bare": true, "img-input-false": false, "img-input-false-bare": false, "none": false}
 	for id, w := range want {
 		if byID[id].Vision != w {
 			t.Errorf("%s Vision = %v, want %v", id, byID[id].Vision, w)

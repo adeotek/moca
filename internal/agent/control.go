@@ -388,15 +388,17 @@ func (a *Agent) contextTokensLocked() int {
 	}
 	replays := a.model.ReplaysThinkingOnWire()
 	includeSig := a.model.Protocol == "openai-responses"
+	vision := a.model.SupportsVision
 	if a.anchorValid {
-		n := 0
+		chars, imgs := 0, 0
 		for _, m := range session.Messages(a.entries[a.anchorEntries:]) {
-			n += compact.MessageCharsOnWire(m, replays, includeSig)
+			chars += compact.MessageTextCharsOnWire(m, replays, includeSig)
+			imgs += compact.MessageImageTokens(m, vision)
 		}
-		return a.anchorTokens + compact.TokensAt(n, cpt)
+		return a.anchorTokens + compact.TokensAt(chars, cpt) + imgs
 	}
-	return compact.TokensAt(compact.RequestCharsOnWire(a.opts.System, a.opts.Tools.Specs(),
-		TransformHistory(a.messagesLocked(), a.model.Qualified()), replays, includeSig), cpt)
+	return compact.RequestTokensOnWire(a.opts.System, a.opts.Tools.Specs(),
+		TransformHistory(a.messagesLocked(), a.model.Qualified()), cpt, replays, includeSig, vision)
 }
 
 func (a *Agent) Status() Status {

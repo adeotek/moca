@@ -1522,23 +1522,27 @@ func TestElisionInvalidationMatchesWireThinking(t *testing.T) {
 		}}},
 	}
 	textOnly := compact.TokensAt(800, 4)
-	if inv, _ := a.elisionInvalidation(live, 0, 0, 0, 4, false, false, nil); inv != textOnly {
+	if inv, _ := a.elisionInvalidation(live, 0, 0, 0, 4, false, false, false, nil); inv != textOnly {
 		t.Fatalf("non-replay invalidated = %d, want %d (thinking must not count on a dropping route)", inv, textOnly)
 	}
-	if inv, _ := a.elisionInvalidation(live, 0, 0, 0, 4, true, false, nil); inv != compact.TokensAt(800+8000, 4) {
+	if inv, _ := a.elisionInvalidation(live, 0, 0, 0, 4, true, false, true, nil); inv != compact.TokensAt(800+8000, 4) {
 		t.Fatalf("replay invalidated = %d, want thinking counted", inv)
 	}
-	if inv, _ := a.elisionInvalidation(live, 0, 0, 0, 4, true, false, map[string]bool{"a1": true}); inv != textOnly {
+	if inv, _ := a.elisionInvalidation(live, 0, 0, 0, 4, true, false, true, map[string]bool{"a1": true}); inv != textOnly {
 		t.Fatalf("stripped invalidated = %d, want %d (already-hidden thinking excluded)", inv, textOnly)
 	}
-	if inv, _ := a.elisionInvalidation(live, 0, 0, 0, 4, true, true, nil); inv != compact.TokensAt(800+8000+3, 4) {
-		t.Fatalf("responses signature invalidated = %d, want Signature counted", inv)
+	if inv, _ := a.elisionInvalidation(live, 0, 0, 0, 4, true, true, true, nil); inv != compact.TokensAt(800+3, 4) {
+		t.Fatalf("responses signature invalidated = %d, want Signature replacing Text (M-4)", inv)
 	}
 }
 
-// M-2: a late stale sweep behind an early unstripped thinking/assistant block
-// must evaluate the warm ROI at the piggybacked boundary's real earliest
-// mutation index, and persist the piggybacked thinking tokens in Tokens.
+// M-1/M-2: a tool-result sweep must justify itself on its own savings, and a
+// piggybacked thinking strip is attached only while the combined sweep passes
+// the warm ROI gate. When an early thinking block makes the combined sweep
+// fail ROI but the late stale sweep passes on its own, the piggyback is
+// dropped and the stale sweep still persists (no StripThinkingBeforeID); a
+// tiny aged candidate can no longer smuggle a thinking strip past
+// ReasoningCapAt.
 func TestPiggybackStripAccountsEarliestMutationAndTokens(t *testing.T) {
 	build := func(t *testing.T, earlyTextChars int) (*Agent, compact.Policy) {
 		t.Helper()
@@ -1562,8 +1566,18 @@ func TestPiggybackStripAccountsEarliestMutationAndTokens(t *testing.T) {
 		appendToolResult(t, a, "tail", strings.Repeat("p", 25_000), "") // ≈6.25K tokens kept
 		return a, a.Policy()
 	}
+	lastElision := func(a *Agent) *session.Elision {
+		t.Helper()
+		var el *session.Elision
+		for _, e := range a.entries {
+			if e.Type == session.TypeElision && e.Elision != nil {
+				el = e.Elision
+			}
+		}
+		return el
+	}
 
-	t.Run("early non-thinking suffix makes ROI fail at real index", func(t *testing.T) {
+	t.Run("profitable stale sweep drops a piggyback whose earlier boundary fails ROI", func(t *testing.T) {
 		a, pol := build(t, 100_000)
 		live, _ := a.liveEntries()
 		plan := a.planElision(live, pol)
@@ -1571,23 +1585,38 @@ func TestPiggybackStripAccountsEarliestMutationAndTokens(t *testing.T) {
 		if plan.staleSaved < 30_000 || plan.staleSaved < pol.AgedGateWarmAt(ctx) {
 			t.Fatalf("setup: staleSaved = %d, ctx %d, gate %d", plan.staleSaved, ctx, pol.AgedGateWarmAt(ctx))
 		}
-		// Without the piggybacked boundary (the old evaluation), the late
-		// stale firstIdx passes ROI; opening the suffix at the real early
-		// assistant (which keeps 25K non-thinking chars uncached) must fail.
+		// The late stale sweep alone passes ROI.
 		cpt := 4.0
 		replays, includeSig := a.model.ReplaysThinkingOnWire(), a.model.Protocol == "openai-responses"
 		stripped := a.strippedThinkingIDs()
-		_, lateKept := a.elisionInvalidation(live, plan.firstIdx, plan.totalSaved, 0, cpt, replays, includeSig, stripped)
+		_, lateKept := a.elisionInvalidation(live, plan.firstIdx, plan.totalSaved, 0, cpt, replays, includeSig, true, stripped)
 		if !warmSweepWorthIt(plan.totalSaved, lateKept, warmCacheRatio(a.model, 0), pol.WarmHorizonTurns) {
 			t.Fatalf("setup: late-firstIdx ROI should pass (S=%d K=%d)", plan.totalSaved, lateKept)
+		}
+		// The piggybacked boundary at the early assistant fails combined ROI.
+		piggy := a.planReasoningStrip(live, a.model, stripped, 3, cpt)
+		if piggy.targetID == "" || piggy.firstIdx >= plan.firstIdx {
+			t.Fatalf("setup: piggy = %+v, want an earlier thinking boundary", piggy)
+		}
+		combined := plan.totalSaved + piggy.stripped
+		_, combinedKept := a.elisionInvalidation(live, piggy.firstIdx, combined, 0, cpt, replays, includeSig, true, stripped)
+		if warmSweepWorthIt(combined, combinedKept, warmCacheRatio(a.model, 0), pol.WarmHorizonTurns) {
+			t.Fatalf("setup: combined ROI must fail (S=%d K=%d)", combined, combinedKept)
 		}
 		a.batchesSinceWarmElide = pol.WarmCooldownBatches
 		fired, err := a.elideSweep(false, false, true, false, ctx, 0, pol, live)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if fired || countElisionEntries(a) != 0 {
-			t.Fatalf("a sweep whose real earliest mutation fails ROI must not persist (fired=%v entries=%d)", fired, countElisionEntries(a))
+		if !fired || countElisionEntries(a) != 1 {
+			t.Fatalf("the profitable stale sweep must persist without the piggyback (fired=%v entries=%d)", fired, countElisionEntries(a))
+		}
+		el := lastElision(a)
+		if el == nil || el.StripThinkingBeforeID != "" {
+			t.Fatalf("elision = %+v, want no StripThinkingBeforeID when combined ROI fails", el)
+		}
+		if el.Tokens != plan.staleSaved {
+			t.Fatalf("Elision.Tokens = %d, want staleSaved %d (no thinking tokens)", el.Tokens, plan.staleSaved)
 		}
 	})
 
@@ -1604,17 +1633,59 @@ func TestPiggybackStripAccountsEarliestMutationAndTokens(t *testing.T) {
 		if !fired {
 			t.Fatal("setup: the high-yield sweep must fire")
 		}
-		var el *session.Elision
-		for _, e := range a.entries {
-			if e.Type == session.TypeElision && e.Elision != nil {
-				el = e.Elision
-			}
-		}
+		el := lastElision(a)
 		if el == nil || el.StripThinkingBeforeID == "" {
 			t.Fatalf("elision missing piggybacked boundary: %+v", el)
 		}
 		if el.Tokens < plan.staleSaved+10_000 {
 			t.Fatalf("Elision.Tokens = %d, want staleSaved %d + piggybacked thinking (~20K)", el.Tokens, plan.staleSaved)
+		}
+	})
+
+	t.Run("tiny aged candidate cannot smuggle a thinking strip past ReasoningCapAt", func(t *testing.T) {
+		a := startReasoning(t, newScript(t))
+		pol := a.Policy()
+		if pol.Name != "balanced" {
+			t.Fatalf("setup: profile %q, want balanced", pol.Name)
+		}
+		now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+		a.now = func() time.Time { return now }
+		a.lastTurnAt = now.Add(-time.Minute)
+		// A large prompt pushes ctx into high pressure, where the ROI gate is
+		// bypassed and only AgedGateWarmAt guards the sweep.
+		appendUser(t, a, "go "+strings.Repeat("p", 240_000))
+		if _, err := a.append(session.Entry{Type: session.TypeMessage, Message: &llm.Message{
+			Role: llm.RoleAssistant, Content: []llm.ContentBlock{
+				{Type: llm.BlockThinking, Text: strings.Repeat("t", 160_000), Model: a.model.Qualified()},
+				{Type: llm.BlockText, Text: "early"},
+			}}}); err != nil {
+			t.Fatal(err)
+		}
+		// The tiny result is oldest; three newer read batches fill the
+		// protected window so it becomes the only aged candidate.
+		appendCallResult(t, a, "read", `{"path":"old.txt"}`, strings.Repeat("o", 400))
+		for i := 0; i < 3; i++ {
+			appendCallResult(t, a, "read", fmt.Sprintf(`{"path":"file-%d.txt"}`, i), strings.Repeat("r", 27_000))
+		}
+		pol.LatestPathLRU = 1 // pin only the newest read path
+		live, _ := a.liveEntries()
+		ctx := a.ContextTokens()
+		if ctx < pol.SoftTarget*85/100 {
+			t.Fatalf("setup: ctx %d must be in high pressure (>= %d)", ctx, pol.SoftTarget*85/100)
+		}
+		if capTok := pol.ReasoningCapAt(ctx); capTok <= 0 || liveThinkingTokens(live, a.model, 4, nil) >= capTok {
+			t.Fatalf("setup: standalone strip must be below its cap (cap %d, live thinking %d)", capTok, liveThinkingTokens(live, a.model, 4, nil))
+		}
+		_, agedSaved := agedResultsAt(live, pol, 4, true)
+		if agedSaved <= 0 || agedSaved > 200 {
+			t.Fatalf("setup: aged savings = %d, want the tiny candidate only", agedSaved)
+		}
+		fired, err := a.elideSweep(false, false, true, true, ctx, 0, pol, live)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fired || countElisionEntries(a) != 0 {
+			t.Fatalf("a tiny aged candidate must not fire a warm sweep or piggyback a thinking strip (fired=%v entries=%d)", fired, countElisionEntries(a))
 		}
 	})
 }
@@ -1684,7 +1755,7 @@ func TestElisionInvalidationUsesCalibratedCPT(t *testing.T) {
 		{ID: "r2", Kind: compact.KindToolResult, Result: &llm.ToolResult{
 			CallID: "c2", Content: "ok"}},
 	}
-	ids, saved2 := staleResultsAt(live, 2.0)
+	ids, saved2 := staleResultsAt(live, 2.0, true)
 	if len(ids) != 1 || ids[0] != "r1" {
 		t.Fatalf("stale ids = %v, want [r1]", ids)
 	}
@@ -1702,7 +1773,7 @@ func TestElisionInvalidationUsesCalibratedCPT(t *testing.T) {
 		total += entryChars(e, false, false, nil)
 	}
 	savedAll := compact.TokensAt(total, 2.0)
-	inv, kept := a.elisionInvalidation(live, 0, savedAll, 0, 2.0, false, false, nil)
+	inv, kept := a.elisionInvalidation(live, 0, savedAll, 0, 2.0, false, false, false, nil)
 	if inv != savedAll || kept != 0 {
 		t.Fatalf("whole-suffix invalidation = inv %d kept %d, want %d/0", inv, kept, savedAll)
 	}

@@ -403,7 +403,12 @@ func callInlineInterpreter(call *syntax.CallExpr, redirs []*syntax.Redirect) boo
 			i++
 			for i < len(words) && words[i].literal &&
 				(strings.HasPrefix(words[i].lit, "-") || strings.Contains(words[i].lit, "=")) {
-				i++
+				switch words[i].lit {
+				case "-u", "--unset", "-C", "--chdir", "-S", "--split-string":
+					i += 2 // option with a value
+				default:
+					i++
+				}
 			}
 		case "time":
 			i++
@@ -423,14 +428,8 @@ func callInlineInterpreter(call *syntax.CallExpr, redirs []*syntax.Redirect) boo
 		default:
 			switch base {
 			case "python", "python3", "perl", "node", "ruby", "bash", "sh", "pwsh", "powershell":
-				for _, a := range words[i+1:] {
-					if !a.literal {
-						continue
-					}
-					switch strings.ToLower(a.lit) {
-					case "-c", "-e", "--command", "--eval", "-command":
-						return true
-					}
+				if interpreterInlineFlag(base, words[i+1:]) {
+					return true
 				}
 				for _, r := range redirs {
 					if r.Op == syntax.Hdoc || r.Op == syntax.DashHdoc {
@@ -439,6 +438,98 @@ func callInlineInterpreter(call *syntax.CallExpr, redirs []*syntax.Redirect) boo
 				}
 			}
 			return false
+		}
+	}
+	return false
+}
+
+// interpreterInlineFlag scans an interpreter's option list (the words after
+// its binary) for an inline-code flag (-c/-e/--command/--eval). The scan stops
+// at `--` or the first non-option argument — the script path — so a reusable
+// script invocation whose own arguments include -c/-e (`python3 bench.py -c
+// config.yaml`, `bash deploy.sh -e staging`) is not an inline script (L-1).
+// Value-taking interpreter options (python -W/-X/-m, perl -I/-M/-m, node -r,
+// bash/sh -o/+o) skip their operand, and combined short shell flags (-lc, -ec)
+// count as the inline flag.
+func interpreterInlineFlag(base string, args []guardWord) bool {
+	for i := 0; i < len(args); i++ {
+		w := args[i]
+		if !w.literal {
+			return false // dynamic word: could be a script path
+		}
+		lit := w.lit
+		if lit == "--" {
+			return false
+		}
+		if strings.HasPrefix(lit, "--") {
+			low := strings.ToLower(lit)
+			switch {
+			case low == "--eval" || strings.HasPrefix(low, "--eval=") ||
+				low == "--command" || strings.HasPrefix(low, "--command=") ||
+				(base == "node" && (low == "--print" || strings.HasPrefix(low, "--print="))):
+				return true
+			case base == "node" && (low == "--require" || low == "--loader" || low == "--import"):
+				i++ // option with a value
+			}
+			continue
+		}
+		if !strings.HasPrefix(lit, "-") || lit == "-" {
+			return false // first positional argument: the script path
+		}
+		rest := lit[1:]
+		switch base {
+		case "bash", "sh":
+			for j := 0; j < len(rest); j++ {
+				switch rest[j] {
+				case 'c':
+					return true
+				case 'o', 'O':
+					if j == len(rest)-1 {
+						i++ // -o optname / -O shopt takes the next word
+					}
+				}
+			}
+		case "python", "python3":
+			switch rest[0] {
+			case 'c':
+				return true
+			case 'W', 'X', 'm':
+				if len(rest) == 1 {
+					i++ // -W arg / -X opt / -m module
+				}
+			}
+		case "perl":
+			switch rest[0] {
+			case 'e', 'E':
+				return true
+			case 'I', 'M', 'm':
+				if len(rest) == 1 {
+					i++
+				}
+			}
+		case "node":
+			switch rest[0] {
+			case 'e', 'p':
+				return true
+			case 'r':
+				if len(rest) == 1 {
+					i++
+				}
+			}
+		case "ruby":
+			if rest[0] == 'e' {
+				return true
+			}
+		case "pwsh", "powershell":
+			low := strings.ToLower(lit)
+			switch low {
+			case "-c", "-command":
+				return true
+			case "-f", "-file":
+				return false // runs a script file
+			case "-configurationname", "-outputformat", "-inputformat", "-windowstyle":
+				i++ // option with a value
+			}
 		}
 	}
 	return false

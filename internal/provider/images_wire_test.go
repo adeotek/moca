@@ -50,6 +50,19 @@ func TestImageWireAnthropic(t *testing.T) {
 	if !strings.Contains(string(raw2), `"content":"plain"`) {
 		t.Fatalf("anthropic plain tool result changed shape: %s", raw2)
 	}
+	// An image-only result (empty content) must not carry an empty text block:
+	// Anthropic rejects empty text blocks with HTTP 400 (L-4).
+	only := &llm.ToolResult{CallID: "call_3", Images: []llm.Image{{MediaType: "image/png", Data: "QUJD"}}}
+	b3 := a.body(llm.Request{Messages: []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{{
+		Type: llm.BlockToolResult, ToolResult: only,
+	}}}}})
+	raw3, _ := json.Marshal(b3)
+	if strings.Contains(string(raw3), `"type":"text"`) {
+		t.Fatalf("anthropic empty-content image result carries an empty text block: %s", raw3)
+	}
+	if !strings.Contains(string(raw3), `"type":"image"`) || !strings.Contains(string(raw3), `"data":"QUJD"`) {
+		t.Fatalf("anthropic empty-content image result lost its image: %s", raw3)
+	}
 }
 
 func TestImageWireResponses(t *testing.T) {

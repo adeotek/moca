@@ -116,6 +116,19 @@ func imageStreamDims(f *os.File, mime string) (int, int, bool) {
 	return cfg.Width, cfg.Height, true
 }
 
+// imageBytesDims derives pixel dimensions from already-buffered bytes: the
+// readImage post-ReadAll recheck (L-2), mirroring imageStreamDims.
+func imageBytesDims(b []byte, mime string) (int, int, bool) {
+	if mime == "image/webp" {
+		return webpDims(b)
+	}
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(b))
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
+		return 0, 0, false
+	}
+	return cfg.Width, cfg.Height, true
+}
+
 // resizeImage bilinearly rescales src to w×h (aspect already computed by the
 // caller). An unchanged size returns src.
 func resizeImage(src image.Image, w, h int) image.Image {
@@ -260,6 +273,21 @@ func readImage(env *Env, f *os.File, shown, mime string, dfi os.FileInfo) Result
 	if len(raw) > readImageMaxRawBytes {
 		return errorf("%s is an image over the %d MB raw limit; not shown", shown, readImageMaxRawBytes>>20)
 	}
+	// Re-derive the dimensions from the bytes actually read: the file could
+	// have been replaced between the header probe and ReadAll, so the 64 MP /
+	// WebP caps and the resize decision must judge the buffered data (L-2).
+	w, h, dimsOK = imageBytesDims(raw, mime)
+	if !dimsOK && mime != "image/webp" {
+		return errorf("%s is an image (%s) whose header could not be decoded; not shown", shown, mime)
+	}
+	if dimsOK && int64(w)*int64(h) > readImageMaxPixels {
+		return errorf("%s is %dx%d (%.1f MP) — over the 64 MP image limit; not shown",
+			shown, w, h, float64(w)*float64(h)/1e6)
+	}
+	if mime == "image/webp" && dimsOK && max(w, h) > readImageWebPMaxDim {
+		return errorf("%s is a WebP image (%dx%d) over the %d px passthrough limit — convert to PNG/JPEG or resize; not shown",
+			shown, w, h, readImageWebPMaxDim)
+	}
 	outBytes, outMime, outW, outH := raw, mime, w, h
 	downscaled := false
 	if mime == "image/webp" {
@@ -340,7 +368,7 @@ func readImage(env *Env, f *os.File, shown, mime string, dfi os.FileInfo) Result
 // writeImageAtomic writes an image blob via a 0600 temp file in the target
 // directory and a rename, so a crash or concurrent reader never sees a
 // partial blob. The target is content-addressed; if it already exists with
-// the same size (Windows refuses rename onto an existing file), it is kept.
+// identical bytes (Windows refuses rename onto an existing file), it is kept.
 func writeImageAtomic(path string, data []byte) error {
 	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
@@ -366,7 +394,11 @@ func writeImageAtomic(path string, data []byte) error {
 	if err := os.Rename(tmpName, path); err == nil {
 		return nil
 	}
-	if fi, serr := os.Stat(path); serr == nil && fi.Mode().IsRegular() && fi.Size() == int64(len(data)) {
+	// Rename can fail on Windows while another reader holds the target open.
+	// Treat the existing target as an idempotent hit only when it is a regular
+	// file whose bytes equal data — a same-size corrupt or foreign blob, or a
+	// symlink, must be replaced (L-2).
+	if sameImageBlob(path, data) {
 		cleanup()
 		return nil
 	}
@@ -379,4 +411,16 @@ func writeImageAtomic(path string, data []byte) error {
 		return rerr
 	}
 	return nil
+}
+
+// sameImageBlob reports whether path is an existing regular file (Lstat, so a
+// symlink is never followed or kept) whose bytes equal data — the
+// writeImageAtomic rename-failure idempotent-hit test (L-2).
+func sameImageBlob(path string, data []byte) bool {
+	fi, err := os.Lstat(path)
+	if err != nil || !fi.Mode().IsRegular() || fi.Size() != int64(len(data)) {
+		return false
+	}
+	old, err := os.ReadFile(path)
+	return err == nil && bytes.Equal(old, data)
 }

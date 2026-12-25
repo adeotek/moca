@@ -44,6 +44,13 @@ func (a *Agent) prepareImages(msgs []llm.Message) []llm.Message {
 			out := make([]llm.Image, 0, len(r.Images))
 			dropped := 0
 			for _, img := range r.Images {
+				if img.MediaType == "" {
+					// An image without a media type is not wire-representable:
+					// the adapters' usableImages would silently drop it, so
+					// drop it here with the factual re-read notice (L-4).
+					dropped++
+					continue
+				}
 				if img.Data != "" {
 					if img.Bytes > maxWireImageBytes || len(img.Data) > maxWireImageBase64Len {
 						dropped++

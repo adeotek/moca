@@ -358,8 +358,9 @@ func (a *Agent) projectedCompactionTokens(summary, firstKept string) int {
 	probe := append(entries, session.Entry{ID: "\x00compaction-probe", Type: session.TypeCompaction,
 		Compaction: &session.Compaction{Summary: summary, FirstKeptEntryID: firstKept}})
 	msgs := session.MessagesRequest(probe, nil, a.model.KeepsTailThinking())
-	return compact.TokensAt(compact.RequestCharsOnWire(a.opts.System, a.opts.Tools.Specs(),
-		TransformHistory(msgs, qual), a.model.ReplaysThinkingOnWire(), a.model.Protocol == "openai-responses"), cpt)
+	return compact.RequestTokensOnWire(a.opts.System, a.opts.Tools.Specs(),
+		TransformHistory(msgs, qual), cpt, a.model.ReplaysThinkingOnWire(),
+		a.model.Protocol == "openai-responses", a.model.SupportsVision)
 }
 
 // applyGoalState copies the session's current goal into st: an active or
@@ -471,10 +472,14 @@ func (a *Agent) autoCompact(ctx context.Context, o CompactOpts) error {
 
 // foldAndPruneToTarget is the SoftTarget escalation's deterministic step
 // (§3.4): fold completed turns, then force the stale/aged prune, until the
-// estimate drops below the target or nothing more is eligible. A forced
-// elision that would free little headroom AND fails the warm cache-amortization
-// ROI check is skipped: prepareRequest then pays one clean compaction instead
-// of a sawtooth double-bust (elide + compact a few turns later).
+// estimate drops below the target or nothing more is eligible. The forced
+// sweep is evaluated through the same effective preview elideSweep runs (tool
+// results + any attached piggybacked thinking strip): when even that preview
+// cannot bring the estimate to the target, the forced elision is skipped so
+// prepareRequest pays one clean compaction instead of an elide-then-compact
+// sawtooth; when it can (but clears less than 80% of the target) the warm
+// amortization ROI must still pass — a cold or resumed cache is already
+// forfeit, so the guard does not apply there (M-2).
 func (a *Agent) foldAndPruneToTarget(pol compact.Policy) {
 	if a.model.HistoryBound() {
 		return
@@ -485,18 +490,16 @@ func (a *Agent) foldAndPruneToTarget(pol compact.Policy) {
 		return
 	}
 	live, _ := a.liveEntries()
-	plan := a.planElision(live, pol)
-	if plan.totalSaved <= 0 {
+	pv := a.previewSweep(live, pol)
+	if pv.saved <= 0 {
 		return
 	}
-	headroom := est-plan.totalSaved <= pol.SoftTarget*80/100
-	if !headroom {
-		a.mu.Lock()
-		lastCache := a.lastCacheTokens
-		a.mu.Unlock()
-		if !warmSweepWorthIt(plan.totalSaved, plan.keptSuffix, warmCacheRatio(a.model, lastCache), pol.WarmHorizonTurns) {
-			return
-		}
+	if est-pv.saved > pol.SoftTarget {
+		return
+	}
+	if est-pv.saved > pol.SoftTarget*80/100 && a.warmCacheNow() &&
+		!warmSweepWorthIt(pv.saved, pv.keptSuffix, warmCacheRatio(a.model, pv.lastCache), pol.WarmHorizonTurns) {
+		return
 	}
 	_ = a.elide(true)
 }
@@ -901,11 +904,12 @@ func (a *Agent) historyTokens() int {
 	if cpt <= 0 {
 		cpt = 4
 	}
-	chars := 0
+	chars, imgs := 0, 0
 	for _, m := range TransformHistory(msgs, qual) {
-		chars += compact.MessageCharsOnWire(m, a.model.ReplaysThinkingOnWire(), a.model.Protocol == "openai-responses")
+		chars += compact.MessageTextCharsOnWire(m, a.model.ReplaysThinkingOnWire(), a.model.Protocol == "openai-responses")
+		imgs += compact.MessageImageTokens(m, a.model.SupportsVision)
 	}
-	return compact.TokensAt(chars, cpt)
+	return compact.TokensAt(chars, cpt) + imgs
 }
 
 // fixedOverhead estimates the part of the request that no history reduction can

@@ -63,18 +63,35 @@ func TestMessageCharsOnWireResponsesSignature(t *testing.T) {
 		{Type: llm.BlockThinking, Text: "summary", Signature: "encrypted-content-payload"},
 		{Type: llm.BlockText, Text: "answer"},
 	}}
-	base := MessageChars(m)
+	// M-4: the responses wire sends encrypted_content only — the Signature
+	// replaces the local summary Text instead of adding to it.
+	base := len("summary") + len("answer")
 	if got := MessageCharsOnWire(m, true); got != base {
-		t.Fatalf("includeSignature omitted: got %d, want %d", got, base)
+		t.Fatalf("includeSignature omitted: got %d, want %d (Text counted)", got, base)
 	}
-	if got, want := MessageCharsOnWire(m, true, true), base+len("encrypted-content-payload"); got != want {
-		t.Fatalf("includeSignature true: got %d, want %d", got, want)
+	if got, want := MessageCharsOnWire(m, true, true), len("encrypted-content-payload")+len("answer"); got != want {
+		t.Fatalf("includeSignature true: got %d, want %d (Signature replaces Text)", got, want)
 	}
 	if got := MessageCharsOnWire(m, false, true); got != len("answer") {
 		t.Fatalf("dropping route must ignore signature too: got %d", got)
 	}
 	msgs := []llm.Message{m}
-	if got, want := RequestCharsOnWire("sys", nil, msgs, true, true), 3+base+len("encrypted-content-payload"); got != want {
+	if got, want := RequestCharsOnWire("sys", nil, msgs, true, true), 3+len("encrypted-content-payload")+len("answer"); got != want {
 		t.Fatalf("RequestCharsOnWire includeSignature = %d, want %d", got, want)
+	}
+	// No Signature: the Text is what the wire carries.
+	plain := llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{
+		{Type: llm.BlockThinking, Text: "reasoning"},
+	}}
+	if got, want := MessageCharsOnWire(plain, true, true), len("reasoning"); got != want {
+		t.Fatalf("missing signature fallback: got %d, want Text %d", got, want)
+	}
+	// An anthropic redacted block echoes its Signature data verbatim even
+	// without includeSignature (M-4).
+	redacted := llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{
+		{Type: llm.BlockThinking, Redacted: true, Signature: "opaque-redacted"},
+	}}
+	if got, want := MessageCharsOnWire(redacted, true), len("opaque-redacted"); got != want {
+		t.Fatalf("redacted signature: got %d, want %d", got, want)
 	}
 }

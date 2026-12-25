@@ -775,6 +775,22 @@ func TestWebFetchLogRedactsCredentials(t *testing.T) {
 // L-2: an unclosed chrome element followed by a closing </main>/</article>/
 // </body> must not swallow the rest of a malformed page; and a page with no
 // chrome keeps the single-pass result identical.
+// L-3: an unclosed <nav> whose subtree is broken by </div> must not swallow a
+// following <main> (HTML5 forbids <main> inside nav/aside/header/footer).
+func TestWebHTMLUnclosedChromeMain(t *testing.T) {
+	lead := "<p>" + strings.Repeat("lead-in content before the broken nav ", 8) + "</p>"
+	article := strings.Repeat("real article content after the broken nav ", 10)
+	page := `<title>Broken</title><body>` + lead +
+		`<div><nav><a href="/">Home</a></div><main><h1>Headline</h1><p>` + article + `</p></main></body>`
+	got := webHTMLToMarkdown(page)
+	if !strings.Contains(got, "real article content after the broken nav") || !strings.Contains(got, "Headline") {
+		t.Fatalf("main after an unclosed nav was swallowed: %q", got[:min(len(got), 200)])
+	}
+	if strings.Contains(got, "Home") {
+		t.Fatalf("chrome nav leaked: %q", got[:min(len(got), 200)])
+	}
+}
+
 func TestWebHTMLUnclosedChromeRecovers(t *testing.T) {
 	body := strings.Repeat("real article content after the broken nav ", 10)
 	page := `<title>Broken</title><body><nav>menu marker <p>lost</p></main><p>` + body + `</p></body>`

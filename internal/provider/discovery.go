@@ -896,7 +896,9 @@ func fetchOpenAICompatibleModels(ctx context.Context, hc *http.Client, base stri
 				cm.Efforts = rs.Effort
 			}
 			// Vision subtrees, decoded one at a time like every other field;
-			// unknown stays fail-closed false.
+			// unknown stays fail-closed false. image_input accepts a bare
+			// boolean or an object with supported, like every capability flag
+			// (L-4).
 			if !cm.Vision {
 				var in struct {
 					Image json.RawMessage `json:"image"`
@@ -905,13 +907,8 @@ func fetchOpenAICompatibleModels(ctx context.Context, hc *http.Client, base stri
 					cm.Vision = true
 				}
 			}
-			if !cm.Vision {
-				var img struct {
-					Supported *bool `json:"supported"`
-				}
-				if field("capabilities.image_input", caps.ImageInput, &img) && img.Supported != nil && *img.Supported {
-					cm.Vision = true
-				}
+			if !cm.Vision && capabilityFlag(caps.ImageInput) {
+				cm.Vision = true
 			}
 		}
 		var api map[string]json.RawMessage

@@ -170,6 +170,36 @@ func TestImageHydrationMissingSpillDropsWithNotice(t *testing.T) {
 	if len(r.Images) != 0 || r.Content != "[image: shot.png, 8x8, image/png, 1 KB]" {
 		t.Fatalf("text-only strip changed content: %+v", r)
 	}
+	// L-4: an image with no media type is dropped here (the adapters' usable
+	// check would otherwise discard it silently) with the factual notice.
+	a.model.SupportsVision = true
+	tr3 := &llm.ToolResult{Content: "[image: shot.png, 8x8, image/png, 1 KB]",
+		Images: []llm.Image{{Data: "QUJD", Width: 8, Height: 8}}}
+	msgs3 := []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{{
+		Type: llm.BlockToolResult, ToolResult: tr3,
+	}}}}
+	out = a.prepareImages(msgs3)
+	r = out[0].Content[0].ToolResult
+	if len(r.Images) != 0 {
+		t.Fatalf("an image with empty MediaType must be dropped: %+v", r.Images)
+	}
+	if !strings.Contains(r.Content, "[image unavailable: cached copy missing — re-read shot.png]") {
+		t.Fatalf("empty-MediaType drop notice = %q", r.Content)
+	}
+}
+
+// L-4: an image stub with unknown dimensions names the mime type alone
+// instead of printing 0x0.
+func TestPrunedImageStubOmitsUnknownDims(t *testing.T) {
+	got := prunedImageStub(json.RawMessage(`{"path":"shot.webp"}`), []llm.Image{{MediaType: "image/webp"}})
+	if want := "[pruned image: shot.webp (image/webp) — re-read to view]"; got != want {
+		t.Fatalf("unknown-dims stub = %q, want %q", got, want)
+	}
+	got = prunedImageStub(json.RawMessage(`{"path":"shot.png"}`),
+		[]llm.Image{{MediaType: "image/png", Width: 4000, Height: 4000}})
+	if want := "[pruned image: shot.png (4000x4000, image/png) — re-read to view]"; got != want {
+		t.Fatalf("known-dims stub = %q, want %q", got, want)
+	}
 }
 
 func appendImageTurn(t *testing.T, a *Agent, callID, path string, img llm.Image, final string) session.Entry {
@@ -257,6 +287,8 @@ func TestImageFoldStubAndTokenCredit(t *testing.T) {
 // the image tokens, and liveEntries clears Images for stubbed results.
 func TestImageElisionClearsImagesAndAccountsTokens(t *testing.T) {
 	a, _, _ := startTestWith(t, newScript(t), "", "")
+	a.model.SupportsVision = true
+	a.syncToolCaps()
 	pol := a.Policy()
 	if pol.Name != "compact" {
 		t.Fatalf("setup: policy %q, want compact for the 65K test window", pol.Name)
@@ -349,6 +381,82 @@ func TestImageStaleReReadElidesOlder(t *testing.T) {
 	}
 	if saved < compact.ImageTokens(img)-100 {
 		t.Fatalf("stale saved = %d, want ~%d image tokens", saved, compact.ImageTokens(img))
+	}
+}
+
+// M-3: switching /model from a vision row to a text-only row stops crediting
+// the image tokens the adapter now strips (ContextTokens and the stale/aged
+// elision estimates drop to the header text), while a calibrated text ratio
+// never scales the fixed image-token cost.
+func TestImageTokensDropOnTextOnlyModelSwitch(t *testing.T) {
+	a, _, _ := startTestWith(t, newScript(t), "", `"m2":{"contextWindow":65536}`)
+	a.model.SupportsVision = true
+	a.syncToolCaps()
+	img := llm.Image{MediaType: "image/png", Width: 1000, Height: 1000, Bytes: 2048, SHA256: "s"}
+	imgTok := compact.ImageTokens(img)
+	appendUser(t, a, "look")
+	appendImageTurn(t, a, "img-a", "shot.png", img, "")
+	older := appendImageTurn(t, a, "img-b", "shot.png", img, "done")
+	_ = older
+	live, _ := a.liveEntries()
+	visionCtx := a.ContextTokens()
+
+	idsV, staleV := staleResultsAt(live, 4, true)
+	idsT, staleT := staleResultsAt(live, 4, false)
+	if len(idsT) == 0 || strings.Join(idsV, ",") != strings.Join(idsT, ",") {
+		t.Fatalf("stale ids differ by vision gating: vision=%v text-only=%v", idsV, idsT)
+	}
+	stubTok := compact.TokensAt(len(session.ElidedStub), 4)
+	textTok := compact.TokensAt(len(older.ToolResult.Content), 4)
+	if want := max(0, textTok+imgTok-stubTok); staleV != want {
+		t.Fatalf("vision stale saving = %d, want header text %d + image %d - stub %d = %d", staleV, textTok, imgTok, stubTok, want)
+	}
+	if want := max(0, textTok-stubTok); staleT != want {
+		t.Fatalf("text-only stale saving = %d, want header text %d - stub %d = %d (zero image tokens)", staleT, textTok, stubTok, want)
+	}
+	agedPol := a.Policy()
+	agedPol.ProtectTokens, agedPol.MedHalfLifeBatches, agedPol.LatestPathLRU = 0, 0, 0
+	candsV, _ := agedResultsAt(live, agedPol, 4, true)
+	candsT, _ := agedResultsAt(live, agedPol, 4, false)
+	if len(candsV) == 0 || len(candsV) != len(candsT) {
+		t.Fatalf("aged candidates differ by vision gating: vision=%d text-only=%d", len(candsV), len(candsT))
+	}
+	for i := range candsV {
+		if candsV[i].id != candsT[i].id || candsV[i].tokens-candsT[i].tokens != imgTok {
+			t.Fatalf("aged candidate %q tokens vision=%d text-only=%d, want a %d-token image delta",
+				candsV[i].id, candsV[i].tokens, candsT[i].tokens, imgTok)
+		}
+	}
+
+	// Switching to a text-only model (the /model path) strips the images on
+	// the wire: the estimate must drop by exactly the image tokens (two image
+	// results in the live window).
+	if err := a.SetModel("fake/m2", a.Effort()); err != nil {
+		t.Fatal(err)
+	}
+	if a.model.SupportsVision {
+		t.Fatal("fake/m2 must be text-only")
+	}
+	if got, want := visionCtx-a.ContextTokens(), 2*imgTok; got != want {
+		t.Fatalf("ContextTokens dropped by %d on the text-only switch, want the %d image tokens for two results (vision=%d text=%d)",
+			got, want, visionCtx, a.ContextTokens())
+	}
+	if got := visionCtx - a.historyTokens(); got <= imgTok {
+		t.Fatalf("historyTokens must also drop the image tokens on the text-only switch (delta %d)", got)
+	}
+	if _, textStale := staleResultsAt(live, 4, a.model.SupportsVision); textStale != staleT {
+		t.Fatalf("text-only model stale savings = %d, want %d", textStale, staleT)
+	}
+	// A calibrated ratio never scales a phantom image cost either: at cpt=2.0
+	// the text-only estimate is pure text (no image tokens remain).
+	a.mu.Lock()
+	a.charsPerToken = 2.0
+	a.mu.Unlock()
+	wantTextOnly := compact.RequestTokensOnWire(a.opts.System, a.opts.Tools.Specs(),
+		TransformHistory(session.Messages(a.entries), a.model.Qualified()), 2.0,
+		a.model.ReplaysThinkingOnWire(), a.model.Protocol == "openai-responses", false)
+	if got := a.ContextTokens(); got != wantTextOnly {
+		t.Fatalf("text-only ContextTokens at cpt=2.0 = %d, want pure text estimate %d (no phantom image tokens)", got, wantTextOnly)
 	}
 }
 

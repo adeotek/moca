@@ -578,8 +578,12 @@ func (a *Agent) turn(ctx context.Context, choice llm.ToolChoice) (llm.Response, 
 	req := a.request(choice)
 	// The calibration compares against the provider's billed input, so count
 	// only what the route actually sends on the wire: a completions route
-	// without ReplayReasoning drops stored thinking blocks in the adapter.
-	reqChars := compact.RequestCharsOnWire(req.System+req.SystemTail, req.Tools, req.Messages, a.model.ReplaysThinkingOnWire(), a.model.Protocol == "openai-responses")
+	// without ReplayReasoning drops stored thinking blocks in the adapter, and
+	// image tokens are fixed per-image costs rather than text (subtracted from
+	// the billed input before the text ratio is derived, M-3).
+	replays, includeSig := a.model.ReplaysThinkingOnWire(), a.model.Protocol == "openai-responses"
+	reqChars := compact.RequestTextCharsOnWire(req.System+req.SystemTail, req.Tools, req.Messages, replays, includeSig)
+	requestImgs := compact.MessagesImageTokens(req.Messages, a.model.SupportsVision)
 	resp, err := a.adapter.Stream(ctx, req, func(e llm.Event) {
 		switch e.Type {
 		case llm.EventText:
@@ -674,12 +678,16 @@ func (a *Agent) turn(ctx context.Context, choice llm.ToolChoice) (llm.Response, 
 	// only input read outside the cache stays uncached (H-3).
 	a.lastCacheTokens, a.lastUncachedTokens = recordCacheAccounting(resp.Usage, req.NoCacheWrite)
 	// Calibrate the fallback from this request's character count and the
-	// provider's input usage. 0.95 is a conservative margin; a ratio outside
-	// [1,20] is not trustworthy and keeps the previous value.
+	// provider's input usage, with the fixed image tokens taken out of both
+	// sides so images never pull the text ratio toward 4 (M-3). 0.95 is a
+	// conservative margin; a ratio outside [1,20] is not trustworthy and keeps
+	// the previous value.
 	if input := resp.Usage.Input + resp.Usage.CacheRead + resp.Usage.CacheWrite; input > 0 && reqChars > 0 {
-		ratio := float64(reqChars) / float64(input) * 0.95
-		if ratio >= 1 && ratio <= 20 {
-			a.charsPerToken = ratio
+		if textInput := input - requestImgs; textInput > 0 {
+			ratio := float64(reqChars) / float64(textInput) * 0.95
+			if ratio >= 1 && ratio <= 20 {
+				a.charsPerToken = ratio
+			}
 		}
 	}
 	a.lastTurnAt = a.clock()()

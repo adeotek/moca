@@ -711,10 +711,14 @@ func webHTMLRenderCore(h string, md, stripChrome bool, title string) (string, bo
 		name, closing, attrs := webParseTag(tag)
 		selfClosing := strings.HasSuffix(strings.TrimSpace(tag), "/>")
 		if skipTag != "" {
-			if closing && name != skipTag && (name == "body" || name == "main" || name == "article") {
-				// An unclosed chrome subtree (malformed HTML) must not swallow
-				// the rest of the document: a mismatched closing main/article/
-				// body ends the skip and is processed normally (mainDepth).
+			// An unclosed chrome subtree (malformed HTML) must not swallow the
+			// rest of the document: a mismatched closing body/main/article ends
+			// the skip, and an opening <main> does too — HTML5 forbids <main>
+			// inside nav/aside/header/footer chrome, so it can only be content
+			// after a broken chrome tag that never closed (L-3). Both fall through
+			// so mainDepth is maintained normally.
+			if (closing && name != skipTag && (name == "body" || name == "main" || name == "article")) ||
+				(!closing && name == "main") {
 				skipTag, skipDepth = "", 0
 			} else {
 				if name == skipTag {
