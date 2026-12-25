@@ -222,3 +222,60 @@ func TestAdaptiveMapIncludesXHigh(t *testing.T) {
 		t.Fatalf("the fallback adaptive map must carry xhigh, got %q", got)
 	}
 }
+
+// Per-route thinking-replay capabilities (§14.2): which protocols put stored
+// thinking on the wire, and which routes carry a live-probed mid-loop strip
+// permission (quirk-set only — never inferred).
+func TestThinkingReplayCapabilities(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		m     Model
+		wire  bool
+		strip bool
+	}{
+		{"anthropic adaptive", Model{Protocol: "anthropic-messages", ThinkingMode: "adaptive"}, true, false},
+		{"anthropic budget", Model{Protocol: "anthropic-messages", ThinkingMode: "budget"}, true, false},
+		{"anthropic none", Model{Protocol: "anthropic-messages", ThinkingMode: "none"}, false, false},
+		{"openai responses", Model{Protocol: "openai-responses", ThinkingMode: "openai"}, true, false},
+		{"openai responses none", Model{Protocol: "openai-responses", ThinkingMode: "none"}, false, false},
+		{"completions plain", Model{Protocol: "openai-completions", ThinkingMode: "openai"}, false, false},
+		// ReplayReasoning echoes on the wire, but MidLoopStripSafe is quirk-only.
+		{"completions replay", Model{Protocol: "openai-completions", ReplayReasoning: true}, true, false},
+	} {
+		if got := tc.m.ReplaysThinkingOnWire(); got != tc.wire {
+			t.Errorf("%s: ReplaysThinkingOnWire = %v, want %v", tc.name, got, tc.wire)
+		}
+		if got := tc.m.MidLoopStripSafe(); got != tc.strip {
+			t.Errorf("%s: MidLoopStripSafe = %v, want %v", tc.name, got, tc.strip)
+		}
+	}
+	// The deepseek family quirk marks the live-probed routes (opencode-go and
+	// opencode both answered 200 for an omitted/empty older reasoning_content
+	// on 2026-12-25).
+	q, ok := quirkFor("opencode-go", "deepseek-v4.1-flash")
+	if !ok || !q.Replay || !q.MidLoopStrip {
+		t.Fatalf("deepseek family quirk = %+v, want Replay+MidLoopStrip", q)
+	}
+	m := applyQuirk(Model{Provider: "opencode-go", ID: "deepseek-v4.1-flash", Protocol: "openai-completions"}, q, true)
+	if !m.ReplayReasoning || !m.MidLoopStripSafe() || !m.ReplaysThinkingOnWire() {
+		t.Fatalf("deepseek row after quirk = %+v, want replay+strip-safe", m)
+	}
+	// Other families stay untouched.
+	if q, _ := quirkFor("opencode-go", "glm-5.3-flash"); q.MidLoopStrip {
+		t.Fatal("glm must not be marked mid-loop-strip-safe")
+	}
+	// Both fallback rows carry the capability only when the list was never read.
+	var seen int
+	for _, fm := range fallbackCatalog {
+		if fm.ID != "deepseek-v4.1-flash" {
+			continue
+		}
+		seen++
+		if !fm.MidLoopStripSafe() || !fm.ReplaysThinkingOnWire() {
+			t.Fatalf("fallback %s must be mid-loop-strip-safe: %+v", fm.Qualified(), fm)
+		}
+	}
+	if seen != 2 {
+		t.Fatalf("fallback deepseek rows = %d, want 2", seen)
+	}
+}

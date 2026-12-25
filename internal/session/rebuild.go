@@ -52,6 +52,39 @@ func ElidedStubs(entries []Entry) map[string]string {
 // front ends recognize it when replaying history.
 const SummaryPrefix = "[Summary of earlier conversation]"
 
+// StripThinkingBefore returns the transcript index bounding persisted
+// mid-history thinking strips: assistant entries strictly before it drop
+// their thinking blocks in the request view. It resolves every
+// StripThinkingBeforeID marker and takes the monotonic maximum, so an
+// unresolvable or older ID never shadows an earlier valid boundary (L-6);
+// StripThinkingUpToSelf anchors at the marker entry itself. -1 when no marker
+// applies.
+func StripThinkingBefore(entries []Entry) int {
+	idxOf := make(map[string]int, len(entries))
+	for i, e := range entries {
+		if e.ID != "" {
+			if _, seen := idxOf[e.ID]; !seen {
+				idxOf[e.ID] = i
+			}
+		}
+	}
+	stripBeforeIdx := -1
+	for i, e := range entries {
+		if e.Type != TypeElision || e.Elision == nil {
+			continue
+		}
+		if id := e.Elision.StripThinkingBeforeID; id != "" {
+			if at, ok := idxOf[id]; ok && at > stripBeforeIdx {
+				stripBeforeIdx = at
+			}
+		}
+		if e.Elision.StripThinkingUpToSelf && i > stripBeforeIdx {
+			stripBeforeIdx = i
+		}
+	}
+	return stripBeforeIdx
+}
+
 // Trims collects request-only trim windows by entry id; the latest record
 // wins. The audit renderer ignores them.
 func Trims(entries []Entry) map[string]Trim {
@@ -182,35 +215,13 @@ func messages(entries []Entry, extra func(Entry) []llm.ContentBlock, keepTailThi
 	if stripThinking {
 		keepIdx = openToolTurn(entries, start, compactionIdx)
 	}
-	// A persisted StripThinkingBeforeID boundary (cold-cache fold or
-	// compaction on a ReplayReasoning route) strips thinking from completed
-	// turns strictly before the active user turn; the request view only, so
-	// the audit view keeps the full history. Resolve every marker and take the
-	// monotonic maximum: a later unresolvable or older ID must never shadow an
-	// earlier valid boundary (L-6).
+	// A persisted StripThinkingBeforeID boundary (cold-cache fold, mid-loop
+	// strip or compaction on a ReplayReasoning route) strips thinking from
+	// completed turns strictly before it; the request view only, so the audit
+	// view keeps the full history.
 	stripBeforeIdx := -1
 	if request {
-		idxOf := make(map[string]int, len(entries))
-		for i, e := range entries {
-			if e.ID != "" {
-				if _, seen := idxOf[e.ID]; !seen {
-					idxOf[e.ID] = i
-				}
-			}
-		}
-		for i, e := range entries {
-			if e.Type != TypeElision || e.Elision == nil {
-				continue
-			}
-			if id := e.Elision.StripThinkingBeforeID; id != "" {
-				if at, ok := idxOf[id]; ok && at > stripBeforeIdx {
-					stripBeforeIdx = at
-				}
-			}
-			if e.Elision.StripThinkingUpToSelf && i > stripBeforeIdx {
-				stripBeforeIdx = i
-			}
-		}
+		stripBeforeIdx = StripThinkingBefore(entries)
 	}
 	assistantIdx := map[string]int{}
 	elided := ElidedIDs(entries)

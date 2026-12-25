@@ -117,3 +117,28 @@ func TestResolvePolicySoftTargetUsesTrigger(t *testing.T) {
 		t.Fatalf("SoftTarget = %d, want 0 above a 90000 trigger", r.SoftTarget)
 	}
 }
+
+// Reasoning-pressure caps (§14.2): compact 12 000, full 48 000, balanced
+// max(32 000, ctx/2) once the context reaches 48 000 (below it the sweep is
+// disabled).
+func TestPolicyReasoningCap(t *testing.T) {
+	cases := []struct {
+		pol  Policy
+		ctx  int
+		want int
+	}{
+		{ResolvePolicy("compact", 32_000, 0, 8192, 0, 24_000), 20_000, 12_000},
+		{ResolvePolicy("full", 1_000_000, 0.03, 20_000, 120_000, 750_000), 80_000, 48_000},
+		{ResolvePolicy("balanced", 1_000_000, 0.03, 20_000, 120_000, 750_000), 47_999, 0},
+		{ResolvePolicy("balanced", 1_000_000, 0.03, 20_000, 120_000, 750_000), 48_000, 32_000},
+		{ResolvePolicy("balanced", 1_000_000, 0.03, 20_000, 120_000, 750_000), 90_000, 45_000},
+	}
+	for _, tc := range cases {
+		if got := tc.pol.ReasoningCapAt(tc.ctx); got != tc.want {
+			t.Errorf("%s ReasoningCapAt(%d) = %d, want %d", tc.pol.Name, tc.ctx, got, tc.want)
+		}
+	}
+	if (Policy{Name: "balanced", ReasoningCapTokens: 0}).ReasoningCapAt(100_000) != 0 {
+		t.Fatal("ReasoningCapTokens 0 must disable the sweep")
+	}
+}

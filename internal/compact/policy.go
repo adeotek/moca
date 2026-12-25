@@ -23,6 +23,11 @@ type Policy struct {
 	// must amortize its cache rebuild over (S·H > K·(R−1)); 0 disables the
 	// cache-amortization ROI gate (compact: small-window headroom dominates).
 	WarmHorizonTurns int
+	// ReasoningCapTokens is the live wire-replayed thinking volume at which a
+	// standalone mid-loop reasoning-strip sweep is considered on a route that
+	// replays thinking and tolerates mid-loop strips (ReasoningCapAt scales it
+	// for balanced); 0 disables the sweep.
+	ReasoningCapTokens int
 	// LatestPathLRU bounds how many read paths stay pinned as "latest"
 	// (0 = unbounded, the legacy behavior).
 	LatestPathLRU int
@@ -87,6 +92,7 @@ func ResolvePolicy(configuredProfile string, effectiveWindow int, cacheReadCost 
 			AgedGateCold:         1,
 			WarmCooldownBatches:  2,
 			WarmHorizonTurns:     0,
+			ReasoningCapTokens:   12_000,
 			LatestPathLRU:        3,
 			ShortHalfLifeBatches: 1,
 			MedHalfLifeBatches:   2,
@@ -104,6 +110,7 @@ func ResolvePolicy(configuredProfile string, effectiveWindow int, cacheReadCost 
 			AgedGateCold:         16_000,
 			WarmCooldownBatches:  0,
 			WarmHorizonTurns:     10,
+			ReasoningCapTokens:   48_000,
 			LatestPathLRU:        0,
 			ShortHalfLifeBatches: 3,
 			MedHalfLifeBatches:   3,
@@ -125,6 +132,7 @@ func ResolvePolicy(configuredProfile string, effectiveWindow int, cacheReadCost 
 			AgedGateCold:         6000,
 			WarmCooldownBatches:  8,
 			WarmHorizonTurns:     8,
+			ReasoningCapTokens:   32_000,
 			LatestPathLRU:        8,
 			ShortHalfLifeBatches: 2,
 			MedHalfLifeBatches:   3,
@@ -144,4 +152,22 @@ func (p Policy) AgedGateWarmAt(ctxTokens int) int {
 		return p.AgedGateWarm
 	}
 	return max(p.AgedGateWarm, ctxTokens/4)
+}
+
+// ReasoningCapAt is the wire-replayed thinking volume that triggers a
+// standalone mid-loop reasoning-strip sweep at a current context estimate:
+// compact 12 000; full 48 000; balanced max(32 000, ctx/2) once ctx reaches
+// 48 000 (below that window there is too little reasoning to be worth a
+// mid-loop rewrite). 0 disables the sweep.
+func (p Policy) ReasoningCapAt(ctxTokens int) int {
+	if p.ReasoningCapTokens <= 0 {
+		return 0
+	}
+	if p.Name == "balanced" {
+		if ctxTokens < 48_000 {
+			return 0
+		}
+		return max(p.ReasoningCapTokens, ctxTokens/2)
+	}
+	return p.ReasoningCapTokens
 }
