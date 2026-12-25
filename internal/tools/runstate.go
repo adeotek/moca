@@ -66,6 +66,8 @@ const (
 func (e *Env) BeginRun() {
 	e.PlanWrote, e.Edited, e.Unverified = false, false, ""
 	e.failures, e.MaxRepeat = nil, 0
+	e.editCounts = nil
+	e.callTrace, e.spinHints, e.callsSinceSpinHint = nil, 0, 0
 	e.copied = nil
 	e.SkillCreations, e.SkillUserSignal, e.SkillTyped = 0, false, nil
 	// The executed set is per run: a resumed session's earlier commands are not
@@ -203,6 +205,17 @@ func ExecutedSegments(command string) []string {
 		if len(f) > 1 && f[0] == "cd" {
 			f = f[2:]
 		}
+		// A standalone stderr-to-stdout merge is not part of the command a
+		// rule cites: `make test 2>&1` normalizes to "make test" (the command
+		// claim guard accepts the merge token too, autoskill splitShellChain).
+		kept := f[:0]
+		for _, tok := range f {
+			if tok == "2>&1" {
+				continue
+			}
+			kept = append(kept, tok)
+		}
+		f = kept
 		if len(f) > 0 {
 			out = append(out, strings.Join(f, " "))
 		}
@@ -304,6 +317,149 @@ func verificationShaped(call llm.ToolCall) bool {
 		return !setupShaped[strings.ToLower(w)]
 	}
 	return true
+}
+
+// Rolling-window spin-loop detection (Phase 3, §10): trackFailure's exact-key
+// map misses the expensive shapes — five inline shell scripts in a row that
+// never become a file, or four consecutive failures against the same target
+// (or shell failures with ever-changing args) with no read/search in between.
+// Hints ride the same appendHint channel as every other notice: metadata-free,
+// stripped by elision, and never arming SkillHintArmed.
+const (
+	spinTraceMax  = 8
+	spinInlineRun = 5
+	spinErrorRun  = 4
+	spinHintsMax  = 2
+	spinCooldown  = 6
+)
+
+type callTrace struct {
+	Tool         string
+	TargetPath   string
+	IsError      bool
+	InlineScript bool
+}
+
+const (
+	spinInlineHint = "\n[hint: 5 consecutive inline shell scripts without writing a reusable script or code edit — save a small script to iterate cleanly or test one focused hypothesis]"
+	spinErrorHint  = "\n[hint: 4 consecutive failing calls without reading new evidence — pause, read the exact error and relevant source lines, and change hypothesis before retrying]"
+)
+
+// inlineShellScript reports a long (>200-char) inline interpreter payload:
+// python/perl/node/ruby/bash -c/-e/--eval or a heredoc.
+func inlineShellScript(command string) bool {
+	if len(command) <= 200 {
+		return false
+	}
+	lc := strings.ToLower(command)
+	for _, prog := range []string{"python", "python3", "perl", "node", "ruby", "bash", "sh", "pwsh", "powershell"} {
+		for idx := 0; idx < len(lc); {
+			j := strings.Index(lc[idx:], prog)
+			if j < 0 {
+				break
+			}
+			j += idx
+			after := j + len(prog)
+			beforeOK := j == 0 || !isShellWordByte(lc[j-1])
+			afterOK := after >= len(lc) || !isShellWordByte(lc[after])
+			if beforeOK && afterOK {
+				rest := strings.TrimLeft(lc[after:], " \t")
+				if strings.HasPrefix(rest, "-c") || strings.HasPrefix(rest, "-e") ||
+					strings.HasPrefix(rest, "--command") || strings.HasPrefix(rest, "--eval") ||
+					strings.Contains(lc, "<<") {
+					return true
+				}
+			}
+			idx = after
+		}
+	}
+	return false
+}
+
+func isShellWordByte(b byte) bool {
+	return b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b == '_' || b == '-' || b == '.' || b == '/'
+}
+
+// spinHint records the call in the bounded trace and returns the one-shot
+// spin hint when a pattern matches, within the per-run budget and cooldown.
+// repeatHinted suppresses it on the call where trackFailure already spoke.
+func spinHint(env *Env, call llm.ToolCall, isError, repeatHinted bool) string {
+	tr := callTrace{Tool: call.Name, IsError: isError}
+	switch call.Name {
+	case "read", "write", "edit":
+		var in struct {
+			Path string `json:"path"`
+		}
+		if json.Unmarshal(call.Input, &in) == nil && in.Path != "" {
+			tr.TargetPath = filepath.Clean(in.Path)
+		}
+	case "shell":
+		var in struct {
+			Command string `json:"command"`
+		}
+		if json.Unmarshal(call.Input, &in) == nil {
+			tr.InlineScript = inlineShellScript(in.Command)
+		}
+	}
+	env.callTrace = append(env.callTrace, tr)
+	if len(env.callTrace) > spinTraceMax {
+		env.callTrace = env.callTrace[len(env.callTrace)-spinTraceMax:]
+	}
+	if repeatHinted || env.spinHints >= spinHintsMax || (env.spinHints > 0 && env.callsSinceSpinHint < spinCooldown) {
+		env.callsSinceSpinHint++
+		return ""
+	}
+	if h := spinPattern(env); h != "" {
+		env.spinHints++
+		env.callsSinceSpinHint = 0
+		return h
+	}
+	env.callsSinceSpinHint++
+	return ""
+}
+
+func spinPattern(env *Env) string {
+	n := len(env.callTrace)
+	if n >= spinInlineRun {
+		allInline := true
+		for _, c := range env.callTrace[n-spinInlineRun:] {
+			if c.Tool != "shell" || !c.InlineScript {
+				allInline = false
+				break
+			}
+		}
+		if allInline {
+			return spinInlineHint
+		}
+	}
+	if n >= spinErrorRun {
+		allErr, allShell, allSameTarget := true, true, true
+		same := ""
+		for _, c := range env.callTrace[n-spinErrorRun:] {
+			if !c.IsError || c.Tool == "read" || c.Tool == "search" {
+				allErr = false
+				break
+			}
+			if c.Tool != "shell" {
+				allShell = false
+			}
+			if c.Tool != "edit" && c.Tool != "write" {
+				allSameTarget = false
+			} else if c.TargetPath == "" {
+				allSameTarget = false
+			} else if same == "" {
+				same = c.TargetPath
+			} else if c.TargetPath != same {
+				allSameTarget = false
+			}
+		}
+		if allErr {
+			if allShell || (allSameTarget && !env.Plan) {
+				return spinErrorHint
+			}
+		}
+	}
+	return ""
 }
 
 // trackFailure counts identical failing calls (tool, normalized input,

@@ -2,10 +2,12 @@ package agent
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -702,7 +704,8 @@ func (a *Agent) result(call llm.ToolCall, r tools.Result) error {
 // the historic unsynced append.
 func (a *Agent) resultWithJournal(call llm.ToolCall, r tools.Result, j *session.Journal) error {
 	e := session.Entry{Type: session.TypeToolResult,
-		ToolResult: &llm.ToolResult{CallID: call.ID, Content: r.Content, IsError: r.IsError}}
+		ToolResult: &llm.ToolResult{CallID: call.ID, Content: r.Content, IsError: r.IsError},
+		ReadStamp:  a.resultReadStamp(r)}
 	if j != nil {
 		a.mu.Lock()
 		var err error
@@ -730,6 +733,27 @@ func (a *Agent) resultWithJournal(call llm.ToolCall, r tools.Result, j *session.
 	_, err := a.appendEntry(e, false)
 	a.emit(ToolEnd{Call: call, Result: r})
 	return err
+}
+
+// resultReadStamp converts a tool result's read stamp into the persisted
+// metadata shape: path relative to the workdir when inside it, absolute
+// cleaned path otherwise (an approved write outside the jail, skipped on
+// replay by the jail).
+func (a *Agent) resultReadStamp(r tools.Result) *session.ReadStamp {
+	rs := r.ReadStamp
+	if rs == nil || rs.AbsPath == "" {
+		return nil
+	}
+	p := filepath.Clean(rs.AbsPath)
+	if a.opts.Env != nil {
+		if root := a.opts.Env.Root; root != "" {
+			if rel, err := filepath.Rel(root, rs.AbsPath); err == nil &&
+				rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				p = filepath.ToSlash(rel)
+			}
+		}
+	}
+	return &session.ReadStamp{Path: p, Size: rs.Size, SHA256: hex.EncodeToString(rs.SHA256[:])}
 }
 
 // abort appends synthetic results for every unanswered call and reports them

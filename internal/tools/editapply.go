@@ -483,9 +483,28 @@ func replaceFuzzy(text, oldS, newS string) (string, []hunk, error) {
 // from the original and new full line slices. Common leading/trailing lines
 // inside a hunk become context.
 func formatDiff(path string, orig, upd []string, hunks []hunk) string {
+	return formatDiffWithContext(path, orig, upd, hunks, 2, 0)
+}
+
+// formatDiffWithContext is formatDiff with the context window and a
+// model-facing context-line cap: ctxLines lines surround each change; when
+// maxCtxLineLen > 0, unchanged " " context lines longer than that many runes
+// are clipped with an ellipsis. Changed (- / +) lines are never clipped: they
+// carry the edit. The TUI Detail keeps the full 2-line render.
+func formatDiffWithContext(path string, orig, upd []string, hunks []hunk, ctxLines, maxCtxLineLen int) string {
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "--- %s\n+++ %s\n", path, path)
 	shift := 0
+	ctxLine := func(l string) string {
+		if maxCtxLineLen <= 0 {
+			return l
+		}
+		r := []rune(l)
+		if len(r) <= maxCtxLineLen {
+			return l
+		}
+		return string(r[:maxCtxLineLen]) + "…"
+	}
 	for _, h := range hunks {
 		o, n := h.Old, h.New
 		pre := 0
@@ -500,14 +519,14 @@ func formatDiff(path string, orig, upd []string, hunks []hunk) string {
 		oDel := o[pre : len(o)-suf]
 		nAdd := n[pre : len(n)-suf]
 		oEnd := min(len(orig), oStart+len(oDel))
-		ctxA := max(0, oStart-2)
-		ctxB := min(len(orig), oEnd+2)
+		ctxA := max(0, oStart-ctxLines)
+		ctxB := min(len(orig), oEnd+ctxLines)
 		nStart := ctxA + shift
 		oldCount := (oStart - ctxA) + len(oDel) + (ctxB - oEnd)
 		newCount := (oStart - ctxA) + len(nAdd) + (ctxB - oEnd)
 		fmt.Fprintf(&sb, "@@ -%d,%d +%d,%d @@\n", ctxA+1, oldCount, nStart+1, newCount)
 		for _, l := range orig[ctxA:oStart] {
-			sb.WriteString(" " + l + "\n")
+			sb.WriteString(" " + ctxLine(l) + "\n")
 		}
 		for _, l := range oDel {
 			sb.WriteString("-" + l + "\n")
@@ -516,7 +535,7 @@ func formatDiff(path string, orig, upd []string, hunks []hunk) string {
 			sb.WriteString("+" + l + "\n")
 		}
 		for _, l := range orig[oEnd:ctxB] {
-			sb.WriteString(" " + l + "\n")
+			sb.WriteString(" " + ctxLine(l) + "\n")
 		}
 		shift += len(nAdd) - len(oDel)
 	}

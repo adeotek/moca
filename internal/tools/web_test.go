@@ -319,8 +319,8 @@ func TestWebFetchWireCapIsReported(t *testing.T) {
 	}
 }
 
-// TestWebFetchOverflowSpills: rendered output past 20K chars is cut for the
-// model and saved in full.
+// TestWebFetchOverflowSpills: rendered output past 12K chars is cut for the
+// model and saved in full (webOutputMax matches ShellMaxOutput).
 func TestWebFetchOverflowSpills(t *testing.T) {
 	body := strings.Repeat("word ", 10_000) + "THE-END"
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -343,6 +343,60 @@ func TestWebFetchOverflowSpills(t *testing.T) {
 
 // TestWebHTMLStrayClosingPre: an unmatched </pre> must not leave the
 // renderer unable to enter preformatted mode for a later block.
+// Chrome stripping is a tag-depth pass: an article's own <header> survives,
+// nested navs drop fully, and a form-wrapped <main> (issue trackers) keeps its
+// content while the interactive controls inside it are dropped. The stripped
+// render only wins when it keeps enough of the page (webChromeFallback).
+func TestWebHTMLChromeStripping(t *testing.T) {
+	if webOutputMax != 12_000 {
+		t.Fatalf("webOutputMax = %d, want 12_000", webOutputMax)
+	}
+	body := "BODY_START " + strings.Repeat("Substantive article body text. ", 14) + " BODY_END"
+	page := `<!doctype html><html><head><title>Doc Title</title></head><body>` +
+		`<header><nav>Site menu</nav><a href="/login">Sign in link</a></header>` +
+		`<form action="/search"><select><option>OptionLabel</option></select><button>ButtonLabel</button><p>Find things</p></form>` +
+		`<main><article><header><h1>Article Headline</h1><p>Byline text</p></header><p>` + body + `</p></article></main>` +
+		`<aside>Related links</aside><footer>Copyright footer</footer></body></html>`
+	got := webHTMLToMarkdown(page)
+	for _, want := range []string{"# Article Headline", "Byline text", "BODY_START", "BODY_END", "Find things"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("stripped markdown missing %q:\n%s", want, got)
+		}
+	}
+	for _, bad := range []string{"Site menu", "Sign in link", "OptionLabel", "ButtonLabel", "Related links", "Copyright footer"} {
+		if strings.Contains(got, bad) {
+			t.Errorf("stripped markdown kept chrome %q:\n%s", bad, got)
+		}
+	}
+	// Nested same-name tags: the regex era would have stopped at the inner
+	// </nav> and leaked the outer nav's remaining text.
+	nested := `<nav><nav>INNER_MENU</nav>AFTER_INNER</nav><main><p>` + body + `</p></main>`
+	got = webHTMLToMarkdown(nested)
+	if strings.Contains(got, "INNER_MENU") || strings.Contains(got, "AFTER_INNER") || !strings.Contains(got, "BODY_START") {
+		t.Errorf("nested nav leaked or main lost:\n%s", got)
+	}
+	// A form wrapping <main> is not chrome.
+	wrapped := `<form><main><h1>Issue Title</h1><p>` + body + `</p></main></form>`
+	got = webHTMLToMarkdown(wrapped)
+	if !strings.Contains(got, "Issue Title") || !strings.Contains(got, "BODY_START") {
+		t.Errorf("form-wrapped main lost:\n%s", got)
+	}
+	// The text renderer keeps its historic full-text behaviour (no chrome pass).
+	if plain := webHTMLToText(`<nav>Site menu</nav><p>hi</p>`); !strings.Contains(plain, "Site menu") || !strings.Contains(plain, "hi") {
+		t.Errorf("text mode must not chrome-strip: %q", plain)
+	}
+	// Guard 1: a short stripped page falls back to the unstripped render.
+	if got := webHTMLToMarkdown(`<nav>site menu marker</nav><p>Hello body.</p>`); !strings.Contains(got, "site menu marker") || !strings.Contains(got, "Hello body.") {
+		t.Errorf("short-page fallback did not restore the unstripped render: %q", got)
+	}
+	// Guard 2: a stripped body under 15%% of a >=400-char page falls back.
+	menu := strings.Repeat("m", 1500)
+	tiny := strings.Repeat("b", 250)
+	if got := webHTMLToMarkdown(`<nav>` + menu + `</nav><p>` + tiny + `</p>`); !strings.Contains(got, menu) || !strings.Contains(got, tiny) {
+		t.Errorf("ratio fallback did not restore the unstripped render (len %d)", len(got))
+	}
+}
+
 func TestWebHTMLStrayClosingPre(t *testing.T) {
 	got := webHTMLToText("<p>intro</pre></p><pre>a  b\n  c</pre>")
 	if !strings.Contains(got, "a  b\n  c") {

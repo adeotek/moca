@@ -1,0 +1,139 @@
+package session
+
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/adeotek/moca/internal/llm"
+)
+
+func testMessage(text string) *llm.Message {
+	return &llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{{Type: llm.BlockText, Text: text}}}
+}
+
+func testCall(name string) llm.ToolCall { return llm.ToolCall{ID: "c1", Name: name} }
+
+func testResult(content string) *llm.ToolResult {
+	return &llm.ToolResult{CallID: "c1", Content: content}
+}
+
+func writeSessionFile(t *testing.T, dir, name string, mtime time.Time, entries ...Entry) string {
+	t.Helper()
+	var sb strings.Builder
+	for _, e := range entries {
+		b, err := json.Marshal(e)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sb.Write(b)
+		sb.WriteByte('\n')
+	}
+	p := filepath.Join(dir, name)
+	if err := os.WriteFile(p, []byte(sb.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-48 * time.Hour)
+	if !mtime.IsZero() {
+		old = mtime
+	}
+	if err := os.Chtimes(p, old, old); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func sessionHeaderEntry() Entry {
+	return Entry{ID: "h", Type: TypeSession, Time: time.Now(),
+		Session: &Header{Workdir: "/w", Provider: "p", Model: "m", StartedAt: time.Now()}}
+}
+
+func TestPruneEmptySessions(t *testing.T) {
+	dir := t.TempDir()
+	old := time.Now().Add(-48 * time.Hour)
+
+	zero := writeSessionFile(t, dir, "zero.jsonl", old, sessionHeaderEntry())
+	zeroWithMeta := writeSessionFile(t, dir, "meta.jsonl", old, sessionHeaderEntry(),
+		Entry{ID: "m", Type: TypeModelChange, ModelChange: &ModelChange{Model: "p/m", Effort: "low"}})
+	withMsg := writeSessionFile(t, dir, "msg.jsonl", old, sessionHeaderEntry(),
+		Entry{ID: "1", Type: TypeMessage, Message: testMessage("hi")})
+	withTool := writeSessionFile(t, dir, "tool.jsonl", old, sessionHeaderEntry(),
+		Entry{ID: "2", Type: TypeToolUse, ToolUse: &ToolUse{Call: testCall("shell")}})
+	withResult := writeSessionFile(t, dir, "result.jsonl", old, sessionHeaderEntry(),
+		Entry{ID: "3", Type: TypeToolResult, ToolResult: testResult("ok")})
+	withCompaction := writeSessionFile(t, dir, "compact.jsonl", old, sessionHeaderEntry(),
+		Entry{ID: "4", Type: TypeCompaction, Compaction: &Compaction{Summary: "s"}})
+	recent := writeSessionFile(t, dir, "recent.jsonl", time.Now(), sessionHeaderEntry())
+	empty := writeSessionFile(t, dir, "empty.jsonl", old) // no header: never eligible
+	journaled := writeSessionFile(t, dir, "journal.jsonl", old, sessionHeaderEntry())
+	journal := ChangesetJournalPath(journaled)
+	if err := os.WriteFile(journal, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := PruneEmpty(dir, 24*time.Hour, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out) != 2 {
+		t.Fatalf("dry run eligible = %+v, want zero + meta", out)
+	}
+	for _, p := range []string{zero, zeroWithMeta, withMsg, withTool, withResult, withCompaction, recent, empty, journaled} {
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("dry run removed %s", p)
+		}
+	}
+
+	out, err = PruneEmpty(dir, 24*time.Hour, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out) != 2 {
+		t.Fatalf("real run removed %+v, want zero + meta", out)
+	}
+	for _, p := range []string{zero, zeroWithMeta} {
+		if _, err := os.Stat(p); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s survived prune: %v", p, err)
+		}
+	}
+	for _, p := range []string{withMsg, withTool, withResult, withCompaction, recent, empty, journaled} {
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("non-eligible %s was removed", p)
+		}
+	}
+}
+
+func TestPruneEmptySessionsSkipsAnOpenSession(t *testing.T) {
+	dir := t.TempDir()
+	p := writeSessionFile(t, dir, "held.jsonl", time.Now().Add(-48*time.Hour), sessionHeaderEntry())
+	w, _, err := Open(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := PruneEmpty(dir, 24*time.Hour, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out) != 0 {
+		t.Fatalf("an open session must be skipped, removed %+v", out)
+	}
+	if _, err := os.Stat(p); err != nil {
+		t.Fatalf("held session file was removed: %v", err)
+	}
+	w.Close()
+	out, err = PruneEmpty(dir, 24*time.Hour, false)
+	if err != nil || len(out) != 1 {
+		t.Fatalf("after close: out=%+v err=%v", out, err)
+	}
+}
+
+func TestPruneEmptyMissingDir(t *testing.T) {
+	out, err := PruneEmpty(filepath.Join(t.TempDir(), "nope"), 24*time.Hour, false)
+	if err != nil || len(out) != 0 {
+		t.Fatalf("missing dir: out=%+v err=%v", out, err)
+	}
+}

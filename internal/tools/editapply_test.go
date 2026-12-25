@@ -425,3 +425,40 @@ func TestEditNearestLineHint(t *testing.T) {
 		t.Fatalf("drifted first line must fall through to a later candidate: %s", e)
 	}
 }
+
+// formatDiffWithContext narrows context and clips long unchanged context
+// lines only; changed (-/+) lines always stay whole. formatDiff keeps the
+// 2-line / unclipped default.
+func TestFormatDiffWithContext(t *testing.T) {
+	longBefore := strings.Repeat("p", 200)
+	longOld := strings.Repeat("o", 200)
+	longNew := strings.Repeat("n", 200)
+	longAfter := strings.Repeat("q", 200)
+	orig := []string{"top", longBefore, longOld, longAfter, "bottom"}
+	h := []hunk{{Line: 3, Old: []string{longOld}, New: []string{longNew}}}
+
+	full := formatDiff("f.go", orig, nil, h)
+	if !strings.Contains(full, " "+longBefore) || !strings.Contains(full, " "+longAfter) {
+		t.Fatalf("default diff must keep full 2-line context:\n%s", full)
+	}
+
+	compact := formatDiffWithContext("f.go", orig, nil, h, 1, 160)
+	if strings.Contains(compact, longBefore) || strings.Contains(compact, longAfter) {
+		t.Fatalf("1-line context must drop the 2nd context lines:\n%s", compact)
+	}
+	// With 1 line of context the before/after are the long lines themselves;
+	// they are clipped with an ellipsis.
+	if !strings.Contains(compact, " "+strings.Repeat("p", 160)+"…") || !strings.Contains(compact, " "+strings.Repeat("q", 160)+"…") {
+		t.Fatalf("long context lines must be clipped at 160 runes:\n%s", compact)
+	}
+	if !strings.Contains(compact, "-"+longOld) || !strings.Contains(compact, "+"+longNew) {
+		t.Fatalf("changed lines must never be clipped:\n%s", compact)
+	}
+	if strings.Contains(compact, " "+longBefore) || strings.Contains(compact, " "+longAfter) {
+		t.Fatalf("plain context kept beyond the cap:\n%s", compact)
+	}
+	// Header line counts match the clipped render: no phantom byte changes.
+	if !strings.HasPrefix(compact, "--- f.go\n+++ f.go\n@@ -2,3 +2,3 @@\n") {
+		t.Fatalf("compact header:\n%s", compact)
+	}
+}

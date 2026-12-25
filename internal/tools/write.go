@@ -3,6 +3,7 @@ package tools
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -69,6 +70,8 @@ func (writeTool) Run(ctx context.Context, env *Env, input json.RawMessage) Resul
 	if err != nil {
 		return errorf("%v", err)
 	}
+	sum := sha256.Sum256(w.data)
+	w.skipRecord = true // the verified bytes below record the stamp without a reopen
 	// The journal's begin and content-free intent are durable before the
 	// commit; a required journal that could not record them refuses here,
 	// when nothing has been written yet (P6b). The manifest derives
@@ -90,6 +93,13 @@ func (writeTool) Run(ctx context.Context, env *Env, input json.RawMessage) Resul
 			slog.Debug("write: landed file could not be journaled; a resume reports it unknown", "path", a.Path, "err", err)
 		}
 	}
+	var stamp *ReadStamp
+	if env.Reads != nil {
+		if now, serr := os.Stat(abs); serr == nil && now.Size() == int64(len(w.data)) {
+			env.Reads.RecordStamp(abs, now.ModTime(), int64(len(w.data)), sum)
+			stamp = &ReadStamp{AbsPath: abs, Size: int64(len(w.data)), SHA256: sum}
+		}
+	}
 	if env.Plan {
 		env.PlanWrote = true
 	} else if _, ok := skillRel(env, abs); !ok {
@@ -99,9 +109,9 @@ func (writeTool) Run(ctx context.Context, env *Env, input json.RawMessage) Resul
 	}
 	n := countLines(a.Content)
 	if !hasPrev {
-		return Result{Content: fmt.Sprintf("created %s (%d lines)", a.Path, n), Summary: fmt.Sprintf("%s [+%d]", a.Path, n)}
+		return Result{Content: fmt.Sprintf("created %s (%d lines)", a.Path, n), Summary: fmt.Sprintf("%s [+%d]", a.Path, n), ReadStamp: stamp}
 	}
-	return Result{Content: fmt.Sprintf("wrote %s (%d lines, was %d)", a.Path, n, prevLines), Summary: fmt.Sprintf("%s [+%d −%d]", a.Path, n, prevLines)}
+	return Result{Content: fmt.Sprintf("wrote %s (%d lines, was %d)", a.Path, n, prevLines), Summary: fmt.Sprintf("%s [+%d −%d]", a.Path, n, prevLines), ReadStamp: stamp}
 }
 
 // countFileLines counts a file's lines by streaming it (a previous version

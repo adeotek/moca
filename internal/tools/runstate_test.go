@@ -100,3 +100,165 @@ func TestRepeatedFailureIgnoresSpillPath(t *testing.T) {
 		t.Fatalf("3rd identical spilling failure must hint: %q max=%d", r.Content, env.MaxRepeat)
 	}
 }
+
+// scriptedTool answers every call with the configured Result; each registered
+// name lets a test drive the registry's real hint path without a real tool.
+type scriptedTool struct {
+	name string
+	run  func() Result
+}
+
+func (t scriptedTool) Spec() llm.ToolSpec                                { return llm.ToolSpec{Name: t.name} }
+func (t scriptedTool) Run(context.Context, *Env, json.RawMessage) Result { return t.run() }
+
+func spinRegistry() *Registry {
+	ok := func() Result { return Result{Content: "ok"} }
+	return NewRegistry(
+		scriptedTool{name: "shell", run: ok},
+		scriptedTool{name: "edit", run: ok},
+		scriptedTool{name: "write", run: ok},
+		scriptedTool{name: "read", run: ok},
+		scriptedTool{name: "search", run: ok},
+	)
+}
+
+func TestSpinHintInlineScriptChurn(t *testing.T) {
+	env := &Env{}
+	reg := NewRegistry(scriptedTool{name: "shell", run: func() Result { return Result{Content: "ok"} }})
+	args := json.RawMessage(`{"command":"python3 -c \"` + strings.Repeat("x", 220) + `\""}`)
+	run := func() Result {
+		return reg.Run(context.Background(), env, llm.ToolCall{Name: "shell", Input: args})
+	}
+	for i := 0; i < 4; i++ {
+		if strings.Contains(run().Content, "consecutive inline shell scripts") {
+			t.Fatalf("hint fired at call %d, want at call 5", i+1)
+		}
+	}
+	if r := run(); !strings.Contains(r.Content, spinInlineHint) {
+		t.Fatalf("5th inline script must hint: %q", r.Content)
+	}
+	for i := 0; i < 6; i++ { // calls 6..11: the 6-call cooldown
+		if got := run(); strings.Contains(got.Content, "consecutive inline shell scripts") {
+			t.Fatalf("cooldown call %d repeated the hint: %q", i+6, got.Content)
+		}
+	}
+	if r := run(); !strings.Contains(r.Content, spinInlineHint) {
+		t.Fatalf("call 12 must hint again after the cooldown: %q", r.Content)
+	}
+	for i := 0; i < 10; i++ { // budget spent (max 2 per run)
+		if got := run(); strings.Contains(got.Content, "consecutive inline shell scripts") {
+			t.Fatalf("call %d emitted a third spin hint: %q", i+13, got.Content)
+		}
+	}
+	env.BeginRun()
+	if env.spinHints != 0 || len(env.callTrace) != 0 {
+		t.Fatalf("BeginRun resets the spin state: hints=%d trace=%d", env.spinHints, len(env.callTrace))
+	}
+}
+
+func TestSpinHintSameTargetFailureLoop(t *testing.T) {
+	env := &Env{}
+	reg := NewRegistry(scriptedTool{name: "edit", run: func() Result { return errorf("edit failed: not found") }})
+	var last Result
+	for i := 0; i < 4; i++ {
+		in := json.RawMessage(`{"path":"a.go","old_string":"x` + string(rune('a'+i)) + `","new_string":"y"}`)
+		last = reg.Run(context.Background(), env, llm.ToolCall{Name: "edit", Input: in})
+		if i < 3 && strings.Contains(last.Content, "consecutive failing calls") {
+			t.Fatalf("hint fired at call %d, want 4", i+1)
+		}
+	}
+	if !strings.Contains(last.Content, spinErrorHint) {
+		t.Fatalf("4th same-target failure must hint: %q", last.Content)
+	}
+	if strings.Contains(last.Content, "this exact call has failed") {
+		t.Fatalf("the varied calls must not trip trackFailure: %q", last.Content)
+	}
+	if env.SkillHintArmed {
+		t.Fatal("a spin hint must never arm SkillHintArmed")
+	}
+}
+
+func TestSpinHintShellFailureLoop(t *testing.T) {
+	env := &Env{}
+	reg := NewRegistry(scriptedTool{name: "shell", run: func() Result { return errorf("exit 1") }})
+	var last Result
+	for i := 0; i < 4; i++ {
+		in := json.RawMessage(`{"command":"false ` + string(rune('a'+i)) + `"}`)
+		last = reg.Run(context.Background(), env, llm.ToolCall{Name: "shell", Input: in})
+	}
+	if !strings.Contains(last.Content, spinErrorHint) {
+		t.Fatalf("4 shell failures with varying args must hint: %q", last.Content)
+	}
+}
+
+func TestSpinHintSuppressedBesideRepeatHint(t *testing.T) {
+	env := &Env{}
+	reg := NewRegistry(scriptedTool{name: "edit", run: func() Result { return errorf("edit failed") }})
+	in := json.RawMessage(`{"path":"a.go","old_string":"x","new_string":"y"}`)
+	var last Result
+	for i := 0; i < 4; i++ {
+		last = reg.Run(context.Background(), env, llm.ToolCall{Name: "edit", Input: in})
+	}
+	if !strings.Contains(last.Content, "failed 4 times") {
+		t.Fatalf("setup: the identical repeat must still fire: %q", last.Content)
+	}
+	if strings.Contains(last.Content, "consecutive failing calls") {
+		t.Fatalf("spin hint double-nagged on the trackFailure call: %q", last.Content)
+	}
+}
+
+func TestSpinHintReadBreaksTheErrorWindow(t *testing.T) {
+	env := &Env{}
+	reg := NewRegistry(
+		scriptedTool{name: "edit", run: func() Result { return errorf("edit failed") }},
+		scriptedTool{name: "read", run: func() Result { return Result{Content: "ok"} }},
+	)
+	for i := 0; i < 3; i++ {
+		in := json.RawMessage(`{"path":"a.go","old_string":"x` + string(rune('a'+i)) + `","new_string":"y"}`)
+		if r := reg.Run(context.Background(), env, llm.ToolCall{Name: "edit", Input: in}); strings.Contains(r.Content, "consecutive failing calls") {
+			t.Fatalf("hint fired before 4 failures: %q", r.Content)
+		}
+	}
+	reg.Run(context.Background(), env, llm.ToolCall{Name: "read", Input: json.RawMessage(`{"path":"a.go"}`)})
+	if r := reg.Run(context.Background(), env, llm.ToolCall{Name: "edit", Input: json.RawMessage(`{"path":"a.go","old_string":"z","new_string":"y"}`)}); strings.Contains(r.Content, "consecutive failing calls") {
+		t.Fatalf("a read interposed in the window must prevent the failure hint: %q", r.Content)
+	}
+}
+
+func TestSpinHintEditTargetSuppressedInPlan(t *testing.T) {
+	env := &Env{Plan: true}
+	reg := NewRegistry(scriptedTool{name: "edit", run: func() Result { return errorf("edit failed") }})
+	for i := 0; i < 4; i++ {
+		in := json.RawMessage(`{"path":"docs/plans/a.md","old_string":"x` + string(rune('a'+i)) + `","new_string":"y"}`)
+		r := reg.Run(context.Background(), env, llm.ToolCall{Name: "edit", Input: in})
+		if strings.Contains(r.Content, "consecutive failing calls") {
+			t.Fatalf("edit-target spin hint must not fire in plan mode: %q", r.Content)
+		}
+	}
+}
+
+func TestInlineShellScriptDetection(t *testing.T) {
+	long := strings.Repeat("x", 220)
+	for _, c := range []string{
+		`python3 -c "` + long + `"`,
+		`node -e "` + long + `"`,
+		`perl -e '` + long + `'`,
+		`ruby -e "` + long + `"`,
+		`bash -c "` + long + `"`,
+		"python3 - <<'PY'\n" + long + "\nPY\n",
+	} {
+		if !inlineShellScript(c) {
+			t.Errorf("inlineShellScript(%q…) = false, want true", c[:24])
+		}
+	}
+	for _, c := range []string{
+		`python3 -c "short"`,
+		`go test ./...`,
+		`python3 script.py --long-arg ` + long,
+		`make build ` + long,
+	} {
+		if inlineShellScript(c) {
+			t.Errorf("inlineShellScript(%q…) = true, want false", c[:24])
+		}
+	}
+}

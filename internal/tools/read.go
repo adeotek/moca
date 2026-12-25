@@ -166,13 +166,15 @@ func (readTool) Run(_ context.Context, env *Env, input json.RawMessage) Result {
 	if cw.n > readMaxFileSize {
 		return errorf("%s exceeds %d MB while reading — use shell (head/tail) or search", a.Path, readMaxFileSize>>20)
 	}
-	recordRead := func() {
+	recordRead := func() *ReadStamp {
 		var sum [32]byte
 		copy(sum[:], h.Sum(nil))
+		var st *ReadStamp
 		if env.Reads != nil {
 			now, serr := os.Stat(abs)
 			if serr == nil && os.SameFile(dfi, now) && now.Size() == cw.n {
 				env.Reads.RecordStamp(abs, now.ModTime(), cw.n, sum)
+				st = &ReadStamp{AbsPath: abs, Size: cw.n, SHA256: sum}
 			}
 		}
 		rel := journalDisplay(env, abs)
@@ -182,21 +184,21 @@ func (readTool) Run(_ context.Context, env *Env, input json.RawMessage) Result {
 		} else if env.TestSeen {
 			env.TargetRead = true
 		}
+		return st
 	}
 	if total == 0 {
-		recordRead()
-		return Result{Content: "[empty file]", Summary: a.Path}
+		return Result{Content: "[empty file]", Summary: a.Path, ReadStamp: recordRead()}
 	}
 	if offset > total {
 		return errorf("offset %d is past the end (%d lines)", offset, total)
 	}
-	recordRead()
+	st := recordRead()
 	footer := fmt.Sprintf("[lines %d-%d of %d]", offset, last, total)
 	if last < total {
 		footer = fmt.Sprintf("[lines %d-%d of %d — use offset=%d to continue, or search for what you need]", offset, last, total, last+1)
 	}
 	sb.WriteString(footer)
-	return Result{Content: sb.String(), Summary: fmt.Sprintf("%s %d-%d/%d", a.Path, offset, last, total)}
+	return Result{Content: sb.String(), Summary: fmt.Sprintf("%s %d-%d/%d", a.Path, offset, last, total), ReadStamp: st}
 }
 
 type countingHash struct {

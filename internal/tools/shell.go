@@ -10,6 +10,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -419,6 +420,10 @@ func (shellTool) run(ctx context.Context, env *Env, input json.RawMessage, befor
 	if out.TimedOut {
 		status = fmt.Sprintf("[timed out after %ds — process group killed]", timeout)
 	}
+	hint := ""
+	if out.TimedOut {
+		hint = shellTimeoutHint(a.Timeout, a.Command)
+	}
 	short := a.Command
 	if len(short) > 60 {
 		short = runePrefix(short, 57) + "..."
@@ -457,9 +462,120 @@ func (shellTool) run(ctx context.Context, env *Env, input json.RawMessage, befor
 			env.TestFailed, env.FailingTest, env.TargetRead = false, "", false
 		}
 	}
-	rep.Result = Result{Content: body + status, IsError: out.ExitCode != 0 || out.TimedOut,
+	rep.Result = Result{Content: body + status + hint, IsError: out.ExitCode != 0 || out.TimedOut,
 		Summary: fmt.Sprintf("%s %s", short, status), Detail: Truncate(out.Output, shellDetailMax)}
 	return rep
+}
+
+// shellTimeoutHint is the one-line ergonomic hint appended to a timed-out
+// shell result: a default-30s timeout points at the timeout argument, and an
+// explicit one on a blind long sleep points at waiting on the process instead.
+func shellTimeoutHint(timeoutArg *int, command string) string {
+	if timeoutArg == nil {
+		return "\n[hint: timed out at the default 30s — pass timeout (up to 300) for long builds/tests, or inspect progress incrementally]"
+	}
+	if hasLongSleep(command) {
+		return "\n[hint: avoid blind long sleep loops — wait on the process directly or check bounded progress with short timeouts]"
+	}
+	return ""
+}
+
+// sleepSeconds parses a sleep duration argument (seconds, or s/m/h/d suffix).
+func sleepSeconds(w string) (float64, bool) {
+	s := strings.ToLower(strings.TrimSpace(w))
+	mult := 1.0
+	switch {
+	case strings.HasSuffix(s, "ms"):
+		return 0, false
+	case strings.HasSuffix(s, "s"):
+		s = strings.TrimSuffix(s, "s")
+	case strings.HasSuffix(s, "m"):
+		s, mult = strings.TrimSuffix(s, "m"), 60
+	case strings.HasSuffix(s, "h"):
+		s, mult = strings.TrimSuffix(s, "h"), 3600
+	case strings.HasSuffix(s, "d"):
+		s, mult = strings.TrimSuffix(s, "d"), 86400
+	}
+	v, err := strconv.ParseFloat(s, 64)
+	if err != nil || v < 0 {
+		return 0, false
+	}
+	return v * mult, true
+}
+
+// hasLongSleep reports whether the command runs a sleep of at least 30s in
+// any simple command (parsed with the shell AST, literal words only: a
+// dynamic argument is not guessed at).
+func hasLongSleep(command string) bool {
+	f, err := syntax.NewParser().Parse(strings.NewReader(command), "")
+	if err != nil {
+		return false
+	}
+	found := false
+	syntax.Walk(f, func(n syntax.Node) bool {
+		if found {
+			return false
+		}
+		call, ok := n.(*syntax.CallExpr)
+		if !ok || len(call.Args) == 0 {
+			return true
+		}
+		words := make([]string, len(call.Args))
+		for i, a := range call.Args {
+			gw := guardWordOf(a)
+			if !gw.literal {
+				return true
+			}
+			words[i] = gw.lit
+		}
+		i := 0
+		for i < len(words) {
+			w := words[i]
+			if strings.Contains(w, "=") {
+				i++
+				continue
+			}
+			switch w {
+			case "time":
+				i++
+				for i < len(words) && strings.HasPrefix(words[i], "-") {
+					i++
+				}
+				continue
+			case "env":
+				i++
+				for i < len(words) && (strings.HasPrefix(words[i], "-") || strings.Contains(words[i], "=")) {
+					i++
+				}
+				continue
+			case "nice":
+				i++
+				for i < len(words) && strings.HasPrefix(words[i], "-") {
+					if words[i] == "-n" || words[i] == "--adjustment" {
+						i += 2
+						continue
+					}
+					i++
+				}
+				continue
+			}
+			break
+		}
+		if i >= len(words) || filepath.Base(words[i]) != "sleep" {
+			return true
+		}
+		for _, arg := range words[i+1:] {
+			if strings.HasPrefix(arg, "-") {
+				continue
+			}
+			if sec, ok := sleepSeconds(arg); ok && sec >= 30 {
+				found = true
+				return false
+			}
+		}
+		return true
+	})
+	return found
 }
 
 // noisyRunnerCap is the clean-pass compression threshold: output above it from

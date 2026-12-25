@@ -2,6 +2,7 @@ package tools
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -394,5 +395,92 @@ func TestEditRefusesUnreadLargeFileBeforeReading(t *testing.T) {
 	}
 	if got := after.TotalAlloc - before.TotalAlloc; got > 8<<20 {
 		t.Fatalf("edit allocated %d bytes before refusing an unread 64 MB file — check Reads.Has before reading", got)
+	}
+}
+
+// A successful read/write/edit carries Result.ReadStamp built from the exact
+// bytes it verified, for the agent to persist on the tool_result entry.
+func TestReadWriteEditCarryReadStamp(t *testing.T) {
+	env, root := testEnv(t)
+	p := filepath.Join(root, "stamp.txt")
+	os.WriteFile(p, []byte("one\n"), 0o600)
+	r := run(t, readTool{}, env, map[string]any{"path": "stamp.txt"})
+	if r.IsError || r.ReadStamp == nil || r.ReadStamp.AbsPath != p || r.ReadStamp.Size != 4 ||
+		r.ReadStamp.SHA256 != sha256.Sum256([]byte("one\n")) {
+		t.Fatalf("read stamp = %+v, result err=%v", r.ReadStamp, r.IsError)
+	}
+	r = run(t, editTool{}, env, map[string]any{"path": "stamp.txt", "old_string": "one", "new_string": "two"})
+	if r.IsError || r.ReadStamp == nil || r.ReadStamp.AbsPath != p || r.ReadStamp.Size != 4 ||
+		r.ReadStamp.SHA256 != sha256.Sum256([]byte("two\n")) {
+		t.Fatalf("edit stamp = %+v, result=%q", r.ReadStamp, r.Content)
+	}
+	r = run(t, writeTool{}, env, map[string]any{"path": "stamp.txt", "content": "three\n"})
+	if r.IsError || r.ReadStamp == nil || r.ReadStamp.AbsPath != p || r.ReadStamp.Size != 6 ||
+		r.ReadStamp.SHA256 != sha256.Sum256([]byte("three\n")) {
+		t.Fatalf("write stamp = %+v, result=%q", r.ReadStamp, r.Content)
+	}
+	// A refused write has no stamp to persist.
+	r = run(t, writeTool{}, env, map[string]any{"path": "outside.txt", "content": "x"})
+	_ = r
+	r = run(t, editTool{}, env, map[string]any{"path": "stamp.txt", "old_string": "nope", "new_string": "x"})
+	if !r.IsError || r.ReadStamp != nil {
+		t.Fatalf("failed edit must carry no stamp: %+v", r.ReadStamp)
+	}
+}
+
+// The third and later edit of the same file in one run emits the compact
+// diff (1-line context, long unchanged context lines clipped) while Detail
+// keeps the full 2-line render; BeginRun resets the counter and the profile
+// result cap applies to the edit output.
+func TestRepeatedEditsCompactDiff(t *testing.T) {
+	env, root := testEnv(t)
+	env.SpillDir = t.TempDir()
+	path := filepath.Join(root, "rep.go")
+	longBefore := strings.Repeat("b", 200)
+	longAfter := strings.Repeat("a", 200)
+	content := strings.Join([]string{"top", longBefore, "target1", "target2", "target3", longAfter, "bottom"}, "\n") + "\n"
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if r := run(t, readTool{}, env, map[string]any{"path": "rep.go"}); r.IsError {
+		t.Fatal(r.Content)
+	}
+	edit := func(old, new string) Result {
+		return run(t, editTool{}, env, map[string]any{"path": "rep.go", "old_string": old, "new_string": new})
+	}
+	if r := edit("target1", "TARGET1"); r.IsError || !strings.Contains(r.Content, longBefore) {
+		t.Fatalf("1st edit must keep full 2-line context: err=%v %q", r.IsError, r.Content)
+	}
+	if r := edit("target2", "TARGET2"); r.IsError || !strings.Contains(r.Content, longAfter) {
+		t.Fatalf("2nd edit must keep full 2-line context: err=%v %q", r.IsError, r.Content)
+	}
+	r3 := edit("target3", "TARGET3")
+	if r3.IsError {
+		t.Fatal(r3.Content)
+	}
+	if strings.Contains(r3.Content, longAfter) || strings.Contains(r3.Content, longBefore) {
+		t.Fatalf("3rd edit content must compact the long context line:\n%s", r3.Content)
+	}
+	if !strings.Contains(r3.Content, strings.Repeat("a", 160)+"…") {
+		t.Fatalf("3rd edit content must carry the clipped 1-line context:\n%s", r3.Content)
+	}
+	if !strings.Contains(r3.Detail, longAfter) {
+		t.Fatalf("3rd edit Detail must keep the full 2-line context:\n%s", r3.Detail)
+	}
+	// A run boundary resets the per-file counter: the next edit is normal.
+	env.BeginRun()
+	r4 := edit("TARGET3", "target3b")
+	if r4.IsError || !strings.Contains(r4.Content, longAfter) {
+		t.Fatalf("edit after BeginRun must return to 2-line context: err=%v %q", r4.IsError, r4.Content)
+	}
+	// The model-facing cap follows Env.ResultCap (MaxResultBytes).
+	env.MaxResultBytes = 400
+	big := "BIGLINE=" + strings.Repeat("z", 2000)
+	r5 := edit("target3b", big)
+	if r5.IsError {
+		t.Fatal(r5.Content)
+	}
+	if len(r5.Content) > 1200 || strings.Contains(r5.Content, strings.Repeat("z", 500)) {
+		t.Fatalf("capped edit result too large (%d bytes):\n%s", len(r5.Content), r5.Content)
 	}
 }

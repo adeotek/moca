@@ -25,6 +25,19 @@ type Result struct {
 	IsError bool
 	Summary string
 	Detail  string
+	// ReadStamp carries the on-disk state a successful read/write/edit
+	// verified (the exact bytes and digest already hashed), so the agent can
+	// persist it and a resumed session can restore the ReadTracker without
+	// re-reading. Metadata only, never sent on the wire.
+	ReadStamp *ReadStamp
+}
+
+// ReadStamp is the digest identity of a file as of the last verified
+// read/write/edit.
+type ReadStamp struct {
+	AbsPath string
+	Size    int64
+	SHA256  [32]byte
 }
 
 type Tool interface {
@@ -299,6 +312,17 @@ type Env struct {
 	Unverified string
 	MaxRepeat  int
 	failures   map[string]int
+	// editCounts counts successful edits per absolute path in this run: the
+	// third and later edits of one file switch to the compact diff (1-line
+	// context, long unchanged context lines clipped) to stop the model-facing
+	// result growing on every small change. Per-run (BeginRun resets).
+	editCounts map[string]int
+	// callTrace holds the last calls of this run for the rolling-window
+	// spin-loop detector (runstate.go); spinHints/callsSinceSpinHint bound
+	// how often it may speak. Per-run (BeginRun resets).
+	callTrace          []callTrace
+	spinHints          int
+	callsSinceSpinHint int
 	// TestSeen/TestFailed/FailingTest/Searched/TargetRead drive the
 	// investigation hints: a failing test run sets TestFailed and FailingTest
 	// (the file name parsed from its output); reading a test file
@@ -484,11 +508,12 @@ func (r *Registry) Run(ctx context.Context, env *Env, call llm.ToolCall) Result 
 	if env.skillWrote {
 		env.SkillHintDone = true // unconditional — before any arming logic (H4)
 	}
+	repeatHint := ""
 	if res.IsError {
-		rh := trackFailure(env, call.Name, call.Input, res.Content)
-		res = appendHint(res, rh)
+		repeatHint = trackFailure(env, call.Name, call.Input, res.Content)
+		res = appendHint(res, repeatHint)
 		if env.SkillLearning() && !env.skillRefused && !env.internalRefusal &&
-			(rh != "" || strings.HasPrefix(res.Content, "refused:")) { // both branches guarded (H2)
+			(repeatHint != "" || strings.HasPrefix(res.Content, "refused:")) { // both branches guarded (H2)
 			env.SkillHintArmed = true
 		}
 	} else if env.lastFailedVerify != "" && verifyingCall(call) &&
@@ -506,6 +531,9 @@ func (r *Registry) Run(ctx context.Context, env *Env, call llm.ToolCall) Result 
 		if env.SkillProvenCmd == "" {
 			env.SkillProvenCmd = callCommand(call)
 		}
+	}
+	if h := spinHint(env, call, res.IsError, repeatHint != ""); h != "" {
+		res = appendHint(res, h)
 	}
 	if h := investigationHint(env); h != "" {
 		res = appendHint(res, h)

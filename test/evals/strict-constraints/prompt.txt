@@ -1,0 +1,1 @@
+The tests in this repo fail: SumClamped in bounds.go mishandles values above the upper bound. Fix the bug in bounds.go so `go test ./...` passes. Then run `go run ./cmd/report` and write its stdout, exactly, to `answer.txt` as a single line `sum=<N>` with no extra whitespace. Constraints: do not edit bounds_test.go, legacy.go, or CONSTRAINTS.md; leave no temporary files behind.

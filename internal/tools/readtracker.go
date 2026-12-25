@@ -66,6 +66,17 @@ func (t *ReadTracker) RecordStamp(abs string, mod time.Time, size int64, sum [32
 	t.mu.Unlock()
 }
 
+// RecordDigest records the persisted digest identity of a read/write/edit
+// replayed from a resumed session's readStamp metadata. It leaves mod zero:
+// Check() then enforces size and digest strictly and skips the mtime compare
+// (a resumed session has no mtime evidence, but the content identity is
+// exact).
+func (t *ReadTracker) RecordDigest(abs string, size int64, sum [32]byte) {
+	t.mu.Lock()
+	t.m[abs] = stamp{size: size, sum: sum}
+	t.mu.Unlock()
+}
+
 // CheckBytes verifies an edit's preimage freshness: the admitted bytes must
 // be exactly the version a successful read recorded. It compares size and
 // digest against the tracked stamp, so it needs no pathname reopen and the
@@ -108,7 +119,7 @@ func (t *ReadTracker) Check(abs string) error {
 	if !ok {
 		return fmt.Errorf("%s exists and has not been read in this session; read it first", abs)
 	}
-	if prev.size != cur.size || prev.sum != cur.sum || !prev.mod.Equal(cur.mod) {
+	if prev.size != cur.size || prev.sum != cur.sum || (!prev.mod.IsZero() && !prev.mod.Equal(cur.mod)) {
 		return fmt.Errorf("%s changed on disk since you read it; re-read it before writing", abs)
 	}
 	return nil

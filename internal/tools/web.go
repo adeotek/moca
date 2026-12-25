@@ -40,7 +40,7 @@ const (
 	webResultsDefault = 5       // op=search default
 	webResultsMax     = 10      // op=search cap
 	webReadLimit      = 2 << 20 // bytes read from the wire
-	webOutputMax      = 20_000  // output characters kept for the model (the rest spills)
+	webOutputMax      = 12_000  // output characters kept for the model (the rest spills); matches ShellMaxOutput
 	webRedirectMax    = 5
 	webSnippetMax     = 300
 	webErrorBodyMax   = 300
@@ -585,8 +585,13 @@ func webSize(n int) string {
 // pages (headings, links, lists, code, emphasis, tables); comments and
 // script/style/head work are dropped, entities decoded, whitespace reduced.
 // Layout engines, malformed markup and every exotic element degrade to
-// plain text rather than failing the fetch.
+// plain text rather than failing the fetch. Page chrome is stripped by a
+// tag-depth pass in webHTMLRender, never by regex: regex cannot nest and
+// would wipe an article's own <header> or a form-wrapped <main>.
 
+// webDropElements is only the non-content/raw-text elements a regex can
+// safely remove without nesting risk. Structural chrome is handled
+// separately (webChromeTag).
 var webDropElements = []string{"head", "script", "style", "noscript", "template", "svg", "canvas", "iframe", "object", "embed"}
 
 var (
@@ -603,10 +608,63 @@ var (
 	webAttrRe = regexp.MustCompile(`(?i)(?:^|[\s"'/])(href|src|alt)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))`)
 )
 
-func webHTMLToMarkdown(h string) string { return webHTMLRender(h, true) }
-func webHTMLToText(h string) string     { return webHTMLRender(h, false) }
+func webHTMLToMarkdown(h string) string { return webHTMLRender(h, true, true) }
+func webHTMLToText(h string) string     { return webHTMLRender(h, false, false) }
 
-func webHTMLRender(h string, md bool) string {
+// webHTMLRender renders HTML. In markdown mode it first tries a chrome-stripped
+// pass (nav and form controls anywhere, aside/header/footer outside
+// <main>/<article>); if that loses too much of the page it returns the
+// unstripped render instead so boilerplate heuristics can never eat the body.
+func webHTMLRender(h string, md, stripChrome bool) string {
+	if !stripChrome {
+		return webHTMLRenderCore(h, md, false)
+	}
+	stripped := webHTMLRenderCore(h, md, true)
+	plain := webHTMLRenderCore(h, md, false)
+	if webChromeFallback(stripped, plain) {
+		return plain
+	}
+	return stripped
+}
+
+// webBodyLen measures rendered content without a leading "# title" line.
+func webBodyLen(s string) int {
+	if strings.HasPrefix(s, "# ") {
+		if i := strings.IndexByte(s, '\n'); i >= 0 {
+			s = strings.TrimLeft(s[i+1:], "\n")
+		} else {
+			s = ""
+		}
+	}
+	return utf8.RuneCountInString(s)
+}
+
+// webChromeFallback is the content-loss guard: stripped output under 200
+// chars, or under 15% of an unstripped page of at least 400 chars, means the
+// chrome heuristic guessed wrong and the unstripped render wins.
+func webChromeFallback(stripped, unstripped string) bool {
+	sl, ul := webBodyLen(stripped), webBodyLen(unstripped)
+	if sl < 200 {
+		return true
+	}
+	return ul >= 400 && sl*100 < ul*15
+}
+
+// webChromeTag reports whether a tag opens a chrome subtree the stripped pass
+// skips. Nav and form controls are always chrome; aside/header/footer are
+// chrome only outside <main>/<article> (an article's own <header> holds its
+// headline; a <form> wrapping <main>, as on issue trackers, is never skipped).
+func webChromeTag(name string, mainDepth int) bool {
+	switch name {
+	case "nav", "select", "option", "button":
+		return true
+	case "aside", "header", "footer":
+		return mainDepth == 0
+	}
+	return false
+}
+
+func webHTMLRenderCore(h string, md, stripChrome bool) string {
 	title := ""
 	if m := webTitleRe.FindStringSubmatch(h); m != nil {
 		title = webOneLine(html.UnescapeString(m[1]))
@@ -627,13 +685,44 @@ func webHTMLRender(h string, md bool) string {
 		sb.WriteString(webSoftText(text))
 	}
 	idx := 0
+	mainDepth, skipDepth := 0, 0
+	skipTag := ""
 	for _, loc := range webTagRe.FindAllStringIndex(h, -1) {
-		if loc[0] > idx {
+		if loc[0] > idx && skipTag == "" {
 			emit(h[idx:loc[0]])
 		}
 		tag := h[loc[0]:loc[1]]
 		idx = loc[1]
 		name, closing, attrs := webParseTag(tag)
+		selfClosing := strings.HasSuffix(strings.TrimSpace(tag), "/>")
+		if skipTag != "" {
+			if name == skipTag {
+				if closing {
+					skipDepth--
+					if skipDepth <= 0 {
+						skipTag, skipDepth = "", 0
+					}
+				} else if !selfClosing {
+					skipDepth++
+				}
+			}
+			continue
+		}
+		if stripChrome && !closing && !selfClosing && webChromeTag(name, mainDepth) {
+			skipTag, skipDepth = name, 1
+			continue
+		}
+		if name == "main" || name == "article" {
+			if !selfClosing {
+				if closing {
+					if mainDepth > 0 {
+						mainDepth--
+					}
+				} else {
+					mainDepth++
+				}
+			}
+		}
 		switch name {
 		case "":
 		case "br":
@@ -714,7 +803,7 @@ func webHTMLRender(h string, md bool) string {
 			}
 		}
 	}
-	if idx < len(h) {
+	if idx < len(h) && skipTag == "" {
 		emit(h[idx:])
 	}
 	out := webClean(sb.String())
