@@ -545,7 +545,12 @@ func hasLongSleep(command string) bool {
 			case "env":
 				i++
 				for i < len(words) && (strings.HasPrefix(words[i], "-") || strings.Contains(words[i], "=")) {
-					i++
+					switch words[i] {
+					case "-u", "--unset", "-C", "--chdir", "-S", "--split-string":
+						i += 2 // option with a value
+					default:
+						i++
+					}
 				}
 				continue
 			case "nice":

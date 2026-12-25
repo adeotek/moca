@@ -244,6 +244,11 @@ type Agent struct {
 	anchorTokens  int
 	anchorEntries int
 	anchorValid   bool
+	// rewriteSeq increments on every in-place history rewrite or model switch
+	// (any anchorValid=false write): prepareRequest compares it across its own
+	// preflight so foldAndPruneToTarget knows the prompt cache is already
+	// forfeit and must not apply the warm-cache ROI guard. Guarded by mu.
+	rewriteSeq uint64
 	// charsPerToken is the session-local estimator ratio learned from
 	// provider usage; 0 means the cold-start chars/4. It is not persisted:
 	// resume restarts cold. Guarded by mu.

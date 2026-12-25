@@ -1051,6 +1051,32 @@ func TestCompactSummarizerFailurePreservesSavedTelemetry(t *testing.T) {
 	}
 }
 
+// A model or effort switch starts a new cache: the old model's last turn must
+// not make the warm-cache gates treat the new route as warm (cooldown + ROI
+// against an empty cache), nor suppress the first elision opportunistically.
+func TestModelSwitchResetsWarmCacheState(t *testing.T) {
+	a, _, _ := startTestWith(t, newScript(t), `"model":"fake/m2"`,
+		`"m2":{"contextWindow":200000,"maxOutputTokens":4096}`)
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	a.now = func() time.Time { return now }
+	a.lastTurnAt = now.Add(-time.Minute)
+	a.batchesSinceWarmElide = 3
+	if !a.warmCacheNow() {
+		t.Fatal("setup: warmCacheNow must be true before the switch")
+	}
+	if err := a.SetModel("fake/m", a.Effort()); err != nil {
+		t.Fatal(err)
+	}
+	if a.warmCacheNow() {
+		t.Fatal("warmCacheNow must be false after a model switch (the old model's cache does not carry over)")
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if !a.lastTurnAt.IsZero() || a.batchesSinceWarmElide != 0 {
+		t.Fatalf("switch left warm-cache state behind: lastTurnAt=%v batches=%d", a.lastTurnAt, a.batchesSinceWarmElide)
+	}
+}
+
 // SoftTarget sawtooth guard (§14.2): at est above the target, a forced
 // elision that frees too little headroom to clear 80% of the target AND fails
 // the warm ROI check is skipped so prepareRequest pays one clean compaction
@@ -1125,6 +1151,57 @@ func TestSoftTargetSkipsFutileForcedElisionAndCompactsOnce(t *testing.T) {
 	}
 	if comp == nil || comp.Reason != "target 120k" {
 		t.Fatalf("Compacted event = %+v, want reason \"target 120k\"", comp)
+	}
+}
+
+// A rewrite earlier in the same preflight (a fold here) already forfeited the
+// prompt cache: the warm-cache ROI guard must not block the forced SoftTarget
+// prune because it would be measuring a cache that no longer exists.
+func TestSoftTargetFoldForfeitsWarmCacheROI(t *testing.T) {
+	s := newScript(t)
+	a, _, _ := startTestWith(t, s, `"model":"fake/m2"`,
+		`"m2":{"contextWindow":200000,"maxOutputTokens":4096,"cost":{"input":2,"output":10,"cacheRead":0.2,"cacheWrite":2.5}}`)
+	a.opts.Env.Commands = allowAll{}
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	a.now = func() time.Time { return now }
+	a.lastTurnAt = now.Add(-time.Minute)
+	appendUser(t, a, "first")
+	foldedResult := appendToolResult(t, a, "fold-me", strings.Repeat("f", 40_000), "done") // completed turn
+	appendUser(t, a, "go "+strings.Repeat("p", 330_000))
+	old := appendToolResult(t, a, "old", strings.Repeat("o", 40_000), "")
+	for i := 0; i < 3; i++ {
+		appendToolResult(t, a, fmt.Sprintf("recent %d", i), strings.Repeat("r", 40_000), "")
+	}
+	pol := a.Policy()
+	if pol.Name != "balanced" || pol.SoftTarget != 120_000 {
+		t.Fatalf("setup: policy %q SoftTarget %d, want balanced/120000", pol.Name, pol.SoftTarget)
+	}
+	est := a.ContextTokens()
+	b := a.Budget()
+	if est <= pol.SoftTarget || b.Over(est) {
+		t.Fatalf("setup: est %d must sit between SoftTarget %d and the %d trigger", est, pol.SoftTarget, b.Trigger())
+	}
+	if a.batchesSinceWarmElide != 0 {
+		t.Fatal("setup: cold-start batch counter expected")
+	}
+	if err := a.prepareRequest(context.Background(), true); err != nil {
+		t.Fatal(err)
+	}
+	nComp := 0
+	for _, e := range a.entries {
+		if e.Type == session.TypeCompaction {
+			nComp++
+		}
+	}
+	if nComp != 0 {
+		t.Fatalf("the forced prune must reach the target after the fold; got %d compaction(s)", nComp)
+	}
+	stubs := session.ElidedStubs(a.entries)
+	if _, ok := stubs[foldedResult.ID]; !ok {
+		t.Fatal("setup: the completed turn must fold")
+	}
+	if _, ok := stubs[old.ID]; !ok {
+		t.Fatalf("the forced SoftTarget prune skipped the aged result after the fold (stubs=%v)", stubs)
 	}
 }
 

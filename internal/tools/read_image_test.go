@@ -160,8 +160,14 @@ func TestReadImageVisionAndTextOnly(t *testing.T) {
 			if !strings.Contains(r.Summary, "×"+itoa(tc.wantH)) {
 				t.Fatalf("summary = %q", r.Summary)
 			}
-			if env.Reads.Has(filepath.Join(root, tc.file)) {
-				t.Fatal("an image read must not record a text ReadTracker stamp")
+			if !env.Reads.Has(filepath.Join(root, tc.file)) {
+				t.Fatal("a successful image read must record the admitted file's ReadTracker stamp")
+			}
+			if r.ReadStamp == nil || r.ReadStamp.AbsPath != filepath.Join(root, tc.file) || r.ReadStamp.Size != int64(len(tc.raw)) {
+				t.Fatalf("image read must return the raw file's ReadStamp: %+v", r.ReadStamp)
+			}
+			if err := env.Reads.Check(filepath.Join(root, tc.file)); err != nil {
+				t.Fatalf("recorded image stamp must verify unchanged on disk: %v", err)
 			}
 			if ents, err := os.ReadDir(env.SpillDir); err != nil || len(ents) == 0 {
 				t.Fatalf("spill dir unreadable/empty: %v", err)
@@ -233,6 +239,31 @@ func TestReadImageVisionAndTextOnly(t *testing.T) {
 		}
 		if !strings.Contains(r.Content, ", image/webp,") {
 			t.Fatalf("bare webp header = %q", r.Content)
+		}
+	})
+	t.Run("read then write allowed", func(t *testing.T) {
+		env, root := testEnv(t)
+		env.SupportsVision = true
+		env.SpillDir = t.TempDir()
+		os.WriteFile(filepath.Join(root, "pic.png"), pngSmall, 0o644)
+		if r := run(t, readTool{}, env, map[string]any{"path": "pic.png"}); r.IsError {
+			t.Fatalf("image read: %+v", r)
+		}
+		// A successful image read satisfies the read-before-write guard, so
+		// replacing the image with text does not loop "read it first".
+		if r := run(t, writeTool{}, env, map[string]any{"path": "pic.png", "content": "replaced\n"}); r.IsError {
+			t.Fatalf("write after a successful image read was refused: %+v", r)
+		}
+	})
+	t.Run("truncated body refused", func(t *testing.T) {
+		env, root := testEnv(t)
+		env.SupportsVision = true
+		env.SpillDir = t.TempDir()
+		raw := encodePNG(t, solidImage(64, 64))
+		os.WriteFile(filepath.Join(root, "cut.png"), raw[:33], 0o644) // signature + IHDR only
+		r := run(t, readTool{}, env, map[string]any{"path": "cut.png"})
+		if !r.IsError || !strings.Contains(r.Content, "could not be decoded") || len(r.Images) != 0 {
+			t.Fatalf("header-only PNG must be refused at the body decode: %+v", r)
 		}
 	})
 	t.Run("text-only refusal", func(t *testing.T) {

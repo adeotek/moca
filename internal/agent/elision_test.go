@@ -1517,7 +1517,7 @@ func TestElisionInvalidationMatchesWireThinking(t *testing.T) {
 			{Type: llm.BlockText, Text: strings.Repeat("u", 400)},
 		}}},
 		{ID: "a1", Kind: compact.KindAssistant, Msg: &llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{
-			{Type: llm.BlockThinking, Text: strings.Repeat("t", 8000), Signature: "sig"},
+			{Type: llm.BlockThinking, Model: a.model.Qualified(), Text: strings.Repeat("t", 8000), Signature: "sig"},
 			{Type: llm.BlockText, Text: strings.Repeat("x", 400)},
 		}}},
 	}
@@ -1770,7 +1770,7 @@ func TestElisionInvalidationUsesCalibratedCPT(t *testing.T) {
 	// invalidated == saved and keptSuffix == 0.
 	total := 0
 	for _, e := range live {
-		total += entryChars(e, false, false, nil)
+		total += entryChars(e, a.model.Qualified(), false, false, nil)
 	}
 	savedAll := compact.TokensAt(total, 2.0)
 	inv, kept := a.elisionInvalidation(live, 0, savedAll, 0, 2.0, false, false, false, nil)

@@ -909,6 +909,7 @@ func TestShellTimeoutHints(t *testing.T) {
 		"go test ./... -timeout":     false,
 		"sleep 10 && echo done":      false,
 		"FOO=1 nice sleep 60":        true,
+		"env -u FOO sleep 45":        true,
 		"timeout 5 sleep 45":         false,
 		"echo hi; nice sleep 3":      false,
 		"if true; then sleep 60; fi": true,

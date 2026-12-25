@@ -131,8 +131,8 @@ func TestVisionQuirksAndFallbacks(t *testing.T) {
 			t.Fatalf("%s quirk: ok=%v %+v", id, ok, q)
 		}
 	}
-	if m := applyQuirk(Model{Provider: "openai", ID: "gpt-6-luna"}, quirk{Vision: true}, false); !m.SupportsVision {
-		t.Fatal("applyQuirk must set SupportsVision")
+	if m := applyQuirk(Model{Provider: "openai", ID: "gpt-6-luna"}, quirk{Vision: true}, false, false); !m.SupportsVision {
+		t.Fatal("applyQuirk must set SupportsVision when the capability is unknown")
 	}
 	byKey := map[string]Model{}
 	for _, m := range fallbackCatalog {
@@ -145,6 +145,46 @@ func TestVisionQuirksAndFallbacks(t *testing.T) {
 	}
 	if byKey["opencode-go/deepseek-v4.1-flash"].SupportsVision {
 		t.Error("fallback deepseek route must stay text-only")
+	}
+}
+
+// An explicit false from the provider payload wins over a curated Vision
+// quirk; only omitted metadata gets the fallback.
+func TestExplicitVisionFalseBeatsQuirk(t *testing.T) {
+	cases := []struct {
+		provider, id string
+	}{
+		{"openai", "gpt-6-luna"},
+		{"anthropic", "claude-opus-5-5"},
+	}
+	for _, tc := range cases {
+		cm := CachedModel{ID: tc.id, Vision: false, VisionKnown: true}
+		m := applyQuirk(modelFromCached(tc.provider, cm, 0), quirk{Vision: true}, false, cm.VisionKnown)
+		if m.SupportsVision {
+			t.Errorf("%s/%s: explicit payload false was overridden by the Vision quirk", tc.provider, tc.id)
+		}
+		omitted := CachedModel{ID: tc.id}
+		m = applyQuirk(modelFromCached(tc.provider, omitted, 0), quirk{Vision: true}, false, omitted.VisionKnown)
+		if !m.SupportsVision {
+			t.Errorf("%s/%s: omitted capability must still get the Vision fallback", tc.provider, tc.id)
+		}
+	}
+	// The fetchers record the known flag: anthropic always publishes the
+	// subtree (false is known), openai-compatible sets it only when a vision
+	// field is present, and OpenAI's API-key list stays unknown.
+	ant := jsonServer(t, nil, func(*http.Request) (int, string) {
+		return 200, `{"data":[{"id":"claude-x","max_input_tokens":200000,"max_tokens":64000,"capabilities":{"image_input":{"supported":false}}}],"has_more":false}`
+	})
+	rows, err := fetchAnthropicModels(context.Background(), ant.Client(), ant.URL, http.Header{})
+	if err != nil || len(rows) != 1 || rows[0].Vision || !rows[0].VisionKnown {
+		t.Fatalf("anthropic explicit false must be known: %+v, %v", rows, err)
+	}
+	compat := jsonServer(t, nil, func(*http.Request) (int, string) {
+		return 200, `{"data":[{"id":"x","capabilities":{"image_input":false}},{"id":"y"}]}`
+	})
+	rows, err = fetchOpenAICompatibleModels(context.Background(), compat.Client(), compat.URL, http.Header{})
+	if err != nil || len(rows) != 2 || !rows[0].VisionKnown || rows[1].VisionKnown {
+		t.Fatalf("compat vision-known flags: %+v, %v", rows, err)
 	}
 }
 

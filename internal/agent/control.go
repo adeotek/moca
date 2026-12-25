@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/adeotek/moca/internal/compact"
 	"github.com/adeotek/moca/internal/config"
@@ -105,7 +106,10 @@ func (a *Agent) NudgeTexts() map[string]string {
 }
 
 // recordModel persists a model_change entry and drops the usage anchor: after
-// a switch the estimate falls back to chars/4 of the whole request (§6).
+// a switch the estimate falls back to chars/4 of the whole request (§6). The
+// previous model's cache does not carry over (a model or effort switch starts
+// a new cache), so lastTurnAt resets to the unwarmed state instead of letting
+// the warm-cache gates treat the new route as warm.
 func (a *Agent) recordModel() {
 	a.mu.Lock()
 	q, eff := a.model.Qualified(), string(a.effort)
@@ -114,7 +118,10 @@ func (a *Agent) recordModel() {
 		ModelChange: &session.ModelChange{Model: q, Effort: eff}})
 	a.mu.Lock()
 	a.anchorValid = false
+	a.rewriteSeq++
 	a.charsPerToken = 0
+	a.lastTurnAt = time.Time{}
+	a.batchesSinceWarmElide = 0
 	a.mu.Unlock()
 }
 

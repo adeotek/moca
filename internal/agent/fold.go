@@ -245,14 +245,14 @@ func (a *Agent) foldTurns(minSavings, keepLastN int, manual, stripBoundary bool)
 			if !inSelected(i) || e.ToolResult == nil {
 				continue
 			}
-			if e.ToolResult.IsError || (e.ToolResult.Content == "" && len(e.ToolResult.Images) == 0) {
+			if e.ToolResult.IsError || (e.ToolResult.Content == "" && (!a.model.SupportsVision || len(e.ToolResult.Images) == 0)) {
 				continue
 			}
 			if elided[e.ID] || stubs[e.ID] != "" || keepEdits[e.ID] {
 				continue
 			}
 			cm := callNames[e.ToolResult.CallID]
-			toks := compact.EntryTokens(compact.Entry{Kind: compact.KindToolResult, Result: e.ToolResult})
+			toks := compact.ResultTokensAt(e.ToolResult, 4, a.model.SupportsVision)
 			cands = append(cands, cand{id: e.ID, content: e.ToolResult.Content, name: cm.name, input: cm.input, tokens: toks, images: e.ToolResult.Images})
 			est += max(0, toks-80)
 		}
@@ -265,7 +265,10 @@ func (a *Agent) foldTurns(minSavings, keepLastN int, manual, stripBoundary bool)
 	saved := 0
 	for _, c := range cands {
 		var stub string
-		if len(c.images) > 0 {
+		if len(c.images) > 0 && a.model.SupportsVision {
+			// Only a vision route sends the image: its stub is the factual
+			// image pointer. On a text-only route the adapter already strips
+			// the image bytes, so the header text spills like any result.
 			stub = prunedImageStub(c.input, c.images)
 		} else {
 			note, err := tools.Spill(a.opts.Env, "fold", c.content)
@@ -302,6 +305,7 @@ func (a *Agent) foldTurns(minSavings, keepLastN int, manual, stripBoundary bool)
 	a.logger().Info("folded", "results", len(ids), "saved", saved)
 	a.mu.Lock()
 	a.anchorValid = false
+	a.rewriteSeq++
 	a.batchesSinceWarmElide = 0
 	a.lastElideSaved += saved
 	a.mu.Unlock()

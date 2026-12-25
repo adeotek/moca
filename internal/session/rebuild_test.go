@@ -260,3 +260,46 @@ func TestMessagesStripThinkingBoundaryTakesMaxResolvedIndex(t *testing.T) {
 		t.Fatalf("thinking kept = %v, want a1 stripped and a2/a3 kept", kept)
 	}
 }
+
+// StrippedThinkingIDs mirrors the request view's thinking strip: the
+// compaction's implicit strip over the kept tail when the route does not keep
+// tail thinking (except the preserved open tool turn), plus the persisted
+// boundary; a route that keeps tail thinking strips only by boundary.
+func TestStrippedThinkingIDsMirrorsRequestStrip(t *testing.T) {
+	asst := func(id, text string) Entry {
+		return Entry{ID: id, Type: TypeMessage, Message: &llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{
+			{Type: llm.BlockThinking, Text: "think " + id}, {Type: llm.BlockText, Text: text}}}}
+	}
+	es := []Entry{
+		{ID: "u1", Type: TypeMessage, Message: txt(llm.RoleUser, "go")},
+		asst("a1", "one"),
+		{ID: "cp", Type: TypeCompaction, Compaction: &Compaction{Summary: "S", FirstKeptEntryID: "a1"}},
+		asst("a2", "two"),
+	}
+	ids := StrippedThinkingIDs(es, false)
+	if !ids["a1"] || ids["a2"] {
+		t.Fatalf("keepTailThinking=false ids = %v, want only a1 (the kept-tail compaction strip)", ids)
+	}
+	if ids := StrippedThinkingIDs(es, true); len(ids) != 0 {
+		t.Fatalf("keepTailThinking=true ids = %v, want none", ids)
+	}
+	// Request view agreement: a1 loses its thinking, a2 keeps it.
+	var kept []string
+	for _, m := range MessagesRequest(es, nil, false) {
+		for _, c := range m.Content {
+			if c.Type == llm.BlockThinking {
+				kept = append(kept, c.Text)
+			}
+		}
+	}
+	if strings.Join(kept, ",") != "think a2" {
+		t.Fatalf("request thinking kept = %v, want only a2", kept)
+	}
+	// A persisted boundary adds ids on a keeping route too (the marker hides
+	// entries strictly before its target, a2's own block stays).
+	withBoundary := append([]Entry{}, es...)
+	withBoundary = append(withBoundary, Entry{ID: "e1", Type: TypeElision, Elision: &Elision{StripThinkingBeforeID: "a2"}})
+	if ids := StrippedThinkingIDs(withBoundary, true); !ids["a1"] || ids["a2"] {
+		t.Fatalf("boundary-only ids = %v, want only a1 (before the a2 boundary)", ids)
+	}
+}

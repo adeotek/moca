@@ -61,7 +61,7 @@ func (a *completionsAdapter) body(req llm.Request) map[string]any {
 				// bare comparison here silently matched nothing and dropped
 				// every echo on the floor (v0.7.2's echo was inert until
 				// v0.7.6).
-				if a.m.ReplayReasoning && m.Role == llm.RoleAssistant &&
+				if a.m.ReplayReasoning && a.m.ThinkingMode != "none" && m.Role == llm.RoleAssistant &&
 					c.Model == a.m.Qualified() && !c.Redacted && c.Text != "" {
 					reasoning.WriteString(c.Text)
 				}

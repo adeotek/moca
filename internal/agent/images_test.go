@@ -239,6 +239,8 @@ func appendImageTurn(t *testing.T, a *Agent, callID, path string, img llm.Image,
 // the image tokens, and clears Images on every replacement view.
 func TestImageFoldStubAndTokenCredit(t *testing.T) {
 	a, _ := foldAgent(t, "", "")
+	a.model.SupportsVision = true
+	a.syncToolCaps()
 	appendUser(t, a, "look")
 	img := llm.Image{MediaType: "image/png", Width: 4000, Height: 4000, Bytes: 1024, SHA256: "s"}
 	r := appendImageTurn(t, a, "imgcall-1", "shot.png", img, "done")
@@ -280,6 +282,28 @@ func TestImageFoldStubAndTokenCredit(t *testing.T) {
 	}
 	if !kept {
 		t.Fatal("persisted image metadata was deleted instead of stubbed")
+	}
+}
+
+// A text-only active route strips images in the adapter, so folding an image
+// result claims no image tokens: the wire saving is the header text alone.
+func TestImageFoldTextOnlyCreditsNoImageTokens(t *testing.T) {
+	a, _ := foldAgent(t, "", "")
+	if a.model.SupportsVision {
+		t.Fatal("setup: default fake/m must be text-only")
+	}
+	appendUser(t, a, "look")
+	img := llm.Image{MediaType: "image/png", Width: 4000, Height: 4000, Bytes: 1024, SHA256: "s"}
+	appendImageTurn(t, a, "imgcall-textonly", "shot.png", img, "done")
+	n, saved, err := a.FoldCompletedTurns(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved >= compact.ImageTokens(img) {
+		t.Fatalf("text-only fold credited phantom image tokens: saved=%d (image=%d, n=%d)", saved, compact.ImageTokens(img), n)
+	}
+	if n != 0 || saved != 0 {
+		t.Fatalf("text-only image fold saved=%d n=%d, want no fold (header-only saving is below the floor)", saved, n)
 	}
 }
 
@@ -544,6 +568,8 @@ func TestImageHydrationRejectsUnsafeSpillsAndInlineOversize(t *testing.T) {
 // even when SpillDir is unusable.
 func TestPruneProtectedImageStubNeedsNoSpill(t *testing.T) {
 	a, _, _ := startTestWith(t, newScript(t), "", "")
+	a.model.SupportsVision = true
+	a.syncToolCaps()
 	appendUser(t, a, "look")
 	img := llm.Image{MediaType: "image/png", Width: 4000, Height: 4000, Bytes: 1024, SHA256: "s"}
 	r := appendImageTurn(t, a, "prune-img", "shot.png", img, "done")

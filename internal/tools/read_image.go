@@ -226,7 +226,7 @@ func imageShortMime(mime string) string {
 // the stream BEFORE the full read (L-1), so a text-only model or a 64 MP
 // decompression bomb is refused before any large allocation; spill blobs are
 // written atomically (temp file + chmod 0600 + rename).
-func readImage(env *Env, f *os.File, shown, mime string, dfi os.FileInfo) Result {
+func readImage(env *Env, f *os.File, abs, shown, mime string, dfi os.FileInfo) Result {
 	if dfi.Size() > readImageMaxRawBytes {
 		return errorf("%s is an image (%s) over the %d MB raw limit; not shown", shown, mime, readImageMaxRawBytes>>20)
 	}
@@ -273,9 +273,16 @@ func readImage(env *Env, f *os.File, shown, mime string, dfi os.FileInfo) Result
 	if len(raw) > readImageMaxRawBytes {
 		return errorf("%s is an image over the %d MB raw limit; not shown", shown, readImageMaxRawBytes>>20)
 	}
-	// Re-derive the dimensions from the bytes actually read: the file could
-	// have been replaced between the header probe and ReadAll, so the 64 MP /
-	// WebP caps and the resize decision must judge the buffered data (L-2).
+	// Re-detect the format from the bytes actually read: the file could have
+	// been replaced with another format between the head probe and ReadAll, so
+	// the MIME label, the 64 MP / WebP caps and the resize decision must all
+	// judge the buffered data (L-2).
+	if got := imageMimeOf(raw); got != mime {
+		if got == "" {
+			return errorf("%s is no longer an image (%s); re-read it", shown, mime)
+		}
+		mime = got
+	}
 	w, h, dimsOK = imageBytesDims(raw, mime)
 	if !dimsOK && mime != "image/webp" {
 		return errorf("%s is an image (%s) whose header could not be decoded; not shown", shown, mime)
@@ -329,6 +336,11 @@ func readImage(env *Env, f *os.File, shown, mime string, dfi os.FileInfo) Result
 			tw, th = max(1, tw/2), max(1, th/2)
 			isJPEG = true
 		}
+	} else if _, _, derr := image.Decode(bytes.NewReader(raw)); derr != nil {
+		// Passthrough (≤ 1568 px, ≤ 3.5 MiB): a valid header is not a valid
+		// body — a truncated or corrupt pixel stream must fail here instead of
+		// attaching an undecodable image that 400s every later request.
+		return errorf("%s is an image (%s) that could not be decoded: %v; not shown", shown, mime, derr)
 	}
 	sum := sha256.Sum256(outBytes)
 	hexSum := hex.EncodeToString(sum[:])
@@ -358,10 +370,22 @@ func readImage(env *Env, f *os.File, shown, mime string, dfi os.FileInfo) Result
 		header += fmt.Sprintf(" (resized from %dx%d)", w, h)
 	}
 	header += "]"
+	// A successful image read records the admitted file's identity (the raw
+	// bytes' size + digest) so write may replace the file without an
+	// unsatisfiable "read it first" loop; edit still refuses non-UTF-8 content.
+	var stamp *ReadStamp
+	if env.Reads != nil {
+		rawSum := sha256.Sum256(raw)
+		if now, serr := os.Stat(abs); serr == nil && os.SameFile(dfi, now) && now.Size() == int64(len(raw)) {
+			env.Reads.RecordStamp(abs, now.ModTime(), int64(len(raw)), rawSum)
+			stamp = &ReadStamp{AbsPath: abs, Size: int64(len(raw)), SHA256: rawSum}
+		}
+	}
 	return Result{
-		Content: header,
-		Summary: summary,
-		Images:  []llm.Image{img},
+		Content:   header,
+		Summary:   summary,
+		Images:    []llm.Image{img},
+		ReadStamp: stamp,
 	}
 }
 

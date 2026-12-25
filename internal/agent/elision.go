@@ -74,17 +74,18 @@ func warmSweepWorthIt(saved, keptSuffix int, ratio float64, horizon int) bool {
 }
 
 // entryChars is the text-only character count of one live entry as the route
-// sends it: non-wire thinking (a route that does not replay it) and thinking
-// already hidden by a persisted strip boundary are excluded, an opaque replay
-// payload replaces thinking text where the wire carries only it, and
-// tool-result images are excluded — calibrated estimates add their fixed
-// image-token cost separately (entryImageTokens), so image cost never scales
-// with cpt (M-3).
-func entryChars(e compact.Entry, replaysThinking, includeSignature bool, stripped map[string]bool) int {
+// sends it: non-wire thinking (a route that does not replay it), foreign
+// thinking (TransformHistory drops or converts another model's blocks), and
+// thinking already hidden by a persisted boundary or a compaction's implicit
+// tail strip are excluded, an opaque replay payload replaces thinking text
+// where the wire carries only it, and tool-result images are excluded —
+// calibrated estimates add their fixed image-token cost separately
+// (entryImageTokens), so image cost never scales with cpt (M-3).
+func entryChars(e compact.Entry, target string, replaysThinking, includeSignature bool, stripped map[string]bool) int {
 	switch {
 	case e.Msg != nil:
 		keepThinking := replaysThinking && !stripped[e.ID]
-		return compact.MessageTextCharsOnWire(*e.Msg, keepThinking, includeSignature)
+		return compact.MessageTextCharsOnWireFor(*e.Msg, target, keepThinking, includeSignature)
 	case e.Call != nil:
 		return len(e.Call.Name) + len(e.Call.Input)
 	case e.Result != nil:
@@ -135,13 +136,14 @@ func (a *Agent) elisionInvalidation(live []compact.Entry, firstIdx, saved, lastC
 		cpt = 4
 	}
 	prefixChars, prefixImgs := a.systemAndToolsChars(), 0
+	target := a.model.Qualified()
 	for j := 0; j < firstIdx; j++ {
-		prefixChars += entryChars(live[j], replaysThinking, includeSignature, stripped)
+		prefixChars += entryChars(live[j], target, replaysThinking, includeSignature, stripped)
 		prefixImgs += entryImageTokens(live[j], supportsVision)
 	}
 	suffixChars, suffixImgs := 0, 0
 	for j := firstIdx; j < len(live); j++ {
-		suffixChars += entryChars(live[j], replaysThinking, includeSignature, stripped)
+		suffixChars += entryChars(live[j], target, replaysThinking, includeSignature, stripped)
 		suffixImgs += entryImageTokens(live[j], supportsVision)
 	}
 	rawSuffix := compact.TokensAt(suffixChars, cpt) + suffixImgs
@@ -1104,7 +1106,8 @@ func (a *Agent) elideSweep(force, cold, warmCache, highPressure bool, ctxTok, la
 		"reasoning_tokens", piggySaved, "invalidated_est", actualInvalidated, "kept_suffix_est", actualKept,
 		"cache_ratio", warmCacheRatio(a.model, lastCache), "cold", cold, "high_pressure", highPressure)
 	a.mu.Lock()
-	a.anchorValid = false // the next request differs from what the anchor measured
+	a.anchorValid = false
+	a.rewriteSeq++
 	a.batchesSinceWarmElide = 0
 	a.lastElideSaved += totalSaved
 	a.mu.Unlock()
@@ -1133,9 +1136,11 @@ func firstLiveIdx(live []compact.Entry, ids []string) int {
 
 // thinkingCharsOnWire is one thinking block's character cost on the wire for
 // the route: the reasoning text on completions/anthropic, the opaque
-// encrypted payload (Signature) on openai-responses when present.
+// encrypted payload (Signature) on openai-responses when present. A block
+// stamped with another model is not wire thinking: TransformHistory drops or
+// converts it, so it counts 0 here.
 func thinkingCharsOnWire(c llm.ContentBlock, m provider.Model) int {
-	if c.Type != llm.BlockThinking {
+	if c.Type != llm.BlockThinking || c.Model != m.Qualified() {
 		return 0
 	}
 	if m.Protocol == "openai-responses" && c.Signature != "" {
@@ -1192,24 +1197,15 @@ func liveAssistants(live []compact.Entry) []liveAssistant {
 	return out
 }
 
-// strippedThinkingIDs is the set of assistant message ids whose persisted
-// thinking-strip boundary already hides their reasoning on the wire.
+// strippedThinkingIDs is the set of assistant message ids whose stored
+// thinking the request view hides (a persisted StripThinkingBefore boundary,
+// or a compaction's implicit strip when the route does not keep the tail's
+// thinking).
 func (a *Agent) strippedThinkingIDs() map[string]bool {
 	a.mu.Lock()
 	entries := append([]session.Entry(nil), a.entries...)
 	a.mu.Unlock()
-	b := session.StripThinkingBefore(entries)
-	if b <= 0 {
-		return nil
-	}
-	ids := map[string]bool{}
-	for _, e := range entries[:b] {
-		if e.Type == session.TypeMessage && e.Message != nil &&
-			e.Message.Role == llm.RoleAssistant && e.ID != "" {
-			ids[e.ID] = true
-		}
-	}
-	return ids
+	return session.StrippedThinkingIDs(entries, a.model.KeepsTailThinking())
 }
 
 // reasoningStripPlan is one planned standalone mid-loop thinking strip.
@@ -1320,6 +1316,7 @@ func (a *Agent) stripReasoning(pol compact.Policy, cold, warmCache, highPressure
 		"cache_ratio", warmCacheRatio(a.model, lastCache), "cold", cold, "high_pressure", highPressure)
 	a.mu.Lock()
 	a.anchorValid = false // the next request differs from what the anchor measured
+	a.rewriteSeq++
 	a.batchesSinceWarmElide = 0
 	a.lastElideSaved += plan.stripped
 	a.mu.Unlock()
@@ -1378,6 +1375,7 @@ func (a *Agent) pruneProtected() error {
 	a.logger().Info("pruned protected results", "results", len(ids), "saved", saved)
 	a.mu.Lock()
 	a.anchorValid = false
+	a.rewriteSeq++
 	a.mu.Unlock()
 	return nil
 }

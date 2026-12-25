@@ -393,15 +393,15 @@ func thinkingTexts(msgs []llm.Message) []string {
 // openai-responses counts the opaque encrypted payload when present, and a
 // persisted strip boundary excludes the hidden entries.
 func TestThinkingWireAccountingByProtocol(t *testing.T) {
-	think := llm.ContentBlock{Type: llm.BlockThinking, Text: "abcdefgh", Signature: strings.Repeat("s", 400)}
+	think := llm.ContentBlock{Type: llm.BlockThinking, Model: "p/m", Text: "abcdefgh", Signature: strings.Repeat("s", 400)}
 	live := []compact.Entry{
 		{ID: "u1", Kind: compact.KindUser, Msg: userText("go")},
 		{ID: "a1", Kind: compact.KindAssistant, Msg: &llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{think}}},
 	}
-	completionsReplay := provider.Model{Protocol: "openai-completions", ReplayReasoning: true}
-	completionsPlain := provider.Model{Protocol: "openai-completions"}
-	anthropic := provider.Model{Protocol: "anthropic-messages", ThinkingMode: "budget"}
-	responses := provider.Model{Protocol: "openai-responses", ThinkingMode: "openai"}
+	completionsReplay := provider.Model{Provider: "p", ID: "m", Protocol: "openai-completions", ReplayReasoning: true}
+	completionsPlain := provider.Model{Provider: "p", ID: "m", Protocol: "openai-completions"}
+	anthropic := provider.Model{Provider: "p", ID: "m", Protocol: "anthropic-messages", ThinkingMode: "budget"}
+	responses := provider.Model{Provider: "p", ID: "m", Protocol: "openai-responses", ThinkingMode: "openai"}
 	if got := liveThinkingTokens(live, completionsReplay, 4, nil); got != 2 {
 		t.Fatalf("completions replay liveThinkingTokens = %d, want 2 (text only)", got)
 	}
@@ -416,6 +416,51 @@ func TestThinkingWireAccountingByProtocol(t *testing.T) {
 	}
 	if got := liveThinkingTokens(live, completionsReplay, 4, map[string]bool{"a1": true}); got != 0 {
 		t.Fatalf("stripped boundary: liveThinkingTokens = %d, want 0", got)
+	}
+}
+
+// Foreign thinking blocks (stamped with another model) are never wire
+// thinking — TransformHistory drops or converts them — so elision accounting
+// must neither count them nor advance a strip boundary for them.
+func TestForeignThinkingIsNotCountedOrStripped(t *testing.T) {
+	a := startReasoning(t, newScript(t))
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	a.now = func() time.Time { return now }
+	a.lastTurnAt = now.Add(-time.Minute)
+	appendUser(t, a, "go")
+	for i := 0; i < 8; i++ {
+		call := llm.ToolCall{ID: fmt.Sprintf("foreign-%d", i), Name: "shell",
+			Input: json.RawMessage(fmt.Sprintf(`{"command":"probe %d"}`, i))}
+		msg, err := a.append(session.Entry{Type: session.TypeMessage, Message: &llm.Message{Role: llm.RoleAssistant,
+			Content: []llm.ContentBlock{
+				{Type: llm.BlockThinking, Model: "other/model", Text: strings.Repeat("t", 40_000)},
+				{Type: llm.BlockToolUse, ToolCall: &call},
+			}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.append(session.Entry{Type: session.TypeToolUse, ToolUse: &session.ToolUse{MessageID: msg.ID, Call: call}}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.append(session.Entry{Type: session.TypeToolResult, ToolResult: &llm.ToolResult{CallID: call.ID, Content: "ok"}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	live, _ := a.liveEntries()
+	if got := liveThinkingTokens(live, a.model, 4, nil); got != 0 {
+		t.Fatalf("liveThinkingTokens = %d, want 0 for foreign-only thinking", got)
+	}
+	if plan := a.planReasoningStrip(live, a.model, nil, 2, 4); plan.stripped != 0 || plan.firstIdx >= 0 {
+		t.Fatalf("planReasoningStrip credited foreign thinking: %+v", plan)
+	}
+	a.batchesSinceWarmElide = a.Policy().WarmCooldownBatches
+	if err := a.elide(false); err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range a.entries {
+		if e.Type == session.TypeElision && e.Elision != nil && e.Elision.StripThinkingBeforeID != "" {
+			t.Fatalf("elide persisted a phantom strip boundary %q for foreign thinking", e.Elision.StripThinkingBeforeID)
+		}
 	}
 }
 

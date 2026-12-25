@@ -2,6 +2,7 @@
 package provider
 
 import (
+	"encoding/json"
 	"math"
 	"strings"
 	"testing"
@@ -76,7 +77,7 @@ func wireModel(providerName, id string) Model {
 	m := Model{Provider: providerName, ID: id, Protocol: defaultProtocolFor(providerName),
 		ContextWindow: 1_000_000, MaxOutput: 8192, ThinkingMode: "openai"}
 	if q, ok := quirkFor(providerName, id); ok {
-		m = applyQuirk(m, q, m.ContextWindow > 0)
+		m = applyQuirk(m, q, m.ContextWindow > 0, false)
 	}
 	return m
 }
@@ -235,12 +236,16 @@ func TestThinkingReplayCapabilities(t *testing.T) {
 	}{
 		{"anthropic adaptive", Model{Protocol: "anthropic-messages", ThinkingMode: "adaptive"}, true, false},
 		{"anthropic budget", Model{Protocol: "anthropic-messages", ThinkingMode: "budget"}, true, false},
-		{"anthropic none", Model{Protocol: "anthropic-messages", ThinkingMode: "none"}, false, false},
+		// Stored signed blocks replay verbatim even when new thinking is off.
+		{"anthropic none", Model{Protocol: "anthropic-messages", ThinkingMode: "none"}, true, false},
 		{"openai responses", Model{Protocol: "openai-responses", ThinkingMode: "openai"}, true, false},
-		{"openai responses none", Model{Protocol: "openai-responses", ThinkingMode: "none"}, false, false},
+		{"openai responses none", Model{Protocol: "openai-responses", ThinkingMode: "none"}, true, false},
 		{"completions plain", Model{Protocol: "openai-completions", ThinkingMode: "openai"}, false, false},
 		// ReplayReasoning echoes on the wire, but MidLoopStripSafe is quirk-only.
 		{"completions replay", Model{Protocol: "openai-completions", ReplayReasoning: true}, true, false},
+		// thinkingMode none disables wire replay on every protocol (the
+		// adapters drop stored thinking blocks).
+		{"completions replay thinking none", Model{Protocol: "openai-completions", ReplayReasoning: true, ThinkingMode: "none"}, false, false},
 	} {
 		if got := tc.m.ReplaysThinkingOnWire(); got != tc.wire {
 			t.Errorf("%s: ReplaysThinkingOnWire = %v, want %v", tc.name, got, tc.wire)
@@ -256,7 +261,7 @@ func TestThinkingReplayCapabilities(t *testing.T) {
 	if !ok || !q.Replay || !q.MidLoopStrip {
 		t.Fatalf("deepseek family quirk = %+v, want Replay+MidLoopStrip", q)
 	}
-	m := applyQuirk(Model{Provider: "opencode-go", ID: "deepseek-v4.1-flash", Protocol: "openai-completions"}, q, true)
+	m := applyQuirk(Model{Provider: "opencode-go", ID: "deepseek-v4.1-flash", Protocol: "openai-completions"}, q, true, false)
 	if !m.ReplayReasoning || !m.MidLoopStripSafe() || !m.ReplaysThinkingOnWire() {
 		t.Fatalf("deepseek row after quirk = %+v, want replay+strip-safe", m)
 	}
@@ -280,6 +285,42 @@ func TestThinkingReplayCapabilities(t *testing.T) {
 	}
 }
 
+// thinkingMode "none" never lies about the wire: anthropic/responses still
+// replay the model's own stored signed thinking (ReplaysThinkingOnWire stays
+// true for them), while a completions route with thinking disabled drops the
+// reasoning_content echo and reports false.
+func TestThinkingModeNoneWireConsistency(t *testing.T) {
+	block := llm.ContentBlock{Type: llm.BlockThinking, Model: "p/m", Signature: "sig", Text: "thought", ThinkingID: "r1"}
+	msg := llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{block, {Type: llm.BlockText, Text: "hi"}}}
+	anthModel := Model{Provider: "p", ID: "m", Protocol: "anthropic-messages", ThinkingMode: "none"}
+	if !anthModel.ReplaysThinkingOnWire() {
+		t.Fatal("anthropic none still replays stored signed thinking")
+	}
+	anth := &anthropicAdapter{m: anthModel}
+	raw, _ := json.Marshal(anth.body(llm.Request{Messages: []llm.Message{msg}, MaxTokens: 10}))
+	if !strings.Contains(string(raw), `"type":"thinking"`) || !strings.Contains(string(raw), `"signature":"sig"`) {
+		t.Fatalf("anthropic none must replay the stored signed thinking: %s", raw)
+	}
+	respModel := Model{Provider: "p", ID: "m", Protocol: "openai-responses", ThinkingMode: "none"}
+	if !respModel.ReplaysThinkingOnWire() {
+		t.Fatal("responses none still replays stored reasoning items")
+	}
+	resp := &responsesAdapter{m: respModel}
+	raw, _ = json.Marshal(resp.body(llm.Request{Messages: []llm.Message{msg}}, false))
+	if !strings.Contains(string(raw), `"type":"reasoning"`) || !strings.Contains(string(raw), `"encrypted_content":"sig"`) {
+		t.Fatalf("responses none must replay the stored reasoning item: %s", raw)
+	}
+	compModel := Model{Provider: "p", ID: "m", Protocol: "openai-completions", ReplayReasoning: true, ThinkingMode: "none"}
+	if compModel.ReplaysThinkingOnWire() {
+		t.Fatal("completions replay with thinking none must not report wire thinking")
+	}
+	comp := &completionsAdapter{m: compModel}
+	raw, _ = json.Marshal(comp.body(llm.Request{Messages: []llm.Message{msg}}))
+	if strings.Contains(string(raw), "reasoning_content") {
+		t.Fatalf("completions thinking none must not echo reasoning_content: %s", raw)
+	}
+}
+
 // Mid-loop reasoning omission is enabled only on the two gateways live-probed
 // on 2026-12-25; every other deepseek-* provider still replays reasoning but
 // keeps MidLoopStripSafe false (strict providers 400 on omission).
@@ -296,7 +337,7 @@ func TestMidLoopStripScopedToProbedGateways(t *testing.T) {
 			if !ok || !q.Replay || q.MidLoopStrip {
 				t.Errorf("%s/%s quirk = %+v (ok=%v), want Replay only (no MidLoopStrip)", providerName, id, q, ok)
 			}
-			m := applyQuirk(Model{Provider: providerName, ID: id, Protocol: "openai-completions"}, q, true)
+			m := applyQuirk(Model{Provider: providerName, ID: id, Protocol: "openai-completions"}, q, true, false)
 			if !m.ReplaysThinkingOnWire() || m.MidLoopStripSafe() {
 				t.Errorf("%s/%s row = %+v, want replay on wire but not mid-loop-strip-safe", providerName, id, m)
 			}

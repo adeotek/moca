@@ -143,6 +143,54 @@ func TestPruneEmptySessionsSkipsAnOpenSession(t *testing.T) {
 	}
 }
 
+// A damaged transcript must never be pruned: ReadFile stops at the first
+// corrupt line and returns only the valid prefix, which would make a session
+// with real turns after the damage look like a zero-turn file.
+func TestPruneEmptySkipsMalformedTranscripts(t *testing.T) {
+	dir := t.TempDir()
+	old := time.Now().Add(-48 * time.Hour)
+	hdr, _ := json.Marshal(sessionHeaderEntry())
+	msg, _ := json.Marshal(Entry{ID: "1", Type: TypeMessage, Message: testMessage("hi")})
+
+	corrupt := filepath.Join(dir, "corrupt.jsonl")
+	body := string(hdr) + "\n{\"broken\n" + string(msg) + "\n"
+	if err := os.WriteFile(corrupt, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	truncated := filepath.Join(dir, "truncated.jsonl")
+	if err := os.WriteFile(truncated, []byte(string(hdr)+"\n"+string(msg)), 0o600); err != nil { // no trailing newline
+		t.Fatal(err)
+	}
+	blank := filepath.Join(dir, "blank.jsonl")
+	if err := os.WriteFile(blank, []byte(string(hdr)+"\n\n"+string(msg)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{corrupt, truncated, blank} {
+		if err := os.Chtimes(p, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := PruneEmpty(dir, 24*time.Hour, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("dry-run reported malformed sessions as prunable: %+v", got)
+	}
+	got, err = PruneEmpty(dir, 24*time.Hour, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("malformed sessions were pruned: %+v", got)
+	}
+	for _, p := range []string{corrupt, truncated, blank} {
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("malformed transcript %s was removed: %v", p, err)
+		}
+	}
+}
+
 func TestPruneEmptyMissingDir(t *testing.T) {
 	out, err := PruneEmpty(filepath.Join(t.TempDir(), "nope"), 24*time.Hour, false)
 	if err != nil || len(out) != 0 {

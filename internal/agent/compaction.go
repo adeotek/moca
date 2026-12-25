@@ -182,6 +182,15 @@ func (a *Agent) liveEntries() ([]compact.Entry, compact.Prev) {
 				trimmed.Content = session.ApplyTrim(r.Content, t)
 				r = &trimmed
 			}
+			// A text-only active route strips Images in the adapter, so they
+			// are not on the wire and must not be priced by any downstream
+			// estimate (aged/stale/fold/cut/largestEntries): drop them at the
+			// one choke point every live estimate reads (M-3).
+			if !a.model.SupportsVision && len(r.Images) > 0 {
+				noImg := *r
+				noImg.Images = nil
+				r = &noImg
+			}
 			out = append(out, compact.Entry{ID: e.ID, Kind: compact.KindToolResult, Result: r, Elided: isElided})
 		}
 	}
@@ -317,6 +326,7 @@ func (a *Agent) CompactWithOptions(ctx context.Context, o CompactOpts) error {
 	a.mu.Lock()
 	a.usage, a.cost = a.usage.Add(u), a.cost+cost
 	a.anchorValid = false
+	a.rewriteSeq++
 	a.batchesSinceWarmElide = 0
 	a.mu.Unlock()
 	// The cache is reset by this compaction anyway: prune superseded and older
@@ -479,8 +489,11 @@ func (a *Agent) autoCompact(ctx context.Context, o CompactOpts) error {
 // prepareRequest pays one clean compaction instead of an elide-then-compact
 // sawtooth; when it can (but clears less than 80% of the target) the warm
 // amortization ROI must still pass — a cold or resumed cache is already
-// forfeit, so the guard does not apply there (M-2).
-func (a *Agent) foldAndPruneToTarget(pol compact.Policy) {
+// forfeit, so the guard does not apply there (M-2). A rewrite this preflight
+// already made (an earlier sweep/fold, tracked by rewriteSeq) forfeited the
+// cache too: the ROI guard measures a cache that no longer exists and must
+// not block the free forced prune.
+func (a *Agent) foldAndPruneToTarget(pol compact.Policy, seq uint64) {
 	if a.model.HistoryBound() {
 		return
 	}
@@ -497,11 +510,19 @@ func (a *Agent) foldAndPruneToTarget(pol compact.Policy) {
 	if est-pv.saved > pol.SoftTarget {
 		return
 	}
-	if est-pv.saved > pol.SoftTarget*80/100 && a.warmCacheNow() &&
+	if est-pv.saved > pol.SoftTarget*80/100 && a.rewriteSeqUnchanged(seq) && a.warmCacheNow() &&
 		!warmSweepWorthIt(pv.saved, pv.keptSuffix, warmCacheRatio(a.model, pv.lastCache), pol.WarmHorizonTurns) {
 		return
 	}
 	_ = a.elide(true)
+}
+
+// rewriteSeqUnchanged reports whether no in-place rewrite or model switch
+// happened since seq (the preflight's starting point).
+func (a *Agent) rewriteSeqUnchanged(seq uint64) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.rewriteSeq == seq
 }
 
 // fmtTokensShort renders a token count the way the status bar's target
@@ -549,6 +570,9 @@ func (a *Agent) prepareRequest(ctx context.Context, allowCompact bool) error {
 	if err := a.trimOversizedPrompt(b); err != nil {
 		return err
 	}
+	a.mu.Lock()
+	seq := a.rewriteSeq
+	a.mu.Unlock()
 	if err := a.elide(false); err != nil {
 		return err
 	}
@@ -560,7 +584,7 @@ func (a *Agent) prepareRequest(ctx context.Context, allowCompact bool) error {
 	pol := a.Policy()
 	if pol.SoftTarget > 0 && est > pol.SoftTarget && !b.Over(est) {
 		if !a.model.HistoryBound() {
-			a.foldAndPruneToTarget(pol)
+			a.foldAndPruneToTarget(pol, seq)
 			est = a.ContextTokens()
 		}
 		if est > pol.SoftTarget && allowCompact {
@@ -703,6 +727,7 @@ func (a *Agent) trimOversizedPrompts(b compact.Budget, unsentOnly bool) error {
 		if trimmed {
 			a.mu.Lock()
 			a.anchorValid = false
+			a.rewriteSeq++
 			a.mu.Unlock()
 		}
 	}()
@@ -795,6 +820,7 @@ func (a *Agent) compactDeterministic() error {
 	}
 	a.mu.Lock()
 	a.anchorValid = false
+	a.rewriteSeq++
 	a.batchesSinceWarmElide = 0
 	a.mu.Unlock()
 	// A ReplayReasoning fallback is still a compaction boundary: persist the

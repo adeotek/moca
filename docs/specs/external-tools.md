@@ -14,7 +14,8 @@ seeded standard skill (`internal/skills/seed/rtk/`, planted in
 model to prefer `rtk <cmd>` variants.
 
 The seeded skill is kept current with **rtk 1.4.0** (re-verified 2026-12-22
-against the latest Homebrew/GitHub release and `rtk --help`): it documents the
+and again 2026-12-25 — latest stable still 1.4.0 — against the latest
+Homebrew/GitHub release and `rtk --help`): it documents the
 wrapper families, and the 1.3 read-side surface the earlier text missed — `rtk log`,
 `rtk json --keys-only`, `rtk diff`, `rtk deps`, `rtk env`, `rtk smart`, `rtk gain`,
 `rtk bypass` (with `proxy` as the deprecated alias) — plus the 1.3.0 `nix` wrapper
@@ -74,17 +75,19 @@ quoting model or option tables; the Unix analyser stays the reference.
 
 ## graphify
 
-**Current: byte-identical to graphify 0.9.132** — `SKILL.md` plus the eight
+**Current: byte-identical to graphify 0.9.133** — `SKILL.md` plus the eight
 `references/*.md` match the wheel's `claude` bundle by sha256 (verified
-2026-12-22 against PyPI `graphifyy` 0.9.132; 0.9.132's bundle is byte-identical
-to 0.9.130's, so the seed files did not change since the last re-generation). The
+2026-12-25 against PyPI `graphifyy` 0.9.133; 0.9.133's bundle is byte-identical
+to 0.9.132's, which is byte-identical to 0.9.130's, so the seed files did not
+change since the last re-generation). The
 history below records the last re-generation and is kept for the "what changed and why" trail.
 
 `graphify` (codebase knowledge graph) is in the default allowlist, and its
 skill is seeded like rtk's: on start moca plants the bundled copy (graphify
-**0.9.132**: `SKILL.md` + the eight `references/*.md`, the `claude` bundle the
-moca platform entry reuses — Apache-2.0 OR MIT; re-checked against 0.9.132 on
-2026-12-22, byte-identical to 0.9.130; re-generated from 0.9.130 on
+**0.9.133**: `SKILL.md` + the eight `references/*.md`, the `claude` bundle the
+moca platform entry reuses — Apache-2.0 OR MIT; re-checked against 0.9.133 on
+2026-12-25 (byte-identical to 0.9.132, itself byte-identical to 0.9.130);
+re-generated from 0.9.130 on
 2026-12-15 — one file moved from the 0.9.125 seed: `SKILL.md` adds the terse
 structural commands (`graphify def`, `callers`/`callees` with `--depth`,
 `chain`, `importers`, `tests`, `outline`), the `callers` rg cross-check note
@@ -114,7 +117,7 @@ writes the skill to `~/.config/moca/skills/graphify/` (honoring
 Contributed upstream in
 [Graphify-Labs/graphify#4174](https://github.com/Graphify-Labs/graphify/pull/4174) —
 it works from a graphify build that includes that PR; until it lands in a
-graphify release, install the skill manually. The 0.9.132 release (2026-12-20)
+graphify release, install the skill manually. The 0.9.133 release (2026-12-23)
 still lists no `moca` platform (`graphify install --help`; the upstream PR is
 open), so the manual route stands. Copy it — symlinked skill
 directories are skipped by design (skill bodies load through the read

@@ -266,6 +266,8 @@ func TestInlineShellScriptDetection(t *testing.T) {
 		`python3 scripts/bench.py --output /really/long/path/to/results.json -c configs/prod.yaml ` + long,
 		`bash scripts/deploy.sh --region us-east-1 -e staging --verbose ` + long,
 		`python3 -m pytest -q tests/ ` + long,
+		// python -m runs a module: a module flag like pytest's -c is not python -c.
+		`python3 -m pytest -c pyproject.toml ` + long,
 		`make build ` + long,
 	} {
 		if inlineShellScript(c) {

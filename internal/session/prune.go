@@ -1,7 +1,12 @@
 package session
 
 import (
+	"bufio"
+	"bytes"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -50,7 +55,7 @@ func PruneEmpty(sessionsDir string, minAge time.Duration, dryRun bool) ([]Pruned
 		if _, err := os.Stat(ChangesetJournalPath(p)); err == nil {
 			continue // a journaled session is still evidence: never prune it
 		}
-		entries, err := ReadFile(p)
+		entries, err := readFileStrict(p)
 		if err != nil || len(entries) == 0 || entries[0].Type != TypeSession || entries[0].Session == nil {
 			continue
 		}
@@ -69,28 +74,22 @@ func PruneEmpty(sessionsDir string, minAge time.Duration, dryRun bool) ([]Pruned
 				continue
 			}
 		} else {
-			changed := false
 			err := deleteChecked(p, func() bool {
 				// Re-check eligibility while holding the transcript lock: a
 				// session that gained a turn or a journal since the first read
 				// must survive (narrows the read-then-delete TOCTOU window).
 				if _, jerr := os.Stat(ChangesetJournalPath(p)); jerr == nil {
-					changed = true
 					return false
 				}
-				ents, rerr := ReadFile(p)
+				ents, rerr := readFileStrict(p)
 				if rerr != nil || len(ents) == 0 || ents[0].Type != TypeSession || ents[0].Session == nil || !zeroTurn(ents[1:]) {
-					changed = true
 					return false
 				}
 				return true
 			})
 			if err != nil {
-				if errors.Is(err, ErrInUse) || (changed && errors.Is(err, errDeleteAborted)) {
+				if errors.Is(err, ErrInUse) || errors.Is(err, errDeleteAborted) {
 					continue // open by another moca process, or changed under the lock
-				}
-				if errors.Is(err, errDeleteAborted) {
-					continue
 				}
 				errs = append(errs, err)
 				continue
@@ -99,6 +98,56 @@ func PruneEmpty(sessionsDir string, minAge time.Duration, dryRun bool) ([]Pruned
 		out = append(out, PrunedEntry{Path: p, Bytes: fi.Size()})
 	}
 	return out, errors.Join(errs...)
+}
+
+// readFileStrict parses a transcript for prune eligibility. Unlike ReadFile —
+// which tolerates a truncated or corrupt tail for resume — any malformed,
+// empty-typed or blank line, a missing trailing newline, or a read error makes
+// the whole file ineligible: a damaged session with real turns after the bad
+// line must never look like a zero-turn file.
+func readFileStrict(path string) ([]Entry, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	var out []Entry
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 1<<20), maxHeaderLine)
+	for sc.Scan() {
+		line := sc.Bytes()
+		if len(bytes.TrimSpace(line)) == 0 {
+			return nil, fmt.Errorf("%s: blank line", path)
+		}
+		var e Entry
+		if err := json.Unmarshal(line, &e); err != nil {
+			return nil, fmt.Errorf("%s: %w", path, err)
+		}
+		if e.Type == "" {
+			return nil, fmt.Errorf("%s: entry without type", path)
+		}
+		out = append(out, e)
+	}
+	if err := sc.Err(); err != nil {
+		return nil, err
+	}
+	if fi, err := f.Stat(); err != nil || fi.Size() == 0 {
+		if err != nil {
+			return nil, err
+		}
+		return nil, fmt.Errorf("%s: empty file", path)
+	}
+	if _, err := f.Seek(-1, io.SeekEnd); err != nil {
+		return nil, err
+	}
+	var last [1]byte
+	if _, err := f.Read(last[:]); err != nil || last[0] != '\n' {
+		if err != nil {
+			return nil, err
+		}
+		return nil, fmt.Errorf("%s: missing trailing newline", path)
+	}
+	return out, nil
 }
 
 // zeroTurn reports whether the entries after the session header carry no

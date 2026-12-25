@@ -93,17 +93,20 @@ func (m Model) HistoryBound() bool { return m.ThinkingMode == "adaptive" }
 func (m Model) KeepsTailThinking() bool { return m.HistoryBound() || m.ReplayReasoning }
 
 // ReplaysThinkingOnWire reports whether the adapter sends stored thinking
-// blocks on the wire for this route: anthropic-messages (adaptive or budget
-// thinking), openai-responses (encrypted reasoning items), and
-// openai-completions only when ReplayReasoning echoes reasoning_content.
-// Every other completions route drops BlockThinking in the adapter, so its
-// stored reasoning buys no context tokens (§14.2).
+// blocks on the wire for this route: anthropic-messages and openai-responses
+// (signed/redacted thinking and encrypted reasoning items replay verbatim
+// whenever the history carries the model's own blocks, regardless of
+// ThinkingMode — disabling thinking stops generating new blocks, it does not
+// drop stored ones), and openai-completions only when ReplayReasoning echoes
+// reasoning_content and thinking is not disabled. Every other completions
+// route drops BlockThinking in the adapter, so its stored reasoning buys no
+// context tokens (§14.2).
 func (m Model) ReplaysThinkingOnWire() bool {
 	switch m.Protocol {
 	case "anthropic-messages", "openai-responses":
-		return m.ThinkingMode != "none"
+		return true
 	case "openai-completions":
-		return m.ReplayReasoning
+		return m.ReplayReasoning && m.ThinkingMode != "none"
 	}
 	return false
 }
@@ -338,11 +341,13 @@ func quirkFor(providerName, id string) (quirk, bool) {
 // quirk for an id the provider does not list is dead weight, not a model.
 // When q.FillGaps is set, window, price, protocol, and effort defaults apply
 // only where the discovered row had a gap (windowKnown, !CostKnown, empty
-// ThinkingLevelMap), preserving facts the provider itself published. windowKnown
-// is the payload's own fact (the cached row's ContextWindow > 0), not the merged
-// row's: a provider's configured defaultContextWindow fills a missing window
-// without making it a published one.
-func applyQuirk(m Model, q quirk, windowKnown bool) Model {
+// ThinkingLevelMap), preserving facts the provider itself published.
+// windowKnown and visionKnown are the payload's own facts (ContextWindow > 0;
+// the vision field was present and readable), not merged values: a configured
+// defaultContextWindow fills a missing window without making it a published
+// one, and a quirk's Vision fallback applies only when the payload carried no
+// vision metadata at all — an explicit false wins.
+func applyQuirk(m Model, q quirk, windowKnown, visionKnown bool) Model {
 	if q.Protocol != "" && (!q.FillGaps || m.Protocol == "") {
 		m.Protocol = q.Protocol
 	}
@@ -369,7 +374,7 @@ func applyQuirk(m Model, q quirk, windowKnown bool) Model {
 	if q.MidLoopStrip {
 		m.midLoopStrip = true
 	}
-	if q.Vision {
+	if q.Vision && !visionKnown {
 		m.SupportsVision = true
 	}
 	return m

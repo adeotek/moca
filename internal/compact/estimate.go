@@ -115,11 +115,24 @@ func ThinkingChars(m llm.Message) int {
 // redacted block's echoed data field (M-4). Tool results count their text
 // content alone (images are added by MessageImageTokens).
 func messageTextChars(m llm.Message, replaysThinking, includeSignature bool) int {
+	return messageTextCharsFor(m, "", replaysThinking, includeSignature)
+}
+
+// messageTextCharsFor counts a message's text characters as the route sends
+// them, restricted to thinking blocks stamped with model when model != ""
+// (TransformHistory drops or converts foreign blocks, so they are not wire
+// thinking). BlockThinking contributes nothing when the route does not replay
+// stored thinking; otherwise a plain block counts its Text, while an opaque
+// replay payload replaces that Text where the wire carries only the payload —
+// the openai-responses encrypted_content (includeSignature) and an anthropic
+// redacted block's echoed data field (M-4). Tool results count their text
+// content alone (images are added by MessageImageTokens).
+func messageTextCharsFor(m llm.Message, model string, replaysThinking, includeSignature bool) int {
 	n := 0
 	for _, c := range m.Content {
 		switch c.Type {
 		case llm.BlockThinking:
-			if !replaysThinking {
+			if !replaysThinking || (model != "" && c.Model != model) {
 				continue
 			}
 			if (includeSignature || c.Redacted) && c.Signature != "" {
@@ -147,6 +160,14 @@ func messageTextChars(m llm.Message, replaysThinking, includeSignature bool) int
 // after the ratio conversion; see MessageTokensOnWire).
 func MessageTextCharsOnWire(m llm.Message, replaysThinking, includeSignature bool) int {
 	return messageTextChars(m, replaysThinking, includeSignature)
+}
+
+// MessageTextCharsOnWireFor is MessageTextCharsOnWire restricted to thinking
+// blocks stamped with model (the active route's qualified id): foreign
+// thinking is dropped or converted to text by TransformHistory, so it must
+// not be priced as replayed wire thinking.
+func MessageTextCharsOnWireFor(m llm.Message, model string, replaysThinking, includeSignature bool) int {
+	return messageTextCharsFor(m, model, replaysThinking, includeSignature)
 }
 
 // MessageImageTokens sums ResultImageTokens over m's tool results: the fixed

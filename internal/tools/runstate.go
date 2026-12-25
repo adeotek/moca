@@ -347,8 +347,6 @@ const (
 	spinErrorHint  = "\n[hint: 4 consecutive failing calls without reading new evidence — pause, read the exact error and relevant source lines, and change hypothesis before retrying]"
 )
 
-// inlineShellScript reports a long (>200-char) inline interpreter payload:
-// python/perl/node/ruby/bash -c/-e/--eval or a heredoc.
 // inlineShellScript reports whether a long (>200 chars) shell command runs
 // an interpreter's inline script: the shell AST's command head (after
 // env/time/sudo wrappers) must be an interpreter with a -c/-e/--command/
@@ -493,9 +491,11 @@ func interpreterInlineFlag(base string, args []guardWord) bool {
 			switch rest[0] {
 			case 'c':
 				return true
-			case 'W', 'X', 'm':
+			case 'm':
+				return false // -m runs a module: its own args are not python's
+			case 'W', 'X':
 				if len(rest) == 1 {
-					i++ // -W arg / -X opt / -m module
+					i++ // -W arg / -X opt
 				}
 			}
 		case "perl":

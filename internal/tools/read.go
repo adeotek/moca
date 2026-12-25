@@ -124,7 +124,7 @@ func (readTool) Run(_ context.Context, env *Env, input json.RawMessage) Result {
 		return errorf("%v", rerr)
 	}
 	if mime := imageMimeOf(head[:n]); mime != "" {
-		return readImage(env, f, a.Path, mime, dfi)
+		return readImage(env, f, abs, a.Path, mime, dfi)
 	}
 	if bytes.IndexByte(head[:n], 0) >= 0 {
 		return errorf("%s is a binary file (%d bytes, %s); not shown", a.Path, dfi.Size(), http.DetectContentType(head[:n]))

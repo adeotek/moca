@@ -64,7 +64,7 @@ mise run <task>                             # the make targets, as mise tasks
 - The experimental ninth tool was removed (2026-12): its engine, tool, config key, CLI/TUI/ACP surfaces and legacy session policy are gone; the eight frozen tools and the always-on changeset journal for direct `write`/`edit`/`shell`/`mcp` remain (SPECS §4, §10).
 - `docs/specs/external-tools.md` — rtk/graphify allowlist rules and the cross-tool skills/prompts ecosystem.
 - `docs/specs/oauth-verification.md` — the binding OAuth policy gate (anthropic: API key only; openai: subscription login).
-- SPECS.md and CHANGELOG.md still cite `docs/reviews/` review docs from the v0.1–v0.5 era, the 2026-11-16 full review and the 2026-12-17 core review — all deleted (the directory is gone); don't chase them (the findings live in SPECS §15 and CHANGELOG). Later untracked review passes (2026-12-19 context-efficiency/keepalive, 2026-12-22 core-hardening passes, the v0.9.5-to-v0.9.6 pass, the 2026-12-24 context-optimization passes rounds 1–2 and the 2026-12-25 plan-implementation passes, 14 and 9 findings) are cited by date and finding count only.
+- SPECS.md and CHANGELOG.md still cite `docs/reviews/` review docs from the v0.1–v0.5 era, the 2026-11-16 full review and the 2026-12-17 core review — all deleted (the directory is gone); don't chase them (the findings live in SPECS §15 and CHANGELOG). Later untracked review passes (2026-12-19 context-efficiency/keepalive, 2026-12-22 core-hardening passes, the v0.9.5-to-v0.9.6 pass, the 2026-12-24 context-optimization passes rounds 1–2 and the 2026-12-25 plan-implementation passes, 14, 9 and 10 findings) are cited by date and finding count only.
 
 ## graphify
 
