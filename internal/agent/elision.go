@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"math"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/adeotek/moca/internal/compact"
 	"github.com/adeotek/moca/internal/llm"
+	"github.com/adeotek/moca/internal/provider"
 	"github.com/adeotek/moca/internal/session"
 	"github.com/adeotek/moca/internal/tools"
 )
@@ -22,10 +24,178 @@ import (
 // call) — are replaced with a one-line stub in requests. An elision entry
 // persists the choice, so resume rebuilds byte-identical requests.
 
-// Cold-cache pruning: when no request has run for five minutes the prompt
-// cache is cold anyway, so an unforced elision can cross the policy's lowered
-// cold-cache gate (§14.2).
-const coldCacheTTL = 5 * time.Minute
+// Cold-cache pruning: once the provider's prompt cache has plausibly expired,
+// an unforced elision may cross the policy's lowered cold-cache gate (§14.2).
+// Anthropic's ephemeral cache and write-billed routes expire in 5 minutes;
+// prefix-LRU gateways (DeepSeek, OpenCode-Go, OpenAI, Ollama) keep a prefix
+// warm for far longer, so treating a 5-minute gap as cold there busted live
+// caches (measured warm at 5–58 minutes on opencode-go/deepseek).
+func coldCacheTTLFor(m provider.Model) time.Duration {
+	if m.Protocol == "anthropic-messages" || m.Cost.CacheWrite > 0 {
+		return anthropicCacheTTL
+	}
+	return 60 * time.Minute
+}
+
+// warmCacheRatio is the rebuild-to-read price ratio R: what one uncached
+// rebuild token costs relative to a cached read. Cache-writing routes use the
+// published write price (clamped to [2, 20] so a 50× vendor cache still lets
+// a massive sweep amortize while every net-negative mid-run bust is
+// rejected); routes with no published cache-write price bill a miss at Input.
+// An unpriced route assumes 4.0 when the provider reported cached tokens (a
+// real prompt cache exists) and 2.0 without cache telemetry (a light
+// KV-prefill guard).
+func warmCacheRatio(m provider.Model, lastCacheTokens int) float64 {
+	cWrite := m.Cost.CacheWrite
+	if cWrite <= 0 {
+		cWrite = m.Cost.Input
+	}
+	if m.Cost.CacheRead > 0 && cWrite > m.Cost.CacheRead {
+		return math.Min(20, math.Max(2, cWrite/m.Cost.CacheRead))
+	}
+	if lastCacheTokens > 0 {
+		return 4.0
+	}
+	return 2.0
+}
+
+// warmSweepWorthIt is the exact break-even inequality over the expected
+// remaining horizon H: the saving S must repay rebuilding the kept suffix K at
+// the ratio R — S·H > K·(R−1) (§14.2). A non-positive horizon disables the
+// gate (the compact profile: small-window headroom dominates cache latency).
+func warmSweepWorthIt(saved, keptSuffix int, ratio float64, horizon int) bool {
+	if horizon <= 0 {
+		return true
+	}
+	if saved <= 0 {
+		return false
+	}
+	return float64(saved)*float64(horizon) > float64(keptSuffix)*(ratio-1)
+}
+
+// entryChars is the character count EntryTokens is derived from.
+func entryChars(e compact.Entry) int {
+	switch {
+	case e.Msg != nil:
+		return compact.MessageChars(*e.Msg)
+	case e.Call != nil:
+		return len(e.Call.Name) + len(e.Call.Input)
+	case e.Result != nil:
+		return len(e.Result.Content)
+	}
+	return 0
+}
+
+// systemAndToolsChars is the fixed request overhead RequestChars counts
+// before the messages: the system prompt and the tool schemas.
+func (a *Agent) systemAndToolsChars() int {
+	n := len(a.opts.System)
+	if a.opts.Tools != nil {
+		for _, t := range a.opts.Tools.Specs() {
+			n += len(t.Name) + len(t.Description) + len(t.Schema)
+		}
+	}
+	return n
+}
+
+// elisionInvalidation estimates the prompt-cache economics of a sweep that
+// first mutates the live window at firstIdx and saves saved tokens (§14.2):
+// invalidated (I) is the cached suffix the next request must re-pay — the raw
+// suffix scaled by the session ratio when no cache telemetry is available, or
+// the part of the reported cache that lies at or after firstIdx — and kept
+// (K) is the surviving suffix that must be rebuilt uncached on turn +1.
+func (a *Agent) elisionInvalidation(live []compact.Entry, firstIdx, saved, lastCacheTokens int, cpt float64) (invalidated, kept int) {
+	if firstIdx < 0 || firstIdx >= len(live) {
+		return 0, 0
+	}
+	if cpt <= 0 {
+		cpt = 4
+	}
+	prefixChars := a.systemAndToolsChars()
+	for j := 0; j < firstIdx; j++ {
+		prefixChars += entryChars(live[j])
+	}
+	suffixChars := 0
+	for j := firstIdx; j < len(live); j++ {
+		suffixChars += entryChars(live[j])
+	}
+	rawSuffix := compact.TokensAt(suffixChars, cpt)
+	if lastCacheTokens > 0 {
+		prefixBefore := compact.TokensAt(prefixChars, cpt)
+		invalidated = max(0, min(rawSuffix, lastCacheTokens-prefixBefore))
+	} else {
+		invalidated = rawSuffix
+	}
+	return invalidated, max(0, invalidated-saved)
+}
+
+// elisionPlan is the side-effect-free result of planning one sweep over the
+// live window: the stale result ids, the aged candidates not already stale,
+// the estimated savings, the earliest mutated entry index and the
+// cache-amortization numbers. Nothing is spilled or appended.
+type elisionPlan struct {
+	staleIDs    []string
+	aged        []agedCand
+	staleSaved  int
+	agedSaved   int
+	totalSaved  int
+	firstIdx    int
+	invalidated int // I: cached suffix the sweep invalidates
+	keptSuffix  int // K: surviving suffix rebuilt uncached on turn +1
+}
+
+// planElision computes the sweep a forced or unforced elision would perform on
+// live under pol without touching disk or the transcript.
+func (a *Agent) planElision(live []compact.Entry, pol compact.Policy) elisionPlan {
+	plan := elisionPlan{firstIdx: -1}
+	plan.staleIDs, plan.staleSaved = staleResults(live)
+	stale := make(map[string]bool, len(plan.staleIDs))
+	for _, id := range plan.staleIDs {
+		stale[id] = true
+	}
+	if a.opts.Env != nil {
+		raw, _ := agedResults(live, pol)
+		for _, c := range raw {
+			if stale[c.id] {
+				continue
+			}
+			est := max(0, c.tokens-80)
+			if est == 0 {
+				continue
+			}
+			plan.aged = append(plan.aged, c)
+			plan.agedSaved += est
+		}
+	}
+	plan.totalSaved = plan.staleSaved + plan.agedSaved
+	indexByID := make(map[string]int, len(live))
+	for i, e := range live {
+		if e.ID != "" {
+			if _, seen := indexByID[e.ID]; !seen {
+				indexByID[e.ID] = i
+			}
+		}
+	}
+	mark := func(id string) {
+		if at, ok := indexByID[id]; ok && (plan.firstIdx < 0 || at < plan.firstIdx) {
+			plan.firstIdx = at
+		}
+	}
+	for _, id := range plan.staleIDs {
+		mark(id)
+	}
+	for _, c := range plan.aged {
+		mark(c.id)
+	}
+	if plan.firstIdx >= 0 {
+		a.mu.Lock()
+		cpt := a.charsPerToken
+		lastCache := a.lastCacheTokens
+		a.mu.Unlock()
+		plan.invalidated, plan.keptSuffix = a.elisionInvalidation(live, plan.firstIdx, plan.totalSaved, lastCache, cpt)
+	}
+	return plan
+}
 
 // agedCand is one older completed tool result eligible for pruning with a
 // spill pointer, plus the call metadata its factual stub carries.
@@ -535,9 +705,12 @@ func (a *Agent) elide(force bool) error {
 	a.mu.Lock()
 	lastTurn := a.lastTurnAt
 	sinceWarm := a.batchesSinceWarmElide
+	lastCache := a.lastCacheTokens
 	resumed, turns := a.resumed, a.turnsThisProcess
 	a.mu.Unlock()
-	cold := !force && !lastTurn.IsZero() && a.clock()().Sub(lastTurn) >= coldCacheTTL
+	ttl := coldCacheTTLFor(a.model)
+	now := a.clock()()
+	cold := !force && !lastTurn.IsZero() && now.Sub(lastTurn) >= ttl
 	if !force && resumed && turns == 0 {
 		cold = true // a resumed session's first request has no live cache
 	}
@@ -565,51 +738,64 @@ func (a *Agent) elide(force bool) error {
 	// session with no request yet has no cache to forfeit, and a cold cache
 	// (including a resumed session's first request) is not warm: the sweep
 	// must not wait out a cooldown there.
-	warmCache := !cold && !lastTurn.IsZero() && a.clock()().Sub(lastTurn) < coldCacheTTL
+	warmCache := !cold && !lastTurn.IsZero() && now.Sub(lastTurn) < ttl
 	if !force && warmCache && pol.WarmCooldownBatches > 0 && sinceWarm < pol.WarmCooldownBatches {
 		return nil
 	}
+	ctxTok := a.ContextTokens()
+	trig := a.Budget().Trigger()
+	highPressure := (pol.SoftTarget > 0 && ctxTok >= pol.SoftTarget*85/100) || (trig > 0 && ctxTok >= trig*80/100)
 	live, _ := a.liveEntries()
-	ids, saved := staleResults(live)
-	var cands []agedCand
-	agedSaved := 0
-	if a.opts.Env != nil {
-		raw, _ := agedResults(live, pol)
-		if len(raw) > 0 {
-			stale := make(map[string]bool, len(ids))
-			for _, id := range ids {
-				stale[id] = true
-			}
-			for _, c := range raw {
-				if stale[c.id] {
-					continue
-				}
-				est := max(0, c.tokens-80)
-				if est == 0 {
-					continue
-				}
-				cands = append(cands, c)
-				agedSaved += est
-			}
-		}
-		// Mid-run pruning rewrites the prompt cache: only cross the warm gate
-		// when a summary will not reset it anyway. A forced pass (at a
-		// compaction boundary) takes everything eligible; a cold cache lowers
-		// the gate because there is no live prefix to protect.
-		gate := pol.AgedGateWarmAt(a.ContextTokens())
+	plan := a.planElision(live, pol)
+	ids := plan.staleIDs
+	cands := plan.aged
+	saved := plan.staleSaved
+	agedSaved := plan.agedSaved
+	if force || !warmCache {
+		// Compaction boundary, cold cache, resumed turn 0 or a fresh session
+		// before turn 1: the legacy low gates apply; the cache is already
+		// forfeit (or does not exist), so there is no warm ROI to amortize.
+		gate := pol.AgedGateWarmAt(ctxTok)
 		if cold {
 			gate = pol.AgedGateCold
 		}
 		if !force && saved+agedSaved < gate {
 			cands, agedSaved = nil, 0
 		}
-	}
-	if force {
-		if saved+agedSaved == 0 {
+		if force {
+			if saved+agedSaved == 0 {
+				return nil
+			}
+		} else if saved < pol.ElideMinTokens && agedSaved == 0 {
 			return nil
 		}
-	} else if saved < pol.ElideMinTokens && agedSaved == 0 {
-		return nil
+	} else {
+		// Warm cache, unforced: the unified warm gate (§14.2). Rewriting the
+		// cached prefix forces the next turn to rebuild the surviving suffix
+		// uncached, so the sweep must cross the aged gate (stale-only savings
+		// no longer bypass it) and, below high pressure, repay that rebuild
+		// over the profile's horizon: S·H > K·(R−1). The compact profile
+		// bypasses the ROI gate (small-window headroom dominates) and high
+		// pressure bypasses it too, so a nearly-full window can still avoid an
+		// LLM compaction summary.
+		totalSaved := plan.totalSaved
+		switch {
+		case pol.Name == "compact":
+			if totalSaved < pol.AgedGateWarmAt(ctxTok) && plan.staleSaved < pol.ElideMinTokens {
+				return nil
+			}
+		case highPressure:
+			if totalSaved < pol.AgedGateWarmAt(ctxTok) {
+				return nil
+			}
+		default:
+			if totalSaved < pol.AgedGateWarmAt(ctxTok) {
+				return nil
+			}
+			if !warmSweepWorthIt(totalSaved, plan.keptSuffix, warmCacheRatio(a.model, lastCache), pol.WarmHorizonTurns) {
+				return nil
+			}
+		}
 	}
 	stubs := map[string]string{}
 	spilledAged := 0
@@ -640,7 +826,9 @@ func (a *Agent) elide(force bool) error {
 	if _, err := a.append(session.Entry{Type: session.TypeElision, Elision: el}); err != nil {
 		return err
 	}
-	a.logger().Info("elided", "results", len(ids), "saved", saved, "spilled", len(stubs))
+	a.logger().Info("elided", "results", len(ids), "saved", saved, "spilled", len(stubs),
+		"invalidated_est", plan.invalidated, "kept_suffix_est", plan.keptSuffix,
+		"cache_ratio", warmCacheRatio(a.model, lastCache), "cold", cold, "high_pressure", highPressure)
 	a.mu.Lock()
 	a.anchorValid = false // the next request differs from what the anchor measured
 	a.batchesSinceWarmElide = 0

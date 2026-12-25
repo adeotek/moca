@@ -155,8 +155,8 @@ func TestFoldCompactProfileKeepsMostRecentCompletedTurn(t *testing.T) {
 	}
 }
 
-// Balanced profile: a cold cache (>=5m) folds every completed turn when the
-// foldable volume reaches the policy's cold gate.
+// Balanced profile: a cold cache (past the prefix-LRU TTL) folds every
+// completed turn when the foldable volume reaches the policy's cold gate.
 func TestFoldColdCacheFoldsCompletedTurns(t *testing.T) {
 	a, _ := foldAgent(t, `"model":"fake/m2"`,
 		`"m2":{"contextWindow":200000,"maxOutputTokens":4096,"cost":{"input":1,"output":3,"cacheRead":0.1,"cacheWrite":0}}`)
@@ -165,7 +165,7 @@ func TestFoldColdCacheFoldsCompletedTurns(t *testing.T) {
 	}
 	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
 	a.now = func() time.Time { return now }
-	a.lastTurnAt = now.Add(-10 * time.Minute)
+	a.lastTurnAt = now.Add(-61 * time.Minute) // openai-completions CacheWrite==0: 60m prefix-LRU TTL
 
 	appendUser(t, a, "t1")
 	r1 := appendToolResult(t, a, "one", strings.Repeat("a", 30_000), "f1")
@@ -323,7 +323,7 @@ func TestWarmElisionCooldownAndSweep(t *testing.T) {
 		return false
 	}
 
-	a.batchesSinceWarmElide = 1 // inside the 5-batch cooldown
+	a.batchesSinceWarmElide = 1 // inside the 8-batch cooldown
 	if err := a.elide(false); err != nil {
 		t.Fatal(err)
 	}
