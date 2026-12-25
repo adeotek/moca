@@ -678,7 +678,14 @@ func (a *Agent) turn(ctx context.Context, choice llm.ToolChoice) (llm.Response, 
 	a.mu.Lock()
 	n := compact.UsageTokens(resp.Usage)
 	a.anchorTokens, a.anchorEntries, a.anchorValid = n, len(a.entries), n > 0
-	a.lastReq = req
+	// Retaining the hydrated request is only useful for keepalive (H-4/L-4):
+	// on routes without it, drop the base64 image payloads instead of pinning
+	// them in heap memory across idle periods.
+	if _, ok := a.adapter.(provider.KeepaliveAdapter); ok && a.opts.Config.Context.CacheKeepalive() > 0 && !a.keepaliveOff {
+		a.lastReq = req
+	} else {
+		a.lastReq = llm.Request{}
+	}
 	// Tokens the turn wrote to the cache are warm for the next request;
 	// only input read outside the cache stays uncached (H-3).
 	a.lastCacheTokens, a.lastUncachedTokens = recordCacheAccounting(resp.Usage, req.NoCacheWrite)
@@ -686,10 +693,12 @@ func (a *Agent) turn(ctx context.Context, choice llm.ToolChoice) (llm.Response, 
 	// provider's input usage, with the fixed image tokens taken out of both
 	// sides so images never pull the text ratio toward 4 (M-3). 0.95 is a
 	// conservative margin; a ratio outside [1,20] is not trustworthy and keeps
-	// the previous value.
-	if input := resp.Usage.Input + resp.Usage.CacheRead + resp.Usage.CacheWrite; input > 0 && reqChars > 0 {
-		if textInput := input - requestImgs; textInput > 0 {
-			ratio := float64(reqChars) / float64(textInput) * 0.95
+	// the previous value. Image turns are skipped entirely (M-1): the fixed
+	// Anthropic-style image heuristic is wrong on cheaper-tokenization vision
+	// models, and subtracting it can calibrate the ratio to 17+.
+	if requestImgs == 0 {
+		if input := resp.Usage.Input + resp.Usage.CacheRead + resp.Usage.CacheWrite; input > 0 && reqChars > 0 {
+			ratio := float64(reqChars) / float64(input) * 0.95
 			if ratio >= 1 && ratio <= 20 {
 				a.charsPerToken = ratio
 			}

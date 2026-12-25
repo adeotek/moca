@@ -1106,7 +1106,7 @@ func TestSoftTargetSkipsFutileForcedElisionAndCompactsOnce(t *testing.T) {
 		t.Fatalf("setup: est %d must sit between SoftTarget %d and the %d trigger", est, pol.SoftTarget, a.Budget().Trigger())
 	}
 	live, _ := a.liveEntries()
-	plan := a.planElision(live, pol)
+	plan := a.planElision(live, compact.Prev{}, pol)
 	if plan.totalSaved <= 0 || est-plan.totalSaved <= pol.SoftTarget*80/100 {
 		t.Fatalf("setup: forced elision must save little (S=%d, est %d, 80%% = %d)", plan.totalSaved, est, pol.SoftTarget*80/100)
 	}
@@ -1157,16 +1157,19 @@ func TestSoftTargetSkipsFutileForcedElisionAndCompactsOnce(t *testing.T) {
 // A rewrite earlier in the same preflight (a fold here) already forfeited the
 // prompt cache: the warm-cache ROI guard must not block the forced SoftTarget
 // prune because it would be measuring a cache that no longer exists.
-func TestSoftTargetFoldForfeitsWarmCacheROI(t *testing.T) {
+// softTargetFoldSetup builds a completed turn plus an active turn whose
+// deterministic fold + sweep can bring the estimate under SoftTarget.
+func softTargetFoldSetup(t *testing.T) (a *Agent, now time.Time, foldedID, oldID string) {
+	t.Helper()
 	s := newScript(t)
-	a, _, _ := startTestWith(t, s, `"model":"fake/m2"`,
+	a, _, _ = startTestWith(t, s, `"model":"fake/m2"`,
 		`"m2":{"contextWindow":200000,"maxOutputTokens":4096,"cost":{"input":2,"output":10,"cacheRead":0.2,"cacheWrite":2.5}}`)
 	a.opts.Env.Commands = allowAll{}
-	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	now = time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
 	a.now = func() time.Time { return now }
 	a.lastTurnAt = now.Add(-time.Minute)
 	appendUser(t, a, "first")
-	foldedResult := appendToolResult(t, a, "fold-me", strings.Repeat("f", 40_000), "done") // completed turn
+	folded := appendToolResult(t, a, "fold-me", strings.Repeat("f", 40_000), "done") // completed turn
 	appendUser(t, a, "go "+strings.Repeat("p", 330_000))
 	old := appendToolResult(t, a, "old", strings.Repeat("o", 40_000), "")
 	for i := 0; i < 3; i++ {
@@ -1184,6 +1187,12 @@ func TestSoftTargetFoldForfeitsWarmCacheROI(t *testing.T) {
 	if a.batchesSinceWarmElide != 0 {
 		t.Fatal("setup: cold-start batch counter expected")
 	}
+	return a, now, folded.ID, old.ID
+}
+
+func TestSoftTargetFoldPrunesToTargetColdCache(t *testing.T) {
+	a, now, foldedID, oldID := softTargetFoldSetup(t)
+	a.lastTurnAt = now.Add(-24 * time.Hour) // cold: no warm ROI guard
 	if err := a.prepareRequest(context.Background(), true); err != nil {
 		t.Fatal(err)
 	}
@@ -1197,11 +1206,36 @@ func TestSoftTargetFoldForfeitsWarmCacheROI(t *testing.T) {
 		t.Fatalf("the forced prune must reach the target after the fold; got %d compaction(s)", nComp)
 	}
 	stubs := session.ElidedStubs(a.entries)
-	if _, ok := stubs[foldedResult.ID]; !ok {
-		t.Fatal("setup: the completed turn must fold")
+	if _, ok := stubs[foldedID]; !ok {
+		t.Fatal("the completed turn must fold on a cold cache")
 	}
-	if _, ok := stubs[old.ID]; !ok {
+	if _, ok := stubs[oldID]; !ok {
 		t.Fatalf("the forced SoftTarget prune skipped the aged result after the fold (stubs=%v)", stubs)
+	}
+}
+
+// H-2: on a warm cache whose combined fold + sweep savings fail the warm ROI
+// guard, the preflight must not fold or prune before compacting.
+func TestSoftTargetFoldSkipsUnprofitableWarmROI(t *testing.T) {
+	a, _, foldedID, oldID := softTargetFoldSetup(t)
+	if err := a.prepareRequest(context.Background(), true); err != nil {
+		t.Fatal(err)
+	}
+	nComp := 0
+	for _, e := range a.entries {
+		if e.Type == session.TypeCompaction {
+			nComp++
+		}
+	}
+	if nComp != 1 {
+		t.Fatalf("unprofitable warm fold must leave compaction to autoCompact; got %d", nComp)
+	}
+	stubs := session.ElidedStubs(a.entries)
+	if _, ok := stubs[foldedID]; ok {
+		t.Fatal("fold ran before the warm ROI guard (H-2)")
+	}
+	if _, ok := stubs[oldID]; ok {
+		t.Fatal("forced sweep ran before the warm ROI guard (H-2)")
 	}
 }
 
@@ -1225,7 +1259,7 @@ func TestSoftTargetColdCachePruneAvoidsCompaction(t *testing.T) {
 	}
 	live, _ := a.liveEntries()
 	est := a.ContextTokens()
-	pv := a.previewSweep(live, a.Policy())
+	pv := a.previewSweep(live, compact.Prev{}, a.Policy())
 	remain := est - pv.saved
 	if remain <= 0 {
 		t.Fatalf("setup: preview saved %d exceeds est %d", pv.saved, est)
@@ -1287,7 +1321,7 @@ func TestSoftTargetUnsavableSkipsPreCompactionElision(t *testing.T) {
 	appendToolResult(t, a, "tail", strings.Repeat("t", 8_000), "")
 	live, _ := a.liveEntries()
 	est := a.ContextTokens()
-	pv := a.previewSweep(live, a.Policy())
+	pv := a.previewSweep(live, compact.Prev{}, a.Policy())
 	remain := est - pv.saved
 	tgt := remain - 8000
 	if tgt < 16_000 || tgt >= a.Budget().Trigger() {
@@ -1365,8 +1399,8 @@ func TestSoftTargetPiggybackPreviewAvoidsCompaction(t *testing.T) {
 	appendThinkCall(t, a, "thought-4", "tail-b", strings.Repeat("z", 50_000))
 	live, _ := a.liveEntries()
 	est := a.ContextTokens()
-	pv := a.previewSweep(live, pol)
-	tool := a.planElision(live, pol)
+	pv := a.previewSweep(live, compact.Prev{}, pol)
+	tool := a.planElision(live, compact.Prev{}, pol)
 	if pv.piggySaved <= 0 || pv.saved <= tool.totalSaved {
 		t.Fatalf("setup: preview must include the piggybacked strip (preview=%d tool=%d)", pv.saved, tool.totalSaved)
 	}

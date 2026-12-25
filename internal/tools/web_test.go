@@ -375,6 +375,13 @@ func TestWebHTMLChromeStripping(t *testing.T) {
 	if strings.Contains(got, "INNER_MENU") || strings.Contains(got, "AFTER_INNER") || !strings.Contains(got, "BODY_START") {
 		t.Errorf("nested nav leaked or main lost:\n%s", got)
 	}
+	// M-7: datalist is chrome (its options may legally omit </option>), and
+	// skipping it must not swallow the main content that follows.
+	datalist := `<datalist id="dl"><option value="a"><option value="b"><main><p>` + body + `</p></main>`
+	got = webHTMLToMarkdown(datalist)
+	if !strings.Contains(got, "BODY_START") || strings.Contains(got, `value="a"`) {
+		t.Errorf("datalist chrome swallowed main or leaked options:\n%s", got)
+	}
 	// A form wrapping <main> is not chrome.
 	wrapped := `<form><main><h1>Issue Title</h1><p>` + body + `</p></main></form>`
 	got = webHTMLToMarkdown(wrapped)

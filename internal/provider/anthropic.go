@@ -24,12 +24,12 @@ func newAnthropic(m Model, baseURL string, cred CredentialFunc, hc *http.Client)
 }
 
 // usableImages filters a tool result's images to complete attachments; an
-// unhydrated entry (empty Data or MediaType) would serialize as an empty
-// image block the provider rejects with HTTP 400.
+// unhydrated entry (empty Data or unsupported MediaType) would serialize as
+// an empty image block the provider rejects with HTTP 400.
 func usableImages(imgs []llm.Image) []llm.Image {
 	var out []llm.Image
 	for _, img := range imgs {
-		if img.MediaType != "" && img.Data != "" {
+		if llm.IsSupportedImageMediaType(img.MediaType) && img.Data != "" {
 			out = append(out, img)
 		}
 	}

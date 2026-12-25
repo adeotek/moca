@@ -251,6 +251,12 @@ func TestInlineShellScriptDetection(t *testing.T) {
 		`python3 -u -c "` + long + `"`,
 		`python3 -W ignore -c "` + long + `"`,
 		`env -u VAR python3 -c "` + long + `"`,
+		`python3 -uc "` + long + `"`,
+		"perl -ne 'print \"" + long + "\"'",
+		`node -pe "` + long + `"`,
+		"ruby -ne 'puts \"" + long + "\"'",
+		`pwsh -enc ` + long,
+		`pwsh -NoProfile -EncodedCommand ` + long,
 		"python3 - <<'PY'\n" + long + "\nPY\n",
 	} {
 		if !inlineShellScript(c) {
@@ -268,6 +274,8 @@ func TestInlineShellScriptDetection(t *testing.T) {
 		`python3 -m pytest -q tests/ ` + long,
 		// python -m runs a module: a module flag like pytest's -c is not python -c.
 		`python3 -m pytest -c pyproject.toml ` + long,
+		`perl -I/usr/local/lib/e 'print 1' ` + long,
+		`pwsh -File script.ps1 ` + long,
 		`make build ` + long,
 	} {
 		if inlineShellScript(c) {

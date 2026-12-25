@@ -535,7 +535,7 @@ func hasLongSleep(command string) bool {
 				i++
 				continue
 			}
-			switch w {
+			switch strings.ToLower(strings.TrimSuffix(filepath.Base(w), ".exe")) {
 			case "time":
 				i++
 				for i < len(words) && strings.HasPrefix(words[i], "-") {
@@ -566,7 +566,11 @@ func hasLongSleep(command string) bool {
 			}
 			break
 		}
-		if i >= len(words) || filepath.Base(words[i]) != "sleep" {
+		if i >= len(words) {
+			return true
+		}
+		target := strings.ToLower(strings.TrimSuffix(filepath.Base(words[i]), ".exe"))
+		if target != "sleep" && target != "start-sleep" {
 			return true
 		}
 		for _, arg := range words[i+1:] {

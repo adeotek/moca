@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -52,14 +51,11 @@ func PruneEmpty(sessionsDir string, minAge time.Duration, dryRun bool) ([]Pruned
 		if !fi.Mode().IsRegular() || (minAge > 0 && now.Sub(fi.ModTime()) < minAge) {
 			continue
 		}
-		if _, err := os.Stat(ChangesetJournalPath(p)); err == nil {
-			continue // a journaled session is still evidence: never prune it
+		if hasJournalSidecar(p) {
+			continue // sidecar evidence: never prune it (M-10)
 		}
-		entries, err := readFileStrict(p)
-		if err != nil || len(entries) == 0 || entries[0].Type != TypeSession || entries[0].Session == nil {
-			continue
-		}
-		if !zeroTurn(entries[1:]) {
+		ok, rerr := sessionFileZeroTurn(p)
+		if rerr != nil || !ok {
 			continue
 		}
 		if dryRun {
@@ -74,96 +70,112 @@ func PruneEmpty(sessionsDir string, minAge time.Duration, dryRun bool) ([]Pruned
 				continue
 			}
 		} else {
-			err := deleteChecked(p, func() bool {
+			var lockedSize int64
+			err := deleteChecked(p, func(f *os.File) bool {
 				// Re-check eligibility while holding the transcript lock: a
 				// session that gained a turn or a journal since the first read
 				// must survive (narrows the read-then-delete TOCTOU window).
-				if _, jerr := os.Stat(ChangesetJournalPath(p)); jerr == nil {
+				if hasJournalSidecar(p) {
 					return false
 				}
-				ents, rerr := readFileStrict(p)
-				if rerr != nil || len(ents) == 0 || ents[0].Type != TypeSession || ents[0].Session == nil || !zeroTurn(ents[1:]) {
+				lfi, lerr := os.Lstat(p)
+				ffi, ferr := f.Stat()
+				if lerr != nil || ferr != nil || !lfi.Mode().IsRegular() || !ffi.Mode().IsRegular() || !os.SameFile(lfi, ffi) {
 					return false
 				}
+				if minAge > 0 && now.Sub(ffi.ModTime()) < minAge {
+					return false
+				}
+				ok, rerr := isZeroTurnStrict(f)
+				if rerr != nil || !ok {
+					return false
+				}
+				lockedSize = ffi.Size()
 				return true
 			})
 			if err != nil {
-				if errors.Is(err, ErrInUse) || errors.Is(err, errDeleteAborted) {
-					continue // open by another moca process, or changed under the lock
+				if errors.Is(err, ErrInUse) || errors.Is(err, errDeleteAborted) || errors.Is(err, errDeleteNotFound) {
+					continue // open by another moca process, changed under the lock, or already gone
 				}
 				errs = append(errs, err)
 				continue
 			}
+			out = append(out, PrunedEntry{Path: p, Bytes: lockedSize})
+			continue
 		}
 		out = append(out, PrunedEntry{Path: p, Bytes: fi.Size()})
 	}
 	return out, errors.Join(errs...)
 }
 
-// readFileStrict parses a transcript for prune eligibility. Unlike ReadFile —
-// which tolerates a truncated or corrupt tail for resume — any malformed,
-// empty-typed or blank line, a missing trailing newline, or a read error makes
-// the whole file ineligible: a damaged session with real turns after the bad
-// line must never look like a zero-turn file.
-func readFileStrict(path string) ([]Entry, error) {
+// sessionFileZeroTurn opens a transcript for the pre-lock eligibility scan
+// and runs the streaming strict zero-turn check (L-12).
+func sessionFileZeroTurn(path string) (bool, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, err
+		return false, err
 	}
 	defer f.Close()
-	var out []Entry
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 1<<20), maxHeaderLine)
-	for sc.Scan() {
-		line := sc.Bytes()
-		if len(bytes.TrimSpace(line)) == 0 {
-			return nil, fmt.Errorf("%s: blank line", path)
-		}
-		var e Entry
-		if err := json.Unmarshal(line, &e); err != nil {
-			return nil, fmt.Errorf("%s: %w", path, err)
-		}
-		if e.Type == "" {
-			return nil, fmt.Errorf("%s: entry without type", path)
-		}
-		out = append(out, e)
-	}
-	if err := sc.Err(); err != nil {
-		return nil, err
-	}
-	if fi, err := f.Stat(); err != nil || fi.Size() == 0 {
-		if err != nil {
-			return nil, err
-		}
-		return nil, fmt.Errorf("%s: empty file", path)
-	}
-	if _, err := f.Seek(-1, io.SeekEnd); err != nil {
-		return nil, err
-	}
-	var last [1]byte
-	if _, err := f.Read(last[:]); err != nil || last[0] != '\n' {
-		if err != nil {
-			return nil, err
-		}
-		return nil, fmt.Errorf("%s: missing trailing newline", path)
-	}
-	return out, nil
+	return isZeroTurnStrict(f)
 }
 
-// zeroTurn reports whether the entries after the session header carry no
-// conversation or turn state: a fail-closed allowlist, only the two metadata
-// records a freshly opened session can hold (permission mode, model change).
-// Any other entry type (goal, goal review, snapshot, error, elision, trim, …)
-// preserves the file.
-func zeroTurn(entries []Entry) bool {
-	for _, e := range entries {
+// isZeroTurnStrict streams a transcript from rs and reports whether it is a
+// strictly valid session header followed only by zero-turn metadata entries
+// (permission mode, model change) with a trailing newline. Any malformed,
+// empty-typed or blank line makes the file ineligible, but the scan stops at
+// the first non-allowlisted entry type (a real session is rejected on its
+// first message line without buffering the whole file, L-12).
+func isZeroTurnStrict(rs io.ReadSeeker) (bool, error) {
+	if _, err := rs.Seek(0, io.SeekStart); err != nil {
+		return false, err
+	}
+	sc := bufio.NewScanner(rs)
+	sc.Buffer(make([]byte, 64<<10), maxHeaderLine)
+	lineNo := 0
+	for sc.Scan() {
+		lineNo++
+		line := sc.Bytes()
+		if len(bytes.TrimSpace(line)) == 0 {
+			return false, nil
+		}
+		var e Entry
+		if err := json.Unmarshal(line, &e); err != nil || e.Type == "" {
+			return false, nil
+		}
+		if lineNo == 1 {
+			if e.Type != TypeSession || e.Session == nil {
+				return false, nil
+			}
+			continue
+		}
 		switch e.Type {
 		case TypePermissionMode, TypeModelChange:
 		default:
-			return false
+			return false, nil
 		}
 	}
-	return true
+	if err := sc.Err(); err != nil {
+		return false, err
+	}
+	if lineNo == 0 {
+		return false, nil
+	}
+	// A complete transcript ends with a newline; check without loading it.
+	end, err := rs.Seek(0, io.SeekEnd)
+	if err != nil {
+		return false, err
+	}
+	if end <= 0 {
+		return false, nil
+	}
+	if _, err := rs.Seek(end-1, io.SeekStart); err != nil {
+		return false, err
+	}
+	var last [1]byte
+	if _, err := io.ReadFull(rs, last[:]); err != nil {
+		return false, nil
+	}
+	return last[0] == '\n', nil
 }
 
 // sessionLockFree probes whether no live moca process holds the transcript's

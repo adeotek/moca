@@ -914,6 +914,10 @@ func TestShellTimeoutHints(t *testing.T) {
 		"echo hi; nice sleep 3":      false,
 		"if true; then sleep 60; fi": true,
 		"an unrelated string 30m":    false,
+		"/usr/bin/time -p sleep 45":  true,
+		"time.exe sleep 45":          true,
+		"Start-Sleep -Seconds 45":    true,
+		"start-sleep 25":             false,
 	} {
 		if got := hasLongSleep(cmd); got != want {
 			t.Errorf("hasLongSleep(%q) = %v, want %v", cmd, got, want)

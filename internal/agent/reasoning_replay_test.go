@@ -450,7 +450,7 @@ func TestForeignThinkingIsNotCountedOrStripped(t *testing.T) {
 	if got := liveThinkingTokens(live, a.model, 4, nil); got != 0 {
 		t.Fatalf("liveThinkingTokens = %d, want 0 for foreign-only thinking", got)
 	}
-	if plan := a.planReasoningStrip(live, a.model, nil, 2, 4); plan.stripped != 0 || plan.firstIdx >= 0 {
+	if plan := a.planReasoningStrip(live, a.model, nil, 2, 4, compact.Prev{}); plan.stripped != 0 || plan.firstIdx >= 0 {
 		t.Fatalf("planReasoningStrip credited foreign thinking: %+v", plan)
 	}
 	a.batchesSinceWarmElide = a.Policy().WarmCooldownBatches
@@ -668,7 +668,7 @@ func TestStandaloneReasoningPressureSweep(t *testing.T) {
 		if capTok <= 0 || liveThinkingTokens(live, a.model, 4, nil) < capTok {
 			t.Fatalf("setup: cap %d must be reached by thinking at ctx %d", capTok, ctx)
 		}
-		plan := a.planReasoningStrip(live, a.model, nil, 2, 4)
+		plan := a.planReasoningStrip(live, a.model, nil, 2, 4, compact.Prev{})
 		if plan.stripped < 35_000 || plan.stripped > 37_000 {
 			t.Fatalf("setup: stripped S = %d, want ≈36K (six older assistants)", plan.stripped)
 		}
@@ -702,7 +702,7 @@ func TestStandaloneReasoningPressureSweep(t *testing.T) {
 		if capTok <= 0 || liveThinkingTokens(live, a.model, 4, nil) < capTok {
 			t.Fatalf("setup: cap %d must be reached by thinking at ctx %d", capTok, ctx)
 		}
-		plan := a.planReasoningStrip(live, a.model, nil, 2, 4)
+		plan := a.planReasoningStrip(live, a.model, nil, 2, 4, compact.Prev{})
 		if plan.stripped < 35_000 || plan.stripped < pol.AgedGateWarmAt(ctx) {
 			t.Fatalf("setup: S=%d must cross the warm gate %d", plan.stripped, pol.AgedGateWarmAt(ctx))
 		}

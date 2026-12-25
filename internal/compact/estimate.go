@@ -25,7 +25,11 @@ func TokensAt(chars int, charsPerToken float64) int {
 // an unparsed WebP header).
 func ImageTokens(img llm.Image) int {
 	if img.Width > 0 && img.Height > 0 {
-		t := img.Width * img.Height / 750
+		const maxArea = 2048 * 750
+		if int64(img.Width) > maxArea/int64(img.Height) {
+			return 2048
+		}
+		t := int(int64(img.Width) * int64(img.Height) / 750)
 		if t < 256 {
 			t = 256
 		}

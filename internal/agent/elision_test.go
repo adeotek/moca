@@ -1256,7 +1256,7 @@ func TestWarmElisionBlocksLowYieldStaleBypass(t *testing.T) {
 				t.Fatalf("setup: ctx %d must stay below 85%% of SoftTarget %d", ctx, pol.SoftTarget)
 			}
 			live, _ := a.liveEntries()
-			plan := a.planElision(live, pol)
+			plan := a.planElision(live, compact.Prev{}, pol)
 			if plan.staleSaved < 6500 || plan.staleSaved > 8600 {
 				t.Fatalf("setup: staleSaved = %d, want 6500..8600", plan.staleSaved)
 			}
@@ -1319,7 +1319,7 @@ func TestWarmElisionBlocksNetNegativeAgedSweep(t *testing.T) {
 			t.Fatalf("setup: ctx %d must stay below 85%% of SoftTarget %d", ctx, pol.SoftTarget)
 		}
 		live, _ := a.liveEntries()
-		plan := a.planElision(live, pol)
+		plan := a.planElision(live, compact.Prev{}, pol)
 		if plan.agedSaved < 18_000 || plan.agedSaved > 19_500 {
 			t.Fatalf("setup: agedSaved = %d, want ≈18.9K", plan.agedSaved)
 		}
@@ -1391,7 +1391,7 @@ func TestWarmElisionAllowsHighYieldOrHighPressureSweep(t *testing.T) {
 			t.Fatalf("setup: ctx %d must stay below 85%% of SoftTarget %d", ctx, pol.SoftTarget)
 		}
 		live, _ := a.liveEntries()
-		plan := a.planElision(live, pol)
+		plan := a.planElision(live, compact.Prev{}, pol)
 		if plan.totalSaved < 39_000 || plan.keptSuffix > 14_000 {
 			t.Fatalf("setup: S=%d K=%d, want ≈40K/10K", plan.totalSaved, plan.keptSuffix)
 		}
@@ -1423,7 +1423,7 @@ func TestWarmElisionAllowsHighYieldOrHighPressureSweep(t *testing.T) {
 			t.Fatalf("setup: ctx %d must reach 85%% of SoftTarget %d", ctx, pol.SoftTarget)
 		}
 		live, _ := a.liveEntries()
-		plan := a.planElision(live, pol)
+		plan := a.planElision(live, compact.Prev{}, pol)
 		if plan.totalSaved < pol.AgedGateWarmAt(ctx) {
 			t.Fatalf("setup: totalSaved %d must cross the warm gate %d", plan.totalSaved, pol.AgedGateWarmAt(ctx))
 		}
@@ -1469,7 +1469,7 @@ func TestWarmElisionUnpricedAndCompactModels(t *testing.T) {
 			t.Fatalf("setup: est %d must stay below the %d trigger", est, trig)
 		}
 		live, _ := a.liveEntries()
-		plan := a.planElision(live, pol)
+		plan := a.planElision(live, compact.Prev{}, pol)
 		if plan.totalSaved < pol.AgedGateWarmAt(est) {
 			t.Fatalf("setup: totalSaved %d must cross the warm gate %d", plan.totalSaved, pol.AgedGateWarmAt(est))
 		}
@@ -1522,16 +1522,21 @@ func TestElisionInvalidationMatchesWireThinking(t *testing.T) {
 		}}},
 	}
 	textOnly := compact.TokensAt(800, 4)
-	if inv, _ := a.elisionInvalidation(live, 0, 0, 0, 4, false, false, false, nil); inv != textOnly {
+	env := sweepEnv{cpt: 4}
+	if inv, _ := a.elisionInvalidation(live, 0, 0, env, nil); inv != textOnly {
 		t.Fatalf("non-replay invalidated = %d, want %d (thinking must not count on a dropping route)", inv, textOnly)
 	}
-	if inv, _ := a.elisionInvalidation(live, 0, 0, 0, 4, true, false, true, nil); inv != compact.TokensAt(800+8000, 4) {
+	env.replays = true
+	if inv, _ := a.elisionInvalidation(live, 0, 0, env, nil); inv != compact.TokensAt(800+8000, 4) {
 		t.Fatalf("replay invalidated = %d, want thinking counted", inv)
 	}
-	if inv, _ := a.elisionInvalidation(live, 0, 0, 0, 4, true, false, true, map[string]bool{"a1": true}); inv != textOnly {
+	env.stripped = map[string]bool{"a1": true}
+	if inv, _ := a.elisionInvalidation(live, 0, 0, env, nil); inv != textOnly {
 		t.Fatalf("stripped invalidated = %d, want %d (already-hidden thinking excluded)", inv, textOnly)
 	}
-	if inv, _ := a.elisionInvalidation(live, 0, 0, 0, 4, true, true, true, nil); inv != compact.TokensAt(800+3, 4) {
+	env.stripped = nil
+	env.includeSig = true
+	if inv, _ := a.elisionInvalidation(live, 0, 0, env, nil); inv != compact.TokensAt(800+3, 4) {
 		t.Fatalf("responses signature invalidated = %d, want Signature replacing Text (M-4)", inv)
 	}
 }
@@ -1580,7 +1585,7 @@ func TestPiggybackStripAccountsEarliestMutationAndTokens(t *testing.T) {
 	t.Run("profitable stale sweep drops a piggyback whose earlier boundary fails ROI", func(t *testing.T) {
 		a, pol := build(t, 100_000)
 		live, _ := a.liveEntries()
-		plan := a.planElision(live, pol)
+		plan := a.planElision(live, compact.Prev{}, pol)
 		ctx := a.ContextTokens()
 		if plan.staleSaved < 30_000 || plan.staleSaved < pol.AgedGateWarmAt(ctx) {
 			t.Fatalf("setup: staleSaved = %d, ctx %d, gate %d", plan.staleSaved, ctx, pol.AgedGateWarmAt(ctx))
@@ -1589,22 +1594,23 @@ func TestPiggybackStripAccountsEarliestMutationAndTokens(t *testing.T) {
 		cpt := 4.0
 		replays, includeSig := a.model.ReplaysThinkingOnWire(), a.model.Protocol == "openai-responses"
 		stripped := a.strippedThinkingIDs()
-		_, lateKept := a.elisionInvalidation(live, plan.firstIdx, plan.totalSaved, 0, cpt, replays, includeSig, true, stripped)
+		env := sweepEnv{cpt: cpt, replays: replays, includeSig: includeSig, supportsVision: a.model.SupportsVision, stripped: stripped}
+		_, lateKept := a.elisionInvalidation(live, plan.firstIdx, plan.totalSaved, env, nil)
 		if !warmSweepWorthIt(plan.totalSaved, lateKept, warmCacheRatio(a.model, 0), pol.WarmHorizonTurns) {
 			t.Fatalf("setup: late-firstIdx ROI should pass (S=%d K=%d)", plan.totalSaved, lateKept)
 		}
 		// The piggybacked boundary at the early assistant fails combined ROI.
-		piggy := a.planReasoningStrip(live, a.model, stripped, 3, cpt)
+		piggy := a.planReasoningStrip(live, a.model, stripped, 3, cpt, compact.Prev{})
 		if piggy.targetID == "" || piggy.firstIdx >= plan.firstIdx {
 			t.Fatalf("setup: piggy = %+v, want an earlier thinking boundary", piggy)
 		}
 		combined := plan.totalSaved + piggy.stripped
-		_, combinedKept := a.elisionInvalidation(live, piggy.firstIdx, combined, 0, cpt, replays, includeSig, true, stripped)
+		_, combinedKept := a.elisionInvalidation(live, piggy.firstIdx, combined, env, nil)
 		if warmSweepWorthIt(combined, combinedKept, warmCacheRatio(a.model, 0), pol.WarmHorizonTurns) {
 			t.Fatalf("setup: combined ROI must fail (S=%d K=%d)", combined, combinedKept)
 		}
 		a.batchesSinceWarmElide = pol.WarmCooldownBatches
-		fired, err := a.elideSweep(false, false, true, false, ctx, 0, pol, live)
+		fired, err := a.elideSweep(false, false, true, false, ctx, 0, pol, live, compact.Prev{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1623,10 +1629,10 @@ func TestPiggybackStripAccountsEarliestMutationAndTokens(t *testing.T) {
 	t.Run("piggyback tokens recorded in Elision.Tokens", func(t *testing.T) {
 		a, pol := build(t, 2_000)
 		live, _ := a.liveEntries()
-		plan := a.planElision(live, pol)
+		plan := a.planElision(live, compact.Prev{}, pol)
 		ctx := a.ContextTokens()
 		a.batchesSinceWarmElide = pol.WarmCooldownBatches
-		fired, err := a.elideSweep(false, false, true, false, ctx, 0, pol, live)
+		fired, err := a.elideSweep(false, false, true, false, ctx, 0, pol, live, compact.Prev{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1680,7 +1686,7 @@ func TestPiggybackStripAccountsEarliestMutationAndTokens(t *testing.T) {
 		if agedSaved <= 0 || agedSaved > 200 {
 			t.Fatalf("setup: aged savings = %d, want the tiny candidate only", agedSaved)
 		}
-		fired, err := a.elideSweep(false, false, true, true, ctx, 0, pol, live)
+		fired, err := a.elideSweep(false, false, true, true, ctx, 0, pol, live, compact.Prev{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1712,7 +1718,7 @@ func TestWarmElisionRechecksGateAfterSpillFailure(t *testing.T) {
 	pol := a.Policy()
 	ctx := a.ContextTokens()
 	live, _ := a.liveEntries()
-	plan := a.planElision(live, pol)
+	plan := a.planElision(live, compact.Prev{}, pol)
 	gate := pol.AgedGateWarmAt(ctx)
 	if plan.staleSaved < pol.ElideMinTokens || plan.staleSaved >= gate {
 		t.Fatalf("setup: staleSaved %d must be between ElideMin %d and warm gate %d", plan.staleSaved, pol.ElideMinTokens, gate)
@@ -1762,7 +1768,7 @@ func TestElisionInvalidationUsesCalibratedCPT(t *testing.T) {
 	if saved2 < 3800 {
 		t.Fatalf("staleResultsAt(cpt=2) = %d, want ≈3900+ (calibrated, not chars/4 ≈1900)", saved2)
 	}
-	plan := a.planElision(live, a.Policy())
+	plan := a.planElision(live, compact.Prev{}, a.Policy())
 	if plan.staleSaved != saved2 {
 		t.Fatalf("plan.staleSaved = %d, want staleResultsAt(cpt=2) %d", plan.staleSaved, saved2)
 	}
@@ -1773,7 +1779,7 @@ func TestElisionInvalidationUsesCalibratedCPT(t *testing.T) {
 		total += entryChars(e, a.model.Qualified(), false, false, nil)
 	}
 	savedAll := compact.TokensAt(total, 2.0)
-	inv, kept := a.elisionInvalidation(live, 0, savedAll, 0, 2.0, false, false, false, nil)
+	inv, kept := a.elisionInvalidation(live, 0, savedAll, sweepEnv{cpt: 2.0}, nil)
 	if inv != savedAll || kept != 0 {
 		t.Fatalf("whole-suffix invalidation = inv %d kept %d, want %d/0", inv, kept, savedAll)
 	}

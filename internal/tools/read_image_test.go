@@ -411,3 +411,165 @@ func webpFarVP8X(w, h int) []byte {
 	binary.LittleEndian.PutUint32(raw[4:8], uint32(len(raw)-8))
 	return raw
 }
+
+func pngHeaderOnlyWith(w, h int, depth, colorType byte) []byte {
+	var b bytes.Buffer
+	b.Write([]byte("\x89PNG\r\n\x1a\n"))
+	ihdr := make([]byte, 13)
+	binary.BigEndian.PutUint32(ihdr[0:4], uint32(w))
+	binary.BigEndian.PutUint32(ihdr[4:8], uint32(h))
+	ihdr[8], ihdr[9] = depth, colorType
+	chunk := append([]byte("IHDR"), ihdr...)
+	binary.Write(&b, binary.BigEndian, uint32(13))
+	b.Write(chunk)
+	binary.Write(&b, binary.BigEndian, crc32.ChecksumIEEE(chunk))
+	return b.Bytes()
+}
+
+// M-9: a 16-bit RGBA PNG under the 64 MP pixel cap still decodes to 8 B/px,
+// so 36 MP (288 MB) must be refused on decoded memory before decoding.
+func TestReadImageDecodedMemoryCap(t *testing.T) {
+	env, root := testEnv(t)
+	env.SupportsVision = true
+	env.SpillDir = t.TempDir()
+	raw := pngHeaderOnlyWith(6000, 6000, 16, 6)
+	if err := os.WriteFile(filepath.Join(root, "deep.png"), raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r := run(t, readTool{}, env, map[string]any{"path": "deep.png"})
+	if !r.IsError || !strings.Contains(r.Content, "decoded image memory exceeds") {
+		t.Fatalf("16-bit 36 MP PNG must be refused on decoded memory: %+v", r)
+	}
+	if w, h, ok, over := imageBytesDims(raw, "image/png"); !ok || w != 6000 || h != 6000 || !over {
+		t.Fatalf("imageBytesDims = %d %d ok=%v over=%v", w, h, ok, over)
+	}
+	if _, _, ok, over := imageBytesDims(pngHeaderOnlyWith(1000, 1000, 8, 2), "image/png"); !ok || over {
+		t.Fatalf("8-bit RGB 1000 px must stay under the decoded cap (ok=%v over=%v)", ok, over)
+	}
+}
+
+// M-6: transparent pixels composited into JPEG output turn white, never black.
+func TestEncodeImageFlattensAlphaForJPEG(t *testing.T) {
+	transparent := image.NewNRGBA(image.Rect(0, 0, 4, 4))
+	out, mime, err := encodeImageBytes(transparent, true)
+	if err != nil || mime != "image/jpeg" {
+		t.Fatalf("encode = %q %v", mime, err)
+	}
+	img, err := jpeg.Decode(bytes.NewReader(out))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rr, gg, bb, _ := img.At(0, 0).RGBA()
+	if rr < 0xC000 || gg < 0xC000 || bb < 0xC000 {
+		t.Fatalf("transparent pixel encoded as %04x/%04x/%04x, want near-white", rr, gg, bb)
+	}
+}
+
+// M-8: EXIF Orientation is parsed and applied to re-encoded JPEG pixels.
+func TestJPEGOrientationAndEXIFTransform(t *testing.T) {
+	app1 := []byte("Exif\x00\x00II*\x00\x08\x00\x00\x00\x01\x00\x12\x01\x03\x00\x01\x00\x00\x00\x06\x00\x00\x00\x00\x00\x00\x00")
+	raw := []byte{0xff, 0xd8, 0xff, 0xe1}
+	raw = binary.BigEndian.AppendUint16(raw, uint16(len(app1)+2))
+	raw = append(raw, app1...)
+	raw = append(raw, 0xff, 0xd9)
+	if got := jpegOrientation(raw); got != 6 {
+		t.Fatalf("orientation = %d, want 6", got)
+	}
+	if got := jpegOrientation([]byte{0xff, 0xd8, 0xff, 0xd9}); got != 1 {
+		t.Fatalf("absent EXIF orientation = %d, want 1", got)
+	}
+	src := image.NewRGBA(image.Rect(0, 0, 2, 1))
+	src.Set(0, 0, color.RGBA{255, 0, 0, 255})
+	src.Set(1, 0, color.RGBA{0, 0, 255, 255})
+	dst := orientImage(src, 6) // 90° CW: 2x1 becomes 1x2, red on top, blue below
+	if dst.Bounds().Dx() != 1 || dst.Bounds().Dy() != 2 {
+		t.Fatalf("oriented dims = %dx%d, want 1x2", dst.Bounds().Dx(), dst.Bounds().Dy())
+	}
+	if r, _, b, _ := dst.At(0, 0).RGBA(); r < 0xC000 || b > 0x4000 {
+		t.Fatalf("top pixel = r %04x b %04x, want red", r, b)
+	}
+	if r, _, b, _ := dst.At(0, 1).RGBA(); b < 0xC000 || r > 0x4000 {
+		t.Fatalf("bottom pixel = r %04x b %04x, want blue", r, b)
+	}
+}
+
+// L-9: a GIF whose frame 0 is a sub-rectangle of the logical screen is
+// composited onto the full screen before resizing (the offset survives).
+func TestReadImageGIFSubframeComposited(t *testing.T) {
+	env, root := testEnv(t)
+	env.SupportsVision = true
+	env.SpillDir = t.TempDir()
+	pal := color.Palette{color.RGBA{255, 0, 0, 255}, color.White}
+	frame := image.NewPaletted(image.Rect(100, 0, 300, 20), pal)
+	var buf bytes.Buffer
+	if err := gif.EncodeAll(&buf, &gif.GIF{
+		Image: []*image.Paletted{frame}, Delay: []int{0},
+		Config: image.Config{ColorModel: pal, Width: 2000, Height: 20},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "sub.gif"), buf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r := run(t, readTool{}, env, map[string]any{"path": "sub.gif"})
+	if r.IsError || len(r.Images) != 1 {
+		t.Fatalf("sub-frame GIF read: %+v", r)
+	}
+	img := r.Images[0]
+	if img.Width != 1568 || img.Height < 5 {
+		t.Fatalf("resized dims = %dx%d", img.Width, img.Height)
+	}
+	data, err := os.ReadFile(img.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dec, err := png.Decode(bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, a := dec.At(0, dec.Bounds().Dy()/2).RGBA(); a != 0 {
+		t.Fatalf("left margin alpha = %d, want transparent (frame offset lost)", a)
+	}
+	if rr, _, _, _ := dec.At(dec.Bounds().Dx()/10, dec.Bounds().Dy()/2).RGBA(); rr < 0xC000 {
+		t.Fatalf("frame red = %04x, want red", rr)
+	}
+}
+
+// L-11: sameImageBlob never follows a symlink and rejects changed bytes.
+func TestSameImageBlobRejectsSymlinkAndDifference(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "real.bin")
+	data := []byte("abc123")
+	if err := os.WriteFile(p, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !sameImageBlob(p, data) {
+		t.Fatal("identical regular file must match")
+	}
+	if sameImageBlob(p, []byte("abc124")) {
+		t.Fatal("different bytes must not match")
+	}
+	link := filepath.Join(dir, "link.bin")
+	if err := os.Symlink(p, link); err != nil {
+		t.Skipf("symlink unsupported: %v", err)
+	}
+	if sameImageBlob(link, data) {
+		t.Fatal("symlink must be rejected even when its target matches")
+	}
+}
+
+// M-5: a zero-length WebP chunk is skipped (not treated as a corrupt break),
+// so a later valid VP8X header is still found.
+func TestWebpDimsSkipsZeroLengthChunk(t *testing.T) {
+	var b []byte
+	b = append(b, "RIFF"...)
+	b = binary.LittleEndian.AppendUint32(b, 0)
+	b = append(b, "WEBP"...)
+	b = append(b, "VP8X"...)
+	b = binary.LittleEndian.AppendUint32(b, 0)
+	b = append(b, webpVP8X(20, 10, 30)[12:]...)
+	binary.LittleEndian.PutUint32(b[4:8], uint32(len(b)-8))
+	if w, h, ok := webpDims(b); !ok || w != 20 || h != 10 {
+		t.Fatalf("webpDims = %v %dx%d, want 20x10", ok, w, h)
+	}
+}

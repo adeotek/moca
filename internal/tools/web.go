@@ -678,7 +678,11 @@ func webChromeFallback(stripped, unstripped string) bool {
 // headline; a <form> wrapping <main>, as on issue trackers, is never skipped).
 func webChromeTag(name string, mainDepth int) bool {
 	switch name {
-	case "nav", "select", "option", "button":
+	case "nav", "select", "datalist", "button":
+		// option is redundant inside select and unsafe in datalist: HTML5
+		// allows omitting </option> there, so skipping it would swallow the
+		// rest of the document until </main> (M-7). Both select and datalist
+		// require explicit closing tags.
 		return true
 	case "aside", "header", "footer":
 		return mainDepth == 0

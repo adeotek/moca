@@ -395,7 +395,7 @@ func callInlineInterpreter(call *syntax.CallExpr, redirs []*syntax.Redirect) boo
 		if !words[i].literal {
 			return false
 		}
-		base := strings.ToLower(filepath.Base(words[i].lit))
+		base := strings.ToLower(strings.TrimSuffix(filepath.Base(words[i].lit), ".exe"))
 		switch base {
 		case "env":
 			i++
@@ -488,42 +488,62 @@ func interpreterInlineFlag(base string, args []guardWord) bool {
 				}
 			}
 		case "python", "python3":
-			switch rest[0] {
-			case 'c':
-				return true
-			case 'm':
-				return false // -m runs a module: its own args are not python's
-			case 'W', 'X':
-				if len(rest) == 1 {
-					i++ // -W arg / -X opt
+			for j := 0; j < len(rest); j++ {
+				switch rest[j] {
+				case 'c':
+					return true
+				case 'm':
+					return false // -m runs a module: its own args are not python's
+				case 'W', 'X':
+					if j == len(rest)-1 {
+						i++ // -W arg / -X opt
+					}
+					j = len(rest) // attached operand consumes the rest of the token
 				}
 			}
 		case "perl":
-			switch rest[0] {
-			case 'e', 'E':
-				return true
-			case 'I', 'M', 'm':
-				if len(rest) == 1 {
-					i++
+		perlFlags:
+			for j := 0; j < len(rest); j++ {
+				switch rest[j] {
+				case 'e', 'E':
+					return true
+				case 'I', 'M', 'm':
+					if j == len(rest)-1 {
+						i++
+					}
+					break perlFlags
 				}
 			}
 		case "node":
-			switch rest[0] {
-			case 'e', 'p':
-				return true
-			case 'r':
-				if len(rest) == 1 {
-					i++
+		nodeFlags:
+			for j := 0; j < len(rest); j++ {
+				switch rest[j] {
+				case 'e', 'p':
+					return true
+				case 'r':
+					if j == len(rest)-1 {
+						i++
+					}
+					break nodeFlags
 				}
 			}
 		case "ruby":
-			if rest[0] == 'e' {
-				return true
+		rubyFlags:
+			for j := 0; j < len(rest); j++ {
+				switch rest[j] {
+				case 'e':
+					return true
+				case 'E', 'I', 'r':
+					if j == len(rest)-1 {
+						i++
+					}
+					break rubyFlags
+				}
 			}
 		case "pwsh", "powershell":
 			low := strings.ToLower(lit)
 			switch low {
-			case "-c", "-command":
+			case "-c", "-command", "-ec", "-enc", "-encodedcommand":
 				return true
 			case "-f", "-file":
 				return false // runs a script file

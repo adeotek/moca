@@ -90,7 +90,9 @@ func (m Model) HistoryBound() bool { return m.ThinkingMode == "adaptive" }
 // must be passed back ... in all subsequent user interaction turns") rejects a
 // history whose own tool-call turns lost the field. 400 either way, and the
 // strip is a rewrite of exactly that history.
-func (m Model) KeepsTailThinking() bool { return m.HistoryBound() || m.ReplayReasoning }
+func (m Model) KeepsTailThinking() bool {
+	return m.HistoryBound() || (m.Protocol == "openai-completions" && m.ReplayReasoning && m.ThinkingMode != "none")
+}
 
 // ReplaysThinkingOnWire reports whether the adapter sends stored thinking
 // blocks on the wire for this route: anthropic-messages and openai-responses
@@ -116,7 +118,9 @@ func (m Model) ReplaysThinkingOnWire() bool {
 // boundary mid-loop on this route: verified by live probe (quirk-set only,
 // never inferred from !HistoryBound()). Anthropic adaptive/budget and
 // openai-responses routes stay false (§14.2).
-func (m Model) MidLoopStripSafe() bool { return m.midLoopStrip }
+func (m Model) MidLoopStripSafe() bool {
+	return m.midLoopStrip && m.Protocol == "openai-completions" && m.ReplayReasoning && m.ThinkingMode != "none"
+}
 
 func (m Model) ClampEffort(e llm.Effort) llm.Effort {
 	if m.ThinkingMode == "none" || len(m.ThinkingLevelMap) == 0 {

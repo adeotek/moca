@@ -61,6 +61,16 @@ type Image struct {
 	Bytes     int    `json:"bytes,omitempty"` // normalized raw byte size
 }
 
+// IsSupportedImageMediaType reports whether mt is one of the four image types
+// the wire adapters are allowed to send (SPECS §7).
+func IsSupportedImageMediaType(mt string) bool {
+	switch mt {
+	case "image/png", "image/jpeg", "image/gif", "image/webp":
+		return true
+	}
+	return false
+}
+
 type ToolResult struct {
 	CallID  string  `json:"callId"`
 	Content string  `json:"content"`

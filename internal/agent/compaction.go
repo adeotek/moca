@@ -393,7 +393,7 @@ func (a *Agent) applyGoalState(st *compact.State) {
 // drop their thinking too. The marker is one append-only elision entry, so
 // later warm requests stay byte-identical.
 func (a *Agent) markPriorThinkingStrip() {
-	if !a.model.ReplayReasoning || a.model.HistoryBound() {
+	if a.model.Protocol != "openai-completions" || !a.model.ReplaysThinkingOnWire() || a.model.HistoryBound() {
 		return
 	}
 	a.mu.Lock()
@@ -497,24 +497,59 @@ func (a *Agent) foldAndPruneToTarget(pol compact.Policy, seq uint64) {
 	if a.model.HistoryBound() {
 		return
 	}
-	_, _, _ = a.foldTurns(1, 0, false, true)
 	est := a.ContextTokens()
 	if est <= pol.SoftTarget {
 		return
 	}
-	live, _ := a.liveEntries()
-	pv := a.previewSweep(live, pol)
-	if pv.saved <= 0 {
+	a.mu.Lock()
+	entries := append([]session.Entry(nil), a.entries...)
+	cpt := a.charsPerToken
+	a.mu.Unlock()
+	if cpt <= 0 {
+		cpt = 4
+	}
+	live, prev := a.liveEntries()
+	fp := a.planFoldTurns(entries, 1, false, true, live, cpt)
+	pv := a.previewSweep(live, prev, pol)
+	if fp.saved <= 0 && pv.saved <= 0 {
 		return
 	}
-	if est-pv.saved > pol.SoftTarget {
+	// Combine the fold preview with the post-fold sweep, dropping sweep
+	// savings on entries the fold already stubs or strips (H-2).
+	foldIdx := make(map[int]bool, len(fp.saves))
+	for _, s := range fp.saves {
+		foldIdx[s.idx] = true
+	}
+	combinedSaves := append([]entrySave(nil), fp.saves...)
+	for _, s := range pv.saves {
+		if !foldIdx[s.idx] {
+			combinedSaves = append(combinedSaves, s)
+		}
+	}
+	combinedSaved := 0
+	combinedFirst := -1
+	for _, s := range combinedSaves {
+		combinedSaved += s.tokens
+		if combinedFirst < 0 || s.idx < combinedFirst {
+			combinedFirst = s.idx
+		}
+	}
+	if combinedSaved <= 0 || est-combinedSaved > pol.SoftTarget {
 		return
 	}
-	if est-pv.saved > pol.SoftTarget*80/100 && a.rewriteSeqUnchanged(seq) && a.warmCacheNow() &&
-		!warmSweepWorthIt(pv.saved, pv.keptSuffix, warmCacheRatio(a.model, pv.lastCache), pol.WarmHorizonTurns) {
-		return
+	if est-combinedSaved > pol.SoftTarget*80/100 && a.rewriteSeqUnchanged(seq) && a.warmCacheNow() {
+		env := a.sweepEnv(prev)
+		_, kept := a.elisionInvalidation(live, combinedFirst, combinedSaved, env, combinedSaves)
+		if !warmSweepWorthIt(combinedSaved, kept, warmCacheRatio(a.model, env.lastCache), pol.WarmHorizonTurns) {
+			return
+		}
 	}
-	_ = a.elide(true)
+	if fp.saved > 0 {
+		_, _, _ = a.foldTurns(1, 0, false, true)
+	}
+	if pv.saved > 0 {
+		_ = a.elide(true)
+	}
 }
 
 // rewriteSeqUnchanged reports whether no in-place rewrite or model switch

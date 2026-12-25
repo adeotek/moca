@@ -44,10 +44,11 @@ func (a *Agent) prepareImages(msgs []llm.Message) []llm.Message {
 			out := make([]llm.Image, 0, len(r.Images))
 			dropped := 0
 			for _, img := range r.Images {
-				if img.MediaType == "" {
-					// An image without a media type is not wire-representable:
-					// the adapters' usableImages would silently drop it, so
-					// drop it here with the factual re-read notice (L-4).
+				if img.Bytes < 0 || !llm.IsSupportedImageMediaType(img.MediaType) {
+					// An image without a supported media type is not
+					// wire-representable: the adapters' usableImages would
+					// silently drop it, so drop it here with the factual
+					// re-read notice (L-4/L-8).
 					dropped++
 					continue
 				}
@@ -93,7 +94,7 @@ func (a *Agent) loadSpillImage(img llm.Image) ([]byte, bool) {
 	if img.Path == "" || a.opts.Env == nil || a.opts.Env.SpillDir == "" {
 		return nil, false
 	}
-	if img.Bytes > maxWireImageBytes {
+	if img.Bytes < 0 || img.Bytes > maxWireImageBytes {
 		return nil, false
 	}
 	spill, err := filepath.EvalSymlinks(filepath.Clean(a.opts.Env.SpillDir))
@@ -122,7 +123,7 @@ func (a *Agent) loadSpillImage(img llm.Image) ([]byte, bool) {
 		return nil, false
 	}
 	raw, err := io.ReadAll(io.LimitReader(f, maxWireImageBytes+1))
-	if err != nil || len(raw) > maxWireImageBytes {
+	if err != nil || len(raw) == 0 || len(raw) > maxWireImageBytes {
 		return nil, false
 	}
 	if img.Bytes > 0 && len(raw) != img.Bytes {

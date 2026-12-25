@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"image/draw"
 	_ "image/gif"
 	"image/jpeg"
 	"image/png"
@@ -85,7 +86,7 @@ func webpDims(b []byte) (int, int, bool) {
 			}
 		}
 		next := data + size + (size & 1)
-		if size <= 0 || next <= off || next > len(b) {
+		if size < 0 || next <= off || next > len(b) {
 			break
 		}
 		off = next
@@ -93,40 +94,234 @@ func webpDims(b []byte) (int, int, bool) {
 	return 0, 0, false
 }
 
+// readImageMaxDecodedBytes caps the decoded heap footprint (M-9): 16-bit PNGs
+// can allocate 8 bytes per pixel, so the 64 MP cap alone would allow 512 MiB.
+const readImageMaxDecodedBytes = 256 << 20
+
+// imageBytesPerPixel estimates the decoded allocation width from the stream
+// head: PNG IHDR bit depth/color type (8 for 16-bit RGBA, 2 for 16-bit gray,
+// 1 for palette/gray8), GIF palette indices (1), otherwise 4 (M-9).
+func imageBytesPerPixel(mime string, head []byte) int64 {
+	switch mime {
+	case "image/png":
+		if len(head) >= 26 && string(head[12:16]) == "IHDR" {
+			depth := int64(head[24])
+			switch head[25] {
+			case 0: // grayscale
+				if depth > 8 {
+					return 2
+				}
+				return 1
+			case 2: // RGB
+				if depth > 8 {
+					return 6
+				}
+				return 3
+			case 3: // palette
+				return 1
+			case 4: // grayscale + alpha
+				if depth > 8 {
+					return 4
+				}
+				return 2
+			case 6: // RGBA
+				if depth > 8 {
+					return 8
+				}
+				return 4
+			}
+		}
+	case "image/gif":
+		return 1
+	}
+	return 4
+}
+
+// decodedImageOverCap reports whether w×h at the format's decoded bytes per
+// pixel exceeds the decoded-memory ceiling (overflow-safe).
+func decodedImageOverCap(mime string, head []byte, w, h int) bool {
+	if w <= 0 || h <= 0 {
+		return false
+	}
+	bpp := imageBytesPerPixel(mime, head)
+	if bpp <= 0 {
+		return false
+	}
+	return int64(w) > (readImageMaxDecodedBytes/int64(h))/bpp
+}
+
 // imageStreamDims obtains the pixel dimensions WITHOUT buffering the file:
-// DecodeConfig reads only the header from the stream for PNG/JPEG/GIF, and a
-// bounded 64 KiB prefix feeds the pure-Go WebP RIFF parser. It leaves the file
-// offset unspecified (callers seek before the real read).
-func imageStreamDims(f *os.File, mime string) (int, int, bool) {
+// DecodeConfig reads only the header from a 64 KiB-capped (and 20 MiB-bounded)
+// stream for PNG/JPEG/GIF, and a bounded 64 KiB prefix feeds the pure-Go WebP
+// RIFF parser. It leaves the file offset unspecified (callers seek before the
+// real read). The fourth return reports decoded-memory over-cap (M-9).
+func imageStreamDims(f *os.File, mime string) (int, int, bool, bool) {
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		return 0, 0, false
+		return 0, 0, false, false
 	}
 	if mime == "image/webp" {
 		prefix := make([]byte, 64<<10)
 		n, err := io.ReadFull(f, prefix)
 		if err != nil && err != io.ErrUnexpectedEOF && err != io.EOF {
-			return 0, 0, false
+			return 0, 0, false, false
 		}
-		return webpDims(prefix[:n])
+		w, h, ok := webpDims(prefix[:n])
+		return w, h, ok, false
 	}
-	cfg, _, err := image.DecodeConfig(f)
+	head := make([]byte, 64)
+	n, rerr := io.ReadFull(f, head)
+	if rerr != nil && rerr != io.ErrUnexpectedEOF && rerr != io.EOF {
+		return 0, 0, false, false
+	}
+	head = head[:n]
+	lim := int64(readImageMaxRawBytes - n)
+	if lim < 0 {
+		lim = 0
+	}
+	cfg, _, err := image.DecodeConfig(io.MultiReader(bytes.NewReader(head), io.LimitReader(f, lim)))
 	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
-		return 0, 0, false
+		return 0, 0, false, false
 	}
-	return cfg.Width, cfg.Height, true
+	return cfg.Width, cfg.Height, true, decodedImageOverCap(mime, head, cfg.Width, cfg.Height)
 }
 
 // imageBytesDims derives pixel dimensions from already-buffered bytes: the
 // readImage post-ReadAll recheck (L-2), mirroring imageStreamDims.
-func imageBytesDims(b []byte, mime string) (int, int, bool) {
+func imageBytesDims(b []byte, mime string) (int, int, bool, bool) {
 	if mime == "image/webp" {
-		return webpDims(b)
+		w, h, ok := webpDims(b)
+		return w, h, ok, false
 	}
 	cfg, _, err := image.DecodeConfig(bytes.NewReader(b))
 	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
-		return 0, 0, false
+		return 0, 0, false, false
 	}
-	return cfg.Width, cfg.Height, true
+	return cfg.Width, cfg.Height, true, decodedImageOverCap(mime, b, cfg.Width, cfg.Height)
+}
+
+// flattenForJPEG composites a non-opaque image onto a white background so
+// transparent PNG/GIF pixels do not turn solid black in JPEG output (M-6).
+func flattenForJPEG(src image.Image) image.Image {
+	if o, ok := src.(interface{ Opaque() bool }); ok && o.Opaque() {
+		return src
+	}
+	bg := image.NewRGBA(src.Bounds())
+	draw.Draw(bg, bg.Bounds(), image.White, image.Point{}, draw.Src)
+	draw.Draw(bg, bg.Bounds(), src, src.Bounds().Min, draw.Over)
+	return bg
+}
+
+// jpegOrientation parses EXIF APP1 IFD0 tag 0x0112 (Orientation); 1 is the
+// identity and unparseable/absent data reports 1 (M-8).
+func jpegOrientation(raw []byte) int {
+	if len(raw) < 4 || raw[0] != 0xff || raw[1] != 0xd8 {
+		return 1
+	}
+	for off := 2; off+4 <= len(raw); {
+		if raw[off] != 0xff {
+			return 1
+		}
+		marker := raw[off+1]
+		if marker == 0xd8 || marker == 0x01 || (marker >= 0xd0 && marker <= 0xd7) {
+			off += 2
+			continue
+		}
+		if marker == 0xda || marker == 0xd9 {
+			return 1 // scan data / end of image
+		}
+		segLen := int(binary.BigEndian.Uint16(raw[off+2 : off+4]))
+		if segLen < 2 || off+2+segLen > len(raw) {
+			return 1
+		}
+		seg := raw[off+4 : off+2+segLen]
+		if marker == 0xe1 && len(seg) >= 14 && string(seg[:6]) == "Exif\x00\x00" {
+			if o := exifOrientation(seg[6:]); o >= 1 && o <= 8 {
+				return o
+			}
+			return 1
+		}
+		off += 2 + segLen
+	}
+	return 1
+}
+
+// exifOrientation reads Orientation (tag 0x0112) from the IFD0 of a TIFF
+// payload (either byte order).
+func exifOrientation(tiff []byte) int {
+	if len(tiff) < 8 {
+		return 1
+	}
+	var bo binary.ByteOrder
+	switch string(tiff[:2]) {
+	case "II":
+		bo = binary.LittleEndian
+	case "MM":
+		bo = binary.BigEndian
+	default:
+		return 1
+	}
+	if bo.Uint16(tiff[2:4]) != 0x002a {
+		return 1
+	}
+	ifd := int64(bo.Uint32(tiff[4:8]))
+	if ifd < 8 || ifd+2 > int64(len(tiff)) {
+		return 1
+	}
+	n := int(bo.Uint16(tiff[ifd : ifd+2]))
+	for i := 0; i < n; i++ {
+		at := int(ifd) + 2 + i*12
+		if at+12 > len(tiff) {
+			return 1
+		}
+		if bo.Uint16(tiff[at:at+2]) != 0x0112 {
+			continue
+		}
+		if bo.Uint16(tiff[at+2:at+4]) != 3 { // SHORT
+			return 1
+		}
+		v := int(bo.Uint16(tiff[at+8 : at+10]))
+		if v >= 1 && v <= 8 {
+			return v
+		}
+		return 1
+	}
+	return 1
+}
+
+// orientImage applies an EXIF Orientation (2..8) to decoded pixels (M-8).
+func orientImage(src image.Image, orient int) image.Image {
+	sb := src.Bounds()
+	sw, sh := sb.Dx(), sb.Dy()
+	dw, dh := sw, sh
+	if orient >= 5 {
+		dw, dh = sh, sw
+	}
+	dst := image.NewRGBA(image.Rect(0, 0, dw, dh))
+	for y := 0; y < sh; y++ {
+		for x := 0; x < sw; x++ {
+			var dx, dy int
+			switch orient {
+			case 2:
+				dx, dy = sw-1-x, y
+			case 3:
+				dx, dy = sw-1-x, sh-1-y
+			case 4:
+				dx, dy = x, sh-1-y
+			case 5:
+				dx, dy = y, x
+			case 6:
+				dx, dy = sh-1-y, x
+			case 7:
+				dx, dy = sh-1-y, sw-1-x
+			case 8:
+				dx, dy = y, sw-1-x
+			default:
+				dx, dy = x, y
+			}
+			dst.Set(dx, dy, src.At(sb.Min.X+x, sb.Min.Y+y))
+		}
+	}
+	return dst
 }
 
 // resizeImage bilinearly rescales src to w×h (aspect already computed by the
@@ -182,7 +377,7 @@ func resizeImage(src image.Image, w, h int) image.Image {
 func encodeImageBytes(src image.Image, outMimeIsJPEG bool) ([]byte, string, error) {
 	var buf bytes.Buffer
 	if outMimeIsJPEG {
-		if err := jpeg.Encode(&buf, src, &jpeg.Options{Quality: 85}); err != nil {
+		if err := jpeg.Encode(&buf, flattenForJPEG(src), &jpeg.Options{Quality: 85}); err != nil {
 			return nil, "", err
 		}
 		return buf.Bytes(), "image/jpeg", nil
@@ -194,7 +389,7 @@ func encodeImageBytes(src image.Image, outMimeIsJPEG bool) ([]byte, string, erro
 		return buf.Bytes(), "image/png", nil
 	}
 	buf.Reset()
-	if err := jpeg.Encode(&buf, src, &jpeg.Options{Quality: 85}); err != nil {
+	if err := jpeg.Encode(&buf, flattenForJPEG(src), &jpeg.Options{Quality: 85}); err != nil {
 		return nil, "", err
 	}
 	return buf.Bytes(), "image/jpeg", nil
@@ -221,16 +416,17 @@ func imageShortMime(mime string) string {
 // readImage handles an admitted image file for read: text-only models get a
 // factual refusal preserving the binary-diagnostic shape without buffering the
 // file; vision models get the normalized bytes (resized/re-encoded to the
-// caps, WebP passed through) plus the short text header, with zero extra
-// ReadTracker stamp (images are not text edits). Dimensions are parsed from
-// the stream BEFORE the full read (L-1), so a text-only model or a 64 MP
-// decompression bomb is refused before any large allocation; spill blobs are
-// written atomically (temp file + chmod 0600 + rename).
+// caps, WebP passed through) plus the short text header, and a ReadStamp
+// recording the admitted file's identity so `write` may replace it without a
+// re-read loop (§10). Dimensions are parsed from the stream BEFORE the full
+// read (L-1), so a text-only model or a 64 MP decompression bomb is refused
+// before any large allocation; spill blobs are written atomically (temp file +
+// chmod 0600 + rename).
 func readImage(env *Env, f *os.File, abs, shown, mime string, dfi os.FileInfo) Result {
 	if dfi.Size() > readImageMaxRawBytes {
 		return errorf("%s is an image (%s) over the %d MB raw limit; not shown", shown, mime, readImageMaxRawBytes>>20)
 	}
-	w, h, dimsOK := imageStreamDims(f, mime)
+	w, h, dimsOK, memOver := imageStreamDims(f, mime)
 	if !env.SupportsVision {
 		dim := ""
 		if dimsOK {
@@ -245,6 +441,9 @@ func readImage(env *Env, f *os.File, abs, shown, mime string, dfi os.FileInfo) R
 	if dimsOK && int64(w)*int64(h) > readImageMaxPixels {
 		return errorf("%s is %dx%d (%.1f MP) — over the 64 MP image limit; not shown",
 			shown, w, h, float64(w)*float64(h)/1e6)
+	}
+	if dimsOK && memOver {
+		return errorf("%s is %dx%d — decoded image memory exceeds the 256 MB limit; not shown", shown, w, h)
 	}
 	if mime == "image/webp" {
 		// WebP passes through untouched: an unknown header still travels (the
@@ -283,13 +482,16 @@ func readImage(env *Env, f *os.File, abs, shown, mime string, dfi os.FileInfo) R
 		}
 		mime = got
 	}
-	w, h, dimsOK = imageBytesDims(raw, mime)
+	w, h, dimsOK, memOver = imageBytesDims(raw, mime)
 	if !dimsOK && mime != "image/webp" {
 		return errorf("%s is an image (%s) whose header could not be decoded; not shown", shown, mime)
 	}
 	if dimsOK && int64(w)*int64(h) > readImageMaxPixels {
 		return errorf("%s is %dx%d (%.1f MP) — over the 64 MP image limit; not shown",
 			shown, w, h, float64(w)*float64(h)/1e6)
+	}
+	if dimsOK && memOver {
+		return errorf("%s is %dx%d — decoded image memory exceeds the 256 MB limit; not shown", shown, w, h)
 	}
 	if mime == "image/webp" && dimsOK && max(w, h) > readImageWebPMaxDim {
 		return errorf("%s is a WebP image (%dx%d) over the %d px passthrough limit — convert to PNG/JPEG or resize; not shown",
@@ -311,6 +513,27 @@ func readImage(env *Env, f *os.File, abs, shown, mime string, dfi os.FileInfo) R
 		decoded, _, derr := image.Decode(bytes.NewReader(raw))
 		if derr != nil {
 			return errorf("%s is an image (%s) that could not be decoded: %v; not shown", shown, mime, derr)
+		}
+		if decoded.Bounds().Empty() {
+			return errorf("%s is an image (%s) with an empty frame; not shown", shown, mime)
+		}
+		if mime == "image/gif" {
+			// gif.Decode returns frame 0's descriptor rectangle, which may be a
+			// sub-frame of the logical screen (L-9): composite it at its offset
+			// onto a w×h canvas before resizing.
+			if b := decoded.Bounds(); b.Min.X != 0 || b.Min.Y != 0 || b.Dx() != w || b.Dy() != h {
+				canvas := image.NewRGBA(image.Rect(0, 0, w, h))
+				draw.Draw(canvas, decoded.Bounds().Intersect(canvas.Bounds()), decoded, decoded.Bounds().Min, draw.Src)
+				decoded = canvas
+			}
+		}
+		if mime == "image/jpeg" {
+			// Re-encoding drops APP1 EXIF, so apply the Orientation transform to
+			// the pixels first (M-8).
+			if ori := jpegOrientation(raw); ori >= 2 && ori <= 8 {
+				decoded = orientImage(decoded, ori)
+				w, h = decoded.Bounds().Dx(), decoded.Bounds().Dy()
+			}
 		}
 		tw, th := w, h
 		if max(tw, th) > readImageMaxDim {
@@ -336,11 +559,13 @@ func readImage(env *Env, f *os.File, abs, shown, mime string, dfi os.FileInfo) R
 			tw, th = max(1, tw/2), max(1, th/2)
 			isJPEG = true
 		}
-	} else if _, _, derr := image.Decode(bytes.NewReader(raw)); derr != nil {
+	} else if img, _, derr := image.Decode(bytes.NewReader(raw)); derr != nil {
 		// Passthrough (≤ 1568 px, ≤ 3.5 MiB): a valid header is not a valid
 		// body — a truncated or corrupt pixel stream must fail here instead of
 		// attaching an undecodable image that 400s every later request.
 		return errorf("%s is an image (%s) that could not be decoded: %v; not shown", shown, mime, derr)
+	} else if img.Bounds().Empty() {
+		return errorf("%s is an image (%s) with an empty frame; not shown", shown, mime)
 	}
 	sum := sha256.Sum256(outBytes)
 	hexSum := hex.EncodeToString(sum[:])
@@ -441,10 +666,21 @@ func writeImageAtomic(path string, data []byte) error {
 // symlink is never followed or kept) whose bytes equal data — the
 // writeImageAtomic rename-failure idempotent-hit test (L-2).
 func sameImageBlob(path string, data []byte) bool {
-	fi, err := os.Lstat(path)
-	if err != nil || !fi.Mode().IsRegular() || fi.Size() != int64(len(data)) {
+	lfi, err := os.Lstat(path)
+	if err != nil || !lfi.Mode().IsRegular() || lfi.Size() != int64(len(data)) {
 		return false
 	}
-	old, err := os.ReadFile(path)
-	return err == nil && bytes.Equal(old, data)
+	// Open and read without ever following a path swapped after Lstat (L-11):
+	// verify the descriptor is the same regular inode and bound the read.
+	f, err := openRegularFile(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() || !os.SameFile(lfi, fi) || fi.Size() != int64(len(data)) {
+		return false
+	}
+	old, err := io.ReadAll(io.LimitReader(f, int64(len(data))+1))
+	return err == nil && len(old) == len(data) && bytes.Equal(old, data)
 }

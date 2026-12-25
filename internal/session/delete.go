@@ -26,12 +26,22 @@ func Delete(path string) error { return deleteChecked(path, nil) }
 // eligibility read and the lock). Nothing was removed.
 var errDeleteAborted = errors.New("delete aborted: transcript changed under lock")
 
+// errDeleteNotFound reports a checked delete whose transcript was already gone
+// before the lock could be acquired: a caller that relied on removing exactly
+// that file must not report a phantom removal (M-11).
+var errDeleteNotFound = errors.New("delete skipped: transcript not found")
+
 // deleteChecked is Delete with an optional verify hook run while holding the
-// transcript's exclusive lock, before the first side effect. A false result
-// releases the lock and returns errDeleteAborted.
-func deleteChecked(path string, verify func() bool) error {
+// transcript's exclusive lock, before the first side effect. The hook receives
+// the locked descriptor so it can re-verify the file it is about to remove
+// without a pathname re-read (M-11). A false result releases the lock and
+// returns errDeleteAborted.
+func deleteChecked(path string, verify func(f *os.File) bool) error {
 	f, err := os.OpenFile(path, os.O_RDWR, 0)
 	if errors.Is(err, os.ErrNotExist) {
+		if verify != nil {
+			return errDeleteNotFound
+		}
 		// Already gone (a repeated delete, or a crash between the unlink and
 		// the sidecar cleanup): finish the sidecars, then succeed.
 		return deleteSidecars(path)
@@ -46,7 +56,7 @@ func deleteChecked(path string, verify func() bool) error {
 		}
 		return fmt.Errorf("%s: %w", path, err)
 	}
-	if verify != nil && !verify() {
+	if verify != nil && !verify(f) {
 		_ = f.Close()
 		return errDeleteAborted
 	}

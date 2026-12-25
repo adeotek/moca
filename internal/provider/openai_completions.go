@@ -74,7 +74,10 @@ func (a *completionsAdapter) body(req llm.Request) map[string]any {
 					// Chat Completions (and most compatible servers) reject
 					// image_url inside role: "tool"; the image rides the
 					// synthetic user message emitted right after this batch.
-					content += "\n[image attached in the following user message]"
+					if content != "" {
+						content += "\n"
+					}
+					content += "[image attached in the following user message]"
 					images = append(images, imgs...)
 				}
 				msgs = append(msgs, map[string]any{"role": "tool", "tool_call_id": c.ToolResult.CallID, "content": content})

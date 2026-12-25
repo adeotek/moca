@@ -133,12 +133,86 @@ func runMoca(t *testing.T, srv *httptest.Server, work, cfg string) string {
 	return out
 }
 
+// gateKey is the unique sentinel secret value for env:MOCA_T_KEY. Leak
+// checks scan for this value (not the variable name) in stdout, transcripts
+// and state logs (M-12).
+const gateKey = "sk-contextgate-canary-9f3a"
+
+// gateEnvDrop names environment variables the child must not inherit from the
+// host: provider credentials (which would make registry discovery fire live
+// HTTPS requests from built-in-provider legs) and moca overrides that would
+// leak host configuration into the run.
+var gateEnvDrop = map[string]bool{
+	"OPENAI_API_KEY":       true,
+	"OPENROUTER_API_KEY":   true,
+	"ANTHROPIC_API_KEY":    true,
+	"ANTHROPIC_AUTH_TOKEN": true,
+	"GEMINI_API_KEY":       true,
+	"GOOGLE_API_KEY":       true,
+	"MISTRAL_API_KEY":      true,
+	"DEEPSEEK_API_KEY":     true,
+	"XAI_API_KEY":          true,
+	"GROQ_API_KEY":         true,
+	"OPENCODE_API_KEY":     true,
+	"MOCA_CONFIG":          true,
+	"MOCA_MODEL":           true,
+	"MOCA_MODE":            true,
+	"MOCA_LOG":             true,
+	"MOCA_T_KEY":           true,
+	"MOCA_T_BROKEN":        true,
+}
+
+// gateChildEnv builds the isolated child environment: a scrubbed host env
+// plus per-test config/data/state/cache/home directories (M-12).
+func gateChildEnv(cfgDir, dataDir, stateDir, cacheDir, homeDir string) []string {
+	env := make([]string, 0, len(os.Environ())+7)
+	for _, kv := range os.Environ() {
+		name := kv
+		if i := strings.IndexByte(kv, '='); i >= 0 {
+			name = kv[:i]
+		}
+		if gateEnvDrop[strings.ToUpper(name)] {
+			continue
+		}
+		env = append(env, kv)
+	}
+	return append(env,
+		"XDG_CONFIG_HOME="+cfgDir,
+		"XDG_DATA_HOME="+dataDir,
+		"XDG_STATE_HOME="+stateDir,
+		"XDG_CACHE_HOME="+cacheDir,
+		"HOME="+homeDir,
+		"MOCA_T_KEY="+gateKey,
+		"MOCA_T_BROKEN=",
+	)
+}
+
+// scanTreeForSecret fails the test when any regular file under root contains
+// the canary secret.
+func scanTreeForSecret(t *testing.T, label, root, secret string) {
+	t.Helper()
+	_ = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		b, rerr := os.ReadFile(path)
+		if rerr == nil && bytes.Contains(b, []byte(secret)) {
+			t.Errorf("provider key leaked into %s: %s", label, path)
+		}
+		return nil
+	})
+}
+
 // runMocaDirs is runMoca returning the isolated XDG_DATA_HOME so a test can
-// inspect the session transcript.
+// inspect the session transcript. It also isolates HOME/XDG state and fails
+// the test on any canary-key leak into stdout, session files or state logs.
 func runMocaDirs(t *testing.T, srv *httptest.Server, work, cfg string) (out, dataDir string) {
 	t.Helper()
 	cfgDir := t.TempDir()
 	dataDir = t.TempDir()
+	stateDir := t.TempDir()
+	cacheDir := t.TempDir()
+	homeDir := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(cfgDir, "moca"), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -148,17 +222,18 @@ func runMocaDirs(t *testing.T, srv *httptest.Server, work, cfg string) (out, dat
 	}
 	cmd := exec.Command(*mocaBin, "-p", "read the files", "--approve")
 	cmd.Dir = work
-	cmd.Env = append(os.Environ(),
-		"XDG_CONFIG_HOME="+cfgDir,
-		"XDG_DATA_HOME="+dataDir,
-		"MOCA_T_KEY=k",
-		"MOCA_T_BROKEN=",
-	)
+	cmd.Env = gateChildEnv(cfgDir, dataDir, stateDir, cacheDir, homeDir)
 	b, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("moca -p: %v\n%s", err, b)
 	}
-	return string(b), dataDir
+	out = string(b)
+	if strings.Contains(out, gateKey) {
+		t.Fatalf("provider key leaked into run output: %s", out)
+	}
+	scanTreeForSecret(t, "session/state files", dataDir, gateKey)
+	scanTreeForSecret(t, "state logs", stateDir, gateKey)
+	return out, dataDir
 }
 
 func cfgJSON() string {
@@ -230,7 +305,7 @@ func TestContextGate(t *testing.T) {
 	if summaries == 0 {
 		t.Fatal("the compaction trigger must issue at least one summary request")
 	}
-	if strings.Contains(out, "MOCA_T_KEY") {
+	if strings.Contains(out, gateKey) {
 		t.Fatal("the provider key leaked into the run output")
 	}
 }
@@ -281,7 +356,7 @@ func TestContextGateSmallWindow32K(t *testing.T) {
 	if !sawDefault {
 		t.Fatalf("compact profile at 32K must default read to 150 lines; footers seen: %v (bodies %d)", footers, len(p.rec.all()))
 	}
-	if strings.Contains(out, "MOCA_T_KEY") {
+	if strings.Contains(out, gateKey) {
 		t.Fatal("the provider key leaked into the run output")
 	}
 }
@@ -325,7 +400,7 @@ func TestContextGateSoftTarget120K(t *testing.T) {
 	if summaries == 0 {
 		t.Fatal("crossing the 120K soft target must issue a compaction summary")
 	}
-	if strings.Contains(out, "MOCA_T_KEY") {
+	if strings.Contains(out, gateKey) {
 		t.Fatal("the provider key leaked into the run output")
 	}
 }
@@ -410,7 +485,7 @@ func TestContextGateWarmElisionCacheGuard(t *testing.T) {
 	cfg := `{"model":"fake/m","providers":{"fake":{"baseUrl":"SRVURL","protocol":"openai-completions","auth":"api_key","apiKey":"env:MOCA_T_KEY",
 		"models":{"m":{"contextWindow":200000,"maxOutputTokens":4096,"cost":{"input":0.15,"output":0.6,"cacheRead":0.003,"cacheWrite":0}}}}}}`
 	out, dataDir := runMocaDirs(t, srv, work, cfg)
-	if strings.Contains(out, "MOCA_T_KEY") {
+	if strings.Contains(out, gateKey) {
 		t.Fatal("the provider key leaked into the run output")
 	}
 	mu.Lock()
@@ -566,7 +641,7 @@ func TestContextGateThinkingReplayBound(t *testing.T) {
 	cfg := `{"model":"opencode-go/deepseek-v4.1-flash","context":{"progressNudgeAt":0},
 		"providers":{"opencode-go":{"baseUrl":"SRVURL","apiKey":"env:MOCA_T_KEY"}}}`
 	out, dataDir := runMocaDirs(t, srv, work, cfg)
-	if strings.Contains(out, "MOCA_T_KEY") {
+	if strings.Contains(out, gateKey) {
 		t.Fatal("the provider key leaked into the run output")
 	}
 	mu.Lock()
@@ -806,7 +881,7 @@ func TestContextGateReadImageVision(t *testing.T) {
 	cfg := `{"model":"opencode-go/m","context":{"progressNudgeAt":0},
 		"providers":{"opencode-go":{"baseUrl":"SRVURL","apiKey":"env:MOCA_T_KEY"}}}`
 	out, dataDir := runMocaDirs(t, srv, work, cfg)
-	if strings.Contains(out, "MOCA_T_KEY") {
+	if strings.Contains(out, gateKey) {
 		t.Fatal("the provider key leaked into the run output")
 	}
 	if strings.Contains(out, "data:image/png;base64,") {
@@ -816,7 +891,7 @@ func TestContextGateReadImageVision(t *testing.T) {
 	if len(bodies) < 2 {
 		t.Fatalf("requests = %d, want >= 2", len(bodies))
 	}
-	checkBodyCeiling(t, bodies, 200_000)
+	checkBodyCeiling(t, bodies, 65536*80/100)
 	if !strings.Contains(string(bodies[1]), `"role":"tool"`) {
 		t.Fatalf("second request has no tool message: %s", bodies[1])
 	}
