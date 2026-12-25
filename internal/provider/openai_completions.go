@@ -42,6 +42,7 @@ func (a *completionsAdapter) body(req llm.Request) map[string]any {
 	for _, m := range req.Messages {
 		var text, reasoning strings.Builder
 		var calls []map[string]any
+		var images []llm.Image
 		for _, c := range m.Content {
 			switch c.Type {
 			case llm.BlockText:
@@ -68,8 +69,24 @@ func (a *completionsAdapter) body(req llm.Request) map[string]any {
 				calls = append(calls, map[string]any{"id": c.ToolCall.ID, "type": "function",
 					"function": map[string]any{"name": c.ToolCall.Name, "arguments": string(toolInput(c.ToolCall.Input))}})
 			case llm.BlockToolResult:
-				msgs = append(msgs, map[string]any{"role": "tool", "tool_call_id": c.ToolResult.CallID, "content": c.ToolResult.Content})
+				content := c.ToolResult.Content
+				if len(c.ToolResult.Images) > 0 {
+					// Chat Completions (and most compatible servers) reject
+					// image_url inside role: "tool"; the image rides the
+					// synthetic user message emitted right after this batch.
+					content += "\n[image attached in the following user message]"
+					images = append(images, c.ToolResult.Images...)
+				}
+				msgs = append(msgs, map[string]any{"role": "tool", "tool_call_id": c.ToolResult.CallID, "content": content})
 			}
+		}
+		if len(images) > 0 {
+			parts := []map[string]any{{"type": "text", "text": "[images from read tool results above]"}}
+			for _, img := range images {
+				parts = append(parts, map[string]any{"type": "image_url",
+					"image_url": map[string]any{"url": "data:" + img.MediaType + ";base64," + img.Data}})
+			}
+			msgs = append(msgs, map[string]any{"role": "user", "content": parts})
 		}
 		if text.Len() == 0 && calls == nil {
 			continue

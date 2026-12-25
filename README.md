@@ -11,6 +11,7 @@ moca is a coding agent for the terminal, inspired by Claude Code, OpenCode and P
 ![moca: a prompt, a tool call, the approval picker, a diff and a green test run](docs/demo/moca-demo.gif)
 
 - **Eight frozen tools** — `read` · `write` · `edit` · `shell` · `search` · `ls` · `web` (search + fetch) · `mcp`. Stable schemas by design; everything else is a [non-goal](#non-goals-v1-probably-forever).
+- **Vision-aware `read`** — PNG, JPEG, GIF and WebP images are attached to vision-capable models (downscaled to ≤ 1568 px / 3.5 MiB; WebP passes through) and refused cleanly with a factual header on text-only routes.
 - **MCP without prompt bloat** — one lazy ~200-token proxy tool; servers start on first use and their tool lists never enter your prompt.
 - **Skills from other tools, unchanged** — `SKILL.md` skills written for pi, Claude Code or OpenCode load as-is, and every skill you add is invokable from the TUI as `/name` (agent-recorded `auto` notes are listed but never commands).
 - **Web search + fetch built in** — keyless by default, no extra tool or API key needed.
@@ -174,7 +175,7 @@ No API key and no model list: moca asks the server (`/api/tags`, `/api/show`) wh
 
 VS Code (any ACP client extension) and Paseo take the same command line: `moca acp`. Optional flags apply to every session the editor opens: `--model provider/model`, `--effort <level>`, `--mode ask|auto|yolo|plan` (the legacy `default` is accepted as `ask`), `--approve` / `--no-approve`. By default a folder you already answered in moca's TUI trust prompt keeps that answer; any other folder the editor opens is trusted (project rules, AGENTS.md, project skills/prompts and project MCP servers apply).
 
-What you get: streamed replies and thinking, tool calls with diffs, approval prompts, cancel, the permission-mode, model, effort and context-profile pickers, `/remember`, `/fold`, `/compact [--all] [focus]`, and your prompt templates and skills in the `/` menu, session titles, context-usage and compaction info (including target-driven compaction reasons), warnings as notices (where the editor supports them), and session history: reopen, resume, close and delete past moca sessions of the folder. Not supported: images, editor-provided MCP servers (configure them in moca), and TUI-only commands (`/undo`, `/goal`, …).
+What you get: streamed replies and thinking, tool calls with diffs, approval prompts, cancel, the permission-mode, model, effort and context-profile pickers, `/remember`, `/fold`, `/compact [--all] [focus]`, and your prompt templates and skills in the `/` menu, session titles, context-usage and compaction info (including target-driven compaction reasons), warnings as notices (where the editor supports them), and session history: reopen, resume, close and delete past moca sessions of the folder. Not supported: image attachments in editor prompts (tool-read images to vision models still work), editor-provided MCP servers (configure them in moca), and TUI-only commands (`/undo`, `/goal`, …).
 
 ## Debugging / logs
 

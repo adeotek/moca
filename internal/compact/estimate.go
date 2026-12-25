@@ -19,6 +19,38 @@ func TokensAt(chars int, charsPerToken float64) int {
 	return int(float64(chars)/charsPerToken + 0.999)
 }
 
+// ImageTokens prices one attached image at the model's image-token rate:
+// (W*H)/750 clamped to [256, 2048] (Anthropic's formula, closely matching
+// OpenAI high-detail tile pricing), or 1200 when dimensions are unknown (e.g.
+// an unparsed WebP header).
+func ImageTokens(img llm.Image) int {
+	if img.Width > 0 && img.Height > 0 {
+		t := img.Width * img.Height / 750
+		if t < 256 {
+			t = 256
+		}
+		if t > 2048 {
+			t = 2048
+		}
+		return t
+	}
+	return 1200
+}
+
+// ResultChars counts a tool result's content plus image token chars (each
+// image token counts as 4 chars so Tokens/EntryTokens price images at
+// ImageTokens, never as 15 text tokens).
+func ResultChars(r *llm.ToolResult) int {
+	if r == nil {
+		return 0
+	}
+	n := len(r.Content)
+	for _, img := range r.Images {
+		n += ImageTokens(img) * 4
+	}
+	return n
+}
+
 // MessageChars counts the characters of one message's text, thinking text,
 // tool-call name/input and tool-result content.
 func MessageChars(m llm.Message) int {
@@ -29,7 +61,7 @@ func MessageChars(m llm.Message) int {
 			n += len(c.ToolCall.Name) + len(c.ToolCall.Input)
 		}
 		if c.ToolResult != nil {
-			n += len(c.ToolResult.Content)
+			n += ResultChars(c.ToolResult)
 		}
 	}
 	return n
@@ -68,7 +100,7 @@ func MessageCharsOnWire(m llm.Message, replaysThinking bool) int {
 			}
 		case llm.BlockToolResult:
 			if c.ToolResult != nil {
-				n += len(c.ToolResult.Content)
+				n += ResultChars(c.ToolResult)
 			}
 		}
 	}

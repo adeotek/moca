@@ -269,8 +269,10 @@ func messages(entries []Entry, extra func(Entry) []llm.ContentBlock, keepTailThi
 			r := *e.ToolResult
 			if stub, ok := stubs[e.ID]; ok {
 				r.Content = stub
+				r.Images = nil
 			} else if elided[e.ID] {
 				r.Content = ElidedStub
+				r.Images = nil
 			} else if t, ok := trims[e.ID]; ok {
 				r.Content = ApplyTrim(r.Content, t)
 			}

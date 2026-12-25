@@ -59,8 +59,17 @@ func (a *responsesAdapter) body(req llm.Request, oauth bool) map[string]any {
 				input = append(input, map[string]any{"type": "function_call", "call_id": c.ToolCall.ID,
 					"name": c.ToolCall.Name, "arguments": string(toolInput(c.ToolCall.Input))})
 			case llm.BlockToolResult:
+				output := any(c.ToolResult.Content)
+				if len(c.ToolResult.Images) > 0 {
+					parts := []map[string]any{{"type": "input_text", "text": c.ToolResult.Content}}
+					for _, img := range c.ToolResult.Images {
+						parts = append(parts, map[string]any{"type": "input_image",
+							"image_url": "data:" + img.MediaType + ";base64," + img.Data})
+					}
+					output = parts
+				}
 				input = append(input, map[string]any{"type": "function_call_output",
-					"call_id": c.ToolResult.CallID, "output": c.ToolResult.Content})
+					"call_id": c.ToolResult.CallID, "output": output})
 			}
 		}
 	}

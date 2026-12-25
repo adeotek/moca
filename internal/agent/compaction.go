@@ -100,6 +100,7 @@ func (a *Agent) syncToolCaps() {
 	pol := a.Policy()
 	a.opts.Env.MaxResultBytes = pol.MaxToolResultBytes
 	a.opts.Env.ReadDefaultLines = pol.ReadDefaultLines
+	a.opts.Env.SupportsVision = a.model.SupportsVision
 }
 
 // liveEntries returns the transcript entries after the latest compaction's
@@ -171,6 +172,7 @@ func (a *Agent) liveEntries() ([]compact.Entry, compact.Prev) {
 			if isElided {
 				stub := *r
 				stub.Content = session.ElidedStub
+				stub.Images = nil
 				if s, ok := stubs[e.ID]; ok {
 					stub.Content = s
 				}

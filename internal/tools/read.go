@@ -46,11 +46,11 @@ func readRegularPrefix(path string, limit int64) ([]byte, error) {
 }
 
 func (readTool) Spec() llm.ToolSpec {
-	return llm.ToolSpec{Name: "read", Description: "Read a text file. Returns lines as `N|content` plus a " +
+	return llm.ToolSpec{Name: "read", Description: "Read a text file (or a PNG/JPEG/GIF/WebP image on vision models). Returns lines as `N|content` plus a " +
 		"`[lines A-B of TOTAL]` footer. Without limit it returns at most 400 lines; limit allows up to 2000 lines " +
 		"(50K chars). Page with offset/limit, or search for the lines you need, instead of re-reading whole files. " +
 		"Lines longer than 2000 chars are truncated. " +
-		"Binary files are refused. A file must be read before write/edit may change it.",
+		"Non-image binary files are refused. A file must be read before write/edit may change it.",
 		Schema: json.RawMessage(`{"type":"object","properties":{` +
 			`"path":{"type":"string","description":"File path, relative to the workdir or absolute"},` +
 			`"offset":{"type":"integer","minimum":1,"description":"1-based first line (default 1)"},` +
@@ -122,6 +122,9 @@ func (readTool) Run(_ context.Context, env *Env, input json.RawMessage) Result {
 	n, rerr := io.ReadFull(f, head)
 	if rerr != nil && rerr != io.ErrUnexpectedEOF && rerr != io.EOF {
 		return errorf("%v", rerr)
+	}
+	if mime := imageMimeOf(head[:n]); mime != "" {
+		return readImage(env, f, a.Path, mime, dfi, head[:n])
 	}
 	if bytes.IndexByte(head[:n], 0) >= 0 {
 		return errorf("%s is a binary file (%d bytes, %s); not shown", a.Path, dfi.Size(), http.DetectContentType(head[:n]))

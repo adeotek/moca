@@ -18,7 +18,7 @@ fi
 [ -x "$MOCA" ] || { echo "build moca first: make build (looked for $MOCA)"; exit 2; }
 cd "$REPO" && go test -tags contextgate -count=1 -race -v ./test/contextgate -args -moca "$MOCA" 2>&1 | tee "$LOG"
 status=${PIPESTATUS[0]}
-for t in TestContextGate TestContextGateSmallWindow32K TestContextGateSoftTarget120K TestContextGateWarmElisionCacheGuard TestContextGateThinkingReplayBound; do
+for t in TestContextGate TestContextGateSmallWindow32K TestContextGateSoftTarget120K TestContextGateWarmElisionCacheGuard TestContextGateThinkingReplayBound TestContextGateReadImageVision TestContextGateReadImageTextOnly; do
   if ! grep -qE -- "^[[:space:]]*--- PASS: $t( |\$)" "$LOG"; then
     echo "FAIL: no PASS line for $t (see $LOG)" >&2
     exit 1

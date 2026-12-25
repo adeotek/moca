@@ -81,7 +81,7 @@ func entryChars(e compact.Entry) int {
 	case e.Call != nil:
 		return len(e.Call.Name) + len(e.Call.Input)
 	case e.Result != nil:
-		return len(e.Result.Content)
+		return compact.ResultChars(e.Result)
 	}
 	return 0
 }
@@ -204,6 +204,7 @@ type agedCand struct {
 	tokens      int
 	name        string
 	input       json.RawMessage
+	images      []llm.Image
 }
 
 var (
@@ -273,6 +274,24 @@ func lastNonEmptyLine(s string) string {
 		}
 	}
 	return ""
+}
+
+// prunedImageStub is the factual stub for an aged/folded image result: the
+// image bytes need no text spill — the header names the source path and
+// dimensions so the model can re-read when it needs the picture again.
+func prunedImageStub(input json.RawMessage, images []llm.Image) string {
+	path := "?"
+	var in struct {
+		Path string `json:"path"`
+	}
+	if json.Unmarshal(input, &in) == nil && in.Path != "" {
+		path = in.Path
+	}
+	var dims []string
+	for _, img := range images {
+		dims = append(dims, fmt.Sprintf("%dx%d, %s", img.Width, img.Height, img.MediaType))
+	}
+	return fmt.Sprintf("[pruned image: %s (%s) — re-read to view]", path, strings.Join(dims, "; "))
 }
 
 // formatPrunedStub builds the one-line factual replacement for an aged tool
@@ -480,7 +499,7 @@ func agedResults(live []compact.Entry, pol compact.Policy) ([]agedCand, int) {
 			continue
 		}
 		out = append(out, agedCand{id: e.ID, content: e.Result.Content, tokens: compact.EntryTokens(e),
-			name: resultName[i], input: resultInput[i]})
+			name: resultName[i], input: resultInput[i], images: e.Result.Images})
 		saved += max(0, compact.EntryTokens(e)-80) // spill stub headroom
 	}
 	return out, saved
@@ -818,11 +837,16 @@ func (a *Agent) elideSweep(force, cold, warmCache, highPressure bool, ctxTok, la
 	stubs := map[string]string{}
 	spilledAged := 0
 	for _, c := range cands {
-		note, err := tools.Spill(a.opts.Env, "prune", c.content)
-		if err != nil || note == "" {
-			continue
+		var stub string
+		if len(c.images) > 0 {
+			stub = prunedImageStub(c.input, c.images)
+		} else {
+			note, err := tools.Spill(a.opts.Env, "prune", c.content)
+			if err != nil || note == "" {
+				continue
+			}
+			stub = formatPrunedStub(c.name, c.input, c.content, note)
 		}
-		stub := formatPrunedStub(c.name, c.input, c.content, note)
 		stubs[c.id] = stub
 		ids = append(ids, c.id)
 		saved += max(0, c.tokens-compact.Tokens(len(stub)))

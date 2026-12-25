@@ -500,7 +500,7 @@ func (a *Agent) request(choice llm.ToolChoice) llm.Request {
 		Model:       a.model.ID,
 		System:      system,
 		SystemTail:  tail,
-		Messages:    TransformHistory(msgs, a.model.Qualified()),
+		Messages:    a.prepareImages(TransformHistory(msgs, a.model.Qualified())),
 		Tools:       a.opts.Tools.Specs(),
 		ToolChoice:  choice,
 		CacheKey:    a.cacheKey(),
@@ -704,7 +704,7 @@ func (a *Agent) result(call llm.ToolCall, r tools.Result) error {
 // the historic unsynced append.
 func (a *Agent) resultWithJournal(call llm.ToolCall, r tools.Result, j *session.Journal) error {
 	e := session.Entry{Type: session.TypeToolResult,
-		ToolResult: &llm.ToolResult{CallID: call.ID, Content: r.Content, IsError: r.IsError},
+		ToolResult: &llm.ToolResult{CallID: call.ID, Content: r.Content, IsError: r.IsError, Images: r.Images},
 		ReadStamp:  a.resultReadStamp(r)}
 	if j != nil {
 		a.mu.Lock()

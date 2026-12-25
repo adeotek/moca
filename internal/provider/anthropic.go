@@ -85,8 +85,17 @@ func (a *anthropicAdapter) body(req llm.Request) map[string]any {
 			case llm.BlockToolUse:
 				blocks = append(blocks, map[string]any{"type": "tool_use", "id": c.ToolCall.ID, "name": c.ToolCall.Name, "input": toolInput(c.ToolCall.Input)})
 			case llm.BlockToolResult:
+				content := any(c.ToolResult.Content)
+				if len(c.ToolResult.Images) > 0 {
+					parts := []map[string]any{{"type": "text", "text": c.ToolResult.Content}}
+					for _, img := range c.ToolResult.Images {
+						parts = append(parts, map[string]any{"type": "image",
+							"source": map[string]any{"type": "base64", "media_type": img.MediaType, "data": img.Data}})
+					}
+					content = parts
+				}
 				blocks = append(blocks, map[string]any{"type": "tool_result", "tool_use_id": c.ToolResult.CallID,
-					"content": c.ToolResult.Content, "is_error": c.ToolResult.IsError})
+					"content": content, "is_error": c.ToolResult.IsError})
 			}
 		}
 		if len(blocks) == 0 {

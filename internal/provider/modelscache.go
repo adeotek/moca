@@ -38,7 +38,10 @@ const (
 	// v4: Auth added to modelsCacheFile so switching a provider between auth
 	// modes (e.g. openai api_key vs oauth on the same baseUrl) misses the
 	// cache instead of serving the wrong account shape for up to 24 h.
-	modelsCacheVersion = 4
+	// v5: CachedModel gained Vision (image-input capability) so old caches
+	// refetch vision metadata once on upgrade instead of reporting every
+	// model text-only for up to 24 h.
+	modelsCacheVersion = 5
 )
 
 // CachedModel is one provider model, normalized. An empty Protocol means "the
@@ -60,6 +63,7 @@ type CachedModel struct {
 	Reasons   bool     `json:"reasons,omitempty"`
 	Efforts   []string `json:"efforts,omitempty"`
 	Mandatory bool     `json:"mandatory,omitempty"`
+	Vision    bool     `json:"vision,omitempty"`
 }
 
 // modelsCacheFile is one provider's file. Provider repeats the name the file

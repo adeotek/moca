@@ -1,0 +1,256 @@
+package tools
+
+import (
+	"bytes"
+	"encoding/base64"
+	"encoding/binary"
+	"hash/crc32"
+	"image"
+	"image/color"
+	"image/gif"
+	"image/jpeg"
+	"image/png"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func solidImage(w, h int) *image.RGBA {
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			img.SetRGBA(x, y, color.RGBA{uint8(x), uint8(y), 90, 255})
+		}
+	}
+	return img
+}
+
+func encodePNG(t *testing.T, img image.Image) []byte {
+	t.Helper()
+	var b bytes.Buffer
+	if err := png.Encode(&b, img); err != nil {
+		t.Fatal(err)
+	}
+	return b.Bytes()
+}
+
+func encodeJPEG(t *testing.T, img image.Image) []byte {
+	t.Helper()
+	var b bytes.Buffer
+	if err := jpeg.Encode(&b, img, &jpeg.Options{Quality: 85}); err != nil {
+		t.Fatal(err)
+	}
+	return b.Bytes()
+}
+
+func encodeGIF(t *testing.T, img image.Image) []byte {
+	t.Helper()
+	pal := image.NewPaletted(image.Rect(0, 0, img.Bounds().Dx(), img.Bounds().Dy()),
+		color.Palette{color.Black, color.White, color.RGBA{90, 120, 200, 255}})
+	var b bytes.Buffer
+	if err := gif.Encode(&b, pal, nil); err != nil {
+		t.Fatal(err)
+	}
+	return b.Bytes()
+}
+
+// webpVP8X builds a minimal RIFF/VP8X header that declares w×h; the payload is
+// opaque (read passes WebP bytes through without decoding).
+func webpVP8X(w, h int, padTo int) []byte {
+	size := 30
+	if padTo > size {
+		size = padTo
+	}
+	b := make([]byte, size)
+	copy(b[0:4], "RIFF")
+	binary.LittleEndian.PutUint32(b[4:8], uint32(size-8))
+	copy(b[8:12], "WEBP")
+	copy(b[12:16], "VP8X")
+	binary.LittleEndian.PutUint32(b[16:20], 10)
+	put24 := func(dst []byte, v int) {
+		dst[0] = byte(v)
+		dst[1] = byte(v >> 8)
+		dst[2] = byte(v >> 16)
+	}
+	put24(b[24:27], w-1)
+	put24(b[27:30], h-1)
+	return b
+}
+
+// pngHeaderOnly declares w×h in a valid IHDR without pixel data — enough for
+// DecodeConfig to report the dimensions of a decompression bomb.
+func pngHeaderOnly(w, h int) []byte {
+	var b bytes.Buffer
+	b.Write([]byte("\x89PNG\r\n\x1a\n"))
+	ihdr := make([]byte, 13)
+	binary.BigEndian.PutUint32(ihdr[0:4], uint32(w))
+	binary.BigEndian.PutUint32(ihdr[4:8], uint32(h))
+	ihdr[8], ihdr[9] = 8, 2
+	chunk := append([]byte("IHDR"), ihdr...)
+	binary.Write(&b, binary.BigEndian, uint32(13))
+	b.Write(chunk)
+	binary.Write(&b, binary.BigEndian, crc32.ChecksumIEEE(chunk))
+	return b.Bytes()
+}
+
+func TestReadImageVisionAndTextOnly(t *testing.T) {
+	type testCase struct {
+		name     string
+		file     string
+		raw      []byte
+		wantMime string
+		wantW    int
+		wantH    int
+		resized  bool
+	}
+	pngSmall := encodePNG(t, solidImage(10, 10))
+	large := solidImage(2000, 1000)
+	cases := []testCase{
+		{"png passthrough", "small.png", pngSmall, "image/png", 10, 10, false},
+		{"png resize", "large.png", encodePNG(t, large), "image/png", 1568, 784, true},
+		{"jpeg resize", "large.jpg", encodeJPEG(t, large), "image/jpeg", 1568, 784, true},
+		{"gif resize", "large.gif", encodeGIF(t, large), "image/png", 1568, 784, true},
+		{"webp passthrough", "pic.webp", webpVP8X(800, 600, 30), "image/webp", 800, 600, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env, root := testEnv(t)
+			env.SupportsVision = true
+			env.SpillDir = t.TempDir()
+			if err := os.WriteFile(filepath.Join(root, tc.file), tc.raw, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			r := run(t, readTool{}, env, map[string]any{"path": tc.file})
+			if r.IsError {
+				t.Fatalf("read image failed: %s", r.Content)
+			}
+			if len(r.Images) != 1 {
+				t.Fatalf("images = %d, want 1", len(r.Images))
+			}
+			img := r.Images[0]
+			if img.MediaType != tc.wantMime || img.Width != tc.wantW || img.Height != tc.wantH {
+				t.Fatalf("image = %+v, want %s %dx%d", img, tc.wantMime, tc.wantW, tc.wantH)
+			}
+			if img.Bytes <= 0 || img.Bytes > readImageMaxWireBytes || img.SHA256 == "" {
+				t.Fatalf("bytes/sha: %+v", img)
+			}
+			if img.Data != "" || img.Path == "" {
+				t.Fatalf("spilled image must carry Path and empty Data: %+v", img)
+			}
+			fi, err := os.Stat(img.Path)
+			if err != nil {
+				t.Fatalf("spill file: %v", err)
+			}
+			if fi.Mode().Perm() != 0o600 || fi.Size() != int64(img.Bytes) {
+				t.Fatalf("spill file mode=%v size=%d, want 0600/%d", fi.Mode().Perm(), fi.Size(), img.Bytes)
+			}
+			if !strings.Contains(r.Content, "[image: "+tc.file+", ") ||
+				!strings.Contains(r.Content, tc.wantMime) ||
+				!strings.Contains(r.Content, itoa(tc.wantW)+"x"+itoa(tc.wantH)) {
+				t.Fatalf("header = %q", r.Content)
+			}
+			if tc.resized {
+				if !strings.Contains(r.Content, "(resized from 2000x1000)") {
+					t.Fatalf("resize note missing: %q", r.Content)
+				}
+			} else if strings.Contains(r.Content, "resized from") {
+				t.Fatalf("unexpected resize note: %q", r.Content)
+			}
+			if !strings.Contains(r.Summary, "×"+itoa(tc.wantH)) {
+				t.Fatalf("summary = %q", r.Summary)
+			}
+			if env.Reads.Has(filepath.Join(root, tc.file)) {
+				t.Fatal("an image read must not record a text ReadTracker stamp")
+			}
+		})
+	}
+
+	// Hand-built environments without a SpillDir carry inline base64.
+	t.Run("inline base64", func(t *testing.T) {
+		env, root := testEnv(t)
+		env.SupportsVision = true
+		env.SpillDir = ""
+		os.WriteFile(filepath.Join(root, "inline.png"), pngSmall, 0o644)
+		r := run(t, readTool{}, env, map[string]any{"path": "inline.png"})
+		if r.IsError || len(r.Images) != 1 {
+			t.Fatalf("inline image read: %+v", r)
+		}
+		img := r.Images[0]
+		if img.Path != "" || img.Data == "" {
+			t.Fatalf("inline image must carry Data and no Path: %+v", img)
+		}
+		raw, err := base64.StdEncoding.DecodeString(img.Data)
+		if err != nil || len(raw) != img.Bytes || len(raw) != len(pngSmall) {
+			t.Fatalf("inline base64: err=%v len=%d bytes=%d raw=%d", err, len(raw), img.Bytes, len(pngSmall))
+		}
+	})
+
+	// A 64 MP declaration is refused before any pixel decode.
+	t.Run("64MP bomb", func(t *testing.T) {
+		env, root := testEnv(t)
+		env.SupportsVision = true
+		env.SpillDir = t.TempDir()
+		os.WriteFile(filepath.Join(root, "bomb.png"), pngHeaderOnly(9000, 8000), 0o644)
+		r := run(t, readTool{}, env, map[string]any{"path": "bomb.png"})
+		if !r.IsError || !strings.Contains(r.Content, "64 MP") || len(r.Images) != 0 {
+			t.Fatalf("bomb must refuse before decode: %+v", r)
+		}
+	})
+
+	// Oversized WebP is refused cleanly; text-only models refuse any image
+	// preserving the binary diagnostic shape.
+	t.Run("webp over cap", func(t *testing.T) {
+		env, root := testEnv(t)
+		env.SupportsVision = true
+		env.SpillDir = t.TempDir()
+		big := webpVP8X(800, 600, readImageMaxWireBytes+128)
+		os.WriteFile(filepath.Join(root, "big.webp"), big, 0o644)
+		r := run(t, readTool{}, env, map[string]any{"path": "big.webp"})
+		if !r.IsError || !strings.Contains(r.Content, "3.5 MB") || len(r.Images) != 0 {
+			t.Fatalf("oversized webp: %+v", r)
+		}
+	})
+	t.Run("webp unknown header passes through", func(t *testing.T) {
+		env, root := testEnv(t)
+		env.SupportsVision = true
+		env.SpillDir = t.TempDir()
+		// RIFF/WEBP magic with no decodable chunk: passthrough at unknown dims.
+		raw := append([]byte("RIFF\x10\x00\x00\x00WEBP"), make([]byte, 8)...)
+		os.WriteFile(filepath.Join(root, "bare.webp"), raw, 0o644)
+		r := run(t, readTool{}, env, map[string]any{"path": "bare.webp"})
+		if r.IsError || len(r.Images) != 1 || r.Images[0].MediaType != "image/webp" || r.Images[0].Width != 0 {
+			t.Fatalf("bare webp passthrough: %+v", r)
+		}
+		if !strings.Contains(r.Content, ", image/webp,") {
+			t.Fatalf("bare webp header = %q", r.Content)
+		}
+	})
+	t.Run("text-only refusal", func(t *testing.T) {
+		env, root := testEnv(t)
+		env.SupportsVision = false
+		os.WriteFile(filepath.Join(root, "shot.png"), pngSmall, 0o644)
+		r := run(t, readTool{}, env, map[string]any{"path": "shot.png"})
+		if !r.IsError || len(r.Images) != 0 ||
+			!strings.Contains(r.Content, "binary image") ||
+			!strings.Contains(r.Content, "image/png") ||
+			!strings.Contains(r.Content, "does not accept image inputs") ||
+			!strings.Contains(r.Content, "10x10") {
+			t.Fatalf("text-only refusal: %+v", r)
+		}
+	})
+}
+
+func itoa(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var b [20]byte
+	i := len(b)
+	for n > 0 {
+		i--
+		b[i] = byte('0' + n%10)
+		n /= 10
+	}
+	return string(b[i:])
+}

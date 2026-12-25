@@ -222,6 +222,7 @@ func (a *Agent) foldTurns(minSavings, keepLastN int, manual, stripBoundary bool)
 		id, content, name string
 		input             json.RawMessage
 		tokens            int
+		images            []llm.Image
 	}
 	callNames := map[string]struct {
 		name  string
@@ -244,15 +245,15 @@ func (a *Agent) foldTurns(minSavings, keepLastN int, manual, stripBoundary bool)
 			if !inSelected(i) || e.ToolResult == nil {
 				continue
 			}
-			if e.ToolResult.IsError || e.ToolResult.Content == "" {
+			if e.ToolResult.IsError || (e.ToolResult.Content == "" && len(e.ToolResult.Images) == 0) {
 				continue
 			}
 			if elided[e.ID] || stubs[e.ID] != "" || keepEdits[e.ID] {
 				continue
 			}
 			cm := callNames[e.ToolResult.CallID]
-			toks := compact.Tokens(len(e.ToolResult.Content))
-			cands = append(cands, cand{id: e.ID, content: e.ToolResult.Content, name: cm.name, input: cm.input, tokens: toks})
+			toks := compact.EntryTokens(compact.Entry{Kind: compact.KindToolResult, Result: e.ToolResult})
+			cands = append(cands, cand{id: e.ID, content: e.ToolResult.Content, name: cm.name, input: cm.input, tokens: toks, images: e.ToolResult.Images})
 			est += max(0, toks-80)
 		}
 	}
@@ -263,11 +264,16 @@ func (a *Agent) foldTurns(minSavings, keepLastN int, manual, stripBoundary bool)
 	stubMap := map[string]string{}
 	saved := 0
 	for _, c := range cands {
-		note, err := tools.Spill(a.opts.Env, "fold", c.content)
-		if err != nil || note == "" {
-			continue
+		var stub string
+		if len(c.images) > 0 {
+			stub = prunedImageStub(c.input, c.images)
+		} else {
+			note, err := tools.Spill(a.opts.Env, "fold", c.content)
+			if err != nil || note == "" {
+				continue
+			}
+			stub = formatPrunedStub(c.name, c.input, c.content, note)
 		}
-		stub := formatPrunedStub(c.name, c.input, c.content, note)
 		stubMap[c.id] = stub
 		ids = append(ids, c.id)
 		saved += max(0, c.tokens-compact.Tokens(len(stub)))
