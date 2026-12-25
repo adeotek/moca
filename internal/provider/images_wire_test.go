@@ -120,3 +120,85 @@ func TestImageWireCompletionsSyntheticUserMessage(t *testing.T) {
 		t.Fatalf("synthetic user message lacks the text part: %s", got.Messages[2].Content)
 	}
 }
+
+// A user message merging an image tool result with steering text yields one
+// role:user message carrying both the image and the text (no adjacent user
+// messages that strict chat templates reject).
+func TestImageWireCompletionsMergedSteeringText(t *testing.T) {
+	a := &completionsAdapter{m: Model{Protocol: "openai-completions"}}
+	body := a.body(llm.Request{Messages: []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{
+		{Type: llm.BlockToolResult, ToolResult: imageToolResult()},
+		{Type: llm.BlockText, Text: "also check the layout"},
+	}}}})
+	raw, _ := json.Marshal(body)
+	var got struct {
+		Messages []struct {
+			Role    string          `json:"role"`
+			Content json.RawMessage `json:"content"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	var roles []string
+	for _, m := range got.Messages {
+		roles = append(roles, m.Role)
+	}
+	if strings.Join(roles, ",") != "tool,user" {
+		t.Fatalf("roles = %v, want tool,user (no adjacent user): %s", roles, raw)
+	}
+	// Both the synthetic image parts and the steering text live in that one
+	// user message, with the text after the image_url part.
+	uc := string(got.Messages[1].Content)
+	if !strings.Contains(uc, `"type":"image_url"`) || !strings.Contains(uc, `"text":"also check the layout"`) {
+		t.Fatalf("merged user content missing image or steering text: %s", uc)
+	}
+	if strings.Index(uc, `"type":"image_url"`) > strings.Index(uc, `"text":"also check the layout"`) {
+		t.Fatalf("steering text must follow the image part: %s", uc)
+	}
+	if strings.Contains(string(got.Messages[0].Content), "image_url") {
+		t.Fatalf("tool message must stay plain text: %s", got.Messages[0].Content)
+	}
+}
+
+// Unhydrated images (empty Data or MediaType) are skipped on all three
+// adapters, falling back to the plain string tool-result content shape.
+func TestImageWireUnhydratedImagesSkipped(t *testing.T) {
+	bad := []llm.Image{
+		{MediaType: "image/png"}, // no Data
+		{Data: "QUJD"},           // no MediaType
+		{MediaType: "", Data: ""},
+	}
+	tr := &llm.ToolResult{CallID: "call_bad", Content: "[image: shot.png, 2x2, image/png, 80 B]", Images: bad}
+	msgs := []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{{Type: llm.BlockToolResult, ToolResult: tr}}}}
+	rawMsg := `"[image: shot.png, 2x2, image/png, 80 B]"`
+
+	anth := &anthropicAdapter{m: Model{Protocol: "anthropic-messages"}}
+	araw, _ := json.Marshal(anth.body(llm.Request{Messages: msgs, MaxTokens: 100}))
+	if strings.Contains(string(araw), `"type":"image"`) || !strings.Contains(string(araw), `"content":`+rawMsg) {
+		t.Fatalf("anthropic unhydrated images must fall back to string content: %s", araw)
+	}
+
+	resp := &responsesAdapter{m: Model{Protocol: "openai-responses"}}
+	rraw, _ := json.Marshal(resp.body(llm.Request{Messages: msgs}, false))
+	if strings.Contains(string(rraw), `"type":"input_image"`) || !strings.Contains(string(rraw), `"output":`+rawMsg) {
+		t.Fatalf("responses unhydrated images must fall back to string output: %s", rraw)
+	}
+
+	comp := &completionsAdapter{m: Model{Protocol: "openai-completions"}}
+	body := comp.body(llm.Request{Messages: msgs})
+	craw, _ := json.Marshal(body)
+	var cm struct {
+		Messages []map[string]any `json:"messages"`
+	}
+	if err := json.Unmarshal(craw, &cm); err != nil {
+		t.Fatal(err)
+	}
+	if len(cm.Messages) != 1 || cm.Messages[0]["role"] != "tool" {
+		t.Fatalf("completions must emit only the tool message (no synthetic user): %s", craw)
+	}
+	content, _ := cm.Messages[0]["content"].(string)
+	if content != "[image: shot.png, 2x2, image/png, 80 B]" || strings.Contains(content, "image attached") {
+		t.Fatalf("completions tool content = %q, want the plain header without the attachment note", content)
+	}
+}

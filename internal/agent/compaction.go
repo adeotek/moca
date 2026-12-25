@@ -359,7 +359,7 @@ func (a *Agent) projectedCompactionTokens(summary, firstKept string) int {
 		Compaction: &session.Compaction{Summary: summary, FirstKeptEntryID: firstKept}})
 	msgs := session.MessagesRequest(probe, nil, a.model.KeepsTailThinking())
 	return compact.TokensAt(compact.RequestCharsOnWire(a.opts.System, a.opts.Tools.Specs(),
-		TransformHistory(msgs, qual), a.model.ReplaysThinkingOnWire()), cpt)
+		TransformHistory(msgs, qual), a.model.ReplaysThinkingOnWire(), a.model.Protocol == "openai-responses"), cpt)
 }
 
 // applyGoalState copies the session's current goal into st: an active or
@@ -903,7 +903,7 @@ func (a *Agent) historyTokens() int {
 	}
 	chars := 0
 	for _, m := range TransformHistory(msgs, qual) {
-		chars += compact.MessageCharsOnWire(m, a.model.ReplaysThinkingOnWire())
+		chars += compact.MessageCharsOnWire(m, a.model.ReplaysThinkingOnWire(), a.model.Protocol == "openai-responses")
 	}
 	return compact.TokensAt(chars, cpt)
 }

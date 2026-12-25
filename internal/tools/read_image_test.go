@@ -163,6 +163,15 @@ func TestReadImageVisionAndTextOnly(t *testing.T) {
 			if env.Reads.Has(filepath.Join(root, tc.file)) {
 				t.Fatal("an image read must not record a text ReadTracker stamp")
 			}
+			if ents, err := os.ReadDir(env.SpillDir); err != nil || len(ents) == 0 {
+				t.Fatalf("spill dir unreadable/empty: %v", err)
+			} else {
+				for _, de := range ents {
+					if strings.Contains(de.Name(), ".tmp-") {
+						t.Fatalf("atomic spill left a temp file behind: %s", de.Name())
+					}
+				}
+			}
 		})
 	}
 
@@ -253,4 +262,44 @@ func itoa(n int) string {
 		n /= 10
 	}
 	return string(b[i:])
+}
+
+// L-1: a text-only refusal uses the streamed header and file size, never
+// buffering a multi-megabyte image body just to format the error.
+func TestReadImageTextOnlyRefusalAvoidsFullRead(t *testing.T) {
+	env, root := testEnv(t)
+	env.SupportsVision = false
+	raw := append(pngHeaderOnly(1600, 1200), make([]byte, 5<<20)...)
+	if err := os.WriteFile(filepath.Join(root, "huge.png"), raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r := run(t, readTool{}, env, map[string]any{"path": "huge.png"})
+	if !r.IsError || !strings.Contains(r.Content, "binary image") ||
+		!strings.Contains(r.Content, "1600x1200") || !strings.Contains(r.Content, "5.0 MB") {
+		t.Fatalf("text-only huge refusal = %+v", r)
+	}
+	if len(r.Images) != 0 {
+		t.Fatal("text-only refusal must not attach images")
+	}
+}
+
+// writeImageAtomic replaces an existing content-addressed blob cleanly and
+// leaves no temp file behind.
+func TestWriteImageAtomicReplacesAndCleansUp(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "img-test.png")
+	data := []byte("first-bytes")
+	if err := writeImageAtomic(p, data); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeImageAtomic(p, data); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(p)
+	if err != nil || fi.Size() != int64(len(data)) || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("blob = %v, %v", fi, err)
+	}
+	if ents, _ := os.ReadDir(dir); len(ents) != 1 {
+		t.Fatalf("atomic write left temp files: %v", ents)
+	}
 }

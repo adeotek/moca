@@ -351,3 +351,105 @@ func TestImageStaleReReadElidesOlder(t *testing.T) {
 		t.Fatalf("stale saved = %d, want ~%d image tokens", saved, compact.ImageTokens(img))
 	}
 }
+
+func TestImageHydrationRejectsUnsafeSpillsAndInlineOversize(t *testing.T) {
+	hydrate := func(t *testing.T, path, inline string, bytes int) []llm.Message {
+		t.Helper()
+		img := llm.Image{MediaType: "image/png", Path: path, Data: inline, Bytes: bytes, Width: 8, Height: 8}
+		return []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{{
+			Type: llm.BlockToolResult, ToolResult: &llm.ToolResult{
+				CallID: "c1", Content: "[image: shot.png, 8x8, image/png, 1 KB]", Images: []llm.Image{img},
+			},
+		}}}}
+	}
+	setup := func(t *testing.T) *Agent {
+		t.Helper()
+		a, _, _ := startTestWith(t, newScript(t), "", "")
+		a.model.SupportsVision = true
+		a.syncToolCaps()
+		return a
+	}
+
+	t.Run("symlink outside SpillDir", func(t *testing.T) {
+		a := setup(t)
+		spill := t.TempDir()
+		a.opts.Env.SpillDir = spill
+		outside := filepath.Join(t.TempDir(), "outside.png")
+		if err := os.WriteFile(outside, []byte("secret-image-bytes"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		link := filepath.Join(spill, "evil.png")
+		if err := os.Symlink(outside, link); err != nil {
+			t.Skipf("symlink unavailable: %v", err)
+		}
+		msgs := hydrate(t, link, "", 18)
+		out := a.prepareImages(msgs)
+		r := out[0].Content[0].ToolResult
+		if len(r.Images) != 0 {
+			t.Fatalf("symlink escape was hydrated: %+v", r.Images)
+		}
+		if !strings.Contains(r.Content, "[image unavailable: cached copy missing — re-read shot.png]") {
+			t.Fatalf("symlink escape notice = %q", r.Content)
+		}
+	})
+
+	t.Run("oversized spill blob", func(t *testing.T) {
+		a := setup(t)
+		spill := t.TempDir()
+		a.opts.Env.SpillDir = spill
+		p := filepath.Join(spill, "big.png")
+		if err := os.WriteFile(p, make([]byte, maxWireImageBytes+1), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		msgs := hydrate(t, p, "", 0) // Bytes=0: size check must use the file
+		out := a.prepareImages(msgs)
+		r := out[0].Content[0].ToolResult
+		if len(r.Images) != 0 {
+			t.Fatalf("oversized spill blob was hydrated")
+		}
+		if !strings.Contains(r.Content, "[image unavailable: cached copy missing — re-read shot.png]") {
+			t.Fatalf("oversized spill notice = %q", r.Content)
+		}
+	})
+
+	t.Run("inline Data over base64 cap with Bytes=0", func(t *testing.T) {
+		a := setup(t)
+		big := strings.Repeat("A", maxWireImageBase64Len+1)
+		msgs := hydrate(t, "", big, 0)
+		out := a.prepareImages(msgs)
+		r := out[0].Content[0].ToolResult
+		if len(r.Images) != 0 {
+			t.Fatalf("oversized inline Data (Bytes=0) was kept (%d chars)", maxWireImageBase64Len+1)
+		}
+		if !strings.Contains(r.Content, "[image unavailable: cached copy missing — re-read shot.png]") {
+			t.Fatalf("inline oversize notice = %q", r.Content)
+		}
+		// A small inline attachment with Bytes=0 still passes.
+		out = a.prepareImages(hydrate(t, "", "QUJD", 0))
+		if len(out[0].Content[0].ToolResult.Images) != 1 {
+			t.Fatalf("small inline image was dropped: %+v", out[0].Content[0].ToolResult)
+		}
+	})
+}
+
+// L-4: pruneProtected uses the image stub (no text spill) for image results
+// even when SpillDir is unusable.
+func TestPruneProtectedImageStubNeedsNoSpill(t *testing.T) {
+	a, _, _ := startTestWith(t, newScript(t), "", "")
+	appendUser(t, a, "look")
+	img := llm.Image{MediaType: "image/png", Width: 4000, Height: 4000, Bytes: 1024, SHA256: "s"}
+	r := appendImageTurn(t, a, "prune-img", "shot.png", img, "done")
+	blocker := filepath.Join(t.TempDir(), "blocked")
+	if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a.opts.Env.SpillDir = blocker
+	if err := a.pruneProtected(); err != nil {
+		t.Fatal(err)
+	}
+	stubs := session.ElidedStubs(a.entries)
+	stub, ok := stubs[r.ID]
+	if !ok || stub != "[pruned image: shot.png (4000x4000, image/png) — re-read to view]" {
+		t.Fatalf("pruneProtected image stub = %q (ok=%v), want the image stub without a spill", stub, ok)
+	}
+}

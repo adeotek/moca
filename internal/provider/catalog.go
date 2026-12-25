@@ -284,21 +284,27 @@ var catalogQuirks = map[string]quirk{
 
 // familyQuirk covers a vendor whose wire needs something no payload states:
 // DeepSeek's thinking mode requires the assistant's reasoning_content to be
-// passed back on every later turn (moca replays it), on either gateway. It
-// also tolerates omitting older assistants' reasoning_content inside an
-// active tool loop (probed live 2026-12-25 on opencode-go and opencode
-// deepseek-v4.1-flash: omitting or emptying assistant #1's field in a 3-turn
-// single-prompt loop answered HTTP 200 on both), so mid-loop strips are safe.
-func familyQuirk(id string) quirk {
-	if strings.HasPrefix(id, "deepseek-") {
-		return quirk{Replay: true, MidLoopStrip: true}
+// passed back on every later turn (moca replays it), on every provider.
+// Mid-loop omission is enabled ONLY on the two gateways probed live
+// 2026-12-25 (opencode-go and opencode deepseek-v4.1-flash: omitting or
+// emptying assistant #1's field in a 3-turn single-prompt loop answered
+// HTTP 200 on both). api.deepseek.com and strict vLLM/SGLang gateways enforce
+// interleaved reasoning validation and would 400 on omission, so another
+// provider needs its own recorded live probe before opting in here.
+func familyQuirk(providerName, id string) quirk {
+	if !strings.HasPrefix(id, "deepseek-") {
+		return quirk{}
 	}
-	return quirk{}
+	q := quirk{Replay: true}
+	if providerName == "opencode-go" || providerName == "opencode" {
+		q.MidLoopStrip = true
+	}
+	return q
 }
 
 // quirkFor merges the family rule with the id's own entry.
 func quirkFor(providerName, id string) (quirk, bool) {
-	q := familyQuirk(id)
+	q := familyQuirk(providerName, id)
 	own, ok := catalogQuirks[id]
 	if !ok || !own.applies(providerName) {
 		return q, !q.empty()

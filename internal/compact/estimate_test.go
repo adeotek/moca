@@ -57,3 +57,24 @@ func TestEstimateOnWire(t *testing.T) {
 		t.Fatalf("RequestCharsOnWire replaying = %d, want 26", got)
 	}
 }
+
+func TestMessageCharsOnWireResponsesSignature(t *testing.T) {
+	m := llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{
+		{Type: llm.BlockThinking, Text: "summary", Signature: "encrypted-content-payload"},
+		{Type: llm.BlockText, Text: "answer"},
+	}}
+	base := MessageChars(m)
+	if got := MessageCharsOnWire(m, true); got != base {
+		t.Fatalf("includeSignature omitted: got %d, want %d", got, base)
+	}
+	if got, want := MessageCharsOnWire(m, true, true), base+len("encrypted-content-payload"); got != want {
+		t.Fatalf("includeSignature true: got %d, want %d", got, want)
+	}
+	if got := MessageCharsOnWire(m, false, true); got != len("answer") {
+		t.Fatalf("dropping route must ignore signature too: got %d", got)
+	}
+	msgs := []llm.Message{m}
+	if got, want := RequestCharsOnWire("sys", nil, msgs, true, true), 3+base+len("encrypted-content-payload"); got != want {
+		t.Fatalf("RequestCharsOnWire includeSignature = %d, want %d", got, want)
+	}
+}

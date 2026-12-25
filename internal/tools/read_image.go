@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
@@ -92,16 +93,23 @@ func webpDims(b []byte) (int, int, bool) {
 	return 0, 0, false
 }
 
-// imageDims obtains the pixel dimensions without allocating pixel buffers:
-// DecodeConfig for PNG/JPEG/GIF, the small RIFF header parser for WebP.
-func imageDims(raw []byte, mime string) (int, int, bool) {
-	if len(raw) > readImageMaxRawBytes {
+// imageStreamDims obtains the pixel dimensions WITHOUT buffering the file:
+// DecodeConfig reads only the header from the stream for PNG/JPEG/GIF, and a
+// bounded 64 KiB prefix feeds the pure-Go WebP RIFF parser. It leaves the file
+// offset unspecified (callers seek before the real read).
+func imageStreamDims(f *os.File, mime string) (int, int, bool) {
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
 		return 0, 0, false
 	}
 	if mime == "image/webp" {
-		return webpDims(raw)
+		prefix := make([]byte, 64<<10)
+		n, err := io.ReadFull(f, prefix)
+		if err != nil && err != io.ErrUnexpectedEOF && err != io.EOF {
+			return 0, 0, false
+		}
+		return webpDims(prefix[:n])
 	}
-	cfg, _, err := image.DecodeConfig(bytes.NewReader(raw))
+	cfg, _, err := image.DecodeConfig(f)
 	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
 		return 0, 0, false
 	}
@@ -198,13 +206,49 @@ func imageShortMime(mime string) string {
 }
 
 // readImage handles an admitted image file for read: text-only models get a
-// factual refusal preserving the binary-diagnostic shape; vision models get
-// the normalized bytes (resized/re-encoded to the caps, WebP passed through)
-// plus the short text header, with zero extra ReadTracker stamp (images are
-// not text edits).
-func readImage(env *Env, f *os.File, shown, mime string, dfi os.FileInfo, head []byte) Result {
+// factual refusal preserving the binary-diagnostic shape without buffering the
+// file; vision models get the normalized bytes (resized/re-encoded to the
+// caps, WebP passed through) plus the short text header, with zero extra
+// ReadTracker stamp (images are not text edits). Dimensions are parsed from
+// the stream BEFORE the full read (L-1), so a text-only model or a 64 MP
+// decompression bomb is refused before any large allocation; spill blobs are
+// written atomically (temp file + chmod 0600 + rename).
+func readImage(env *Env, f *os.File, shown, mime string, dfi os.FileInfo) Result {
 	if dfi.Size() > readImageMaxRawBytes {
 		return errorf("%s is an image (%s) over the %d MB raw limit; not shown", shown, mime, readImageMaxRawBytes>>20)
+	}
+	w, h, dimsOK := imageStreamDims(f, mime)
+	if !env.SupportsVision {
+		dim := ""
+		if dimsOK {
+			dim = fmt.Sprintf(", %dx%d", w, h)
+		}
+		return errorf("%s is a binary image (%s, %s%s — active model does not accept image inputs); not shown",
+			shown, webSize(int(dfi.Size())), mime, dim)
+	}
+	if !dimsOK && mime != "image/webp" {
+		return errorf("%s is an image (%s) whose header could not be decoded; not shown", shown, mime)
+	}
+	if dimsOK && int64(w)*int64(h) > readImageMaxPixels {
+		return errorf("%s is %dx%d (%.1f MP) — over the 64 MP image limit; not shown",
+			shown, w, h, float64(w)*float64(h)/1e6)
+	}
+	if mime == "image/webp" {
+		// WebP passes through untouched: an unknown header still travels (the
+		// image token estimate falls back to 1200), while an over-cap size or
+		// an over-4096 px parsed edge is refused cleanly before the full read.
+		if dfi.Size() > readImageMaxWireBytes {
+			dims := "(" + webSize(int(dfi.Size())) + ") "
+			if dimsOK {
+				dims = fmt.Sprintf("(%dx%d, %s) ", w, h, webSize(int(dfi.Size())))
+			}
+			return errorf("%s is a WebP image %sover the 3.5 MB limit — convert to PNG/JPEG or resize under 3.5 MB; not shown",
+				shown, dims)
+		}
+		if dimsOK && max(w, h) > readImageWebPMaxDim {
+			return errorf("%s is a WebP image (%dx%d) over the %d px passthrough limit — convert to PNG/JPEG or resize; not shown",
+				shown, w, h, readImageWebPMaxDim)
+		}
 	}
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
 		return errorf("%v", err)
@@ -216,41 +260,18 @@ func readImage(env *Env, f *os.File, shown, mime string, dfi os.FileInfo, head [
 	if len(raw) > readImageMaxRawBytes {
 		return errorf("%s is an image over the %d MB raw limit; not shown", shown, readImageMaxRawBytes>>20)
 	}
-	w, h, dimsOK := imageDims(raw, mime)
-	if !env.SupportsVision {
-		dim := ""
-		if dimsOK {
-			dim = fmt.Sprintf(", %dx%d", w, h)
-		}
-		return errorf("%s is a binary image (%s, %s%s — active model does not accept image inputs); not shown",
-			shown, webSize(len(raw)), mime, dim)
-	}
 	outBytes, outMime, outW, outH := raw, mime, w, h
 	downscaled := false
 	if mime == "image/webp" {
-		// WebP passes through untouched: an unknown header still travels (the
-		// image token estimate falls back to 1200), while an over-cap size or
-		// an over-4096 px parsed edge is refused cleanly.
 		if len(raw) > readImageMaxWireBytes {
-			dims := ""
+			dims := "(" + webSize(len(raw)) + ") "
 			if dimsOK {
 				dims = fmt.Sprintf("(%dx%d, %s) ", w, h, webSize(len(raw)))
-			} else {
-				dims = "(" + webSize(len(raw)) + ") "
 			}
 			return errorf("%s is a WebP image %sover the 3.5 MB limit — convert to PNG/JPEG or resize under 3.5 MB; not shown",
 				shown, dims)
 		}
-		if dimsOK && max(w, h) > readImageWebPMaxDim {
-			return errorf("%s is a WebP image (%dx%d) over the %d px passthrough limit — convert to PNG/JPEG or resize; not shown",
-				shown, w, h, readImageWebPMaxDim)
-		}
 		outW, outH = w, h
-	} else if !dimsOK {
-		return errorf("%s is an image (%s) whose header could not be decoded; not shown", shown, mime)
-	} else if int64(w)*int64(h) > readImageMaxPixels {
-		return errorf("%s is %dx%d (%.1f MP) — over the 64 MP image limit; not shown",
-			shown, w, h, float64(w)*float64(h)/1e6)
 	} else if max(w, h) > readImageMaxDim || len(raw) > readImageMaxWireBytes {
 		decoded, _, derr := image.Decode(bytes.NewReader(raw))
 		if derr != nil {
@@ -289,7 +310,7 @@ func readImage(env *Env, f *os.File, shown, mime string, dfi os.FileInfo, head [
 			return errorf("could not create the spill directory: %v", err)
 		}
 		path := filepath.Join(env.SpillDir, fmt.Sprintf("%simg-%s%s", env.SpillPrefix, hexSum[:16], imageExt(outMime)))
-		if err := os.WriteFile(path, outBytes, 0o600); err != nil {
+		if err := writeImageAtomic(path, outBytes); err != nil {
 			return errorf("could not save the image to the spill directory: %v", err)
 		}
 		img.Path = path
@@ -314,4 +335,48 @@ func readImage(env *Env, f *os.File, shown, mime string, dfi os.FileInfo, head [
 		Summary: summary,
 		Images:  []llm.Image{img},
 	}
+}
+
+// writeImageAtomic writes an image blob via a 0600 temp file in the target
+// directory and a rename, so a crash or concurrent reader never sees a
+// partial blob. The target is content-addressed; if it already exists with
+// the same size (Windows refuses rename onto an existing file), it is kept.
+func writeImageAtomic(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := func() { _ = os.Remove(tmpName) }
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return err
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := os.Rename(tmpName, path); err == nil {
+		return nil
+	}
+	if fi, serr := os.Stat(path); serr == nil && fi.Mode().IsRegular() && fi.Size() == int64(len(data)) {
+		cleanup()
+		return nil
+	}
+	if rerr := os.Remove(path); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+		cleanup()
+		return rerr
+	}
+	if rerr := os.Rename(tmpName, path); rerr != nil {
+		cleanup()
+		return rerr
+	}
+	return nil
 }

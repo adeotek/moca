@@ -262,3 +262,19 @@ func TestInlineShellScriptDetection(t *testing.T) {
 		}
 	}
 }
+
+// L-3: an interpreter word inside an unrelated heredoc/commit message is not
+// an inline script; the AST command head must be the interpreter.
+func TestInlineShellScriptIgnoresUnrelatedHeredoc(t *testing.T) {
+	long := strings.Repeat("x", 220)
+	cmd := "git commit -m \"$(cat <<'EOF'\nfix python parser bug\n" + long + "\nEOF\n)\""
+	if inlineShellScript(cmd) {
+		t.Fatal("git commit with a heredoc mentioning python must not be classified as an inline script")
+	}
+	if !inlineShellScript(`env FOO=1 python3 -c "` + long + `"`) {
+		t.Fatal("env-wrapped python3 -c is an inline script")
+	}
+	if !inlineShellScript(`sudo -u toor bash -c "` + long + `"`) {
+		t.Fatal("sudo-wrapped bash -c is an inline script")
+	}
+}

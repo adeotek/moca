@@ -1506,3 +1506,204 @@ func TestWarmElisionUnpricedAndCompactModels(t *testing.T) {
 		}
 	})
 }
+
+// M-3: invalidated/kept estimates must count thinking as the wire sends it:
+// non-replay routes drop it, a persisted strip boundary hides it, and
+// openai-responses adds its opaque Signature payload.
+func TestElisionInvalidationMatchesWireThinking(t *testing.T) {
+	a, _, _ := startTestWith(t, newScript(t), "", "")
+	live := []compact.Entry{
+		{ID: "u1", Kind: compact.KindUser, Msg: &llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{
+			{Type: llm.BlockText, Text: strings.Repeat("u", 400)},
+		}}},
+		{ID: "a1", Kind: compact.KindAssistant, Msg: &llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{
+			{Type: llm.BlockThinking, Text: strings.Repeat("t", 8000), Signature: "sig"},
+			{Type: llm.BlockText, Text: strings.Repeat("x", 400)},
+		}}},
+	}
+	textOnly := compact.TokensAt(800, 4)
+	if inv, _ := a.elisionInvalidation(live, 0, 0, 0, 4, false, false, nil); inv != textOnly {
+		t.Fatalf("non-replay invalidated = %d, want %d (thinking must not count on a dropping route)", inv, textOnly)
+	}
+	if inv, _ := a.elisionInvalidation(live, 0, 0, 0, 4, true, false, nil); inv != compact.TokensAt(800+8000, 4) {
+		t.Fatalf("replay invalidated = %d, want thinking counted", inv)
+	}
+	if inv, _ := a.elisionInvalidation(live, 0, 0, 0, 4, true, false, map[string]bool{"a1": true}); inv != textOnly {
+		t.Fatalf("stripped invalidated = %d, want %d (already-hidden thinking excluded)", inv, textOnly)
+	}
+	if inv, _ := a.elisionInvalidation(live, 0, 0, 0, 4, true, true, nil); inv != compact.TokensAt(800+8000+3, 4) {
+		t.Fatalf("responses signature invalidated = %d, want Signature counted", inv)
+	}
+}
+
+// M-2: a late stale sweep behind an early unstripped thinking/assistant block
+// must evaluate the warm ROI at the piggybacked boundary's real earliest
+// mutation index, and persist the piggybacked thinking tokens in Tokens.
+func TestPiggybackStripAccountsEarliestMutationAndTokens(t *testing.T) {
+	build := func(t *testing.T, earlyTextChars int) (*Agent, compact.Policy) {
+		t.Helper()
+		a := startReasoning(t, newScript(t))
+		if !a.model.ReplaysThinkingOnWire() || !a.model.MidLoopStripSafe() {
+			t.Fatalf("setup: model %+v must be replay+mid-loop-strip-safe", a.model)
+		}
+		if a.Policy().Name != "balanced" {
+			t.Fatalf("setup: profile %q, want balanced", a.Policy().Name)
+		}
+		appendUser(t, a, "go")
+		if _, err := a.append(session.Entry{Type: session.TypeMessage, Message: &llm.Message{
+			Role: llm.RoleAssistant, Content: []llm.ContentBlock{
+				{Type: llm.BlockThinking, Text: strings.Repeat("t", 80_000), Model: a.model.Qualified()},
+				{Type: llm.BlockText, Text: strings.Repeat("e", earlyTextChars)},
+			}}}); err != nil {
+			t.Fatal(err)
+		}
+		appendToolResult(t, a, "dup", strings.Repeat("r", 160_000), "") // ≈40K tokens, made stale below
+		appendToolResult(t, a, "dup", "ok", "")
+		appendToolResult(t, a, "tail", strings.Repeat("p", 25_000), "") // ≈6.25K tokens kept
+		return a, a.Policy()
+	}
+
+	t.Run("early non-thinking suffix makes ROI fail at real index", func(t *testing.T) {
+		a, pol := build(t, 100_000)
+		live, _ := a.liveEntries()
+		plan := a.planElision(live, pol)
+		ctx := a.ContextTokens()
+		if plan.staleSaved < 30_000 || plan.staleSaved < pol.AgedGateWarmAt(ctx) {
+			t.Fatalf("setup: staleSaved = %d, ctx %d, gate %d", plan.staleSaved, ctx, pol.AgedGateWarmAt(ctx))
+		}
+		// Without the piggybacked boundary (the old evaluation), the late
+		// stale firstIdx passes ROI; opening the suffix at the real early
+		// assistant (which keeps 25K non-thinking chars uncached) must fail.
+		cpt := 4.0
+		replays, includeSig := a.model.ReplaysThinkingOnWire(), a.model.Protocol == "openai-responses"
+		stripped := a.strippedThinkingIDs()
+		_, lateKept := a.elisionInvalidation(live, plan.firstIdx, plan.totalSaved, 0, cpt, replays, includeSig, stripped)
+		if !warmSweepWorthIt(plan.totalSaved, lateKept, warmCacheRatio(a.model, 0), pol.WarmHorizonTurns) {
+			t.Fatalf("setup: late-firstIdx ROI should pass (S=%d K=%d)", plan.totalSaved, lateKept)
+		}
+		a.batchesSinceWarmElide = pol.WarmCooldownBatches
+		fired, err := a.elideSweep(false, false, true, false, ctx, 0, pol, live)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fired || countElisionEntries(a) != 0 {
+			t.Fatalf("a sweep whose real earliest mutation fails ROI must not persist (fired=%v entries=%d)", fired, countElisionEntries(a))
+		}
+	})
+
+	t.Run("piggyback tokens recorded in Elision.Tokens", func(t *testing.T) {
+		a, pol := build(t, 2_000)
+		live, _ := a.liveEntries()
+		plan := a.planElision(live, pol)
+		ctx := a.ContextTokens()
+		a.batchesSinceWarmElide = pol.WarmCooldownBatches
+		fired, err := a.elideSweep(false, false, true, false, ctx, 0, pol, live)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !fired {
+			t.Fatal("setup: the high-yield sweep must fire")
+		}
+		var el *session.Elision
+		for _, e := range a.entries {
+			if e.Type == session.TypeElision && e.Elision != nil {
+				el = e.Elision
+			}
+		}
+		if el == nil || el.StripThinkingBeforeID == "" {
+			t.Fatalf("elision missing piggybacked boundary: %+v", el)
+		}
+		if el.Tokens < plan.staleSaved+10_000 {
+			t.Fatalf("Elision.Tokens = %d, want staleSaved %d + piggybacked thinking (~20K)", el.Tokens, plan.staleSaved)
+		}
+	})
+}
+
+// M-4: when aged spills fail on the warm path, the post-spill achieved saving
+// must still cross the warm gate and ROI; a sub-gate stale-only rewrite must
+// not bust the cache.
+func TestWarmElisionRechecksGateAfterSpillFailure(t *testing.T) {
+	a, _ := foldAgent(t, `"model":"fake/m2"`,
+		`"m2":{"contextWindow":200000,"maxOutputTokens":4096,"cost":{"input":2,"output":10,"cacheRead":0.2,"cacheWrite":2.5}}`)
+	if a.Policy().Name != "balanced" {
+		t.Fatalf("setup: profile %q, want balanced", a.Policy().Name)
+	}
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	a.now = func() time.Time { return now }
+	a.lastTurnAt = now.Add(-time.Minute)
+	appendUser(t, a, "go")
+	appendToolResult(t, a, "dup", strings.Repeat("x", 27_000), "")
+	appendToolResult(t, a, "dup", "ok", "")
+	appendToolResult(t, a, "old", strings.Repeat("o", 160_000), "")
+	for i := 0; i < 4; i++ {
+		appendErrorToolResult(t, a, fmt.Sprintf("tail %d", i), strings.Repeat("t", 5000))
+	}
+	pol := a.Policy()
+	ctx := a.ContextTokens()
+	live, _ := a.liveEntries()
+	plan := a.planElision(live, pol)
+	gate := pol.AgedGateWarmAt(ctx)
+	if plan.staleSaved < pol.ElideMinTokens || plan.staleSaved >= gate {
+		t.Fatalf("setup: staleSaved %d must be between ElideMin %d and warm gate %d", plan.staleSaved, pol.ElideMinTokens, gate)
+	}
+	if plan.totalSaved < gate || !warmSweepWorthIt(plan.totalSaved, plan.keptSuffix, warmCacheRatio(a.model, 0), pol.WarmHorizonTurns) {
+		t.Fatalf("setup: pre-spill plan must pass gate+ROI (S=%d K=%d gate=%d)", plan.totalSaved, plan.keptSuffix, gate)
+	}
+	// A regular file as SpillDir makes tools.Spill fail for every aged candidate.
+	blocker := filepath.Join(t.TempDir(), "blocked")
+	if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a.opts.Env.SpillDir = blocker
+	a.batchesSinceWarmElide = pol.WarmCooldownBatches
+	if err := a.elide(false); err != nil {
+		t.Fatal(err)
+	}
+	if n := countElisionEntries(a); n != 0 {
+		t.Fatalf("spill failure exposed a sub-gate stale-only warm elision: %d entries", n)
+	}
+}
+
+// M-5: stale/aged savings and elisionInvalidation must share the session's
+// calibrated chars/token scale, so an entire-suffix elision reports kept=0
+// instead of mixing chars/4 savings with a cpt=2 suffix estimate.
+func TestElisionInvalidationUsesCalibratedCPT(t *testing.T) {
+	a, _, _ := startTestWith(t, newScript(t), "", "")
+	a.charsPerToken = 2.0
+	call := func(id string) *llm.ToolCall {
+		return &llm.ToolCall{ID: id, Name: "read", Input: json.RawMessage(`{"path":"a.txt"}`)}
+	}
+	live := []compact.Entry{
+		{ID: "u", Kind: compact.KindUser, Msg: &llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{
+			{Type: llm.BlockText, Text: "go"},
+		}}},
+		{ID: "c1", Kind: compact.KindToolUse, Call: call("c1")},
+		{ID: "r1", Kind: compact.KindToolResult, Result: &llm.ToolResult{
+			CallID: "c1", Content: strings.Repeat("a", 8000)}},
+		{ID: "c2", Kind: compact.KindToolUse, Call: call("c2")},
+		{ID: "r2", Kind: compact.KindToolResult, Result: &llm.ToolResult{
+			CallID: "c2", Content: "ok"}},
+	}
+	ids, saved2 := staleResultsAt(live, 2.0)
+	if len(ids) != 1 || ids[0] != "r1" {
+		t.Fatalf("stale ids = %v, want [r1]", ids)
+	}
+	if saved2 < 3800 {
+		t.Fatalf("staleResultsAt(cpt=2) = %d, want ≈3900+ (calibrated, not chars/4 ≈1900)", saved2)
+	}
+	plan := a.planElision(live, a.Policy())
+	if plan.staleSaved != saved2 {
+		t.Fatalf("plan.staleSaved = %d, want staleResultsAt(cpt=2) %d", plan.staleSaved, saved2)
+	}
+	// Elide the whole suffix: saved at cpt 2 covers every suffix char, so
+	// invalidated == saved and keptSuffix == 0.
+	total := 0
+	for _, e := range live {
+		total += entryChars(e, false, false, nil)
+	}
+	savedAll := compact.TokensAt(total, 2.0)
+	inv, kept := a.elisionInvalidation(live, 0, savedAll, 0, 2.0, false, false, nil)
+	if inv != savedAll || kept != 0 {
+		t.Fatalf("whole-suffix invalidation = inv %d kept %d, want %d/0", inv, kept, savedAll)
+	}
+}

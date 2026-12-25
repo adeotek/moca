@@ -279,3 +279,27 @@ func TestThinkingReplayCapabilities(t *testing.T) {
 		t.Fatalf("fallback deepseek rows = %d, want 2", seen)
 	}
 }
+
+// Mid-loop reasoning omission is enabled only on the two gateways live-probed
+// on 2026-12-25; every other deepseek-* provider still replays reasoning but
+// keeps MidLoopStripSafe false (strict providers 400 on omission).
+func TestMidLoopStripScopedToProbedGateways(t *testing.T) {
+	for _, providerName := range []string{"opencode-go", "opencode"} {
+		q, ok := quirkFor(providerName, "deepseek-v4.1-flash")
+		if !ok || !q.Replay || !q.MidLoopStrip {
+			t.Errorf("%s deepseek quirk = %+v (ok=%v), want Replay+MidLoopStrip", providerName, q, ok)
+		}
+	}
+	for _, providerName := range []string{"custom", "api.deepseek.com", "deepseek", "vllm"} {
+		for _, id := range []string{"deepseek-r1", "deepseek-v4.1-flash"} {
+			q, ok := quirkFor(providerName, id)
+			if !ok || !q.Replay || q.MidLoopStrip {
+				t.Errorf("%s/%s quirk = %+v (ok=%v), want Replay only (no MidLoopStrip)", providerName, id, q, ok)
+			}
+			m := applyQuirk(Model{Provider: providerName, ID: id, Protocol: "openai-completions"}, q, true)
+			if !m.ReplaysThinkingOnWire() || m.MidLoopStripSafe() {
+				t.Errorf("%s/%s row = %+v, want replay on wire but not mid-loop-strip-safe", providerName, id, m)
+			}
+		}
+	}
+}

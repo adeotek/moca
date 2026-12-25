@@ -10,6 +10,8 @@ import (
 	"strings"
 
 	"github.com/adeotek/moca/internal/llm"
+
+	"mvdan.cc/sh/v3/syntax"
 )
 
 // isTestPath reports whether p names a test file in any language the
@@ -347,37 +349,99 @@ const (
 
 // inlineShellScript reports a long (>200-char) inline interpreter payload:
 // python/perl/node/ruby/bash -c/-e/--eval or a heredoc.
+// inlineShellScript reports whether a long (>200 chars) shell command runs
+// an interpreter's inline script: the shell AST's command head (after
+// env/time/sudo wrappers) must be an interpreter with a -c/-e/--command/
+// --eval flag, or a heredoc redirection attached to that statement (L-3).
+// A word merely mentioning an interpreter inside an unrelated heredoc/commit
+// message does not count.
 func inlineShellScript(command string) bool {
 	if len(command) <= 200 {
 		return false
 	}
-	lc := strings.ToLower(command)
-	for _, prog := range []string{"python", "python3", "perl", "node", "ruby", "bash", "sh", "pwsh", "powershell"} {
-		for idx := 0; idx < len(lc); {
-			j := strings.Index(lc[idx:], prog)
-			if j < 0 {
-				break
+	f, err := syntax.NewParser().Parse(strings.NewReader(command), "")
+	if err != nil {
+		return false
+	}
+	found := false
+	syntax.Walk(f, func(n syntax.Node) bool {
+		if found {
+			return false
+		}
+		st, ok := n.(*syntax.Stmt)
+		if !ok {
+			return true
+		}
+		call, ok := st.Cmd.(*syntax.CallExpr)
+		if !ok {
+			return true
+		}
+		if callInlineInterpreter(call, st.Redirs) {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+// callInlineInterpreter decides whether one simple command is an inline
+// interpreter invocation, skipping env/time/sudo wrappers and their flags.
+func callInlineInterpreter(call *syntax.CallExpr, redirs []*syntax.Redirect) bool {
+	words := make([]guardWord, len(call.Args))
+	for i, arg := range call.Args {
+		words[i] = guardWordOf(arg)
+	}
+	i := 0
+	for i < len(words) {
+		if !words[i].literal {
+			return false
+		}
+		base := strings.ToLower(filepath.Base(words[i].lit))
+		switch base {
+		case "env":
+			i++
+			for i < len(words) && words[i].literal &&
+				(strings.HasPrefix(words[i].lit, "-") || strings.Contains(words[i].lit, "=")) {
+				i++
 			}
-			j += idx
-			after := j + len(prog)
-			beforeOK := j == 0 || !isShellWordByte(lc[j-1])
-			afterOK := after >= len(lc) || !isShellWordByte(lc[after])
-			if beforeOK && afterOK {
-				rest := strings.TrimLeft(lc[after:], " \t")
-				if strings.HasPrefix(rest, "-c") || strings.HasPrefix(rest, "-e") ||
-					strings.HasPrefix(rest, "--command") || strings.HasPrefix(rest, "--eval") ||
-					strings.Contains(lc, "<<") {
-					return true
+		case "time":
+			i++
+			for i < len(words) && words[i].literal && strings.HasPrefix(words[i].lit, "-") {
+				i++
+			}
+		case "sudo":
+			i++
+			for i < len(words) && words[i].literal && strings.HasPrefix(words[i].lit, "-") {
+				switch words[i].lit {
+				case "-u", "-g", "-C", "-h", "-p", "-t", "-r":
+					i += 2 // option with a value
+				default:
+					i++
 				}
 			}
-			idx = after
+		default:
+			switch base {
+			case "python", "python3", "perl", "node", "ruby", "bash", "sh", "pwsh", "powershell":
+				for _, a := range words[i+1:] {
+					if !a.literal {
+						continue
+					}
+					switch strings.ToLower(a.lit) {
+					case "-c", "-e", "--command", "--eval", "-command":
+						return true
+					}
+				}
+				for _, r := range redirs {
+					if r.Op == syntax.Hdoc || r.Op == syntax.DashHdoc {
+						return true
+					}
+				}
+			}
+			return false
 		}
 	}
 	return false
-}
-
-func isShellWordByte(b byte) bool {
-	return b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b == '_' || b == '-' || b == '.' || b == '/'
 }
 
 // spinHint records the call in the bounded trace and returns the one-shot

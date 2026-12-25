@@ -579,7 +579,7 @@ func (a *Agent) turn(ctx context.Context, choice llm.ToolChoice) (llm.Response, 
 	// The calibration compares against the provider's billed input, so count
 	// only what the route actually sends on the wire: a completions route
 	// without ReplayReasoning drops stored thinking blocks in the adapter.
-	reqChars := compact.RequestCharsOnWire(req.System+req.SystemTail, req.Tools, req.Messages, a.model.ReplaysThinkingOnWire())
+	reqChars := compact.RequestCharsOnWire(req.System+req.SystemTail, req.Tools, req.Messages, a.model.ReplaysThinkingOnWire(), a.model.Protocol == "openai-responses")
 	resp, err := a.adapter.Stream(ctx, req, func(e llm.Event) {
 		switch e.Type {
 		case llm.EventText:

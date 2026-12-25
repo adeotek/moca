@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,8 +14,12 @@ import (
 )
 
 // maxWireImageBytes mirrors tools' 3.5 MiB normalized wire cap: hydration
-// refuses a spill blob that claims or carries more than this.
+// refuses a spill blob that claims or carries more than this. Inline base64
+// data is capped at the exact base64 length of that byte budget (4/3 + pad),
+// regardless of any recorded Bytes field.
 const maxWireImageBytes = 3_670_016
+
+const maxWireImageBase64Len = (maxWireImageBytes + 2) / 3 * 4
 
 // prepareImages makes a request's tool-result images wire-ready for the active
 // model: a text-only model gets every Images slice stripped (the text header
@@ -40,7 +45,7 @@ func (a *Agent) prepareImages(msgs []llm.Message) []llm.Message {
 			dropped := 0
 			for _, img := range r.Images {
 				if img.Data != "" {
-					if img.Bytes > 0 && img.Bytes > maxWireImageBytes {
+					if img.Bytes > maxWireImageBytes || len(img.Data) > maxWireImageBase64Len {
 						dropped++
 						continue
 					}
@@ -71,27 +76,49 @@ func (a *Agent) prepareImages(msgs []llm.Message) []llm.Message {
 }
 
 // loadSpillImage reads and verifies one persisted image blob from the
-// session SpillDir: the path must resolve inside that directory, the byte
-// count must stay within the wire cap (and match Bytes when recorded), and a
-// recorded SHA256 must match the bytes.
+// session SpillDir. Security invariants (review H-1): the path and SpillDir
+// are both symlink-resolved and the resolved target must stay inside the
+// resolved spill directory; the target is stat'ed as a regular file within
+// the 3.5 MiB wire cap BEFORE opening (a symlink to a FIFO/device can never
+// block or exhaust memory); the read itself is LimitReader-bounded; the byte
+// count must match Bytes when recorded, and a recorded SHA256 must match.
 func (a *Agent) loadSpillImage(img llm.Image) ([]byte, bool) {
 	if img.Path == "" || a.opts.Env == nil || a.opts.Env.SpillDir == "" {
-		return nil, false
-	}
-	spill := filepath.Clean(a.opts.Env.SpillDir)
-	clean := filepath.Clean(img.Path)
-	rel, err := filepath.Rel(spill, clean)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
 		return nil, false
 	}
 	if img.Bytes > maxWireImageBytes {
 		return nil, false
 	}
-	raw, err := os.ReadFile(clean)
+	spill, err := filepath.EvalSymlinks(filepath.Clean(a.opts.Env.SpillDir))
+	if err != nil {
+		return nil, false
+	}
+	target, err := filepath.EvalSymlinks(filepath.Clean(img.Path))
+	if err != nil {
+		return nil, false
+	}
+	rel, err := filepath.Rel(spill, target)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return nil, false
+	}
+	fi, err := os.Stat(target)
+	if err != nil || !fi.Mode().IsRegular() || fi.Size() > maxWireImageBytes {
+		return nil, false
+	}
+	f, err := os.Open(target)
+	if err != nil {
+		return nil, false
+	}
+	defer f.Close()
+	fi, err = f.Stat()
+	if err != nil || !fi.Mode().IsRegular() || fi.Size() > maxWireImageBytes {
+		return nil, false
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxWireImageBytes+1))
 	if err != nil || len(raw) > maxWireImageBytes {
 		return nil, false
 	}
-	if img.Bytes > 0 && int64(len(raw)) != int64(img.Bytes) {
+	if img.Bytes > 0 && len(raw) != img.Bytes {
 		return nil, false
 	}
 	if img.SHA256 != "" {

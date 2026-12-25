@@ -83,10 +83,21 @@ func ThinkingChars(m llm.Message) int {
 // MessageCharsOnWire counts a message's characters as the route sends them:
 // like MessageChars, but BlockThinking contributes nothing when the route
 // does not replay stored thinking on the wire (the adapter drops it, so
-// counting it would overstate an unanchored estimate — §14.2).
-func MessageCharsOnWire(m llm.Message, replaysThinking bool) int {
+// counting it would overstate an unanchored estimate — §14.2). When
+// includeSignature is true (openai-responses), an opaque replay payload
+// (encrypted_content, stored in Signature) is added too — it is what the wire
+// carries while Text is only the short summary (L-5).
+func MessageCharsOnWire(m llm.Message, replaysThinking bool, includeSignature ...bool) int {
 	if replaysThinking {
-		return MessageChars(m)
+		n := MessageChars(m)
+		if len(includeSignature) > 0 && includeSignature[0] {
+			for _, c := range m.Content {
+				if c.Type == llm.BlockThinking {
+					n += len(c.Signature)
+				}
+			}
+		}
+		return n
 	}
 	n := 0
 	for _, c := range m.Content {
@@ -119,14 +130,15 @@ func RequestChars(system string, tools []llm.ToolSpec, msgs []llm.Message) int {
 	return n
 }
 
-// RequestCharsOnWire is RequestChars with MessageCharsOnWire per message.
-func RequestCharsOnWire(system string, tools []llm.ToolSpec, msgs []llm.Message, replaysThinking bool) int {
+// RequestCharsOnWire is RequestChars with MessageCharsOnWire per message
+// (includeSignature applies to openai-responses encrypted thinking replay).
+func RequestCharsOnWire(system string, tools []llm.ToolSpec, msgs []llm.Message, replaysThinking bool, includeSignature ...bool) int {
 	n := len(system)
 	for _, t := range tools {
 		n += len(t.Name) + len(t.Description) + len(t.Schema)
 	}
 	for _, m := range msgs {
-		n += MessageCharsOnWire(m, replaysThinking)
+		n += MessageCharsOnWire(m, replaysThinking, includeSignature...)
 	}
 	return n
 }

@@ -57,10 +57,40 @@ func PruneEmpty(sessionsDir string, minAge time.Duration, dryRun bool) ([]Pruned
 		if !zeroTurn(entries[1:]) {
 			continue
 		}
-		if !dryRun {
-			if err := Delete(p); err != nil {
-				if errors.Is(err, ErrInUse) {
-					continue // another moca process holds it open
+		if dryRun {
+			// Dry-run must report what a real run would do: an open/locked
+			// session is skipped, never reported as removable.
+			free, lerr := sessionLockFree(p)
+			if lerr != nil {
+				errs = append(errs, lerr)
+				continue
+			}
+			if !free {
+				continue
+			}
+		} else {
+			changed := false
+			err := deleteChecked(p, func() bool {
+				// Re-check eligibility while holding the transcript lock: a
+				// session that gained a turn or a journal since the first read
+				// must survive (narrows the read-then-delete TOCTOU window).
+				if _, jerr := os.Stat(ChangesetJournalPath(p)); jerr == nil {
+					changed = true
+					return false
+				}
+				ents, rerr := ReadFile(p)
+				if rerr != nil || len(ents) == 0 || ents[0].Type != TypeSession || ents[0].Session == nil || !zeroTurn(ents[1:]) {
+					changed = true
+					return false
+				}
+				return true
+			})
+			if err != nil {
+				if errors.Is(err, ErrInUse) || (changed && errors.Is(err, errDeleteAborted)) {
+					continue // open by another moca process, or changed under the lock
+				}
+				if errors.Is(err, errDeleteAborted) {
+					continue
 				}
 				errs = append(errs, err)
 				continue
@@ -72,13 +102,38 @@ func PruneEmpty(sessionsDir string, minAge time.Duration, dryRun bool) ([]Pruned
 }
 
 // zeroTurn reports whether the entries after the session header carry no
-// conversation or turn state (messages, tool uses/results, compactions).
+// conversation or turn state: a fail-closed allowlist, only the two metadata
+// records a freshly opened session can hold (permission mode, model change).
+// Any other entry type (goal, goal review, snapshot, error, elision, trim, …)
+// preserves the file.
 func zeroTurn(entries []Entry) bool {
 	for _, e := range entries {
 		switch e.Type {
-		case TypeMessage, TypeToolUse, TypeToolResult, TypeCompaction:
+		case TypePermissionMode, TypeModelChange:
+		default:
 			return false
 		}
 	}
 	return true
+}
+
+// sessionLockFree probes whether no live moca process holds the transcript's
+// exclusive writer lock. It takes the same non-blocking lock Delete uses and
+// releases it by closing the descriptor.
+func sessionLockFree(path string) (bool, error) {
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	if err := lockFile(f); err != nil {
+		if errors.Is(err, ErrInUse) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
 }

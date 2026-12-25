@@ -616,15 +616,37 @@ func webHTMLToText(h string) string     { return webHTMLRender(h, false, false) 
 // <main>/<article>); if that loses too much of the page it returns the
 // unstripped render instead so boilerplate heuristics can never eat the body.
 func webHTMLRender(h string, md, stripChrome bool) string {
+	title, cleaned := webHTMLPrepare(h)
 	if !stripChrome {
-		return webHTMLRenderCore(h, md, false)
+		out, _ := webHTMLRenderCore(cleaned, md, false, title)
+		return out
 	}
-	stripped := webHTMLRenderCore(h, md, true)
-	plain := webHTMLRenderCore(h, md, false)
+	stripped, skipped := webHTMLRenderCore(cleaned, md, true, title)
+	if !skipped {
+		// No chrome was dropped: the stripped pass IS the plain render, so
+		// the second full render (and fallback comparison) is unnecessary.
+		return stripped
+	}
+	plain, _ := webHTMLRenderCore(cleaned, md, false, title)
 	if webChromeFallback(stripped, plain) {
 		return plain
 	}
 	return stripped
+}
+
+// webHTMLPrepare extracts the title and strips comments + raw/non-content
+// elements ONCE per fetch (L-2): both the chrome-stripped and fallback plain
+// renders share the result instead of rerunning the comment and ten drop
+// regexes over up to 2 MiB of HTML twice.
+func webHTMLPrepare(h string) (title, cleaned string) {
+	if m := webTitleRe.FindStringSubmatch(h); m != nil {
+		title = webOneLine(html.UnescapeString(m[1]))
+	}
+	cleaned = webCommentRe.ReplaceAllString(h, " ")
+	for _, re := range webDropRes {
+		cleaned = re.ReplaceAllString(cleaned, " ")
+	}
+	return title, cleaned
 }
 
 // webBodyLen measures rendered content without a leading "# title" line.
@@ -664,15 +686,8 @@ func webChromeTag(name string, mainDepth int) bool {
 	return false
 }
 
-func webHTMLRenderCore(h string, md, stripChrome bool) string {
-	title := ""
-	if m := webTitleRe.FindStringSubmatch(h); m != nil {
-		title = webOneLine(html.UnescapeString(m[1]))
-	}
-	h = webCommentRe.ReplaceAllString(h, " ")
-	for _, re := range webDropRes {
-		h = re.ReplaceAllString(h, " ")
-	}
+func webHTMLRenderCore(h string, md, stripChrome bool, title string) (string, bool) {
+	skippedChrome := false
 	var sb strings.Builder
 	pre := 0
 	link := ""
@@ -696,20 +711,28 @@ func webHTMLRenderCore(h string, md, stripChrome bool) string {
 		name, closing, attrs := webParseTag(tag)
 		selfClosing := strings.HasSuffix(strings.TrimSpace(tag), "/>")
 		if skipTag != "" {
-			if name == skipTag {
-				if closing {
-					skipDepth--
-					if skipDepth <= 0 {
-						skipTag, skipDepth = "", 0
+			if closing && name != skipTag && (name == "body" || name == "main" || name == "article") {
+				// An unclosed chrome subtree (malformed HTML) must not swallow
+				// the rest of the document: a mismatched closing main/article/
+				// body ends the skip and is processed normally (mainDepth).
+				skipTag, skipDepth = "", 0
+			} else {
+				if name == skipTag {
+					if closing {
+						skipDepth--
+						if skipDepth <= 0 {
+							skipTag, skipDepth = "", 0
+						}
+					} else if !selfClosing {
+						skipDepth++
 					}
-				} else if !selfClosing {
-					skipDepth++
 				}
+				continue
 			}
-			continue
 		}
 		if stripChrome && !closing && !selfClosing && webChromeTag(name, mainDepth) {
 			skipTag, skipDepth = name, 1
+			skippedChrome = true
 			continue
 		}
 		if name == "main" || name == "article" {
@@ -811,7 +834,7 @@ func webHTMLRenderCore(h string, md, stripChrome bool) string {
 		// The document title is the page's headline; head itself is dropped.
 		out = "# " + title + "\n\n" + out
 	}
-	return out
+	return out, skippedChrome
 }
 
 // webSoftText collapses a text chunk's whitespace but keeps a single

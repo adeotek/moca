@@ -67,6 +67,12 @@ func TestPruneEmptySessions(t *testing.T) {
 		Entry{ID: "3", Type: TypeToolResult, ToolResult: testResult("ok")})
 	withCompaction := writeSessionFile(t, dir, "compact.jsonl", old, sessionHeaderEntry(),
 		Entry{ID: "4", Type: TypeCompaction, Compaction: &Compaction{Summary: "s"}})
+	withGoal := writeSessionFile(t, dir, "goal.jsonl", old, sessionHeaderEntry(),
+		Entry{ID: "5", Type: TypeGoal, Goal: &Goal{ID: "g1", Objective: "ship", Status: GoalActive}})
+	withError := writeSessionFile(t, dir, "err.jsonl", old, sessionHeaderEntry(),
+		Entry{ID: "6", Type: TypeError, Error: &ErrorInfo{Message: "boom"}})
+	withElision := writeSessionFile(t, dir, "elision.jsonl", old, sessionHeaderEntry(),
+		Entry{ID: "7", Type: TypeElision, Elision: &Elision{Tokens: 100}})
 	recent := writeSessionFile(t, dir, "recent.jsonl", time.Now(), sessionHeaderEntry())
 	empty := writeSessionFile(t, dir, "empty.jsonl", old) // no header: never eligible
 	journaled := writeSessionFile(t, dir, "journal.jsonl", old, sessionHeaderEntry())
@@ -82,7 +88,7 @@ func TestPruneEmptySessions(t *testing.T) {
 	if len(out) != 2 {
 		t.Fatalf("dry run eligible = %+v, want zero + meta", out)
 	}
-	for _, p := range []string{zero, zeroWithMeta, withMsg, withTool, withResult, withCompaction, recent, empty, journaled} {
+	for _, p := range []string{zero, zeroWithMeta, withMsg, withTool, withResult, withCompaction, withGoal, withError, withElision, recent, empty, journaled} {
 		if _, err := os.Stat(p); err != nil {
 			t.Fatalf("dry run removed %s", p)
 		}
@@ -100,7 +106,7 @@ func TestPruneEmptySessions(t *testing.T) {
 			t.Fatalf("%s survived prune: %v", p, err)
 		}
 	}
-	for _, p := range []string{withMsg, withTool, withResult, withCompaction, recent, empty, journaled} {
+	for _, p := range []string{withMsg, withTool, withResult, withCompaction, withGoal, withError, withElision, recent, empty, journaled} {
 		if _, err := os.Stat(p); err != nil {
 			t.Fatalf("non-eligible %s was removed", p)
 		}
@@ -114,6 +120,9 @@ func TestPruneEmptySessionsSkipsAnOpenSession(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if outDry, derr := PruneEmpty(dir, 24*time.Hour, true); derr != nil || len(outDry) != 0 {
+		t.Fatalf("dry run must skip an open session: out=%+v err=%v", outDry, derr)
+	}
 	out, err := PruneEmpty(dir, 24*time.Hour, false)
 	if err != nil {
 		t.Fatal(err)
@@ -125,6 +134,9 @@ func TestPruneEmptySessionsSkipsAnOpenSession(t *testing.T) {
 		t.Fatalf("held session file was removed: %v", err)
 	}
 	w.Close()
+	if outDry, derr := PruneEmpty(dir, 24*time.Hour, true); derr != nil || len(outDry) != 1 {
+		t.Fatalf("dry run after close must report the session: out=%+v err=%v", outDry, derr)
+	}
 	out, err = PruneEmpty(dir, 24*time.Hour, false)
 	if err != nil || len(out) != 1 {
 		t.Fatalf("after close: out=%+v err=%v", out, err)

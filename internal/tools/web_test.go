@@ -771,3 +771,23 @@ func TestWebFetchLogRedactsCredentials(t *testing.T) {
 		t.Fatalf("web fetch debug log leaked credentials:\n%s", log.String())
 	}
 }
+
+// L-2: an unclosed chrome element followed by a closing </main>/</article>/
+// </body> must not swallow the rest of a malformed page; and a page with no
+// chrome keeps the single-pass result identical.
+func TestWebHTMLUnclosedChromeRecovers(t *testing.T) {
+	body := strings.Repeat("real article content after the broken nav ", 10)
+	page := `<title>Broken</title><body><nav>menu marker <p>lost</p></main><p>` + body + `</p></body>`
+	got := webHTMLToMarkdown(page)
+	if strings.Contains(got, "menu marker") {
+		t.Fatalf("chrome inside the unclosed nav leaked after </main> recovery: %q", got[:min(len(got), 120)])
+	}
+	if !strings.Contains(got, "real article content after the broken nav") {
+		t.Fatalf("content after mismatched </main> was swallowed: %q", got)
+	}
+	// No chrome tags at all: the single prepared pass renders the same page.
+	plain := `<p>Hello <b>world</b>!</p>`
+	if got := webHTMLToMarkdown(plain); got != "Hello **world**!" {
+		t.Fatalf("no-chrome render changed: %q", got)
+	}
+}
