@@ -193,10 +193,10 @@ func TestKeepaliveSkipsBudgetThinking(t *testing.T) {
 // must not pay a full cache write for an entry the next turn cannot hit.
 func TestKeepaliveSkipsStaleCache(t *testing.T) {
 	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
-	if keepaliveFresh(now, now.Add(-coldCacheTTL)) {
+	if keepaliveFresh(now, now.Add(-anthropicCacheTTL)) {
 		t.Fatal("a request at the TTL boundary is cold")
 	}
-	if !keepaliveFresh(now, now.Add(-coldCacheTTL+time.Second)) {
+	if !keepaliveFresh(now, now.Add(-anthropicCacheTTL+time.Second)) {
 		t.Fatal("a request inside the TTL is warm")
 	}
 	if !keepaliveFresh(now, time.Time{}) {
@@ -445,7 +445,7 @@ func TestKeepaliveWarmRefreshKeepsElideGate(t *testing.T) {
 	if hasElision() {
 		t.Fatal("a warm cache refreshed at 4m must keep the 25K gate at 5m20s")
 	}
-	now = t0.Add(4*time.Minute + coldCacheTTL)
+	now = t0.Add(4*time.Minute + anthropicCacheTTL)
 	if err := a.elide(false); err != nil {
 		t.Fatal(err)
 	}

@@ -19,6 +19,10 @@ type Policy struct {
 	// WarmCooldownBatches is the minimum completed tool batches between
 	// planned warm-cache elision sweeps (0 = no cooldown).
 	WarmCooldownBatches int
+	// WarmHorizonTurns is the expected remaining-turn horizon H a warm sweep
+	// must amortize its cache rebuild over (S·H > K·(R−1)); 0 disables the
+	// cache-amortization ROI gate (compact: small-window headroom dominates).
+	WarmHorizonTurns int
 	// LatestPathLRU bounds how many read paths stay pinned as "latest"
 	// (0 = unbounded, the legacy behavior).
 	LatestPathLRU int
@@ -82,6 +86,7 @@ func ResolvePolicy(configuredProfile string, effectiveWindow int, cacheReadCost 
 			AgedGateWarm:         min(6000, max(1024, effectiveWindow/6)),
 			AgedGateCold:         1,
 			WarmCooldownBatches:  2,
+			WarmHorizonTurns:     0,
 			LatestPathLRU:        3,
 			ShortHalfLifeBatches: 1,
 			MedHalfLifeBatches:   2,
@@ -98,6 +103,7 @@ func ResolvePolicy(configuredProfile string, effectiveWindow int, cacheReadCost 
 			AgedGateWarm:         25_000,
 			AgedGateCold:         16_000,
 			WarmCooldownBatches:  0,
+			WarmHorizonTurns:     10,
 			LatestPathLRU:        0,
 			ShortHalfLifeBatches: 3,
 			MedHalfLifeBatches:   3,
@@ -117,7 +123,8 @@ func ResolvePolicy(configuredProfile string, effectiveWindow int, cacheReadCost 
 			ElideMinTokens:       6000,
 			AgedGateWarm:         16_000,
 			AgedGateCold:         6000,
-			WarmCooldownBatches:  5,
+			WarmCooldownBatches:  8,
+			WarmHorizonTurns:     8,
 			LatestPathLRU:        8,
 			ShortHalfLifeBatches: 2,
 			MedHalfLifeBatches:   3,

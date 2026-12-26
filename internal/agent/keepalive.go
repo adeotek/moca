@@ -13,6 +13,12 @@ import (
 
 const minCacheablePrefix = 1024
 
+// anthropicCacheTTL is Anthropic's ephemeral prompt-cache TTL (5 minutes).
+// Keepalive refreshes only this route, so it is the only TTL it models; the
+// cold-cache elision gate uses coldCacheTTLFor (elision.go), which gives
+// prefix-LRU gateways a longer window.
+const anthropicCacheTTL = 5 * time.Minute
+
 // shouldWarmCache is the cost-bounded keepalive economics: refreshing the
 // cache is only worth it when one warm-up costs less than the cache rewrite it
 // prevents, and the warming spent so far stays inside that saving.
@@ -54,7 +60,7 @@ func keepaliveUnsupported(m provider.Model, req llm.Request) bool {
 // kept warm: the first refresh would pay a full cache write for an entry the
 // next real turn could not read as a hit.
 func keepaliveFresh(now, lastTurn time.Time) bool {
-	return lastTurn.IsZero() || now.Sub(lastTurn) < coldCacheTTL
+	return lastTurn.IsZero() || now.Sub(lastTurn) < anthropicCacheTTL
 }
 
 func (a *Agent) keepaliveWait(d time.Duration) <-chan time.Time {

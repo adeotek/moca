@@ -468,15 +468,34 @@ func (a *Agent) autoCompact(ctx context.Context, o CompactOpts) error {
 
 // foldAndPruneToTarget is the SoftTarget escalation's deterministic step
 // (§3.4): fold completed turns, then force the stale/aged prune, until the
-// estimate drops below the target or nothing more is eligible.
+// estimate drops below the target or nothing more is eligible. A forced
+// elision that would free little headroom AND fails the warm cache-amortization
+// ROI check is skipped: prepareRequest then pays one clean compaction instead
+// of a sawtooth double-bust (elide + compact a few turns later).
 func (a *Agent) foldAndPruneToTarget(pol compact.Policy) {
 	if a.model.HistoryBound() {
 		return
 	}
 	_, _, _ = a.foldTurns(1, 0, false, true)
-	if a.ContextTokens() > pol.SoftTarget {
-		_ = a.elide(true)
+	est := a.ContextTokens()
+	if est <= pol.SoftTarget {
+		return
 	}
+	live, _ := a.liveEntries()
+	plan := a.planElision(live, pol)
+	if plan.totalSaved <= 0 {
+		return
+	}
+	headroom := est-plan.totalSaved <= pol.SoftTarget*80/100
+	if !headroom {
+		a.mu.Lock()
+		lastCache := a.lastCacheTokens
+		a.mu.Unlock()
+		if !warmSweepWorthIt(plan.totalSaved, plan.keptSuffix, warmCacheRatio(a.model, lastCache), pol.WarmHorizonTurns) {
+			return
+		}
+	}
+	_ = a.elide(true)
 }
 
 // fmtTokensShort renders a token count the way the status bar's target

@@ -58,7 +58,7 @@ func TestResolvePolicyCompactAt32K(t *testing.T) {
 		p.MaxToolResultBytes != 16_000 || p.ReadDefaultLines != 150 {
 		t.Fatalf("compact @32K = %+v", p)
 	}
-	if p.AgedGateCold != 1 || p.WarmCooldownBatches != 2 || p.LatestPathLRU != 3 ||
+	if p.AgedGateCold != 1 || p.WarmCooldownBatches != 2 || p.WarmHorizonTurns != 0 || p.LatestPathLRU != 3 ||
 		p.ShortHalfLifeBatches != 1 || p.MedHalfLifeBatches != 2 || p.FoldOldTurnsMode != FoldOlderThanOne {
 		t.Fatalf("compact policy fields = %+v", p)
 	}
@@ -71,7 +71,7 @@ func TestResolvePolicyCompactAt32K(t *testing.T) {
 func TestResolvePolicyBalancedAndFull(t *testing.T) {
 	b := ResolvePolicy("balanced", 1_000_000, 0.03, 20_000, 120_000, 750_000)
 	if b.ProtectTokens != 20_000 || b.ElideMinTokens != 6_000 || b.AgedGateWarm != 16_000 ||
-		b.AgedGateCold != 6_000 || b.WarmCooldownBatches != 5 || b.LatestPathLRU != 8 ||
+		b.AgedGateCold != 6_000 || b.WarmCooldownBatches != 8 || b.WarmHorizonTurns != 8 || b.LatestPathLRU != 8 ||
 		b.ShortHalfLifeBatches != 2 || b.MedHalfLifeBatches != 3 ||
 		b.FoldOldTurnsMode != FoldColdAndGoal || b.MaxToolResultBytes != 0 || b.ReadDefaultLines != 0 {
 		t.Fatalf("balanced = %+v", b)
@@ -84,7 +84,7 @@ func TestResolvePolicyBalancedAndFull(t *testing.T) {
 	}
 	f := ResolvePolicy("full", 1_000_000, 0.03, 20_000, 120_000, 750_000)
 	if f.ProtectTokens != 20_000 || f.ElideMinTokens != 8000 || f.AgedGateWarm != 25_000 ||
-		f.AgedGateCold != 16_000 || f.WarmCooldownBatches != 0 || f.LatestPathLRU != 0 ||
+		f.AgedGateCold != 16_000 || f.WarmCooldownBatches != 0 || f.WarmHorizonTurns != 10 || f.LatestPathLRU != 0 ||
 		f.ShortHalfLifeBatches != 3 || f.MedHalfLifeBatches != 3 || f.FoldOldTurnsMode != FoldManual {
 		t.Fatalf("full = %+v", f)
 	}

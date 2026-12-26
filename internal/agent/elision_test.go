@@ -14,6 +14,7 @@ import (
 	"github.com/adeotek/moca/internal/compact"
 	"github.com/adeotek/moca/internal/config"
 	"github.com/adeotek/moca/internal/llm"
+	"github.com/adeotek/moca/internal/provider"
 	"github.com/adeotek/moca/internal/session"
 	"github.com/adeotek/moca/internal/tools"
 )
@@ -204,6 +205,15 @@ func TestElisionStubsRepeatedReadsInRequests(t *testing.T) {
 	a, work, _ := startTest(t, s, 40)
 	a.opts.Config.Context.Profile = "full" // the 400-line read must fit the 50K cap
 	a.syncToolCaps()
+	// The unified warm gate requires stale savings to cross the aged gate;
+	// advance the clock past the prefix-LRU TTL between calls so this test
+	// exercises the stub rendering on a cold cache.
+	base := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	step := 0
+	a.now = func() time.Time {
+		step++
+		return base.Add(time.Duration(step) * 61 * time.Minute)
+	}
 	writeFile(t, work, "big.txt", strings.Repeat(strings.Repeat("y", 99)+"\n", 400)) // ≈ 10k tokens per read
 	if _, err := a.Run(context.Background(), "read twice"); err != nil {
 		t.Fatal(err)
@@ -694,58 +704,97 @@ func TestLastPriorTurnAt(t *testing.T) {
 	}
 }
 
+// A cold cache lowers the unforced aged gate to AgedGateCold. The TTL is
+// protocol-aware: a write-billed/anthropic route is cold after 5 minutes,
+// while a prefix-LRU gateway (openai-completions with no cache-write price)
+// stays warm for an hour — a 6-minute gap must not bust it.
 func TestColdCachePrunesAtLowerGate(t *testing.T) {
-	a, _, _ := startTestWith(t, newScript(t), "", minWindowModel)
-	// Pin the full profile: this test asserts the legacy gates (25K/25% warm,
-	// 16K cold) that the auto profile no longer applies to a 16K window.
-	a.opts.Config.Context.Profile = "full"
-	a.syncToolCaps()
-	if _, err := a.append(session.Entry{Type: session.TypeMessage, Message: userText("go")}); err != nil {
-		t.Fatal(err)
-	}
-	for i := 0; i < 14; i++ {
-		id := fmt.Sprintf("c%d", i)
-		if _, err := a.append(session.Entry{Type: session.TypeToolUse, ToolUse: &session.ToolUse{
-			MessageID: "m", Call: llm.ToolCall{ID: id, Name: "shell", Input: json.RawMessage(fmt.Sprintf(`{"command":"cmd %d"}`, i))},
-		}}); err != nil {
+	build := func(t *testing.T, cacheWrite float64) *Agent {
+		t.Helper()
+		a, _, _ := startTestWith(t, newScript(t), "", minWindowModel)
+		// Pin the full profile: this test asserts the legacy gates (25K/25%
+		// warm, 16K cold) that the auto profile no longer applies to a 16K window.
+		a.opts.Config.Context.Profile = "full"
+		a.syncToolCaps()
+		a.model.Cost.CacheWrite = cacheWrite
+		if _, err := a.append(session.Entry{Type: session.TypeMessage, Message: userText("go")}); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := a.append(session.Entry{Type: session.TypeToolResult, ToolResult: &llm.ToolResult{
-			CallID: id, Content: strings.Repeat(string(rune('a'+i%26)), 12_000),
-		}}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	live, _ := a.liveEntries()
-	pol := a.Policy()
-	_, agedSaved := agedResults(live, pol)
-	if agedSaved < pol.AgedGateCold || agedSaved >= pol.AgedGateWarmAt(a.ContextTokens()) {
-		t.Fatalf("agedSaved = %d, want between the cold gate %d and the warm gate %d", agedSaved, pol.AgedGateCold, pol.AgedGateWarmAt(a.ContextTokens()))
-	}
-	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
-	a.now = func() time.Time { return now }
-	a.lastTurnAt = now.Add(-1 * time.Minute)
-	if err := a.elide(false); err != nil {
-		t.Fatal(err)
-	}
-	hasElision := func() bool {
-		for _, e := range a.entries {
-			if e.Type == session.TypeElision {
-				return true
+		for i := 0; i < 14; i++ {
+			id := fmt.Sprintf("c%d", i)
+			if _, err := a.append(session.Entry{Type: session.TypeToolUse, ToolUse: &session.ToolUse{
+				MessageID: "m", Call: llm.ToolCall{ID: id, Name: "shell", Input: json.RawMessage(fmt.Sprintf(`{"command":"cmd %d"}`, i))},
+			}}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := a.append(session.Entry{Type: session.TypeToolResult, ToolResult: &llm.ToolResult{
+				CallID: id, Content: strings.Repeat(string(rune('a'+i%26)), 12_000),
+			}}); err != nil {
+				t.Fatal(err)
 			}
 		}
-		return false
+		live, _ := a.liveEntries()
+		pol := a.Policy()
+		_, agedSaved := agedResults(live, pol)
+		if agedSaved < pol.AgedGateCold || agedSaved >= pol.AgedGateWarmAt(a.ContextTokens()) {
+			t.Fatalf("agedSaved = %d, want between the cold gate %d and the warm gate %d", agedSaved, pol.AgedGateCold, pol.AgedGateWarmAt(a.ContextTokens()))
+		}
+		return a
 	}
-	if hasElision() {
-		t.Fatal("a warm cache must keep the normal warm gate")
-	}
-	now = now.Add(5 * time.Minute)
-	if err := a.elide(false); err != nil {
-		t.Fatal(err)
-	}
-	if !hasElision() {
-		t.Fatal("a cold cache (6 min since the last turn) must prune at the policy's cold gate")
-	}
+	hasElision := func(a *Agent) bool { return countElisionEntries(a) > 0 }
+
+	t.Run("prefix-LRU stays warm at 6m and turns cold at 61m", func(t *testing.T) {
+		a := build(t, 0)
+		if ttl := coldCacheTTLFor(a.model); ttl != 60*time.Minute {
+			t.Fatalf("openai-completions CacheWrite==0 TTL = %v, want 60m", ttl)
+		}
+		now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+		a.now = func() time.Time { return now }
+		a.lastTurnAt = now.Add(-1 * time.Minute)
+		if err := a.elide(false); err != nil {
+			t.Fatal(err)
+		}
+		if hasElision(a) {
+			t.Fatal("a warm cache must keep the normal warm gate")
+		}
+		now = now.Add(5 * time.Minute) // 6m since the last turn
+		if err := a.elide(false); err != nil {
+			t.Fatal(err)
+		}
+		if hasElision(a) {
+			t.Fatal("a prefix-LRU gateway stays warm at 6 minutes; the sweep must not fire")
+		}
+		now = now.Add(55 * time.Minute) // 61m since the last turn
+		if err := a.elide(false); err != nil {
+			t.Fatal(err)
+		}
+		if !hasElision(a) {
+			t.Fatal("a cold cache (61 min since the last turn) must prune at the policy's cold gate")
+		}
+	})
+
+	t.Run("write-billed turns cold at 5m", func(t *testing.T) {
+		a := build(t, 0.125)
+		if ttl := coldCacheTTLFor(a.model); ttl != anthropicCacheTTL {
+			t.Fatalf("cache-write-priced TTL = %v, want 5m", ttl)
+		}
+		now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+		a.now = func() time.Time { return now }
+		a.lastTurnAt = now.Add(-1 * time.Minute)
+		if err := a.elide(false); err != nil {
+			t.Fatal(err)
+		}
+		if hasElision(a) {
+			t.Fatal("a warm cache must keep the normal warm gate")
+		}
+		now = now.Add(5 * time.Minute) // 6m since the last turn
+		if err := a.elide(false); err != nil {
+			t.Fatal(err)
+		}
+		if !hasElision(a) {
+			t.Fatal("a write-billed cache is cold at 6 minutes; the sweep must prune")
+		}
+	})
 }
 
 func TestAgedResultsTracksLatestPathAcrossSuffixAndReusedCallIDs(t *testing.T) {
@@ -986,7 +1035,7 @@ func TestWarmGateCountsStaleAndAgedSavings(t *testing.T) {
 	}
 	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
 	a.now = func() time.Time { return now }
-	a.lastTurnAt = now.Add(-10 * time.Minute) // cold cache: AgedGateCold applies
+	a.lastTurnAt = now.Add(-61 * time.Minute) // cold prefix-LRU cache: AgedGateCold applies
 	if err := a.elide(false); err != nil {
 		t.Fatal(err)
 	}
@@ -1107,4 +1156,353 @@ func TestPruneProtectedRefusesHistoryBoundRoute(t *testing.T) {
 			t.Fatalf("prepareRequest on HistoryBound wrote an elision: %+v", e.Elision)
 		}
 	}
+}
+
+// countElisionEntries counts persisted TypeElision entries in the agent's
+// in-memory transcript.
+func countElisionEntries(a *Agent) int {
+	n := 0
+	for _, e := range a.entries {
+		if e.Type == session.TypeElision {
+			n++
+		}
+	}
+	return n
+}
+
+// appendErrorToolResult appends an assistant tool-calling message, its
+// tool_use and an errored shell result. Errors stay live (never stale or
+// aged), so tests use them as protected suffix mass.
+func appendErrorToolResult(t *testing.T, a *Agent, cmd, content string) session.Entry {
+	t.Helper()
+	callID := "call-" + cmd
+	call := llm.ToolCall{ID: callID, Name: "shell", Input: json.RawMessage(fmt.Sprintf(`{"command":%q}`, cmd))}
+	for _, e := range []session.Entry{
+		{Type: session.TypeMessage, Message: &llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{
+			{Type: llm.BlockText, Text: "calling"},
+			{Type: llm.BlockToolUse, ToolCall: &call}}}},
+		{Type: session.TypeToolUse, ToolUse: &session.ToolUse{MessageID: "m", Call: call}},
+		{Type: session.TypeToolResult, ToolResult: &llm.ToolResult{CallID: callID, Content: content, IsError: true}},
+	} {
+		if _, err := a.append(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return a.entries[len(a.entries)-1]
+}
+
+// The cold-cache TTL is protocol-aware (§14.2): Anthropic's ephemeral cache
+// and any write-billed route expire in 5 minutes; prefix-LRU gateways keep a
+// prefix warm for an hour.
+func TestColdCacheTTLByProtocol(t *testing.T) {
+	lru := provider.Model{Protocol: "openai-completions", Cost: config.CostConfig{Input: 0.15, CacheRead: 0.003}}
+	for _, tc := range []struct {
+		name string
+		m    provider.Model
+		want time.Duration
+	}{
+		{"anthropic-messages", provider.Model{Protocol: "anthropic-messages"}, anthropicCacheTTL},
+		{"anthropic-messages write-billed", provider.Model{Protocol: "anthropic-messages", Cost: config.CostConfig{CacheWrite: 2.5}}, anthropicCacheTTL},
+		{"write-billed completions", provider.Model{Protocol: "openai-completions", Cost: config.CostConfig{Input: 0.15, CacheRead: 0.003, CacheWrite: 0.01}}, anthropicCacheTTL},
+		{"prefix-LRU completions", lru, 60 * time.Minute},
+		{"prefix-LRU responses", provider.Model{Protocol: "openai-responses", Cost: config.CostConfig{Input: 0.1, CacheRead: 0.01}}, 60 * time.Minute},
+	} {
+		if got := coldCacheTTLFor(tc.m); got != tc.want {
+			t.Errorf("%s: coldCacheTTLFor = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+	// A prefix-LRU gap is still warm at 10m and cold at 60m; an ephemeral
+	// route is already cold at 5m.
+	if ttl := coldCacheTTLFor(lru); 10*time.Minute >= ttl {
+		t.Fatalf("openai-completions CacheWrite==0 must stay warm at 10m (ttl %v)", ttl)
+	}
+	if ttl := coldCacheTTLFor(lru); 60*time.Minute < ttl {
+		t.Fatalf("openai-completions CacheWrite==0 must turn cold at 60m (ttl %v)", ttl)
+	}
+	if ttl := coldCacheTTLFor(provider.Model{Protocol: "anthropic-messages"}); 5*time.Minute < ttl {
+		t.Fatalf("anthropic-messages must turn cold at 5m (ttl %v)", ttl)
+	}
+}
+
+// The stale-only warm bypass is closed: a low-yield stale batch behind a warm
+// cached suffix must not rewrite the prefix while below 85% of SoftTarget.
+func TestWarmElisionBlocksLowYieldStaleBypass(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		cost      string
+		wantRatio float64
+	}{
+		{"R12.5", `"cost":{"input":2,"output":10,"cacheRead":0.2,"cacheWrite":2.5}`, 12.5},
+		{"R50", `"cost":{"input":1,"output":3,"cacheRead":0.1,"cacheWrite":5}`, 20},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, _ := foldAgent(t, `"model":"fake/m2"`,
+				`"m2":{"contextWindow":200000,"maxOutputTokens":4096,`+tc.cost+`}`)
+			if a.Policy().Name != "balanced" {
+				t.Fatalf("setup: profile %q, want balanced", a.Policy().Name)
+			}
+			now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+			a.now = func() time.Time { return now }
+			a.lastTurnAt = now.Add(-time.Minute)
+			appendUser(t, a, "go")
+			diff := strings.Repeat("x", 34_400) // ≈8.6K tokens
+			appendToolResult(t, a, "step one", diff, "")
+			appendToolResult(t, a, "step one", diff, "")
+			appendToolResult(t, a, "recent output", strings.Repeat("y", 120_000), "")
+			a.lastCacheTokens = 289_792 // the warm cache spans the whole suffix
+			ctx := a.ContextTokens()
+			pol := a.Policy()
+			if ctx >= pol.SoftTarget*85/100 {
+				t.Fatalf("setup: ctx %d must stay below 85%% of SoftTarget %d", ctx, pol.SoftTarget)
+			}
+			live, _ := a.liveEntries()
+			plan := a.planElision(live, pol)
+			if plan.staleSaved < 6500 || plan.staleSaved > 8600 {
+				t.Fatalf("setup: staleSaved = %d, want 6500..8600", plan.staleSaved)
+			}
+			if plan.keptSuffix < 6000 {
+				t.Fatalf("setup: keptSuffix = %d, want a large surviving suffix", plan.keptSuffix)
+			}
+			if r := warmCacheRatio(a.model, a.lastCacheTokens); r != tc.wantRatio {
+				t.Fatalf("warmCacheRatio = %v, want %v", r, tc.wantRatio)
+			}
+			if warmSweepWorthIt(plan.totalSaved, plan.keptSuffix, tc.wantRatio, pol.WarmHorizonTurns) {
+				t.Fatalf("setup: low-yield sweep must fail ROI (S=%d K=%d R=%v H=%d)",
+					plan.totalSaved, plan.keptSuffix, tc.wantRatio, pol.WarmHorizonTurns)
+			}
+			a.batchesSinceWarmElide = pol.WarmCooldownBatches
+			if err := a.elide(false); err != nil {
+				t.Fatal(err)
+			}
+			if n := countElisionEntries(a); n != 0 {
+				t.Fatalf("a low-yield stale batch behind a warm cache must not elide: %d elision entries", n)
+			}
+		})
+	}
+}
+
+// Reproduces the mailman__AgALbDf profile: an aged sweep saves ~18.9K behind a
+// surviving suffix of ~41.35K at R = 50 (clamped 20), so S·H (18.9K·8) loses to
+// K·(R−1) (41.35K·19). Blocked while warm, fires when cold or forced.
+func TestWarmElisionBlocksNetNegativeAgedSweep(t *testing.T) {
+	build := func(t *testing.T) (*Agent, time.Time) {
+		t.Helper()
+		a, _ := foldAgent(t, `"model":"fake/m2"`,
+			`"m2":{"contextWindow":200000,"maxOutputTokens":4096,"cost":{"input":1,"output":3,"cacheRead":0.1,"cacheWrite":5}}`)
+		if a.Policy().Name != "balanced" {
+			t.Fatalf("setup: profile %q, want balanced", a.Policy().Name)
+		}
+		now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+		a.now = func() time.Time { return now }
+		a.lastTurnAt = now.Add(-time.Minute)
+		appendUser(t, a, "go")
+		appendToolResult(t, a, "old", strings.Repeat("o", 75_520), "") // ≈18.9K tokens
+		for i := 0; i < 4; i++ {
+			appendErrorToolResult(t, a, fmt.Sprintf("err %d", i), strings.Repeat("e", 41_350)) // 41.35K tokens total
+		}
+		return a, now
+	}
+	oldID := func(a *Agent) string {
+		for _, e := range a.entries {
+			if e.Type == session.TypeToolResult && e.ToolResult != nil && strings.HasPrefix(e.ToolResult.Content, "oo") {
+				return e.ID
+			}
+		}
+		t.Fatal("setup: old result missing")
+		return ""
+	}
+	checkPlan := func(t *testing.T, a *Agent) {
+		t.Helper()
+		ctx := a.ContextTokens()
+		pol := a.Policy()
+		if ctx >= pol.SoftTarget*85/100 {
+			t.Fatalf("setup: ctx %d must stay below 85%% of SoftTarget %d", ctx, pol.SoftTarget)
+		}
+		live, _ := a.liveEntries()
+		plan := a.planElision(live, pol)
+		if plan.agedSaved < 18_000 || plan.agedSaved > 19_500 {
+			t.Fatalf("setup: agedSaved = %d, want ≈18.9K", plan.agedSaved)
+		}
+		if plan.keptSuffix < 35_000 || plan.keptSuffix > 46_000 {
+			t.Fatalf("setup: keptSuffix = %d, want ≈41.35K", plan.keptSuffix)
+		}
+		if plan.totalSaved < pol.AgedGateWarmAt(ctx) {
+			t.Fatalf("setup: totalSaved %d must cross the warm gate %d to exercise ROI", plan.totalSaved, pol.AgedGateWarmAt(ctx))
+		}
+		r := warmCacheRatio(a.model, 0)
+		if r != 20 {
+			t.Fatalf("warmCacheRatio = %v, want the 20 clamp", r)
+		}
+		if warmSweepWorthIt(plan.totalSaved, plan.keptSuffix, r, pol.WarmHorizonTurns) {
+			t.Fatalf("setup: net-negative sweep must fail ROI (S=%d K=%d R=%v)", plan.totalSaved, plan.keptSuffix, r)
+		}
+	}
+
+	t.Run("warm is blocked", func(t *testing.T) {
+		a, _ := build(t)
+		checkPlan(t, a)
+		a.batchesSinceWarmElide = a.Policy().WarmCooldownBatches
+		if err := a.elide(false); err != nil {
+			t.Fatal(err)
+		}
+		if n := countElisionEntries(a); n != 0 {
+			t.Fatalf("a warm net-negative aged sweep must not elide: %d entries", n)
+		}
+	})
+	t.Run("cold fires", func(t *testing.T) {
+		a, now := build(t)
+		a.lastTurnAt = now.Add(-6 * time.Minute) // write-billed TTL is 5m
+		if err := a.elide(false); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := session.ElidedStubs(a.entries)[oldID(a)]; !ok {
+			t.Fatal("a cold cache must prune the aged result at the cold gate")
+		}
+	})
+	t.Run("forced fires", func(t *testing.T) {
+		a, _ := build(t)
+		if err := a.elide(true); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := session.ElidedStubs(a.entries)[oldID(a)]; !ok {
+			t.Fatal("a forced elision must prune the aged result")
+		}
+	})
+}
+
+// A high-yield warm sweep repays its rebuild and passes the ROI gate; at high
+// pressure (≥85% SoftTarget) the ROI gate is bypassed so a nearly-full window
+// can still avoid a compaction summary.
+func TestWarmElisionAllowsHighYieldOrHighPressureSweep(t *testing.T) {
+	const model = `"m2":{"contextWindow":200000,"maxOutputTokens":4096,"cost":{"input":2,"output":10,"cacheRead":0.2,"cacheWrite":2.5}}`
+	t.Run("high yield passes warm", func(t *testing.T) {
+		a, _ := foldAgent(t, `"model":"fake/m2"`, model)
+		now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+		a.now = func() time.Time { return now }
+		a.lastTurnAt = now.Add(-time.Minute)
+		appendUser(t, a, "go")
+		old := appendToolResult(t, a, "big old", strings.Repeat("o", 160_000), "") // ≈40K tokens
+		for i := 0; i < 4; i++ {
+			appendErrorToolResult(t, a, fmt.Sprintf("tail %d", i), strings.Repeat("t", 10_000)) // ≈10K tokens kept
+		}
+		pol := a.Policy()
+		ctx := a.ContextTokens()
+		if ctx >= pol.SoftTarget*85/100 {
+			t.Fatalf("setup: ctx %d must stay below 85%% of SoftTarget %d", ctx, pol.SoftTarget)
+		}
+		live, _ := a.liveEntries()
+		plan := a.planElision(live, pol)
+		if plan.totalSaved < 39_000 || plan.keptSuffix > 14_000 {
+			t.Fatalf("setup: S=%d K=%d, want ≈40K/10K", plan.totalSaved, plan.keptSuffix)
+		}
+		r := warmCacheRatio(a.model, 0)
+		if !warmSweepWorthIt(plan.totalSaved, plan.keptSuffix, r, pol.WarmHorizonTurns) {
+			t.Fatalf("setup: high-yield sweep must pass ROI (S=%d K=%d R=%v)", plan.totalSaved, plan.keptSuffix, r)
+		}
+		a.batchesSinceWarmElide = pol.WarmCooldownBatches
+		if err := a.elide(false); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := session.ElidedStubs(a.entries)[old.ID]; !ok {
+			t.Fatal("a high-yield warm sweep must elide the aged result")
+		}
+	})
+	t.Run("high pressure bypasses ROI", func(t *testing.T) {
+		a, _ := foldAgent(t, `"model":"fake/m2"`, model)
+		now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+		a.now = func() time.Time { return now }
+		a.lastTurnAt = now.Add(-time.Minute)
+		appendUser(t, a, "go "+strings.Repeat("p", 80_000))                        // pushes ctx over 85% SoftTarget
+		old := appendToolResult(t, a, "big old", strings.Repeat("o", 120_000), "") // ≈30K tokens
+		for i := 0; i < 4; i++ {
+			appendErrorToolResult(t, a, fmt.Sprintf("tail %d", i), strings.Repeat("t", 50_000)) // ≈50K tokens kept
+		}
+		pol := a.Policy()
+		ctx := a.ContextTokens()
+		if ctx < pol.SoftTarget*85/100 {
+			t.Fatalf("setup: ctx %d must reach 85%% of SoftTarget %d", ctx, pol.SoftTarget)
+		}
+		live, _ := a.liveEntries()
+		plan := a.planElision(live, pol)
+		if plan.totalSaved < pol.AgedGateWarmAt(ctx) {
+			t.Fatalf("setup: totalSaved %d must cross the warm gate %d", plan.totalSaved, pol.AgedGateWarmAt(ctx))
+		}
+		if warmSweepWorthIt(plan.totalSaved, plan.keptSuffix, warmCacheRatio(a.model, 0), pol.WarmHorizonTurns) {
+			t.Fatalf("setup: low-yield sweep must fail ROI (S=%d K=%d)", plan.totalSaved, plan.keptSuffix)
+		}
+		a.batchesSinceWarmElide = pol.WarmCooldownBatches
+		if err := a.elide(false); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := session.ElidedStubs(a.entries)[old.ID]; !ok {
+			t.Fatal("high pressure must bypass the ROI gate and elide")
+		}
+	})
+}
+
+// Profile-specific warm economics: the compact profile disables the ROI gate
+// (WarmHorizonTurns 0) and prunes below the compaction trigger; an unpriced
+// balanced route uses R = 4 (confirmed cache) or R = 2 (no cache telemetry).
+func TestWarmElisionUnpricedAndCompactModels(t *testing.T) {
+	t.Run("compact bypasses ROI and prunes below trigger", func(t *testing.T) {
+		a, _, _ := startTestWith(t, newScript(t), `"model":"fake/m2"`, `"m2":{"contextWindow":32768,"maxOutputTokens":4096}`)
+		pol := a.Policy()
+		if pol.Name != "compact" {
+			t.Fatalf("setup: profile %q, want compact", pol.Name)
+		}
+		if pol.WarmHorizonTurns != 0 || !warmSweepWorthIt(1, 1_000_000, 20, pol.WarmHorizonTurns) {
+			t.Fatalf("compact must disable the ROI gate (horizon %d)", pol.WarmHorizonTurns)
+		}
+		now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+		a.now = func() time.Time { return now }
+		a.lastTurnAt = now.Add(-time.Minute)
+		appendUser(t, a, "go")
+		var olds []session.Entry
+		for i := 0; i < 3; i++ {
+			olds = append(olds, appendToolResult(t, a, fmt.Sprintf("old %d", i), strings.Repeat("o", 10_000), ""))
+		}
+		for i := 0; i < 2; i++ {
+			appendErrorToolResult(t, a, fmt.Sprintf("tail %d", i), strings.Repeat("t", 10_000))
+		}
+		est := a.ContextTokens()
+		if trig := a.Budget().Trigger(); est >= trig {
+			t.Fatalf("setup: est %d must stay below the %d trigger", est, trig)
+		}
+		live, _ := a.liveEntries()
+		plan := a.planElision(live, pol)
+		if plan.totalSaved < pol.AgedGateWarmAt(est) {
+			t.Fatalf("setup: totalSaved %d must cross the warm gate %d", plan.totalSaved, pol.AgedGateWarmAt(est))
+		}
+		a.batchesSinceWarmElide = pol.WarmCooldownBatches
+		if err := a.elide(false); err != nil {
+			t.Fatal(err)
+		}
+		stubs := session.ElidedStubs(a.entries)
+		if len(stubs) == 0 {
+			t.Fatalf("compact profile must prune below the trigger (est %d < trigger %d)", est, a.Budget().Trigger())
+		}
+		for _, e := range olds {
+			if _, ok := stubs[e.ID]; !ok {
+				t.Fatalf("old result %s missing from stubs", e.ID)
+			}
+		}
+	})
+	t.Run("unpriced balanced ratios", func(t *testing.T) {
+		a, _, _ := startTestWith(t, newScript(t), `"model":"fake/m2"`, `"m2":{"contextWindow":200000,"maxOutputTokens":4096}`)
+		if a.Policy().Name != "balanced" {
+			t.Fatalf("setup: profile %q, want balanced", a.Policy().Name)
+		}
+		if r := warmCacheRatio(a.model, 0); r != 2.0 {
+			t.Fatalf("unpriced without cache telemetry: warmCacheRatio = %v, want 2.0", r)
+		}
+		if r := warmCacheRatio(a.model, 5000); r != 4.0 {
+			t.Fatalf("unpriced with confirmed cache: warmCacheRatio = %v, want 4.0", r)
+		}
+		if warmSweepWorthIt(10_000, 30_000, 4.0, 8) {
+			t.Fatal("R=4 must block a 10K/30K sweep (80K < 90K)")
+		}
+		if !warmSweepWorthIt(10_000, 30_000, 2.0, 8) {
+			t.Fatal("R=2 must allow the same 10K/30K sweep (80K > 30K)")
+		}
+	})
 }

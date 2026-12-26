@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -115,8 +116,16 @@ func writeBig(t *testing.T, dir, name string) {
 // runMoca runs moca -p in the workdir with the given config JSON.
 func runMoca(t *testing.T, srv *httptest.Server, work, cfg string) string {
 	t.Helper()
+	out, _ := runMocaDirs(t, srv, work, cfg)
+	return out
+}
+
+// runMocaDirs is runMoca returning the isolated XDG_DATA_HOME so a test can
+// inspect the session transcript.
+func runMocaDirs(t *testing.T, srv *httptest.Server, work, cfg string) (out, dataDir string) {
+	t.Helper()
 	cfgDir := t.TempDir()
-	dataDir := t.TempDir()
+	dataDir = t.TempDir()
 	if err := os.MkdirAll(filepath.Join(cfgDir, "moca"), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -132,11 +141,11 @@ func runMoca(t *testing.T, srv *httptest.Server, work, cfg string) string {
 		"MOCA_T_KEY=k",
 		"MOCA_T_BROKEN=",
 	)
-	out, err := cmd.CombinedOutput()
+	b, err := cmd.CombinedOutput()
 	if err != nil {
-		t.Fatalf("moca -p: %v\n%s", err, out)
+		t.Fatalf("moca -p: %v\n%s", err, b)
 	}
-	return string(out)
+	return string(b), dataDir
 }
 
 func cfgJSON() string {
@@ -305,5 +314,168 @@ func TestContextGateSoftTarget120K(t *testing.T) {
 	}
 	if strings.Contains(out, "MOCA_T_KEY") {
 		t.Fatal("the provider key leaked into the run output")
+	}
+}
+
+// sseUsageChunk writes the trailing usage chunk (cache telemetry included).
+func sseUsageChunk(w http.ResponseWriter, prompt, cached int) {
+	fmt.Fprintf(w, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":16,\"prompt_tokens_details\":{\"cached_tokens\":%d}}}\n\ndata: [DONE]\n\n", prompt, cached)
+}
+
+func sseToolsUsage(w http.ResponseWriter, calls [][3]string, prompt, cached int) {
+	for i, c := range calls {
+		fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":%d,\"id\":%q,\"function\":{\"name\":%q,\"arguments\":%q}}]}}]}\n\n", i, c[0], c[1], c[2])
+	}
+	fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n")
+	sseUsageChunk(w, prompt, cached)
+}
+
+func sseTextUsage(w http.ResponseWriter, text string, prompt, cached int) {
+	b, _ := json.Marshal(text)
+	fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"content\":%s},\"finish_reason\":\"stop\"}]}\n\n", b)
+	sseUsageChunk(w, prompt, cached)
+}
+
+// Warm elision cache guard: a 200K balanced model (input 0.15, cacheRead
+// 0.003 → R clamps to 20) whose provider reports cached prompt tokens. Seven
+// replace_all edits generate four stale 8 KB diff receipts (>6K stale tokens)
+// behind a warm cache. The unified warm gate must not elide mid-run (a prefix
+// mutation would bust the cache), the request history must stay strictly
+// append-only across warm turns, and the transcript must carry no elision.
+func TestContextGateWarmElisionCacheGuard(t *testing.T) {
+	ToolGatePrereq(t)
+	// data.txt: 150 lines; each replace_all edit changes every line, so the
+	// diff is capped at 8 KB (~2K tokens) while the tool-call input is tiny.
+	var sb strings.Builder
+	for i := 0; i < 150; i++ {
+		fmt.Fprintf(&sb, "line-%04d %s\n", i, strings.Repeat("x", 40))
+	}
+	var mu sync.Mutex
+	var bodies [][]byte
+	works := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, `{"data":[{"id":"m","limit":{"context":200000,"output":4096}}]}`)
+			return
+		}
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("read body: %v", err)
+			http.Error(w, "body", http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		bodies = append(bodies, body)
+		works++
+		n := works
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		total := len(body) / 4
+		cached := max(0, total-500)
+		switch {
+		case n == 1:
+			sseToolsUsage(w, [][3]string{{"c1", "read", `{"path":"data.txt"}`}}, total, 0)
+		case n >= 2 && n <= 8:
+			old, neu := "line-", "row01-"
+			if n > 2 {
+				old = fmt.Sprintf("row%02d-", n-2)
+				neu = fmt.Sprintf("row%02d-", n-1)
+			}
+			args, _ := json.Marshal(map[string]any{"path": "data.txt", "old_string": old, "new_string": neu, "replace_all": true})
+			sseToolsUsage(w, [][3]string{{fmt.Sprintf("e%d", n), "edit", string(args)}}, total, cached)
+		default:
+			sseTextUsage(w, "done", total, cached)
+		}
+	}))
+	defer srv.Close()
+
+	work := t.TempDir()
+	if err := os.WriteFile(filepath.Join(work, "data.txt"), []byte(sb.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg := `{"model":"fake/m","providers":{"fake":{"baseUrl":"SRVURL","protocol":"openai-completions","auth":"api_key","apiKey":"env:MOCA_T_KEY",
+		"models":{"m":{"contextWindow":200000,"maxOutputTokens":4096,"cost":{"input":0.15,"output":0.6,"cacheRead":0.003,"cacheWrite":0}}}}}}`
+	out, dataDir := runMocaDirs(t, srv, work, cfg)
+	if strings.Contains(out, "MOCA_T_KEY") {
+		t.Fatal("the provider key leaked into the run output")
+	}
+	mu.Lock()
+	reqs := append([][]byte(nil), bodies...)
+	mu.Unlock()
+	if len(reqs) < 9 {
+		t.Fatalf("work requests = %d, want at least 9", len(reqs))
+	}
+	// Strictly append-only: every request's messages start with the previous
+	// request's messages verbatim.
+	msgsOf := func(body []byte) []any {
+		var req struct {
+			Messages []any `json:"messages"`
+		}
+		if err := json.Unmarshal(body, &req); err != nil {
+			t.Fatalf("parse request: %v", err)
+		}
+		return req.Messages
+	}
+	prev := msgsOf(reqs[0])
+	for i := 1; i < len(reqs); i++ {
+		cur := msgsOf(reqs[i])
+		if len(cur) < len(prev) {
+			t.Fatalf("request %d shrank the message list: %d < %d", i+1, len(cur), len(prev))
+		}
+		for k := range prev {
+			if !reflect.DeepEqual(prev[k], cur[k]) {
+				t.Fatalf("request %d rewrote message %d (a mid-run prefix mutation)", i+1, k)
+			}
+		}
+		prev = cur
+	}
+	// The stale diffs stayed live: all seven diff receipts are still present
+	// in the final request, with no "[superseded: …]" stub.
+	last := string(reqs[len(reqs)-1])
+	if got := strings.Count(last, "+++ data.txt"); got != 7 {
+		t.Fatalf("final request carries %d edit diff headers, want 7", got)
+	}
+	if strings.Contains(last, "superseded: this call ran again") {
+		t.Fatal("a warm low-yield sweep stubbed the stale diffs mid-run")
+	}
+	// The session transcript carries no elision entry and all seven edits.
+	sessions, _ := filepath.Glob(filepath.Join(dataDir, "moca", "sessions", "*.jsonl"))
+	if len(sessions) == 0 {
+		t.Fatal("no session transcript written")
+	}
+	raw, err := os.ReadFile(sessions[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	elisions, edits := 0, 0
+	for _, line := range strings.Split(string(raw), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		var e struct {
+			Type       string `json:"type"`
+			ToolResult *struct {
+				Content string `json:"content"`
+			} `json:"toolResult"`
+		}
+		if err := json.Unmarshal([]byte(line), &e); err != nil {
+			t.Fatalf("session line: %v", err)
+		}
+		switch e.Type {
+		case "elision":
+			elisions++
+		case "tool_result":
+			if e.ToolResult != nil && strings.Contains(e.ToolResult.Content, "+++ data.txt") {
+				edits++
+			}
+		}
+	}
+	if elisions != 0 {
+		t.Fatalf("session has %d elision entries; want none on a warm low-yield sweep", elisions)
+	}
+	if edits != 7 {
+		t.Fatalf("session has %d edit diff results, want 7", edits)
 	}
 }

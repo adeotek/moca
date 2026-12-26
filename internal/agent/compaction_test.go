@@ -1050,3 +1050,75 @@ func TestCompactSummarizerFailurePreservesSavedTelemetry(t *testing.T) {
 		t.Fatalf("successful compaction must record the preserved telemetry: %+v", c)
 	}
 }
+
+// SoftTarget sawtooth guard (§14.2): at est above the target, a forced
+// elision that frees too little headroom to clear 80% of the target AND fails
+// the warm ROI check is skipped so prepareRequest pays one clean compaction
+// instead of an elide-then-compact double cache bust.
+func TestSoftTargetSkipsFutileForcedElisionAndCompactsOnce(t *testing.T) {
+	s := newScript(t, textTurn("## Goal\nS"))
+	a, _, evs := startTestWith(t, s, `"model":"fake/m2"`,
+		`"m2":{"contextWindow":200000,"maxOutputTokens":4096,"cost":{"input":1,"output":3,"cacheRead":0.1,"cacheWrite":5}}`)
+	a.opts.Env.Commands = allowAll{}
+	// Single in-progress turn: foldTurns has no completed turn to fold.
+	appendUser(t, a, "go "+strings.Repeat("p", 315_000))
+	appendToolResult(t, a, "old", strings.Repeat("o", 40_000), "") // ≈10K tokens, eligible for aging
+	for i := 0; i < 3; i++ {
+		appendToolResult(t, a, fmt.Sprintf("recent %d", i), strings.Repeat("r", 40_000), "") // newest 3 batches stay protected
+	}
+	pol := a.Policy()
+	est := a.ContextTokens()
+	if pol.SoftTarget != 120_000 {
+		t.Fatalf("setup: SoftTarget = %d, want 120000", pol.SoftTarget)
+	}
+	if est <= pol.SoftTarget || a.Budget().Over(est) {
+		t.Fatalf("setup: est %d must sit between SoftTarget %d and the %d trigger", est, pol.SoftTarget, a.Budget().Trigger())
+	}
+	live, _ := a.liveEntries()
+	plan := a.planElision(live, pol)
+	if plan.totalSaved <= 0 || est-plan.totalSaved <= pol.SoftTarget*80/100 {
+		t.Fatalf("setup: forced elision must save little (S=%d, est %d, 80%% = %d)", plan.totalSaved, est, pol.SoftTarget*80/100)
+	}
+	if warmSweepWorthIt(plan.totalSaved, plan.keptSuffix, warmCacheRatio(a.model, 0), pol.WarmHorizonTurns) {
+		t.Fatalf("setup: the futile sweep must fail ROI (S=%d K=%d)", plan.totalSaved, plan.keptSuffix)
+	}
+	if err := a.prepareRequest(context.Background(), true); err != nil {
+		t.Fatal(err)
+	}
+	// Exactly one clean compaction, with the target reason; the summary
+	// payload still carried the old result in full (no forced elision ran
+	// before the compaction boundary).
+	sums := summaryBodies(s)
+	if len(sums) != 1 {
+		t.Fatalf("summary requests = %d, want 1", len(sums))
+	}
+	payload, _ := json.Marshal(sums[0])
+	if !strings.Contains(string(payload), strings.Repeat("o", 200)) || strings.Contains(string(payload), "[pruned shell:") {
+		t.Fatal("the futile pre-compaction forced elision must be skipped")
+	}
+	compIdx := -1
+	for i, e := range a.entries {
+		if e.Type == session.TypeElision && compIdx < 0 {
+			t.Fatalf("an elision was persisted before the compaction entry: %+v", e.Elision)
+		}
+		if e.Type == session.TypeCompaction {
+			if compIdx >= 0 {
+				t.Fatal("more than one compaction entry")
+			}
+			compIdx = i
+		}
+	}
+	if compIdx < 0 {
+		t.Fatal("compaction entry missing")
+	}
+	var comp *Compacted
+	for _, e := range *evs {
+		if c, ok := e.(Compacted); ok {
+			c := c
+			comp = &c
+		}
+	}
+	if comp == nil || comp.Reason != "target 120k" {
+		t.Fatalf("Compacted event = %+v, want reason \"target 120k\"", comp)
+	}
+}
