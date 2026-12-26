@@ -91,7 +91,7 @@ func (m Model) HistoryBound() bool { return m.ThinkingMode == "adaptive" }
 // history whose own tool-call turns lost the field. 400 either way, and the
 // strip is a rewrite of exactly that history.
 func (m Model) KeepsTailThinking() bool {
-	return m.HistoryBound() || (m.Protocol == "openai-completions" && m.ReplayReasoning && m.ThinkingMode != "none")
+	return m.HistoryBound() || (m.Protocol == "openai-completions" && m.ReplayReasoning)
 }
 
 // ReplaysThinkingOnWire reports whether the adapter sends stored thinking
@@ -99,16 +99,17 @@ func (m Model) KeepsTailThinking() bool {
 // (signed/redacted thinking and encrypted reasoning items replay verbatim
 // whenever the history carries the model's own blocks, regardless of
 // ThinkingMode — disabling thinking stops generating new blocks, it does not
-// drop stored ones), and openai-completions only when ReplayReasoning echoes
-// reasoning_content and thinking is not disabled. Every other completions
-// route drops BlockThinking in the adapter, so its stored reasoning buys no
-// context tokens (§14.2).
+// drop stored ones), and openai-completions when ReplayReasoning echoes
+// reasoning_content (the provider requires it back, which is independent of
+// whether new thinking is requested). Every other completions route drops
+// BlockThinking in the adapter, so its stored reasoning buys no context
+// tokens (§14.2).
 func (m Model) ReplaysThinkingOnWire() bool {
 	switch m.Protocol {
 	case "anthropic-messages", "openai-responses":
 		return true
 	case "openai-completions":
-		return m.ReplayReasoning && m.ThinkingMode != "none"
+		return m.ReplayReasoning
 	}
 	return false
 }
@@ -119,7 +120,7 @@ func (m Model) ReplaysThinkingOnWire() bool {
 // never inferred from !HistoryBound()). Anthropic adaptive/budget and
 // openai-responses routes stay false (§14.2).
 func (m Model) MidLoopStripSafe() bool {
-	return m.midLoopStrip && m.Protocol == "openai-completions" && m.ReplayReasoning && m.ThinkingMode != "none"
+	return m.midLoopStrip && m.Protocol == "openai-completions" && m.ReplayReasoning
 }
 
 func (m Model) ClampEffort(e llm.Effort) llm.Effort {

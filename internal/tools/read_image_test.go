@@ -426,8 +426,10 @@ func pngHeaderOnlyWith(w, h int, depth, colorType byte) []byte {
 	return b.Bytes()
 }
 
-// M-9: a 16-bit RGBA PNG under the 64 MP pixel cap still decodes to 8 B/px,
-// so 36 MP (288 MB) must be refused on decoded memory before decoding.
+// M-9: a 16-bit PNG under the 64 MP pixel cap still decodes to 8 bytes per
+// pixel, so 36 MP (288 MB) must be refused on decoded memory before decoding.
+// The estimate must cover every Go decoder allocation: 16-bit RGB and
+// gray+alpha both decode to 8-byte images, not their on-disk channel count.
 func TestReadImageDecodedMemoryCap(t *testing.T) {
 	env, root := testEnv(t)
 	env.SupportsVision = true
@@ -445,6 +447,27 @@ func TestReadImageDecodedMemoryCap(t *testing.T) {
 	}
 	if _, _, ok, over := imageBytesDims(pngHeaderOnlyWith(1000, 1000, 8, 2), "image/png"); !ok || over {
 		t.Fatalf("8-bit RGB 1000 px must stay under the decoded cap (ok=%v over=%v)", ok, over)
+	}
+	for _, tc := range []struct {
+		name string
+		raw  []byte
+		over bool
+	}{
+		{"16-bit RGB 42 MP", pngHeaderOnlyWith(7000, 6000, 16, 2), true},
+		{"16-bit gray+alpha 42 MP", pngHeaderOnlyWith(7000, 6000, 16, 4), true},
+		{"8-bit RGB 42 MP", pngHeaderOnlyWith(7000, 6000, 8, 2), false},
+		{"8-bit gray 42 MP", pngHeaderOnlyWith(7000, 6000, 8, 0), false},
+	} {
+		if _, _, ok, over := imageBytesDims(tc.raw, "image/png"); !ok || over != tc.over {
+			t.Errorf("%s: imageBytesDims ok=%v over=%v, want over=%v", tc.name, ok, over, tc.over)
+		}
+	}
+	rawRGB := pngHeaderOnlyWith(7000, 6000, 16, 2)
+	if err := os.WriteFile(filepath.Join(root, "deep-rgb.png"), rawRGB, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if r := run(t, readTool{}, env, map[string]any{"path": "deep-rgb.png"}); !r.IsError || !strings.Contains(r.Content, "decoded image memory exceeds") {
+		t.Fatalf("16-bit RGB 42 MP PNG must be refused on decoded memory: %+v", r)
 	}
 }
 
@@ -477,6 +500,12 @@ func TestJPEGOrientationAndEXIFTransform(t *testing.T) {
 	}
 	if got := jpegOrientation([]byte{0xff, 0xd8, 0xff, 0xd9}); got != 1 {
 		t.Fatalf("absent EXIF orientation = %d, want 1", got)
+	}
+	if got := imageBytesPerPixel("image/jpeg", raw); got != 8 {
+		t.Fatalf("oriented JPEG decoded estimate = %d B/px, want 8 (decode + orientation copy)", got)
+	}
+	if got := imageBytesPerPixel("image/jpeg", []byte{0xff, 0xd8, 0xff, 0xd9}); got != 4 {
+		t.Fatalf("unoriented JPEG decoded estimate = %d B/px, want 4", got)
 	}
 	src := image.NewRGBA(image.Rect(0, 0, 2, 1))
 	src.Set(0, 0, color.RGBA{255, 0, 0, 255})

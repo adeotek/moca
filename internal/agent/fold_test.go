@@ -558,7 +558,7 @@ func TestFoldNeverFoldsUnreadToolResults(t *testing.T) {
 		t.Helper()
 		a, _ := foldAgent(t, "", "")
 		a.now = func() time.Time { return now }
-		a.lastTurnAt = now.Add(-10 * time.Minute) // cold: elide(false) folds
+		a.lastTurnAt = now.Add(-61 * time.Minute) // cold: elide(false) folds (60m TTL)
 		appendUser(t, a, "t1")
 		r := appendToolResult(t, a, "one", strings.Repeat("a", 12_000), "")
 		return a, r

@@ -98,41 +98,32 @@ func webpDims(b []byte) (int, int, bool) {
 // can allocate 8 bytes per pixel, so the 64 MP cap alone would allow 512 MiB.
 const readImageMaxDecodedBytes = 256 << 20
 
-// imageBytesPerPixel estimates the decoded allocation width from the stream
-// head: PNG IHDR bit depth/color type (8 for 16-bit RGBA, 2 for 16-bit gray,
-// 1 for palette/gray8), GIF palette indices (1), otherwise 4 (M-9).
+// imageBytesPerPixel bounds the decoded allocation per pixel from the stream
+// bytes: PNG non-paletted rows decode to 16-bit image types at depth > 8
+// (8 bytes/px; gray-with-tRNS also promotes), and to at most 4 bytes/px
+// (NRGBA/image.RGBA) at depth ≤ 8; palette PNG/GIF frames hold 1-byte
+// indices (GIF sub-frame compositing adds a 4-byte RGBA canvas); JPEG decodes
+// YCbCr/CMYK plus an RGBA orientation copy when EXIF rotates it (M-9).
 func imageBytesPerPixel(mime string, head []byte) int64 {
 	switch mime {
 	case "image/png":
 		if len(head) >= 26 && string(head[12:16]) == "IHDR" {
 			depth := int64(head[24])
-			switch head[25] {
-			case 0: // grayscale
-				if depth > 8 {
-					return 2
-				}
+			if head[25] == 3 { // palette indices
 				return 1
-			case 2: // RGB
-				if depth > 8 {
-					return 6
-				}
-				return 3
-			case 3: // palette
-				return 1
-			case 4: // grayscale + alpha
-				if depth > 8 {
-					return 4
-				}
-				return 2
-			case 6: // RGBA
-				if depth > 8 {
-					return 8
-				}
-				return 4
 			}
+			if depth > 8 {
+				return 8
+			}
+			return 4
 		}
 	case "image/gif":
-		return 1
+		return 5
+	case "image/jpeg":
+		if jpegOrientation(head) > 1 {
+			return 8
+		}
+		return 4
 	}
 	return 4
 }

@@ -1061,6 +1061,9 @@ func TestModelSwitchResetsWarmCacheState(t *testing.T) {
 	a.now = func() time.Time { return now }
 	a.lastTurnAt = now.Add(-time.Minute)
 	a.batchesSinceWarmElide = 3
+	a.lastCacheTokens, a.lastUncachedTokens = 500, 200
+	a.keepaliveSpent = 9
+	a.lastReq = llm.Request{System: "stale"}
 	if !a.warmCacheNow() {
 		t.Fatal("setup: warmCacheNow must be true before the switch")
 	}
@@ -1071,9 +1074,34 @@ func TestModelSwitchResetsWarmCacheState(t *testing.T) {
 		t.Fatal("warmCacheNow must be false after a model switch (the old model's cache does not carry over)")
 	}
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	if !a.lastTurnAt.IsZero() || a.batchesSinceWarmElide != 0 {
+		a.mu.Unlock()
 		t.Fatalf("switch left warm-cache state behind: lastTurnAt=%v batches=%d", a.lastTurnAt, a.batchesSinceWarmElide)
+	}
+	if a.lastCacheTokens != 0 || a.lastUncachedTokens != 0 || a.keepaliveSpent != 0 || a.lastReq.System != "" {
+		a.mu.Unlock()
+		t.Fatalf("model switch left cache/keepalive state behind: cache=%d uncached=%d spent=%v req=%q",
+			a.lastCacheTokens, a.lastUncachedTokens, a.keepaliveSpent, a.lastReq.System)
+	}
+	// The same reset applies to an effort switch, which starts a new cache.
+	a.lastTurnAt = now.Add(-time.Minute)
+	a.batchesSinceWarmElide = 3
+	a.lastCacheTokens, a.lastUncachedTokens = 300, 100
+	a.keepaliveSpent = 4
+	a.lastReq = llm.Request{System: "stale-effort"}
+	a.mu.Unlock()
+	if _, err := a.SetEffort(llm.EffortHigh); err != nil {
+		t.Fatal(err)
+	}
+	if a.warmCacheNow() {
+		t.Fatal("warmCacheNow must be false after an effort switch (the old effort's cache does not carry over)")
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if !a.lastTurnAt.IsZero() || a.batchesSinceWarmElide != 0 ||
+		a.lastCacheTokens != 0 || a.lastUncachedTokens != 0 || a.keepaliveSpent != 0 || a.lastReq.System != "" {
+		t.Fatalf("effort switch left cache state behind: lastTurnAt=%v batches=%d cache=%d uncached=%d spent=%v req=%q",
+			a.lastTurnAt, a.batchesSinceWarmElide, a.lastCacheTokens, a.lastUncachedTokens, a.keepaliveSpent, a.lastReq.System)
 	}
 }
 
@@ -1154,12 +1182,56 @@ func TestSoftTargetSkipsFutileForcedElisionAndCompactsOnce(t *testing.T) {
 	}
 }
 
-// A rewrite earlier in the same preflight (a fold here) already forfeited the
-// prompt cache: the warm-cache ROI guard must not block the forced SoftTarget
-// prune because it would be measuring a cache that no longer exists.
+// A rewrite earlier in the same preflight (a fold or sweep) already forfeited
+// the prompt cache: the warm-cache ROI guard must not block the forced
+// SoftTarget prune because it would be measuring a cache that no longer
+// exists.
 // softTargetFoldSetup builds a completed turn plus an active turn whose
 // deterministic fold + sweep can bring the estimate under SoftTarget.
 func softTargetFoldSetup(t *testing.T) (a *Agent, now time.Time, foldedID, oldID string) {
+	t.Helper()
+	return softTargetFoldSetupWithFold(t, 40_000)
+}
+
+func softTargetFoldSetupWithFold(t *testing.T, foldChars int) (a *Agent, now time.Time, foldedID, oldID string) {
+	t.Helper()
+	return softTargetFoldSetupWithFoldAndPrompt(t, foldChars, 330_000)
+}
+
+// appendReadResult appends a read tool call + result (final text makes the
+// turn complete). The result's path pins it as the latest read on that path,
+// so an aged sweep leaves it for a fold to pick up.
+func appendReadResult(t *testing.T, a *Agent, path, content, final string) session.Entry {
+	t.Helper()
+	call := llm.ToolCall{ID: "call-read-fold", Name: "read", Input: json.RawMessage(fmt.Sprintf(`{"path":%q}`, path))}
+	if _, err := a.append(session.Entry{Type: session.TypeMessage, Message: &llm.Message{
+		Role: llm.RoleAssistant, Content: []llm.ContentBlock{{Type: llm.BlockText, Text: "calling"},
+			{Type: llm.BlockToolUse, ToolCall: &call}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.append(session.Entry{Type: session.TypeToolUse, ToolUse: &session.ToolUse{
+		MessageID: "m", Call: call,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	r, err := a.append(session.Entry{Type: session.TypeToolResult, ToolResult: &llm.ToolResult{
+		CallID: call.ID, Content: content,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if final != "" {
+		if _, err := a.append(session.Entry{Type: session.TypeMessage, Message: &llm.Message{
+			Role: llm.RoleAssistant, Content: []llm.ContentBlock{{Type: llm.BlockText, Text: final}},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return r
+}
+
+func softTargetFoldSetupWithFoldAndPrompt(t *testing.T, foldChars, promptChars int) (a *Agent, now time.Time, foldedID, oldID string) {
 	t.Helper()
 	s := newScript(t)
 	a, _, _ = startTestWith(t, s, `"model":"fake/m2"`,
@@ -1169,8 +1241,8 @@ func softTargetFoldSetup(t *testing.T) (a *Agent, now time.Time, foldedID, oldID
 	a.now = func() time.Time { return now }
 	a.lastTurnAt = now.Add(-time.Minute)
 	appendUser(t, a, "first")
-	folded := appendToolResult(t, a, "fold-me", strings.Repeat("f", 40_000), "done") // completed turn
-	appendUser(t, a, "go "+strings.Repeat("p", 330_000))
+	folded := appendReadResult(t, a, "fold-me.txt", strings.Repeat("f", foldChars), "done") // completed turn
+	appendUser(t, a, "go "+strings.Repeat("p", promptChars))
 	old := appendToolResult(t, a, "old", strings.Repeat("o", 40_000), "")
 	for i := 0; i < 3; i++ {
 		appendToolResult(t, a, fmt.Sprintf("recent %d", i), strings.Repeat("r", 40_000), "")
@@ -1191,8 +1263,22 @@ func softTargetFoldSetup(t *testing.T) (a *Agent, now time.Time, foldedID, oldID
 }
 
 func TestSoftTargetFoldPrunesToTargetColdCache(t *testing.T) {
-	a, now, foldedID, oldID := softTargetFoldSetup(t)
+	a, now, foldedID, oldID := softTargetFoldSetupWithFoldAndPrompt(t, 18_000, 340_000)
 	a.lastTurnAt = now.Add(-24 * time.Hour) // cold: no warm ROI guard
+	pol := a.Policy()
+	// The leading cold elide(false) must leave the estimate above SoftTarget
+	// and the fold candidate live so foldAndPruneToTarget is the code that
+	// folds and prunes to the target.
+	if err := a.elide(false); err != nil {
+		t.Fatal(err)
+	}
+	mid := a.ContextTokens()
+	if _, ok := session.ElidedStubs(a.entries)[foldedID]; ok {
+		t.Fatal("setup: the leading cold elide already folded the small candidate; foldAndPruneToTarget would not run")
+	}
+	if mid <= pol.SoftTarget {
+		t.Fatalf("setup: leading cold elide left est %d under SoftTarget %d; foldAndPruneToTarget would not run", mid, pol.SoftTarget)
+	}
 	if err := a.prepareRequest(context.Background(), true); err != nil {
 		t.Fatal(err)
 	}
@@ -1211,6 +1297,9 @@ func TestSoftTargetFoldPrunesToTargetColdCache(t *testing.T) {
 	}
 	if _, ok := stubs[oldID]; !ok {
 		t.Fatalf("the forced SoftTarget prune skipped the aged result after the fold (stubs=%v)", stubs)
+	}
+	if got := a.ContextTokens(); got > pol.SoftTarget {
+		t.Fatalf("estimate after forced prune = %d, want <= SoftTarget %d", got, pol.SoftTarget)
 	}
 }
 
@@ -1236,6 +1325,30 @@ func TestSoftTargetFoldSkipsUnprofitableWarmROI(t *testing.T) {
 	}
 	if _, ok := stubs[oldID]; ok {
 		t.Fatal("forced sweep ran before the warm ROI guard (H-2)")
+	}
+}
+
+// A rewrite earlier in the same preflight (an earlier sweep or fold) already
+// forfeited the prompt cache: the warm ROI guard must not block the forced
+// SoftTarget fold + prune because the cache it would measure no longer
+// exists (M-1 rewriteSeq guard).
+func TestSoftTargetFoldForfeitsWarmCacheROI(t *testing.T) {
+	a, _, foldedID, oldID := softTargetFoldSetup(t)
+	pol := a.Policy()
+	seq := a.rewriteSeq
+	a.mu.Lock()
+	a.rewriteSeq++ // an earlier rewrite in this preflight forfeited the cache
+	a.mu.Unlock()
+	a.foldAndPruneToTarget(pol, seq)
+	stubs := session.ElidedStubs(a.entries)
+	if _, ok := stubs[foldedID]; !ok {
+		t.Fatal("a forfeited cache must let foldAndPruneToTarget fold the completed turn")
+	}
+	if _, ok := stubs[oldID]; !ok {
+		t.Fatalf("a forfeited cache must let foldAndPruneToTarget prune the aged result (stubs=%v)", stubs)
+	}
+	if got := a.ContextTokens(); got > pol.SoftTarget {
+		t.Fatalf("estimate after forced fold+prune = %d, want <= SoftTarget %d", got, pol.SoftTarget)
 	}
 }
 

@@ -563,6 +563,17 @@ func hasLongSleep(command string) bool {
 					i++
 				}
 				continue
+			case "sudo":
+				i++
+				for i < len(words) && strings.HasPrefix(words[i], "-") {
+					switch words[i] {
+					case "-u", "-g", "-C", "-h", "-p", "-t", "-r":
+						i += 2 // option with a value
+					default:
+						i++
+					}
+				}
+				continue
 			}
 			break
 		}
@@ -573,16 +584,55 @@ func hasLongSleep(command string) bool {
 		if target != "sleep" && target != "start-sleep" {
 			return true
 		}
-		for _, arg := range words[i+1:] {
-			if strings.HasPrefix(arg, "-") {
-				continue
+		args := words[i+1:]
+		if target == "start-sleep" {
+			// PowerShell's Start-Sleep takes a unit flag: -Milliseconds 500 is
+			// 500 ms, not 500 seconds; only -Seconds/-Duration values are
+			// seconds, and -Milliseconds values are divided by 1000 (L-5).
+			for j := 0; j < len(args) && !found; j++ {
+				a := strings.ToLower(args[j])
+				if !strings.HasPrefix(a, "-") {
+					if sec, ok := sleepSeconds(args[j]); ok && sec >= 30 {
+						found = true
+					}
+					continue
+				}
+				name, val := strings.TrimLeft(a, "-"), ""
+				if k := strings.IndexAny(name, ":="); k >= 0 {
+					name, val = name[:k], name[k+1:]
+				}
+				switch {
+				case name == "":
+				case name == "ms" || strings.HasPrefix("milliseconds", name):
+					if val == "" && j+1 < len(args) {
+						j++
+						val = args[j]
+					}
+					if v, err := strconv.ParseFloat(strings.TrimSpace(val), 64); err == nil && v >= 30_000 {
+						found = true
+					}
+				case strings.HasPrefix("seconds", name), strings.HasPrefix("duration", name):
+					if val == "" && j+1 < len(args) {
+						j++
+						val = args[j]
+					}
+					if sec, ok := sleepSeconds(val); ok && sec >= 30 {
+						found = true
+					}
+				}
 			}
-			if sec, ok := sleepSeconds(arg); ok && sec >= 30 {
-				found = true
-				return false
+		} else {
+			for _, arg := range args {
+				if strings.HasPrefix(arg, "-") {
+					continue
+				}
+				if sec, ok := sleepSeconds(arg); ok && sec >= 30 {
+					found = true
+					break
+				}
 			}
 		}
-		return true
+		return !found
 	})
 	return found
 }

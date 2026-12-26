@@ -419,9 +419,17 @@ func TestReadWriteEditCarryReadStamp(t *testing.T) {
 		r.ReadStamp.SHA256 != sha256.Sum256([]byte("three\n")) {
 		t.Fatalf("write stamp = %+v, result=%q", r.ReadStamp, r.Content)
 	}
-	// A refused write has no stamp to persist.
-	r = run(t, writeTool{}, env, map[string]any{"path": "outside.txt", "content": "x"})
-	_ = r
+	// A refused write has no stamp to persist — target an absolute path
+	// outside the jail so the refusal is real (a relative name would land
+	// inside root).
+	outside := filepath.Join(filepath.Dir(root), "moca-outside-stamp.txt")
+	r = run(t, writeTool{}, env, map[string]any{"path": outside, "content": "x"})
+	if !r.IsError || r.ReadStamp != nil {
+		t.Fatalf("refused write must carry no stamp: isError=%v stamp=%+v content=%q", r.IsError, r.ReadStamp, r.Content)
+	}
+	if _, err := os.Stat(outside); err == nil {
+		t.Fatal("the refused write landed outside the workdir")
+	}
 	r = run(t, editTool{}, env, map[string]any{"path": "stamp.txt", "old_string": "nope", "new_string": "x"})
 	if !r.IsError || r.ReadStamp != nil {
 		t.Fatalf("failed edit must carry no stamp: %+v", r.ReadStamp)

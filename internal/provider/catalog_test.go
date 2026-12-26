@@ -243,9 +243,10 @@ func TestThinkingReplayCapabilities(t *testing.T) {
 		{"completions plain", Model{Protocol: "openai-completions", ThinkingMode: "openai"}, false, false},
 		// ReplayReasoning echoes on the wire, but MidLoopStripSafe is quirk-only.
 		{"completions replay", Model{Protocol: "openai-completions", ReplayReasoning: true}, true, false},
-		// thinkingMode none disables wire replay on every protocol (the
-		// adapters drop stored thinking blocks).
-		{"completions replay thinking none", Model{Protocol: "openai-completions", ReplayReasoning: true, ThinkingMode: "none"}, false, false},
+		// thinkingMode none disables new thinking requests but never drops
+		// stored wire replay (the provider requires reasoning_content back,
+		// and anthropic/responses replay stored blocks the same way).
+		{"completions replay thinking none", Model{Protocol: "openai-completions", ReplayReasoning: true, ThinkingMode: "none"}, true, false},
 	} {
 		if got := tc.m.ReplaysThinkingOnWire(); got != tc.wire {
 			t.Errorf("%s: ReplaysThinkingOnWire = %v, want %v", tc.name, got, tc.wire)
@@ -285,10 +286,10 @@ func TestThinkingReplayCapabilities(t *testing.T) {
 	}
 }
 
-// thinkingMode "none" never lies about the wire: anthropic/responses still
-// replay the model's own stored signed thinking (ReplaysThinkingOnWire stays
-// true for them), while a completions route with thinking disabled drops the
-// reasoning_content echo and reports false.
+// thinkingMode "none" never removes stored wire replay: anthropic/responses
+// replay the model's own signed/encrypted blocks and a ReplayReasoning
+// completions route still echoes reasoning_content (the DeepSeek contract);
+// none only stops new thinking requests.
 func TestThinkingModeNoneWireConsistency(t *testing.T) {
 	block := llm.ContentBlock{Type: llm.BlockThinking, Model: "p/m", Signature: "sig", Text: "thought", ThinkingID: "r1"}
 	msg := llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{block, {Type: llm.BlockText, Text: "hi"}}}
@@ -311,13 +312,49 @@ func TestThinkingModeNoneWireConsistency(t *testing.T) {
 		t.Fatalf("responses none must replay the stored reasoning item: %s", raw)
 	}
 	compModel := Model{Provider: "p", ID: "m", Protocol: "openai-completions", ReplayReasoning: true, ThinkingMode: "none"}
-	if compModel.ReplaysThinkingOnWire() {
-		t.Fatal("completions replay with thinking none must not report wire thinking")
+	if !compModel.ReplaysThinkingOnWire() {
+		t.Fatal("completions ReplayReasoning must report wire thinking even with thinking none")
+	}
+	if !compModel.KeepsTailThinking() {
+		t.Fatal("completions ReplayReasoning must keep the kept tail with thinking none")
 	}
 	comp := &completionsAdapter{m: compModel}
 	raw, _ = json.Marshal(comp.body(llm.Request{Messages: []llm.Message{msg}}))
-	if strings.Contains(string(raw), "reasoning_content") {
-		t.Fatalf("completions thinking none must not echo reasoning_content: %s", raw)
+	if !strings.Contains(string(raw), `"reasoning_content":"thought"`) {
+		t.Fatalf("completions ReplayReasoning thinking none must still echo stored reasoning_content: %s", raw)
+	}
+	if strings.Contains(string(raw), `"reasoning_effort"`) {
+		t.Fatalf("thinking none must not request new reasoning_effort: %s", raw)
+	}
+}
+
+// A discovered deepseek-* row whose /models payload publishes no effort list
+// (so modelFromCached falls back to ThinkingMode none) is still a
+// ReplayReasoning route: it must echo stored reasoning_content like the
+// fallback deepseek rows, or DeepSeek answers 400 on the second turn.
+func TestDiscoveredDeepSeekWithoutEffortsStillReplays(t *testing.T) {
+	m := modelFromCached("custom", CachedModel{ID: "deepseek-r1", Protocol: "openai-completions", Ctx: 128000}, 0)
+	if m.ThinkingMode != "none" {
+		t.Fatalf("setup: discovered row without efforts = %q thinking mode, want none", m.ThinkingMode)
+	}
+	q, ok := quirkFor("custom", "deepseek-r1")
+	if !ok {
+		t.Fatal("setup: the deepseek family quirk must apply")
+	}
+	m = applyQuirk(m, q, true, false)
+	if !m.ReplayReasoning || m.ThinkingMode != "none" {
+		t.Fatalf("setup: row after quirk = %+v, want ReplayReasoning with unchanged none mode", m)
+	}
+	if !m.ReplaysThinkingOnWire() || !m.KeepsTailThinking() {
+		t.Fatalf("row = %+v, want wire replay and kept tail", m)
+	}
+	msg := llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{
+		{Type: llm.BlockThinking, Model: m.Qualified(), Text: "stored reasoning"},
+		{Type: llm.BlockText, Text: "hi"},
+	}}
+	raw, _ := json.Marshal((&completionsAdapter{m: m}).body(llm.Request{Messages: []llm.Message{msg}}))
+	if !strings.Contains(string(raw), `"reasoning_content":"stored reasoning"`) {
+		t.Fatalf("discovered deepseek row dropped its reasoning_content echo: %s", raw)
 	}
 }
 

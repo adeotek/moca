@@ -1,6 +1,6 @@
 # Changelog
 
-## v0.9.8 (2026-12-25)
+## v0.9.8 (2026-12-26)
 
 ### Context efficiency & reliability
 
@@ -20,7 +20,8 @@
   `SoftTarget` or fails ROI on a warm cache that the preflight has not already rewritten (a fold
   or sweep forfeits the cache via `rewriteSeq`), so `prepareRequest` pays one clean compaction
   instead of an elide-then-compact sawtooth, and a model or effort switch resets the warm-cache
-  anchor (`lastTurnAt`). The `elided` log line carries `invalidated_est`,
+  anchor and cache/keepalive state (`lastTurnAt`, `batchesSinceWarmElide`, `lastCacheTokens`,
+  `lastUncachedTokens`, `keepaliveSpent`, `lastReq`). The `elided` log line carries `invalidated_est`,
   `kept_suffix_est`, `cache_ratio`, `cold` and `high_pressure`.
 - **Bounded mid-loop reasoning replay** (`internal/agent/elision.go`, `internal/provider/catalog.go`,
   `internal/session/rebuild.go`, `internal/compact/`): `ReplaysThinkingOnWire`/`MidLoopStripSafe`
@@ -57,8 +58,12 @@
   `internal/provider/`, `internal/compact/estimate.go`): PNG, JPEG, GIF and WebP files are
   detected by magic bytes and, on a vision-capable model, normalized into a `0600` spill blob
   attached to the tool result (`llm.Image`): bilinear resize to ≤ 1568 px, JPEG q85 / PNG (JPEG
-  fallback over 3.5 MiB) / GIF frame 0, WebP passthrough ≤ 3.5 MiB and ≤ 4096 px, 20 MiB raw
-  and 64 MP bomb caps; a text-only model gets a factual refusal header. Passthrough images are
+  fallback over 3.5 MiB) / GIF frame 0 (composited onto the logical-screen canvas when a
+  sub-rectangle), EXIF Orientation 2–8 applied to JPEG pixels with transparent pixels flattened
+  onto white for JPEG output, WebP passthrough ≤ 3.5 MiB and ≤ 4096 px (zero-length chunks
+  skipped), 20 MiB raw and 64 MP bomb caps plus a 256 MiB decoded-memory ceiling sized from the
+  real Go decoder allocations (PNG 4/8 B/px, GIF 5 B/px, JPEG 4/8 B/px with orientation);
+  a text-only model gets a factual refusal header. Passthrough images are
   fully decoded (a valid header over a truncated body is refused), the buffered read re-detects
   the format so a swapped file cannot ride a stale MIME, and a successful read records the raw
   file's `ReadStamp` (so `write` may replace an image while `edit` still refuses non-UTF-8).
@@ -77,7 +82,7 @@
 - **`strict-constraints` eval scenario** (`test/evals/strict-constraints/`): the corpus grows to
   rev 35 / seventeen scenarios with a constraint-adherence arm — a named upper-bound bug, an
   exact single-line `answer.txt`, forbidden files and a clean-tree requirement, with four
-  checker mutation pins in `run.sh --selftest`.
+  checker mutation pins plus the `strict-ignores-moca` positive pin in `run.sh --selftest`.
 
 ### Review passes
 
@@ -107,19 +112,47 @@
   `FoldCompletedTurns` credits no ghost image tokens; an explicit discovery `false` beats the
   curated `Vision` quirk (`CachedModel.VisionKnown`); adapters match `ReplaysThinkingOnWire`
   (anthropic/responses replay stored signed/encrypted blocks regardless of `thinkingMode`,
-  completions drops the echo on `none`); image `read` fully decodes passthrough bodies, re-detects
+  completions echoes stored `reasoning_content` whenever `ReplayReasoning` is set — `none` stops
+  new requests, not the provider-required replay); image `read` fully decodes passthrough bodies, re-detects
   the MIME after the buffered read, and records a successful read's `ReadStamp` (write may replace
   an image, edit still refuses non-UTF-8); `moca prune --empty-sessions` parses transcripts
   strictly so a damaged file with real turns is never mistaken for zero-turn; plus `python -m`
   is no longer treated as an inline script, `env -u` value skipping in the long-sleep check, and
   the redundant prune verify branch.
+- **Phase-4 multimodal review pass (2026-12-26, commit `b3109fd`; report not tracked):** a fresh
+  review after the release prep closed the phase-4 multimodal review findings with regression
+  tests: `foldAndPruneToTarget` combines fold + piggybacked preview and dedupes shared entries
+  (cold-cache fold + prune to `SoftTarget` covered); cache invalidation attributes last-cache +
+  last-uncached prefix-LRU tokens per entry and counts the compaction-summary prefix;
+  image-bearing turns skip calibration; hydrated `lastReq` is retained only under active
+  keepalive; image `read` gets the 256 MiB decoded-memory ceiling, EXIF Orientation 2–8,
+  white-flattened JPEG, GIF sub-frame compositing, safe zero-length WebP chunks, supported-MIME
+  `usableImages`, and post-buffer dims/MIME re-validation; adapters omit empty text parts on
+  image tool results; discovery parses `capabilities.image_input` strictly; prune/delete use the
+  streaming zero-turn scan, lock-held verification, fail-closed sidecar existence and a
+  vanished-file result; web chrome drops `datalist` and never `option`.
+- **Release review pass (2026-12-26, 16 findings: 4 medium, 12 low; report not tracked):**
+  three independent reviews of the full `main...HEAD` diff, release docs, gates and eval harness
+  plus a verification pass closed 15 distinct findings and one extra self-found fix with
+  regression tests: `ReplayReasoning` gates the completions echo/capabilities without the
+  `ThinkingMode != "none"` short-circuit (a discovered effort-less `deepseek-*` row replays
+  stored `reasoning_content` — `TestDiscoveredDeepSeekWithoutEffortsStillReplays`); the
+  decoded-memory ceiling uses the Go decoder's real allocations; `b3109fd` documented in
+  SPECS/CHANGELOG/AGENTS with §4 `read`/prune updated, SPECS §15 counts/readiness re-measured
+  (2408 tests) and dates set to 2026-12-26; the missing `rewriteSeq` regression test restored and
+  the cold SoftTarget test made non-vacuous; the fold-test cold fixture fixed; calibration and
+  80% prose corrected; the refused-write stamp test made real; `Start-Sleep -Milliseconds`/`sudo`
+  handled in `hasLongSleep`; `recordModel` resets cache/keepalive state on effort switches too;
+  `strict-constraints` pins `strict-ignores-moca`; mirrors re-copied byte-identical.
 
 ### Gates & counts
 
 - `test/contextgate` now drives seven legs (warm-elision cache guard, bounded reasoning replay,
   vision and text-only image reads included); README/AGENTS/SPECS and the three self-knowledge
   mirrors are updated and byte-identical; the seeded skills are re-checked (rtk 1.4.0 unchanged,
-  graphify 0.9.133 with a byte-identical bundle).
+  graphify 0.9.133 with a byte-identical bundle). The full race suite is green at **2408 tests
+  across 23 Go packages** after the release review pass; the counts pins, hermetic gates and
+  cross-builds are re-run for the readiness entry.
 
 ### Seeded skills re-checked: rtk 1.4.0 and graphify 0.9.133
 

@@ -122,6 +122,9 @@ func (a *Agent) recordModel() {
 	a.charsPerToken = 0
 	a.lastTurnAt = time.Time{}
 	a.batchesSinceWarmElide = 0
+	a.lastCacheTokens, a.lastUncachedTokens = 0, 0
+	a.keepaliveSpent = 0
+	a.lastReq = llm.Request{}
 	a.mu.Unlock()
 }
 
@@ -219,13 +222,11 @@ func (a *Agent) applyModel(q string, e llm.Effort) error {
 		a.mu.Unlock()
 		return err
 	}
-	// A new model has its own cache and its own keepalive compatibility: a
-	// refusal (or a cached request) from the old model must not carry over.
+	// A new model has its own keepalive compatibility: a refusal from the old
+	// model must not carry over (the cache/request resets live in recordModel,
+	// which both a model and an effort switch call).
 	a.mu.Lock()
 	a.keepaliveOff = false
-	a.lastReq = llm.Request{}
-	a.lastCacheTokens, a.lastUncachedTokens = 0, 0
-	a.keepaliveSpent = 0
 	a.mu.Unlock()
 	a.recordModel()
 	// A model switch can change the resolved profile and window: the

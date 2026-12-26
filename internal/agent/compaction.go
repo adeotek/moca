@@ -487,12 +487,12 @@ func (a *Agent) autoCompact(ctx context.Context, o CompactOpts) error {
 // results + any attached piggybacked thinking strip): when even that preview
 // cannot bring the estimate to the target, the forced elision is skipped so
 // prepareRequest pays one clean compaction instead of an elide-then-compact
-// sawtooth; when it can (but clears less than 80% of the target) the warm
-// amortization ROI must still pass — a cold or resumed cache is already
-// forfeit, so the guard does not apply there (M-2). A rewrite this preflight
-// already made (an earlier sweep/fold, tracked by rewriteSeq) forfeited the
-// cache too: the ROI guard measures a cache that no longer exists and must
-// not block the free forced prune.
+// sawtooth; when it can (leaving the post-saving estimate above 80% of the
+// target) the warm amortization ROI must still pass — a cold or resumed cache
+// is already forfeit, so the guard does not apply there (M-2). A rewrite this
+// preflight already made (an earlier sweep/fold, tracked by rewriteSeq)
+// forfeited the cache too: the ROI guard measures a cache that no longer
+// exists and must not block the free forced prune.
 func (a *Agent) foldAndPruneToTarget(pol compact.Policy, seq uint64) {
 	if a.model.HistoryBound() {
 		return
