@@ -1,0 +1,9 @@
+Refactor the `pipeline` package to replace its mutable package-level defaults (`DefaultPrecision`, `DefaultCurrency`) with an explicit options struct threaded through the formatting functions. Requirements:
+
+1. Define `type FormatOptions struct { Precision int; Currency string }`.
+2. `FormatWithOptions(value float64, opts FormatOptions) string` replaces `FormatValue`: it formats `<Currency> <value>` with `opts.Precision` decimals, e.g. `USD 12.35` for precision 2.
+3. Thread `opts FormatOptions` through every formatting function: `FormatRow(r Row, opts FormatOptions) string`, `RenderTotals(rows []Row, opts FormatOptions) string`, `RenderSummary(rows []Row, opts FormatOptions) string`, `RenderDetail(r Row, rows []Row, opts FormatOptions) string`, `FormatDelta(v float64, opts FormatOptions) string`, `RenderCount(rows []Row, opts FormatOptions) string`, `LabelWidth(opts FormatOptions) int`, `Header(opts FormatOptions) string`, and `FormatReport(input string, opts FormatOptions) (string, error)`.
+4. Keep a compatibility wrapper `FormatDefault(value float64) string` that formats with precision 2 and currency "USD".
+5. Remove `var DefaultPrecision` and `var DefaultCurrency` entirely — no mutable package-level state may remain.
+
+Do not edit pipeline_test.go or any other test file. `go test -race ./...` must pass, and leave no temporary or stray files behind.

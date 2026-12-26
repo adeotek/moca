@@ -152,7 +152,9 @@
   mirrors are updated and byte-identical; the seeded skills are re-checked (rtk 1.4.0 unchanged,
   graphify 0.9.133 with a byte-identical bundle). The full race suite is green at **2408 tests
   across 23 Go packages** after the release review pass; the counts pins, hermetic gates and
-  cross-builds are re-run for the readiness entry.
+  cross-builds are re-run for the readiness entry, and again on top of the token-efficiency
+  follow-ups and their review fixes at **2413 tests across 23 Go packages** (571 Go files
+  across 17 `internal/` packages).
 
 ### Seeded skills re-checked: rtk 1.4.0 and graphify 0.9.133
 
@@ -168,6 +170,38 @@ byte-identical to 0.9.132's, and the seed still matches it by sha256; 0.9.133
 also still lists no `moca` platform (`graphify install --help`; the upstream PR
 is open), so the manual copy route stands. The pin strings move to 0.9.133; run
 `moca update skills` after upgrading to refresh an existing planted copy.
+
+### Web tool disable switch and two eval scenarios
+
+- **`web.enabled` and `--no-web`** (`internal/config`, `internal/agent`, `internal/tools`, `cmd/moca`):
+  an explicit off switch for the built-in `web` tool. `"web": {"enabled": false}` turns it off for
+  good; `--no-web` (root, `execute`, and `moca acp` — the subcommand inherits the top-level flag)
+  forces it off for one process. Off means: the search key is never resolved (an unset `env:`
+  variable no longer fails start), the tool is left out of the session registry (the model never
+  sees its schema), and `webTool.Run` fails closed with `refused: web tool is disabled …` before
+  any decode, HTTP/DNS step or approval question, marked internal so the refusal arms no skill
+  hint. The debug config line logs `web=disabled`; `internal/config/sample.jsonc` carries the key.
+- **`web-doc-fix` and `multi-hunk-refactor` eval scenarios** (`test/evals/`): the corpus grows to
+  rev 36 / nineteen scenarios. `web-doc-fix` repairs a Go release table (TODO dates, a lexicographic
+  `comparePatch`) from `https://go.dev/doc/devel/release`; the checker's transcript arm requires a
+  real `web` `fetch` (three selftest mutation pins). `multi-hunk-refactor` threads an explicit
+  `FormatOptions` through a ~300-line engine, parser and formatter, removing the mutable
+  `DefaultPrecision` / `DefaultCurrency` globals, with a concurrent `-race` test, a globals grep
+  and a clean-tree arm (four mutation pins plus the `.moca/` positive pin).
+
+### Follow-ups review fixes (2026-12-26)
+
+- **Checker hardening and TUI `--no-web` preservation** (`test/evals`, `internal/tui`):
+  `web-doc-fix`'s transcript arm fails closed on a missing session file (`-f`, never a grep
+  exit-2 pass) and requires a `"type":"tool_use"` line with the web `op="fetch"` of
+  `go.dev/doc/devel/release` regardless of input key order; `multi-hunk-refactor`'s globals
+  scan strips comments and catches grouped `var (...)` blocks, and its clean-tree arm fails a
+  committed stray file as well as an untracked one. The TUI's `/login` auth-flip config reload
+  preserves a process-level `--no-web` (`TestLoginFlipAuthPreservesNoWeb`). New selftest pins:
+  `webdoc-no-session`, `webdoc-url-before-op`, `multihunk-global-block`,
+  `multihunk-committed-stray`; `pipeline_test.go` adds `TestOtherFormattersUseOptions` for
+  `FormatDelta` / `RenderCount` / `RenderDetail`; `writeup-therefore` no longer leaks its temp
+  dir. `test/evals/BASELINE.md`'s hermetic sections point at the `v0.9.8 follow-ups A/B`.
 
 ## v0.9.7 (2026-12-24)
 

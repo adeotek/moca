@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -87,7 +88,7 @@ func TestHelpListsSurface(t *testing.T) {
 		if code != 0 {
 			t.Fatalf("%s: exit %d stderr %q", arg, code, errb.String())
 		}
-		for _, want := range []string{"moca -p", "--model", "--effort", "--approve", "--mode", "ask | auto | yolo | plan", "--resume", "--continue",
+		for _, want := range []string{"moca -p", "--model", "--effort", "--approve", "--mode", "ask | auto | yolo | plan", "--no-web", "--resume", "--continue",
 			"moca login", "moca logout", "moca update", "moca acp", "moca mcp import", "moca mcp index", "moca prune", "--empty-sessions", "moca --version", "MOCA_LOG"} {
 			if !strings.Contains(out.String(), want) {
 				t.Errorf("%s: usage missing %q", arg, want)
@@ -98,6 +99,56 @@ func TestHelpListsSurface(t *testing.T) {
 			if strings.Contains(out.String(), gone) {
 				t.Errorf("%s: usage still documents %q", arg, gone)
 			}
+		}
+	}
+}
+
+// --no-web disables the web tool for the whole process (SPECS §3): it parses
+// on the root flags, after `execute <plan.md>`, and on the acp subcommand
+// (directly or inherited from the top level), and overrides web.enabled: true
+// in the config for every front end.
+func TestNoWebFlagParsing(t *testing.T) {
+	on := true
+	for _, args := range [][]string{{"--no-web", "-p", "x"}, {"execute", "plan.md", "--no-web"}} {
+		o, err := parseArgs(args, nil)
+		if err != nil {
+			t.Fatalf("%v: %v", args, err)
+		}
+		if !o.NoWeb {
+			t.Fatalf("%v: --no-web not parsed", args)
+		}
+		cfg := config.Config{Web: config.WebConfig{Enabled: &on}}
+		applyNoWeb(&cfg, o.NoWeb)
+		if cfg.Web.IsEnabled() {
+			t.Fatalf("%v: --no-web must override web.enabled: true", args)
+		}
+	}
+	o, err := parseArgs([]string{"-p", "x"}, nil)
+	if err != nil || o.NoWeb {
+		t.Fatalf("--no-web must default off: %+v %v", o, err)
+	}
+	// moca acp --no-web, and the inherited top-level spelling: the acp flag
+	// defaults to the root value, the config loses web before startLog, and
+	// the debug config line reports it.
+	t.Setenv("MOCA_LOG", "debug")
+	isolate(t)
+	prev := slog.Default()
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	cfg := writeCfg(t, strings.Replace(acpCfg, `"model":"loc/m"`, `"model":"loc/m","web":{"enabled":true}`, 1))
+	t.Setenv("MOCA_T_KEY", "k")
+	initReq := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}` + "\n"
+	for _, args := range [][]string{
+		{"--config", cfg, "acp", "--no-web"},
+		{"--no-web", "--config", cfg, "acp"},
+	} {
+		state := t.TempDir()
+		t.Setenv("XDG_STATE_HOME", state)
+		var out, errb bytes.Buffer
+		if code := run(context.Background(), args, strings.NewReader(initReq), &out, &errb); code != exitOK {
+			t.Fatalf("%v: exit %d stderr %q", args, code, errb.String())
+		}
+		if log := readLog(t, state); !strings.Contains(log, "web=disabled") {
+			t.Fatalf("%v: debug config line must report web=disabled:\n%s", args, log)
 		}
 	}
 }

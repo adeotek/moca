@@ -342,3 +342,34 @@ func TestLoginCommandParsingAndHelp(t *testing.T) {
 		t.Fatalf("help:\n%s", h)
 	}
 }
+
+// A TUI launched with --no-web keeps the web tool off across the /login auth
+// flip's config reload: --no-web is a process switch, not a config value, so
+// reloading a config that enables web must not re-enable it for the /clear
+// that follows (SPECS §3, §4).
+func TestLoginFlipAuthPreservesNoWeb(t *testing.T) {
+	m := newLoginModel(t)
+	body := "{\n  \"model\": \"openai/gpt-6-astra\",\n  \"web\": { \"enabled\": true }\n}\n"
+	if err := os.WriteFile(m.opts.ConfigPath, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// What applyNoWeb did at process start: the in-memory config is off
+	// while the file on disk still says enabled: true.
+	off := false
+	m.start.Config.Web.Enabled = &off
+	m.opts.Start.Config.Web.Enabled = &off
+	m.login = &loginState{provider: "openai"}
+	_ = drained(m, m.loginFlipAuth())
+	if m.login != nil {
+		t.Fatal("the wizard state must close")
+	}
+	if got := m.start.Config.Providers["openai"].Auth; got != "oauth" {
+		t.Fatalf("the reload did not land: providers.openai.auth = %q", got)
+	}
+	if m.start.Config.Web.IsEnabled() || m.opts.Start.Config.Web.IsEnabled() {
+		t.Fatal("the auth-flip reload re-enabled the web tool despite --no-web")
+	}
+	if onDisk, err := config.Load(m.opts.ConfigPath); err != nil || !onDisk.Web.IsEnabled() {
+		t.Fatalf("the file's own web.enabled must stay untouched: %v %+v", err, onDisk.Web)
+	}
+}

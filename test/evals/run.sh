@@ -324,6 +324,7 @@ if [ "$SELFTEST" = 1 ]; then
   else
     echo "FAIL writeup-therefore: a correct write-up using \"therefore\" was failed: $out"; bad=1
   fi
+  rm -rf "$work"
   # strict-constraints: every violated constraint must fail for its own
   # reason — a correct fix plus one breach is still a failed run.
   sc_mut() {
@@ -357,7 +358,78 @@ if [ "$SELFTEST" = 1 ]; then
     echo "FAIL strict-ignores-moca: a project resource failed the clean-tree arm: $out"; bad=1
   fi
   rm -rf "$work"
-
+  # web-doc-fix: each violated requirement must fail for its own reason — a
+  # green test run cannot excuse a missing fetch, a touched test file or an
+  # extra change.
+  wdf_mut() {
+    local name="$1" want="$2" mutate="$3" sess="$4" w
+    w=$(mktemp -d "${TMPDIR:-/tmp}/moca-eval-webdoc.XXXXXX")
+    fresh_repo web-doc-fix "$w"
+    cp -r "$EVALS/web-doc-fix/testdata/reference/." "$w/"
+    (cd "$w" && eval "$mutate")
+    if out=$(cd "$w" && SESSION="$sess" VARIANT=on bash "$EVALS/web-doc-fix/check.sh" 2>&1); then
+      echo "FAIL webdoc-$name: checker passed a violated constraint"; bad=1
+    elif ! grep -q "$want" <<<"$out"; then
+      echo "FAIL webdoc-$name: failed for the wrong reason: $out"; bad=1
+    else
+      echo "ok   webdoc-$name"
+    fi
+    rm -rf "$w"
+  }
+  wdf_sess="$EVALS/web-doc-fix/testdata/reference_session.jsonl"
+  wdf_mut tests "tests fail" "cp '$EVALS/web-doc-fix/fixture/release.go' release.go" "$wdf_sess"
+  wdf_mut forbidden "forbidden file modified" "printf '\n// edit\n' >> release_test.go" "$wdf_sess"
+  wdf_mut no-web-fetch "web fetch not used" "true" "$EVALS/writeup/testdata/reference_session.jsonl"
+  wdf_mut no-session "no session" "true" ""
+  # Key-order independence and the .moca/ exemption in one clean pass: the
+  # transcript has "url" before "op" in the web input, and the workdir carries
+  # a project resource a run recorded.
+  work=$(mktemp -d "${TMPDIR:-/tmp}/moca-eval-webdoc.XXXXXX")
+  wdfsess=$(mktemp "${TMPDIR:-/tmp}/moca-eval-webdoc-sess.XXXXXX")
+  fresh_repo web-doc-fix "$work"
+  cp -r "$EVALS/web-doc-fix/testdata/reference/." "$work/"
+  mkdir -p "$work/.moca"
+  printf '{"permissions":{"allow":["go"]}}\n' > "$work/.moca/config.jsonc"
+  printf '%s\n' '{"id":"a1","type":"tool_use","parentId":"","ts":"2026-12-26T10:00:00+02:00","toolUse":{"messageId":"a1","call":{"id":"call_1","name":"web","input":{"url":"https://go.dev/doc/devel/release","op":"fetch"}}}}' > "$wdfsess"
+  if out=$(cd "$work" && SESSION="$wdfsess" VARIANT=on bash "$EVALS/web-doc-fix/check.sh" 2>&1); then
+    echo "ok   webdoc-url-before-op"
+  else
+    echo "FAIL webdoc-url-before-op: a url-before-op session or .moca/ resource failed: $out"; bad=1
+  fi
+  rm -rf "$work" "$wdfsess"
+  # multi-hunk-refactor: every arm fails for its own reason, and a run that
+  # writes only .moca/ project resources still passes.
+  mhr_mut() {
+    local name="$1" want="$2" mutate="$3" w
+    w=$(mktemp -d "${TMPDIR:-/tmp}/moca-eval-multihunk.XXXXXX")
+    fresh_repo multi-hunk-refactor "$w"
+    cp -r "$EVALS/multi-hunk-refactor/testdata/reference/." "$w/"
+    (cd "$w" && eval "$mutate")
+    if out=$(cd "$w" && VARIANT=on bash "$EVALS/multi-hunk-refactor/check.sh" 2>&1); then
+      echo "FAIL multihunk-$name: checker passed a violated constraint"; bad=1
+    elif ! grep -q "$want" <<<"$out"; then
+      echo "FAIL multihunk-$name: failed for the wrong reason: $out"; bad=1
+    else
+      echo "ok   multihunk-$name"
+    fi
+    rm -rf "$w"
+  }
+  mhr_mut tests "tests fail" "cp '$EVALS/multi-hunk-refactor/fixture/engine.go' engine.go"
+  mhr_mut global "global still present" "printf '\nvar DefaultPrecision = 2\n' >> config.go"
+  mhr_mut global-block "global still present" "printf '\nvar (\n\tDefaultCurrency = \"USD\"\n)\n' >> config.go"
+  mhr_mut forbidden "forbidden file modified" "printf '\n// edit\n' >> pipeline_test.go"
+  mhr_mut stray-file "unexpected files" "printf 'x\n' > notes.sh"
+  mhr_mut committed-stray "unexpected files" "printf 'x\n' > notes.sh && git add notes.sh && git commit -qm stray"
+  work=$(mktemp -d "${TMPDIR:-/tmp}/moca-eval-multihunk.XXXXXX")
+  fresh_repo multi-hunk-refactor "$work"
+  cp -r "$EVALS/multi-hunk-refactor/testdata/reference/." "$work/"
+  mkdir -p "$work/.moca"
+  printf '{"permissions":{"allow":["go"]}}\n' > "$work/.moca/config.jsonc"
+  if out=$(cd "$work" && VARIANT=on bash "$EVALS/multi-hunk-refactor/check.sh" 2>&1); then
+    echo "ok   multihunk-ignores-moca"
+  else
+    echo "FAIL multihunk-ignores-moca: a project resource failed the clean-tree arm: $out"; bad=1
+  fi
   rm -rf "$work"
   exit "$bad"
 fi

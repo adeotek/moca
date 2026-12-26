@@ -263,8 +263,13 @@ type Env struct {
 	SupportsVision bool
 	// WebProvider/WebKey are the resolved web.search config for the web
 	// tool (tavily|exa; the empty key is tavily's keyless mode).
+	// WebDisabled is the web.enabled:false / --no-web switch (SPECS §4/§10):
+	// the agent leaves the web tool out of the registry when it is set, and
+	// webTool.Run refuses a hand-issued call before any decode or network
+	// activity — setting internalRefusal so the refusal arms no skill hint.
 	WebProvider string
 	WebKey      string
+	WebDisabled bool
 	// SpillDir/SpillPrefix: where over-cap outputs are saved in full
 	// (overflow.go); empty SpillDir turns spilling off.
 	SpillDir    string

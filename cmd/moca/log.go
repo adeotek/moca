@@ -48,8 +48,12 @@ func startLog(cfg config.Config, cfgPath string, o Options, stderr io.Writer, bo
 	}
 	slog.Info("start", "version", config.Version, "os", runtime.GOOS, "arch", runtime.GOARCH,
 		"mode", o.logMode(), "config", cfgPath, "level", strings.ToLower(strings.TrimSpace(name)))
+	webLog := cfg.Web.Search.Provider
+	if !cfg.Web.IsEnabled() {
+		webLog = "disabled"
+	}
 	slog.Debug("config", "model", cfg.Model, "providers", slices.Sorted(maps.Keys(cfg.Providers)),
-		"mcp", slices.Sorted(maps.Keys(cfg.MCP.Servers)), "web", cfg.Web.Search.Provider)
+		"mcp", slices.Sorted(maps.Keys(cfg.MCP.Servers)), "web", webLog)
 	// The boot diagnostics (the .env's contribution and everything that went
 	// wrong reading it): logged here because this is the one channel every
 	// mode has — under ACP stderr belongs to the editor (§9.5).

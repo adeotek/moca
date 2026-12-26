@@ -36,6 +36,7 @@ usage:
     --mode <m>                 permission mode for this run: ask | auto | yolo | plan
                                (plan = the plan scope: write an implementation plan to docs/plans/; write/edit reach nothing else)
     --model <provider/model>   override config `+"`"+`model`+"`"+` for this session
+    --no-web                   disable the built-in web tool for this run
     --resume <id8|last>        resume a session of this directory (last = its newest)
   moca execute <plan.md> [-p "<notes>"] execute an implementation plan step by step, ticking its - [ ] boxes
   moca login <provider>        sign in (subscription OAuth where permitted) or store an API key
@@ -57,6 +58,7 @@ usage:
   moca mcp index               prebuild the persisted MCP discovery index
   moca acp                     serve the Agent Client Protocol on stdio (Zed, VS Code, Paseo, …)
     --model / --effort / --mode   as above, for every session the editor opens
+    --no-web                   disable the built-in web tool
     --approve / --no-approve   trust / do not trust project resources (default: the
                                saved decision for the folder, else trusted)
   moca --version
@@ -75,6 +77,7 @@ type Options struct {
 	Execute    string // plan file to execute (implies a one-shot run)
 	Resume     string
 	Continue   bool
+	NoWeb      bool // --no-web: disable the built-in web tool for this process
 	Version    bool
 	Sub        []string
 	ConfigPath string
@@ -118,6 +121,17 @@ func (o Options) ResolveMode(cfg config.Config) (string, bool) {
 	return config.ResolveMode(flag, cfg)
 }
 
+// applyNoWeb forces the web tool off for the whole process when --no-web was
+// passed, overriding web.enabled: true in the config (§3, §4). Every front
+// end calls it before handing the config on, so /clear, /resume and ACP
+// sessions inherit the switch without a field on StartOptions.
+func applyNoWeb(cfg *config.Config, noWeb bool) {
+	if noWeb {
+		f := false
+		cfg.Web.Enabled = &f
+	}
+}
+
 func parseArgs(args []string, stdin io.Reader) (Options, error) {
 	var o Options
 	fs := flag.NewFlagSet("moca", flag.ContinueOnError)
@@ -130,6 +144,7 @@ func parseArgs(args []string, stdin io.Reader) (Options, error) {
 	mode := fs.String("mode", "", "permission mode for this run: ask | auto | yolo | plan")
 	fs.StringVar(&o.Resume, "resume", "", "resume session id8 | last")
 	fs.BoolVar(&o.Continue, "continue", false, "resume latest session in this workdir")
+	fs.BoolVar(&o.NoWeb, "no-web", false, "disable the built-in web tool for this run")
 	fs.BoolVar(&o.Version, "version", false, "print version")
 	fs.StringVar(&o.ConfigPath, "config", "", "config file (dev/test)")
 	if err := fs.Parse(args); err != nil {

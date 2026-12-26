@@ -17,7 +17,7 @@ import (
 	"github.com/adeotek/moca/internal/permissions"
 )
 
-const acpUsage = "usage: moca acp [--model <provider/model>] [--effort <level>] [--mode ask|auto|yolo|plan] [--approve | --no-approve]"
+const acpUsage = "usage: moca acp [--model <provider/model>] [--effort <level>] [--mode ask|auto|yolo|plan] [--approve | --no-approve] [--no-web]"
 
 // runACP serves the Agent Client Protocol on stdin/stdout (`moca acp`):
 // editors launch it as a child process. stdout carries JSON-RPC only;
@@ -30,6 +30,7 @@ func runACP(ctx context.Context, o Options, cfg config.Config, cfgPath string, s
 	mode := fs.String("mode", "", "permission mode")
 	approve := fs.Bool("approve", false, "trust project resources")
 	noApprove := fs.Bool("no-approve", false, "do not trust project resources")
+	noWeb := fs.Bool("no-web", o.NoWeb, "disable the built-in web tool")
 	if err := fs.Parse(o.Sub[1:]); err != nil || fs.NArg() > 0 {
 		if errors.Is(err, flag.ErrHelp) {
 			fmt.Fprintln(stdout, acpUsage)
@@ -63,6 +64,7 @@ func runACP(ctx context.Context, o Options, cfg config.Config, cfgPath string, s
 	// yolo trusts (§7.5); decided without the project layer, as the TUI does.
 	m, _ := config.ResolveMode(*mode, cfg)
 	trust := acpTrust(explicit, m == "yolo", filepath.Join(config.DataDir(), "trust.json"))
+	applyNoWeb(&cfg, *noWeb)
 	closeLog, err := startLog(cfg, cfgPath, o, stderr, boot)
 	if err != nil {
 		fmt.Fprintln(stderr, "moca:", err)

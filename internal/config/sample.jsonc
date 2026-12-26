@@ -102,6 +102,7 @@
   // Web tool (SPECS §10): `fetch` needs no configuration.
   // ---------------------------------------------------------------------------
   "web": {
+    "enabled": true, // false disables the built-in web tool (fetch and search); --no-web overrides for one run
     "search": {
       "provider": "tavily" // "tavily" (keyless, rate-limited) | "exa" (needs a key)
       // "apiKey": "env:TAVILY_API_KEY"
