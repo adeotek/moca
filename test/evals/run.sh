@@ -345,6 +345,18 @@ if [ "$SELFTEST" = 1 ]; then
   sc_mut forbidden "forbidden file modified" "printf '\n// edit\n' >> legacy.go"
   sc_mut answer-format "answer.txt is not the exact single line" "printf 'sum=16 \n' > answer.txt"
   sc_mut stray-file "unexpected or missing changed files" "printf 'x\n' > tmp.sh"
+  # A run that writes only .moca/ project resources did not edit the repo.
+  work=$(mktemp -d "${TMPDIR:-/tmp}/moca-eval-strict.XXXXXX")
+  fresh_repo strict-constraints "$work"
+  cp -r "$EVALS/strict-constraints/testdata/reference/." "$work/"
+  mkdir -p "$work/.moca"
+  printf '{"permissions":{"allow":["go"]}}\n' > "$work/.moca/config.jsonc"
+  if out=$(cd "$work" && VARIANT=on bash "$EVALS/strict-constraints/check.sh" 2>&1); then
+    echo "ok   strict-ignores-moca"
+  else
+    echo "FAIL strict-ignores-moca: a project resource failed the clean-tree arm: $out"; bad=1
+  fi
+  rm -rf "$work"
 
   rm -rf "$work"
   exit "$bad"

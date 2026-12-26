@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/adeotek/moca/internal/compact"
 	"github.com/adeotek/moca/internal/config"
@@ -105,7 +106,10 @@ func (a *Agent) NudgeTexts() map[string]string {
 }
 
 // recordModel persists a model_change entry and drops the usage anchor: after
-// a switch the estimate falls back to chars/4 of the whole request (§6).
+// a switch the estimate falls back to chars/4 of the whole request (§6). The
+// previous model's cache does not carry over (a model or effort switch starts
+// a new cache), so lastTurnAt resets to the unwarmed state instead of letting
+// the warm-cache gates treat the new route as warm.
 func (a *Agent) recordModel() {
 	a.mu.Lock()
 	q, eff := a.model.Qualified(), string(a.effort)
@@ -114,7 +118,13 @@ func (a *Agent) recordModel() {
 		ModelChange: &session.ModelChange{Model: q, Effort: eff}})
 	a.mu.Lock()
 	a.anchorValid = false
+	a.rewriteSeq++
 	a.charsPerToken = 0
+	a.lastTurnAt = time.Time{}
+	a.batchesSinceWarmElide = 0
+	a.lastCacheTokens, a.lastUncachedTokens = 0, 0
+	a.keepaliveSpent = 0
+	a.lastReq = llm.Request{}
 	a.mu.Unlock()
 }
 
@@ -212,13 +222,11 @@ func (a *Agent) applyModel(q string, e llm.Effort) error {
 		a.mu.Unlock()
 		return err
 	}
-	// A new model has its own cache and its own keepalive compatibility: a
-	// refusal (or a cached request) from the old model must not carry over.
+	// A new model has its own keepalive compatibility: a refusal from the old
+	// model must not carry over (the cache/request resets live in recordModel,
+	// which both a model and an effort switch call).
 	a.mu.Lock()
 	a.keepaliveOff = false
-	a.lastReq = llm.Request{}
-	a.lastCacheTokens, a.lastUncachedTokens = 0, 0
-	a.keepaliveSpent = 0
 	a.mu.Unlock()
 	a.recordModel()
 	// A model switch can change the resolved profile and window: the
@@ -387,15 +395,18 @@ func (a *Agent) contextTokensLocked() int {
 		cpt = 4
 	}
 	replays := a.model.ReplaysThinkingOnWire()
+	includeSig := a.model.Protocol == "openai-responses"
+	vision := a.model.SupportsVision
 	if a.anchorValid {
-		n := 0
+		chars, imgs := 0, 0
 		for _, m := range session.Messages(a.entries[a.anchorEntries:]) {
-			n += compact.MessageCharsOnWire(m, replays)
+			chars += compact.MessageTextCharsOnWire(m, replays, includeSig)
+			imgs += compact.MessageImageTokens(m, vision)
 		}
-		return a.anchorTokens + compact.TokensAt(n, cpt)
+		return a.anchorTokens + compact.TokensAt(chars, cpt) + imgs
 	}
-	return compact.TokensAt(compact.RequestCharsOnWire(a.opts.System, a.opts.Tools.Specs(),
-		TransformHistory(a.messagesLocked(), a.model.Qualified()), replays), cpt)
+	return compact.RequestTokensOnWire(a.opts.System, a.opts.Tools.Specs(),
+		TransformHistory(a.messagesLocked(), a.model.Qualified()), cpt, replays, includeSig, vision)
 }
 
 func (a *Agent) Status() Status {

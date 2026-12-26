@@ -100,6 +100,7 @@ func (a *Agent) syncToolCaps() {
 	pol := a.Policy()
 	a.opts.Env.MaxResultBytes = pol.MaxToolResultBytes
 	a.opts.Env.ReadDefaultLines = pol.ReadDefaultLines
+	a.opts.Env.SupportsVision = a.model.SupportsVision
 }
 
 // liveEntries returns the transcript entries after the latest compaction's
@@ -171,6 +172,7 @@ func (a *Agent) liveEntries() ([]compact.Entry, compact.Prev) {
 			if isElided {
 				stub := *r
 				stub.Content = session.ElidedStub
+				stub.Images = nil
 				if s, ok := stubs[e.ID]; ok {
 					stub.Content = s
 				}
@@ -179,6 +181,15 @@ func (a *Agent) liveEntries() ([]compact.Entry, compact.Prev) {
 				trimmed := *r
 				trimmed.Content = session.ApplyTrim(r.Content, t)
 				r = &trimmed
+			}
+			// A text-only active route strips Images in the adapter, so they
+			// are not on the wire and must not be priced by any downstream
+			// estimate (aged/stale/fold/cut/largestEntries): drop them at the
+			// one choke point every live estimate reads (M-3).
+			if !a.model.SupportsVision && len(r.Images) > 0 {
+				noImg := *r
+				noImg.Images = nil
+				r = &noImg
 			}
 			out = append(out, compact.Entry{ID: e.ID, Kind: compact.KindToolResult, Result: r, Elided: isElided})
 		}
@@ -315,6 +326,7 @@ func (a *Agent) CompactWithOptions(ctx context.Context, o CompactOpts) error {
 	a.mu.Lock()
 	a.usage, a.cost = a.usage.Add(u), a.cost+cost
 	a.anchorValid = false
+	a.rewriteSeq++
 	a.batchesSinceWarmElide = 0
 	a.mu.Unlock()
 	// The cache is reset by this compaction anyway: prune superseded and older
@@ -356,8 +368,9 @@ func (a *Agent) projectedCompactionTokens(summary, firstKept string) int {
 	probe := append(entries, session.Entry{ID: "\x00compaction-probe", Type: session.TypeCompaction,
 		Compaction: &session.Compaction{Summary: summary, FirstKeptEntryID: firstKept}})
 	msgs := session.MessagesRequest(probe, nil, a.model.KeepsTailThinking())
-	return compact.TokensAt(compact.RequestCharsOnWire(a.opts.System, a.opts.Tools.Specs(),
-		TransformHistory(msgs, qual), a.model.ReplaysThinkingOnWire()), cpt)
+	return compact.RequestTokensOnWire(a.opts.System, a.opts.Tools.Specs(),
+		TransformHistory(msgs, qual), cpt, a.model.ReplaysThinkingOnWire(),
+		a.model.Protocol == "openai-responses", a.model.SupportsVision)
 }
 
 // applyGoalState copies the session's current goal into st: an active or
@@ -380,7 +393,7 @@ func (a *Agent) applyGoalState(st *compact.State) {
 // drop their thinking too. The marker is one append-only elision entry, so
 // later warm requests stay byte-identical.
 func (a *Agent) markPriorThinkingStrip() {
-	if !a.model.ReplayReasoning || a.model.HistoryBound() {
+	if a.model.Protocol != "openai-completions" || !a.model.ReplaysThinkingOnWire() || a.model.HistoryBound() {
 		return
 	}
 	a.mu.Lock()
@@ -469,34 +482,82 @@ func (a *Agent) autoCompact(ctx context.Context, o CompactOpts) error {
 
 // foldAndPruneToTarget is the SoftTarget escalation's deterministic step
 // (§3.4): fold completed turns, then force the stale/aged prune, until the
-// estimate drops below the target or nothing more is eligible. A forced
-// elision that would free little headroom AND fails the warm cache-amortization
-// ROI check is skipped: prepareRequest then pays one clean compaction instead
-// of a sawtooth double-bust (elide + compact a few turns later).
-func (a *Agent) foldAndPruneToTarget(pol compact.Policy) {
+// estimate drops below the target or nothing more is eligible. The forced
+// sweep is evaluated through the same effective preview elideSweep runs (tool
+// results + any attached piggybacked thinking strip): when even that preview
+// cannot bring the estimate to the target, the forced elision is skipped so
+// prepareRequest pays one clean compaction instead of an elide-then-compact
+// sawtooth; when it can (leaving the post-saving estimate above 80% of the
+// target) the warm amortization ROI must still pass — a cold or resumed cache
+// is already forfeit, so the guard does not apply there (M-2). A rewrite this
+// preflight already made (an earlier sweep/fold, tracked by rewriteSeq)
+// forfeited the cache too: the ROI guard measures a cache that no longer
+// exists and must not block the free forced prune.
+func (a *Agent) foldAndPruneToTarget(pol compact.Policy, seq uint64) {
 	if a.model.HistoryBound() {
 		return
 	}
-	_, _, _ = a.foldTurns(1, 0, false, true)
 	est := a.ContextTokens()
 	if est <= pol.SoftTarget {
 		return
 	}
-	live, _ := a.liveEntries()
-	plan := a.planElision(live, pol)
-	if plan.totalSaved <= 0 {
+	a.mu.Lock()
+	entries := append([]session.Entry(nil), a.entries...)
+	cpt := a.charsPerToken
+	a.mu.Unlock()
+	if cpt <= 0 {
+		cpt = 4
+	}
+	live, prev := a.liveEntries()
+	fp := a.planFoldTurns(entries, 1, false, true, live, cpt)
+	pv := a.previewSweep(live, prev, pol)
+	if fp.saved <= 0 && pv.saved <= 0 {
 		return
 	}
-	headroom := est-plan.totalSaved <= pol.SoftTarget*80/100
-	if !headroom {
-		a.mu.Lock()
-		lastCache := a.lastCacheTokens
-		a.mu.Unlock()
-		if !warmSweepWorthIt(plan.totalSaved, plan.keptSuffix, warmCacheRatio(a.model, lastCache), pol.WarmHorizonTurns) {
+	// Combine the fold preview with the post-fold sweep, dropping sweep
+	// savings on entries the fold already stubs or strips (H-2).
+	foldIdx := make(map[int]bool, len(fp.saves))
+	for _, s := range fp.saves {
+		foldIdx[s.idx] = true
+	}
+	combinedSaves := append([]entrySave(nil), fp.saves...)
+	for _, s := range pv.saves {
+		if !foldIdx[s.idx] {
+			combinedSaves = append(combinedSaves, s)
+		}
+	}
+	combinedSaved := 0
+	combinedFirst := -1
+	for _, s := range combinedSaves {
+		combinedSaved += s.tokens
+		if combinedFirst < 0 || s.idx < combinedFirst {
+			combinedFirst = s.idx
+		}
+	}
+	if combinedSaved <= 0 || est-combinedSaved > pol.SoftTarget {
+		return
+	}
+	if est-combinedSaved > pol.SoftTarget*80/100 && a.rewriteSeqUnchanged(seq) && a.warmCacheNow() {
+		env := a.sweepEnv(prev)
+		_, kept := a.elisionInvalidation(live, combinedFirst, combinedSaved, env, combinedSaves)
+		if !warmSweepWorthIt(combinedSaved, kept, warmCacheRatio(a.model, env.lastCache), pol.WarmHorizonTurns) {
 			return
 		}
 	}
-	_ = a.elide(true)
+	if fp.saved > 0 {
+		_, _, _ = a.foldTurns(1, 0, false, true)
+	}
+	if pv.saved > 0 {
+		_ = a.elide(true)
+	}
+}
+
+// rewriteSeqUnchanged reports whether no in-place rewrite or model switch
+// happened since seq (the preflight's starting point).
+func (a *Agent) rewriteSeqUnchanged(seq uint64) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.rewriteSeq == seq
 }
 
 // fmtTokensShort renders a token count the way the status bar's target
@@ -544,6 +605,9 @@ func (a *Agent) prepareRequest(ctx context.Context, allowCompact bool) error {
 	if err := a.trimOversizedPrompt(b); err != nil {
 		return err
 	}
+	a.mu.Lock()
+	seq := a.rewriteSeq
+	a.mu.Unlock()
 	if err := a.elide(false); err != nil {
 		return err
 	}
@@ -555,7 +619,7 @@ func (a *Agent) prepareRequest(ctx context.Context, allowCompact bool) error {
 	pol := a.Policy()
 	if pol.SoftTarget > 0 && est > pol.SoftTarget && !b.Over(est) {
 		if !a.model.HistoryBound() {
-			a.foldAndPruneToTarget(pol)
+			a.foldAndPruneToTarget(pol, seq)
 			est = a.ContextTokens()
 		}
 		if est > pol.SoftTarget && allowCompact {
@@ -698,6 +762,7 @@ func (a *Agent) trimOversizedPrompts(b compact.Budget, unsentOnly bool) error {
 		if trimmed {
 			a.mu.Lock()
 			a.anchorValid = false
+			a.rewriteSeq++
 			a.mu.Unlock()
 		}
 	}()
@@ -790,6 +855,7 @@ func (a *Agent) compactDeterministic() error {
 	}
 	a.mu.Lock()
 	a.anchorValid = false
+	a.rewriteSeq++
 	a.batchesSinceWarmElide = 0
 	a.mu.Unlock()
 	// A ReplayReasoning fallback is still a compaction boundary: persist the
@@ -899,11 +965,12 @@ func (a *Agent) historyTokens() int {
 	if cpt <= 0 {
 		cpt = 4
 	}
-	chars := 0
+	chars, imgs := 0, 0
 	for _, m := range TransformHistory(msgs, qual) {
-		chars += compact.MessageCharsOnWire(m, a.model.ReplaysThinkingOnWire())
+		chars += compact.MessageTextCharsOnWire(m, a.model.ReplaysThinkingOnWire(), a.model.Protocol == "openai-responses")
+		imgs += compact.MessageImageTokens(m, a.model.SupportsVision)
 	}
-	return compact.TokensAt(chars, cpt)
+	return compact.TokensAt(chars, cpt) + imgs
 }
 
 // fixedOverhead estimates the part of the request that no history reduction can

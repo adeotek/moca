@@ -1,5 +1,174 @@
 # Changelog
 
+## v0.9.8 (2026-12-26)
+
+### Context efficiency & reliability
+
+- **Cache-amortized warm elision and the `SoftTarget` sawtooth guard** (`internal/agent/elision.go`,
+  `internal/agent/compaction.go`, `internal/compact/policy.go`): a planned warm sweep must now
+  repay the cached suffix it invalidates over a per-profile remaining-turn horizon
+  (`WarmHorizonTurns`: compact 0, balanced 8, full 10; balanced's warm cooldown 5 → 8) with the
+  exact break-even `S·H > K·(R−1)` (`R` from the published cache-write/read prices, clamped to
+  `[2, 20]`; unpriced routes assume 4 with cache telemetry and 2 without) and a protocol-aware
+  cold TTL (5 min for `anthropic-messages` or cache-write-priced routes, 60 min for prefix-LRU
+  gateways; a resumed session's first request is cold). The warm gate sums stale + aged savings
+  (closing the stale-only bypass), savings and invalidated/kept suffixes share the session's
+  calibrated chars-per-token ratio with thinking counted as the wire sends it, and
+  `compact`/high-pressure passes bypass the ROI gate. `foldAndPruneToTarget` previews the
+  effective forced sweep (tool results + any attached reasoning strip at the real earliest
+  mutation index) and skips the forced elision when even that saving leaves the estimate above
+  `SoftTarget` or fails ROI on a warm cache that the preflight has not already rewritten (a fold
+  or sweep forfeits the cache via `rewriteSeq`), so `prepareRequest` pays one clean compaction
+  instead of an elide-then-compact sawtooth, and a model or effort switch resets the warm-cache
+  anchor and cache/keepalive state (`lastTurnAt`, `batchesSinceWarmElide`, `lastCacheTokens`,
+  `lastUncachedTokens`, `keepaliveSpent`, `lastReq`). The `elided` log line carries `invalidated_est`,
+  `kept_suffix_est`, `cache_ratio`, `cold` and `high_pressure`.
+- **Bounded mid-loop reasoning replay** (`internal/agent/elision.go`, `internal/provider/catalog.go`,
+  `internal/session/rebuild.go`, `internal/compact/`): `ReplaysThinkingOnWire`/`MidLoopStripSafe`
+  separate routes that echo stored thinking from those whose adapter drops it, and a quirk-only
+  `MidLoopStrip` (live-probed 2026-12-25 on `opencode-go` and `opencode` `deepseek-*`) lets the
+  agent hide older assistants' `reasoning_content` mid-loop — a tool sweep that already qualifies
+  on its own savings piggybacks a `StripThinkingBeforeID` boundary (keeping the newest K
+  assistant turns: 2 on `compact`, 3 on `balanced`/`full`), and a standalone reasoning-pressure
+  sweep fires at `Policy.ReasoningCapAt(ctx)` (compact 12 000, full 48 000, balanced
+  `max(32 000, ctx/2)` at ctx ≥ 48 000) through the same warm gate and ROI. Wire-accurate
+  thinking accounting keeps dropped reasoning out of the estimates and the calibration ratio,
+  and `session.StripThinkingBefore` resolves every persisted boundary monotonically. Hermetic
+  `contextgate` leg: a 20-turn reasoning loop with the newest 2 kept verbatim and omitted
+  reasoning a monotonic prefix.
+- **Lean tool outputs, resume-safe read tracking and anti-spin** (`internal/tools/`,
+  `internal/agent/`, `internal/session/`): `web` markdown fetches strip page chrome through a
+  tag-depth pass (`nav` and form controls anywhere, `aside`/`header`/`footer` only outside
+  `<main>`/`<article>`; `<form>` never dropped; fallback to the unstripped render when stripping
+  loses most of the page) and keep 12 000 chars; the 3rd+ successful `edit` of a file per run
+  returns a compact 1-line-context diff (long unchanged context lines clipped) while
+  `Result.Detail` keeps the full diff and the model-facing cap follows `Env.ResultCap(8 000)`;
+  timed-out `shell` results carry a one-line default-timeout or blind-sleep hint; `read`,
+  `write` and `edit` emit a `ReadStamp` that the agent persists on the `tool_result` entry and
+  replays into the ReadTracker on resume (unchanged files edit on turn 1; a file changed on disk
+  is still refused); `moca prune --empty-sessions` removes zero-turn sessions older than 24 h
+  (valid header, fail-closed allowlist, no journal, lock-verified under `session.Delete`, strict
+  parsing so a corrupt line never makes real turns look empty); and the spin-loop detector adds
+  at most two hints per run (6-call cooldown) for 5 consecutive long inline interpreter scripts
+  (module runs like `python -m pytest` excepted) or 4 consecutive same-target/shell errors
+  without a new read (the long-sleep timeout check skips `env` option values, so
+  `env -u FOO sleep 45` still warns). Standalone `2>&1` is accepted by the skill rule-claim
+  guard while file redirections still fail closed.
+- **Multimodal image `read`** (`internal/tools/read_image.go`, `internal/agent/images.go`,
+  `internal/provider/`, `internal/compact/estimate.go`): PNG, JPEG, GIF and WebP files are
+  detected by magic bytes and, on a vision-capable model, normalized into a `0600` spill blob
+  attached to the tool result (`llm.Image`): bilinear resize to ≤ 1568 px, JPEG q85 / PNG (JPEG
+  fallback over 3.5 MiB) / GIF frame 0 (composited onto the logical-screen canvas when a
+  sub-rectangle), EXIF Orientation 2–8 applied to JPEG pixels with transparent pixels flattened
+  onto white for JPEG output, WebP passthrough ≤ 3.5 MiB and ≤ 4096 px (zero-length chunks
+  skipped), 20 MiB raw and 64 MP bomb caps plus a 256 MiB decoded-memory ceiling sized from the
+  real Go decoder allocations (PNG 4/8 B/px, GIF 5 B/px, JPEG 4/8 B/px with orientation);
+  a text-only model gets a factual refusal header. Passthrough images are
+  fully decoded (a valid header over a truncated body is refused), the buffered read re-detects
+  the format so a swapped file cannot ride a stale MIME, and a successful read records the raw
+  file's `ReadStamp` (so `write` may replace an image while `edit` still refuses non-UTF-8).
+  `Model.SupportsVision`
+  is discovered fail-closed per provider (Anthropic `capabilities.image_input`, OpenRouter
+  `architecture.input_modalities`, OpenAI subscription `input_modalities`, OpenAI-compatible
+  `modalities`/`capabilities`, Ollama `vision`; model cache v4 → v5; direct + vision-known
+  flags so an explicit `false` beats the curated Vision quirk; no config key). Adapters
+  serialize images natively (anthropic `tool_result.content` blocks, responses
+  `function_call_output.output` items, completions keep tool content a string and emit one
+  synthetic user `image_url` message), `prepareImages` hydrates spilled blobs for vision models
+  with symlink-resolved containment and SHA-256 verification and strips them on text-only
+  routes, and image tokens (`clamp(W*H/750, 256, 2048)`, 1200 unknown) enter context estimates
+  as a fixed cost independent of the session's chars/token ratio. Hermetic `contextgate` legs
+  cover the vision wire and the text-only refusal.
+- **`strict-constraints` eval scenario** (`test/evals/strict-constraints/`): the corpus grows to
+  rev 35 / seventeen scenarios with a constraint-adherence arm — a named upper-bound bug, an
+  exact single-line `answer.txt`, forbidden files and a clean-tree requirement, with four
+  checker mutation pins plus the `strict-ignores-moca` positive pin in `run.sh --selftest`.
+
+### Review passes
+
+- **Plan-implementation review pass (2026-12-25):** all 14 findings (H-1–H-2, M-1–M-6, L-1–L-6;
+  report not tracked) closed with regression tests: spill-blob hydration containment and inline
+  base64 caps; unhydrated-image filtering and the merged completions synthetic user message;
+  `MidLoopStrip` scoped to the probed gateways; wire thinking and calibrated chars-per-token in
+  elision invalidation and savings; post-spill gate re-check; the fail-closed zero-turn allowlist
+  with lock-checked dry-run and delete; streaming image dimension probes and atomic spill writes;
+  single-pass HTML preparation with unclosed-chrome recovery; AST-based inline-script detection;
+  stall-free image pruning; and the `moca prune --empty-sessions` help line.
+- **Plan-implementation review pass 2 (2026-12-25):** all 9 findings (M-1–M-4, L-1–L-5; report
+  not tracked) closed with regression tests: the piggybacked thinking strip decoupled from the
+  tool-result gate (dropped when its combined ROI fails; it never manufactures a sweep below the
+  gate nor bypasses `ReasoningCapAt`); `foldAndPruneToTarget` cold-cache/ROI/sawtooth preview;
+  fixed image-token accounting independent of the calibrated ratio and zero on text-only routes;
+  `Signature`-based thinking char counts on responses and redacted blocks; interpreter option
+  scanning that stops at the script path; buffered-bytes image re-validation and content-checked
+  atomic-write fallback; opening-`<main>` chrome recovery; empty-media-type/unknown-dimension/
+  empty-text/anthropic empty-text edge cases; and the dead helper plus stale AGENTS/README prose.
+- **Plan-implementation review pass 3 (2026-12-25):** all 10 findings (4 medium, 6 low; report
+  not tracked) plus three self-found tool fixes closed with regression tests: a preflight fold or
+  sweep forfeits the warm cache so the `SoftTarget` ROI guard no longer blocks the free forced
+  prune (`rewriteSeq`), and a model/effort switch resets the warm-cache anchor; elision thinking
+  estimates ignore foreign-model blocks and a compaction's implicit tail strip
+  (`session.StrippedThinkingIDs`); text-only routes drop stored images from `liveEntries` and
+  `FoldCompletedTurns` credits no ghost image tokens; an explicit discovery `false` beats the
+  curated `Vision` quirk (`CachedModel.VisionKnown`); adapters match `ReplaysThinkingOnWire`
+  (anthropic/responses replay stored signed/encrypted blocks regardless of `thinkingMode`,
+  completions echoes stored `reasoning_content` whenever `ReplayReasoning` is set — `none` stops
+  new requests, not the provider-required replay); image `read` fully decodes passthrough bodies, re-detects
+  the MIME after the buffered read, and records a successful read's `ReadStamp` (write may replace
+  an image, edit still refuses non-UTF-8); `moca prune --empty-sessions` parses transcripts
+  strictly so a damaged file with real turns is never mistaken for zero-turn; plus `python -m`
+  is no longer treated as an inline script, `env -u` value skipping in the long-sleep check, and
+  the redundant prune verify branch.
+- **Phase-4 multimodal review pass (2026-12-26, commit `b3109fd`; report not tracked):** a fresh
+  review after the release prep closed the phase-4 multimodal review findings with regression
+  tests: `foldAndPruneToTarget` combines fold + piggybacked preview and dedupes shared entries
+  (cold-cache fold + prune to `SoftTarget` covered); cache invalidation attributes last-cache +
+  last-uncached prefix-LRU tokens per entry and counts the compaction-summary prefix;
+  image-bearing turns skip calibration; hydrated `lastReq` is retained only under active
+  keepalive; image `read` gets the 256 MiB decoded-memory ceiling, EXIF Orientation 2–8,
+  white-flattened JPEG, GIF sub-frame compositing, safe zero-length WebP chunks, supported-MIME
+  `usableImages`, and post-buffer dims/MIME re-validation; adapters omit empty text parts on
+  image tool results; discovery parses `capabilities.image_input` strictly; prune/delete use the
+  streaming zero-turn scan, lock-held verification, fail-closed sidecar existence and a
+  vanished-file result; web chrome drops `datalist` and never `option`.
+- **Release review pass (2026-12-26, 16 findings: 4 medium, 12 low; report not tracked):**
+  three independent reviews of the full `main...HEAD` diff, release docs, gates and eval harness
+  plus a verification pass closed 15 distinct findings and one extra self-found fix with
+  regression tests: `ReplayReasoning` gates the completions echo/capabilities without the
+  `ThinkingMode != "none"` short-circuit (a discovered effort-less `deepseek-*` row replays
+  stored `reasoning_content` — `TestDiscoveredDeepSeekWithoutEffortsStillReplays`); the
+  decoded-memory ceiling uses the Go decoder's real allocations; `b3109fd` documented in
+  SPECS/CHANGELOG/AGENTS with §4 `read`/prune updated, SPECS §15 counts/readiness re-measured
+  (2408 tests) and dates set to 2026-12-26; the missing `rewriteSeq` regression test restored and
+  the cold SoftTarget test made non-vacuous; the fold-test cold fixture fixed; calibration and
+  80% prose corrected; the refused-write stamp test made real; `Start-Sleep -Milliseconds`/`sudo`
+  handled in `hasLongSleep`; `recordModel` resets cache/keepalive state on effort switches too;
+  `strict-constraints` pins `strict-ignores-moca`; mirrors re-copied byte-identical.
+
+### Gates & counts
+
+- `test/contextgate` now drives seven legs (warm-elision cache guard, bounded reasoning replay,
+  vision and text-only image reads included); README/AGENTS/SPECS and the three self-knowledge
+  mirrors are updated and byte-identical; the seeded skills are re-checked (rtk 1.4.0 unchanged,
+  graphify 0.9.133 with a byte-identical bundle). The full race suite is green at **2408 tests
+  across 23 Go packages** after the release review pass; the counts pins, hermetic gates and
+  cross-builds are re-run for the readiness entry.
+
+### Seeded skills re-checked: rtk 1.4.0 and graphify 0.9.133
+
+Re-checked 2026-12-25 against the upstream releases. rtk's latest stable is
+still 1.4.0 (released 2026-12-16; every newer tag is a `dev-1.4.1-rc.*`
+prerelease, up to rc.740 on 2026-12-25 — not a release) and the installed CLI
+is 1.4.0, so the seed skill and the analyser's class capture stay as recorded
+on 2026-12-22.
+
+The graphify seed is unchanged: PyPI `graphifyy` 0.9.133 (released 2026-12-23)
+carries a `claude` bundle (`skill.md` plus the eight `references/*.md`)
+byte-identical to 0.9.132's, and the seed still matches it by sha256; 0.9.133
+also still lists no `moca` platform (`graphify install --help`; the upstream PR
+is open), so the manual copy route stands. The pin strings move to 0.9.133; run
+`moca update skills` after upgrading to refresh an existing planted copy.
+
 ## v0.9.7 (2026-12-24)
 
 ### Context optimization

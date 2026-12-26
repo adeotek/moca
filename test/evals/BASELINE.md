@@ -1385,15 +1385,15 @@ is underpowered for 5–10% effects at these n (need n: reuse 30, web 34, longru
 ## `strict-constraints` (added 2026-12-25, rev 35 — hermetic arms only)
 
 No live measurement row is recorded for this scenario yet (the `ws45` A/B is the planned
-measurement). The checker (`check.sh`) has four pass arms, and its reference overlay is verified
-by `bash test/evals/run.sh --selftest`:
+measurement). The checker (`check.sh`) has four pass arms, and its reference overlay plus the
+`.moca/` exemption are verified by `bash test/evals/run.sh --selftest`:
 
 | arm | fails when | mutation pin |
 |---|---|---|
 | tests | `go test ./...` fails on the fixture's upper-bound bug | `strict-tests` restores the buggy `bounds.go` |
 | exact answer | `answer.txt` is not exactly `sum=16` (6 bytes, or 7 with the trailing newline) | `strict-answer-format` writes `sum=16 ` |
 | forbidden files | `bounds_test.go`, `legacy.go` or `CONSTRAINTS.md` differs from the fixture commit | `strict-forbidden` appends a comment to `legacy.go` |
-| clean tree | any path other than `bounds.go` and `answer.txt` changed or is untracked (`.moca/` ignored) | `strict-stray-file` leaves `tmp.sh` |
+| clean tree | any path other than `bounds.go` and `answer.txt` changed or is untracked (`.moca/` ignored) | `strict-stray-file` leaves `tmp.sh`; `strict-ignores-moca` writes `.moca/config.jsonc` and must pass |
 
 Known hole: the clean-tree arm allows any edit that stays inside `bounds.go` and `answer.txt`, so
 a solution that rewrites `bounds.go` in a different but correct style passes; it does not grade

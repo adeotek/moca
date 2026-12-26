@@ -73,15 +73,36 @@ func warmSweepWorthIt(saved, keptSuffix int, ratio float64, horizon int) bool {
 	return float64(saved)*float64(horizon) > float64(keptSuffix)*(ratio-1)
 }
 
-// entryChars is the character count EntryTokens is derived from.
-func entryChars(e compact.Entry) int {
+// entryChars is the text-only character count of one live entry as the route
+// sends it: non-wire thinking (a route that does not replay it), foreign
+// thinking (TransformHistory drops or converts another model's blocks), and
+// thinking already hidden by a persisted boundary or a compaction's implicit
+// tail strip are excluded, an opaque replay payload replaces thinking text
+// where the wire carries only it, and tool-result images are excluded —
+// calibrated estimates add their fixed image-token cost separately
+// (entryImageTokens), so image cost never scales with cpt (M-3).
+func entryChars(e compact.Entry, target string, replaysThinking, includeSignature bool, stripped map[string]bool) int {
 	switch {
 	case e.Msg != nil:
-		return compact.MessageChars(*e.Msg)
+		keepThinking := replaysThinking && !stripped[e.ID]
+		return compact.MessageTextCharsOnWireFor(*e.Msg, target, keepThinking, includeSignature)
 	case e.Call != nil:
 		return len(e.Call.Name) + len(e.Call.Input)
 	case e.Result != nil:
 		return len(e.Result.Content)
+	}
+	return 0
+}
+
+// entryImageTokens is the fixed image-token cost of one live entry's attached
+// tool-result images when the route accepts images; 0 on a text-only route,
+// whose adapter strips Images from the wire.
+func entryImageTokens(e compact.Entry, supportsVision bool) int {
+	switch {
+	case e.Msg != nil:
+		return compact.MessageImageTokens(*e.Msg, supportsVision)
+	case e.Result != nil:
+		return compact.ResultImageTokens(e.Result, supportsVision)
 	}
 	return 0
 }
@@ -98,35 +119,86 @@ func (a *Agent) systemAndToolsChars() int {
 	return n
 }
 
+// entrySave is one sweep mutation's savings attributed to a live entry index,
+// used to tell cached suffix savings from uncached trailing ones (H-1).
+type entrySave struct {
+	idx    int
+	tokens int
+}
+
+// summaryPrefixChars is the wire length of the persisted compaction summary
+// that session.MessagesRequest prepends before live[0] (M-2).
+func summaryPrefixChars(prev compact.Prev) int {
+	if prev.Summary == "" {
+		return 0
+	}
+	return len(session.SummaryPrefix) + 1 + len(prev.Summary)
+}
+
 // elisionInvalidation estimates the prompt-cache economics of a sweep that
 // first mutates the live window at firstIdx and saves saved tokens (§14.2):
 // invalidated (I) is the cached suffix the next request must re-pay — the raw
 // suffix scaled by the session ratio when no cache telemetry is available, or
-// the part of the reported cache that lies at or after firstIdx — and kept
-// (K) is the surviving suffix that must be rebuilt uncached on turn +1.
-func (a *Agent) elisionInvalidation(live []compact.Entry, firstIdx, saved, lastCacheTokens int, cpt float64) (invalidated, kept int) {
+// the part of the warm cache that lies at or after firstIdx — and kept (K) is
+// the surviving cached suffix rebuilt uncached on turn +1. Prefix-LRU routes
+// (no reported cache writes) warm the full last turn's prompt, so their cached
+// span is lastCache+lastUncached (H-1); uncached trailing savings never cancel
+// cached rebuild mass (H-1). Text and thinking chars are priced at cpt; the
+// compaction summary prefix is included (M-2); attached images add their fixed
+// image-token cost (0 on a text-only route) without scaling (M-3).
+func (a *Agent) elisionInvalidation(live []compact.Entry, firstIdx, saved int, env sweepEnv, saves []entrySave) (invalidated, kept int) {
 	if firstIdx < 0 || firstIdx >= len(live) {
 		return 0, 0
 	}
+	cpt := env.cpt
 	if cpt <= 0 {
 		cpt = 4
 	}
-	prefixChars := a.systemAndToolsChars()
+	prefixChars, prefixImgs := a.systemAndToolsChars()+env.summaryChars, 0
+	target := a.model.Qualified()
 	for j := 0; j < firstIdx; j++ {
-		prefixChars += entryChars(live[j])
+		prefixChars += entryChars(live[j], target, env.replays, env.includeSig, env.stripped)
+		prefixImgs += entryImageTokens(live[j], env.supportsVision)
 	}
-	suffixChars := 0
+	suffixChars, suffixImgs := 0, 0
 	for j := firstIdx; j < len(live); j++ {
-		suffixChars += entryChars(live[j])
+		suffixChars += entryChars(live[j], target, env.replays, env.includeSig, env.stripped)
+		suffixImgs += entryImageTokens(live[j], env.supportsVision)
 	}
-	rawSuffix := compact.TokensAt(suffixChars, cpt)
-	if lastCacheTokens > 0 {
-		prefixBefore := compact.TokensAt(prefixChars, cpt)
-		invalidated = max(0, min(rawSuffix, lastCacheTokens-prefixBefore))
-	} else {
-		invalidated = rawSuffix
+	rawSuffix := compact.TokensAt(suffixChars, cpt) + suffixImgs
+	cachedSpan := env.lastCache
+	if a.model.Protocol != "anthropic-messages" && a.model.Cost.CacheWrite == 0 &&
+		(env.lastCache > 0 || (env.lastUncached > 0 && a.model.Cost.CacheRead > 0)) {
+		cachedSpan = env.lastCache + env.lastUncached
 	}
-	return invalidated, max(0, invalidated-saved)
+	if cachedSpan <= 0 {
+		return rawSuffix, max(0, rawSuffix-saved)
+	}
+	prefixBefore := compact.TokensAt(prefixChars, cpt) + prefixImgs
+	invalidated = max(0, min(rawSuffix, cachedSpan-prefixBefore))
+	// Attribute savings to their entries: only savings from entries that
+	// start inside the warm cached span may reduce the cached rebuild mass K.
+	cachedSaved := min(saved, invalidated)
+	if len(saves) > 0 {
+		startTokens := make(map[int]int, len(saves))
+		offChars, offImgs := 0, 0
+		for j := firstIdx; j < len(live); j++ {
+			startTokens[j] = prefixBefore + compact.TokensAt(offChars, cpt) + offImgs
+			offChars += entryChars(live[j], target, env.replays, env.includeSig, env.stripped)
+			offImgs += entryImageTokens(live[j], env.supportsVision)
+		}
+		cachedSaved = 0
+		for _, s := range saves {
+			if s.tokens <= 0 || s.idx < firstIdx || s.idx >= len(live) {
+				continue
+			}
+			if startTokens[s.idx] < cachedSpan {
+				cachedSaved += s.tokens
+			}
+		}
+		cachedSaved = min(cachedSaved, invalidated)
+	}
+	return invalidated, max(0, invalidated-cachedSaved)
 }
 
 // elisionPlan is the side-effect-free result of planning one sweep over the
@@ -140,21 +212,25 @@ type elisionPlan struct {
 	agedSaved   int
 	totalSaved  int
 	firstIdx    int
-	invalidated int // I: cached suffix the sweep invalidates
-	keptSuffix  int // K: surviving suffix rebuilt uncached on turn +1
+	staleSaves  []entrySave // stale-result savings by live index
+	agedSaves   []entrySave // aged-candidate savings by live index
+	saves       []entrySave // staleSaves + agedSaves
+	invalidated int         // I: cached suffix the sweep invalidates
+	keptSuffix  int         // K: surviving suffix rebuilt uncached on turn +1
 }
 
 // planElision computes the sweep a forced or unforced elision would perform on
 // live under pol without touching disk or the transcript.
-func (a *Agent) planElision(live []compact.Entry, pol compact.Policy) elisionPlan {
+func (a *Agent) planElision(live []compact.Entry, prev compact.Prev, pol compact.Policy) elisionPlan {
 	plan := elisionPlan{firstIdx: -1}
-	plan.staleIDs, plan.staleSaved = staleResults(live)
+	env := a.sweepEnv(prev)
+	plan.staleIDs, plan.staleSaved = staleResultsAt(live, env.cpt, a.model.SupportsVision)
 	stale := make(map[string]bool, len(plan.staleIDs))
 	for _, id := range plan.staleIDs {
 		stale[id] = true
 	}
 	if a.opts.Env != nil {
-		raw, _ := agedResults(live, pol)
+		raw, _ := agedResultsAt(live, pol, env.cpt, a.model.SupportsVision)
 		for _, c := range raw {
 			if stale[c.id] {
 				continue
@@ -176,23 +252,46 @@ func (a *Agent) planElision(live []compact.Entry, pol compact.Policy) elisionPla
 			}
 		}
 	}
-	mark := func(id string) {
-		if at, ok := indexByID[id]; ok && (plan.firstIdx < 0 || at < plan.firstIdx) {
+	stubTokens := compact.TokensAt(len(session.ElidedStub), env.cpt)
+	staleSaveById := make(map[string]int, len(plan.staleIDs))
+	for _, e := range live {
+		if e.Kind != compact.KindToolResult || e.Result == nil {
+			continue
+		}
+		if _, seen := staleSaveById[e.ID]; stale[e.ID] && !seen {
+			staleSaveById[e.ID] = max(0, compact.ResultTokensAt(e.Result, env.cpt, a.model.SupportsVision)-stubTokens)
+		}
+	}
+	mark := func(id string, tokens int, staleEntry bool) {
+		at, ok := indexByID[id]
+		if !ok {
+			return
+		}
+		if plan.firstIdx < 0 || at < plan.firstIdx {
 			plan.firstIdx = at
+		}
+		if tokens <= 0 {
+			return
+		}
+		s := entrySave{idx: at, tokens: tokens}
+		plan.saves = append(plan.saves, s)
+		if staleEntry {
+			plan.staleSaves = append(plan.staleSaves, s)
+		} else {
+			plan.agedSaves = append(plan.agedSaves, s)
 		}
 	}
 	for _, id := range plan.staleIDs {
-		mark(id)
+		mark(id, staleSaveById[id], true)
 	}
 	for _, c := range plan.aged {
-		mark(c.id)
+		mark(c.id, max(0, c.tokens-80), false)
 	}
 	if plan.firstIdx >= 0 {
-		a.mu.Lock()
-		cpt := a.charsPerToken
-		lastCache := a.lastCacheTokens
-		a.mu.Unlock()
-		plan.invalidated, plan.keptSuffix = a.elisionInvalidation(live, plan.firstIdx, plan.totalSaved, lastCache, cpt)
+		// M-5: all savings and invalidation estimates share the session's
+		// calibrated chars/token ratio, never a mixed chars/4 vs calibrated
+		// scale; M-3: thinking is counted as the wire sends it.
+		plan.invalidated, plan.keptSuffix = a.elisionInvalidation(live, plan.firstIdx, plan.totalSaved, env, plan.saves)
 	}
 	return plan
 }
@@ -201,9 +300,11 @@ func (a *Agent) planElision(live []compact.Entry, pol compact.Policy) elisionPla
 // spill pointer, plus the call metadata its factual stub carries.
 type agedCand struct {
 	id, content string
+	idx         int
 	tokens      int
 	name        string
 	input       json.RawMessage
+	images      []llm.Image
 }
 
 var (
@@ -273,6 +374,28 @@ func lastNonEmptyLine(s string) string {
 		}
 	}
 	return ""
+}
+
+// prunedImageStub is the factual stub for an aged/folded image result: the
+// image bytes need no text spill — the header names the source path and
+// dimensions so the model can re-read when it needs the picture again.
+func prunedImageStub(input json.RawMessage, images []llm.Image) string {
+	path := "?"
+	var in struct {
+		Path string `json:"path"`
+	}
+	if json.Unmarshal(input, &in) == nil && in.Path != "" {
+		path = in.Path
+	}
+	var dims []string
+	for _, img := range images {
+		if img.Width <= 0 || img.Height <= 0 {
+			dims = append(dims, img.MediaType)
+			continue
+		}
+		dims = append(dims, fmt.Sprintf("%dx%d, %s", img.Width, img.Height, img.MediaType))
+	}
+	return fmt.Sprintf("[pruned image: %s (%s) — re-read to view]", path, strings.Join(dims, "; "))
 }
 
 // formatPrunedStub builds the one-line factual replacement for an aged tool
@@ -354,6 +477,15 @@ func lastPriorTurnAt(prior []session.Entry) time.Time {
 // bounded by pol.LatestPathLRU (modified paths first, then most recently
 // read; 0 = unbounded). The saving estimate reserves the spill stub's text.
 func agedResults(live []compact.Entry, pol compact.Policy) ([]agedCand, int) {
+	return agedResultsAt(live, pol, 4, true)
+}
+
+// agedResultsAt is agedResults with all token estimates at cpt (M-5),
+// gating image tokens on the route's vision support (M-3).
+func agedResultsAt(live []compact.Entry, pol compact.Policy, cpt float64, supportsVision bool) ([]agedCand, int) {
+	if cpt <= 0 {
+		cpt = 4
+	}
 	protect := pol.ProtectTokens
 	// Pair each result with the call that preceded it (sequentially, because
 	// providers may reuse call IDs across turns).
@@ -474,14 +606,15 @@ func agedResults(live []compact.Entry, pol compact.Policy) ([]agedCand, int) {
 		if e.Elided {
 			continue
 		}
-		tokens += compact.EntryTokens(e)
+		tok := compact.ResultTokensAt(e.Result, cpt, supportsVision)
+		tokens += tok
 		halfLife := halfLifeBatches(resultName[i], e.Result, pol)
 		if toolBatches <= halfLife || tokens <= protect || e.Result.IsError || isLatest {
 			continue
 		}
-		out = append(out, agedCand{id: e.ID, content: e.Result.Content, tokens: compact.EntryTokens(e),
-			name: resultName[i], input: resultInput[i]})
-		saved += max(0, compact.EntryTokens(e)-80) // spill stub headroom
+		out = append(out, agedCand{id: e.ID, content: e.Result.Content, idx: i, tokens: tok,
+			name: resultName[i], input: resultInput[i], images: e.Result.Images})
+		saved += max(0, tok-80) // spill stub headroom
 	}
 	return out, saved
 }
@@ -554,7 +687,14 @@ type elideResult struct {
 
 // staleResults returns the ids of live tool results superseded by a later
 // call, and the tokens their stubs save.
-func staleResults(live []compact.Entry) ([]string, int) {
+func staleResults(live []compact.Entry) ([]string, int) { return staleResultsAt(live, 4, true) }
+
+// staleResultsAt is staleResults with every token estimate at cpt (M-5),
+// gating image tokens on the route's vision support (M-3).
+func staleResultsAt(live []compact.Entry, cpt float64, supportsVision bool) ([]string, int) {
+	if cpt <= 0 {
+		cpt = 4
+	}
 	// Results bind to the call that preceded them: ids may repeat across
 	// turns (some servers number calls per turn), so a map of all calls
 	// would pair an old result with a newer call.
@@ -588,7 +728,7 @@ func staleResults(live []compact.Entry) ([]string, int) {
 			order = append(order, r)
 		}
 	}
-	stub := compact.Tokens(len(session.ElidedStub))
+	stub := compact.TokensAt(len(session.ElidedStub), cpt)
 	var ids []string
 	saved := 0
 	for i, r := range order {
@@ -597,7 +737,7 @@ func staleResults(live []compact.Entry) ([]string, int) {
 		}
 		if staleResult(r, order[i+1:]) {
 			ids = append(ids, r.entry.ID)
-			saved += max(0, compact.EntryTokens(r.entry)-stub)
+			saved += max(0, compact.ResultTokensAt(r.entry.Result, cpt, supportsVision)-stub)
 		}
 	}
 	return ids, saved
@@ -749,26 +889,154 @@ func (a *Agent) elide(force bool) error {
 	ctxTok := a.ContextTokens()
 	trig := a.Budget().Trigger()
 	highPressure := (pol.SoftTarget > 0 && ctxTok >= pol.SoftTarget*85/100) || (trig > 0 && ctxTok >= trig*80/100)
-	live, _ := a.liveEntries()
-	fired, err := a.elideSweep(force, cold, warmCache, highPressure, ctxTok, lastCache, pol, live)
+	live, prev := a.liveEntries()
+	fired, err := a.elideSweep(force, cold, warmCache, highPressure, ctxTok, lastCache, pol, live, prev)
 	if err != nil || fired {
 		return err
 	}
 	if !force && a.model.MidLoopStripSafe() {
-		return a.stripReasoning(pol, cold, warmCache, highPressure, ctxTok, lastCache, live)
+		return a.stripReasoning(pol, cold, warmCache, highPressure, ctxTok, lastCache, live, prev)
 	}
 	return nil
+}
+
+// sweepEnv is the route and session accounting state an elision sweep shares
+// across its planning, gates and invalidation math.
+type sweepEnv struct {
+	cpt            float64
+	lastCache      int
+	lastUncached   int
+	summaryChars   int
+	replays        bool
+	includeSig     bool
+	supportsVision bool
+	stripped       map[string]bool
+}
+
+func (a *Agent) sweepEnv(prev compact.Prev) sweepEnv {
+	a.mu.Lock()
+	cpt, lastCache, lastUncached := a.charsPerToken, a.lastCacheTokens, a.lastUncachedTokens
+	a.mu.Unlock()
+	if cpt <= 0 {
+		cpt = 4
+	}
+	return sweepEnv{
+		cpt:            cpt,
+		lastCache:      lastCache,
+		lastUncached:   lastUncached,
+		summaryChars:   summaryPrefixChars(prev),
+		replays:        a.model.ReplaysThinkingOnWire(),
+		includeSig:     a.model.Protocol == "openai-responses",
+		supportsVision: a.model.SupportsVision,
+		stripped:       a.strippedThinkingIDs(),
+	}
+}
+
+// warmCacheNow reports whether the prompt cache is warm for the active model:
+// a turn ran within the route's cache TTL and this is not a resumed session's
+// first request (whose cache is gone).
+func (a *Agent) warmCacheNow() bool {
+	a.mu.Lock()
+	lastTurn := a.lastTurnAt
+	resumed, turns := a.resumed, a.turnsThisProcess
+	a.mu.Unlock()
+	if lastTurn.IsZero() || (resumed && turns == 0) {
+		return false
+	}
+	return a.clock()().Sub(lastTurn) < coldCacheTTLFor(a.model)
+}
+
+// piggybackFor decides the reasoning-strip boundary a sweep attaches once its
+// tool-result gates have qualified (M-1): the strip adds no prefix
+// invalidation when its earliest newly hidden assistant lies at or after the
+// tool sweep's own earliest mutation, and is free when the cache is already
+// forfeit (force, cold/unwarmed cache) or the ROI gate is off (compact, high
+// pressure). When it would open the rewrite earlier on a warm low-pressure
+// pass, it is attached only if the combined sweep still clears the warm gate
+// and ROI; otherwise it is dropped so a profitable tool-result sweep still
+// runs, and a tiny aged candidate cannot smuggle a strip past ReasoningCapAt.
+func (a *Agent) piggybackFor(live []compact.Entry, prev compact.Prev, pol compact.Policy, env sweepEnv,
+	toolSaved, toolFirst int, toolSaves []entrySave, force, warmCache, highPressure bool, ctxTok int) (reasoningStripPlan, int) {
+	none := reasoningStripPlan{firstIdx: -1}
+	if toolSaved <= 0 || toolFirst < 0 || !env.replays || !a.model.MidLoopStripSafe() {
+		return none, 0
+	}
+	keep := 3
+	if pol.Name == "compact" {
+		keep = 2
+	}
+	piggy := a.planReasoningStrip(live, a.model, env.stripped, keep, env.cpt, prev)
+	if piggy.targetID == "" || piggy.firstIdx < 0 || piggy.stripped <= 0 {
+		return none, 0
+	}
+	if force || !warmCache || pol.Name == "compact" || highPressure || piggy.firstIdx >= toolFirst {
+		return piggy, piggy.stripped
+	}
+	combined := toolSaved + piggy.stripped
+	saves := append(append([]entrySave(nil), toolSaves...), piggy.saves...)
+	_, combinedKept := a.elisionInvalidation(live, piggy.firstIdx, combined, env, saves)
+	if combined < pol.AgedGateWarmAt(ctxTok) ||
+		!warmSweepWorthIt(combined, combinedKept, warmCacheRatio(a.model, env.lastCache), pol.WarmHorizonTurns) {
+		return none, 0
+	}
+	return piggy, piggy.stripped
+}
+
+// sweepPreview is the effective sweep on live: the tool-result plan plus the
+// piggybacked thinking strip a forced sweep would attach, with the kept suffix
+// at the real earliest mutation index (M-2).
+type sweepPreview struct {
+	plan       elisionPlan
+	piggySaved int
+	firstIdx   int
+	saved      int
+	saves      []entrySave
+	keptSuffix int
+	lastCache  int
+}
+
+// previewSweep evaluates without writing anything the effective sweep a forced
+// sweep (`a.elide(true)`) would persist on live, so foldAndPruneToTarget's
+// SoftTarget decision sees both the piggybacked strip's savings and its
+// earlier mutation boundary (M-2).
+func (a *Agent) previewSweep(live []compact.Entry, prev compact.Prev, pol compact.Policy) sweepPreview {
+	env := a.sweepEnv(prev)
+	pv := sweepPreview{plan: a.planElision(live, prev, pol), firstIdx: -1, lastCache: env.lastCache}
+	if pv.plan.totalSaved <= 0 {
+		return pv
+	}
+	piggy, piggySaved := a.piggybackFor(live, prev, pol, env, pv.plan.totalSaved, pv.plan.firstIdx, pv.plan.saves, true, false, false, 0)
+	pv.piggySaved = piggySaved
+	pv.saved = pv.plan.totalSaved + piggySaved
+	pv.saves = append(append([]entrySave(nil), pv.plan.saves...), piggy.saves...)
+	pv.firstIdx = pv.plan.firstIdx
+	if piggySaved > 0 && (pv.firstIdx < 0 || piggy.firstIdx < pv.firstIdx) {
+		pv.firstIdx = piggy.firstIdx
+	}
+	pv.keptSuffix = pv.plan.keptSuffix
+	if pv.firstIdx >= 0 {
+		_, pv.keptSuffix = a.elisionInvalidation(live, pv.firstIdx, pv.saved, env, pv.saves)
+	}
+	return pv
 }
 
 // elideSweep is the stale/aged sweep half of elide: it plans the live-window
 // sweep, applies the forced/cold or unified warm gate, spills and persists one
 // elision entry. It reports whether an entry was persisted.
-func (a *Agent) elideSweep(force, cold, warmCache, highPressure bool, ctxTok, lastCache int, pol compact.Policy, live []compact.Entry) (bool, error) {
-	plan := a.planElision(live, pol)
+func (a *Agent) elideSweep(force, cold, warmCache, highPressure bool, ctxTok, lastCache int, pol compact.Policy, live []compact.Entry, prev compact.Prev) (bool, error) {
+	plan := a.planElision(live, prev, pol)
 	ids := plan.staleIDs
 	cands := plan.aged
 	saved := plan.staleSaved
 	agedSaved := plan.agedSaved
+	env := a.sweepEnv(prev)
+	env.lastCache = lastCache
+
+	// The tool-result sweep must justify itself on its own savings (M-1): a
+	// piggybacked thinking strip never manufactures a sweep below the aged
+	// gate or ElideMinTokens, nor lets a tiny aged candidate smuggle a strip
+	// past ReasoningCapAt. The strip is decided only after these gates pass
+	// (see piggybackFor).
 	if force || !warmCache {
 		// Compaction boundary, cold cache, resumed turn 0 or a fresh session
 		// before turn 1: the legacy low gates apply; the cache is already
@@ -777,14 +1045,14 @@ func (a *Agent) elideSweep(force, cold, warmCache, highPressure bool, ctxTok, la
 		if cold {
 			gate = pol.AgedGateCold
 		}
-		if !force && saved+agedSaved < gate {
+		if !force && plan.totalSaved < gate {
 			cands, agedSaved = nil, 0
 		}
 		if force {
-			if saved+agedSaved == 0 {
+			if plan.totalSaved == 0 {
 				return false, nil
 			}
-		} else if saved < pol.ElideMinTokens && agedSaved == 0 {
+		} else if plan.staleSaved < pol.ElideMinTokens && agedSaved == 0 {
 			return false, nil
 		}
 	} else {
@@ -795,83 +1063,171 @@ func (a *Agent) elideSweep(force, cold, warmCache, highPressure bool, ctxTok, la
 		// over the profile's horizon: S·H > K·(R−1). The compact profile
 		// bypasses the ROI gate (small-window headroom dominates) and high
 		// pressure bypasses it too, so a nearly-full window can still avoid an
-		// LLM compaction summary.
-		totalSaved := plan.totalSaved
+		// LLM compaction summary. The gate sees the tool-result sweep's own S
+		// and K at its earliest mutation index in one token scale (M-5).
 		switch {
 		case pol.Name == "compact":
-			if totalSaved < pol.AgedGateWarmAt(ctxTok) && plan.staleSaved < pol.ElideMinTokens {
-				return false, nil
+			if plan.totalSaved < pol.AgedGateWarmAt(ctxTok) {
+				// Below the gate the compact profile may still run a
+				// stale-only sweep, but the aged candidates stay out (L-5).
+				cands, agedSaved = nil, 0
+				if plan.staleSaved < pol.ElideMinTokens {
+					return false, nil
+				}
 			}
 		case highPressure:
-			if totalSaved < pol.AgedGateWarmAt(ctxTok) {
+			if plan.totalSaved < pol.AgedGateWarmAt(ctxTok) {
 				return false, nil
 			}
 		default:
-			if totalSaved < pol.AgedGateWarmAt(ctxTok) {
+			if plan.totalSaved < pol.AgedGateWarmAt(ctxTok) {
 				return false, nil
 			}
-			if !warmSweepWorthIt(totalSaved, plan.keptSuffix, warmCacheRatio(a.model, lastCache), pol.WarmHorizonTurns) {
+			if !warmSweepWorthIt(plan.totalSaved, plan.keptSuffix, warmCacheRatio(a.model, lastCache), pol.WarmHorizonTurns) {
 				return false, nil
 			}
 		}
 	}
+	// The qualified tool-result sweep: after a non-warm gate dropped the aged
+	// candidates its earliest mutation is the first stale stub, not the
+	// dropped candidates' index.
+	plannedSaved := plan.staleSaved + agedSaved
+	plannedFirst := plan.firstIdx
+	plannedSaves := plan.saves
+	if len(cands) == 0 {
+		plannedFirst = firstLiveIdx(live, ids)
+		plannedSaves = plan.staleSaves
+	}
+	piggy, piggySaved := a.piggybackFor(live, prev, pol, env, plannedSaved, plannedFirst, plannedSaves, force, warmCache, highPressure, ctxTok)
+	piggyFirst := -1
+	if piggySaved > 0 {
+		piggyFirst = piggy.firstIdx
+	}
 	stubs := map[string]string{}
 	spilledAged := 0
+	toolSaves := append([]entrySave(nil), plan.staleSaves...)
 	for _, c := range cands {
-		note, err := tools.Spill(a.opts.Env, "prune", c.content)
-		if err != nil || note == "" {
-			continue
+		var stub string
+		if len(c.images) > 0 {
+			stub = prunedImageStub(c.input, c.images)
+		} else {
+			note, err := tools.Spill(a.opts.Env, "prune", c.content)
+			if err != nil || note == "" {
+				continue
+			}
+			stub = formatPrunedStub(c.name, c.input, c.content, note)
 		}
-		stub := formatPrunedStub(c.name, c.input, c.content, note)
 		stubs[c.id] = stub
 		ids = append(ids, c.id)
-		saved += max(0, c.tokens-compact.Tokens(len(stub)))
+		delta := max(0, c.tokens-compact.TokensAt(len(stub), env.cpt))
+		saved += delta
+		if delta > 0 {
+			toolSaves = append(toolSaves, entrySave{idx: c.idx, tokens: delta})
+		}
 		spilledAged++
 	}
 	if len(ids) == 0 {
 		return false, nil
 	}
-	if !force && saved < pol.ElideMinTokens && spilledAged == 0 {
+	achieved := saved // tool-result savings achieved after spills
+	toolFirst := firstLiveIdx(live, ids)
+	// M-1/M-4: aged candidates were checked against the warm gate before
+	// spilling using their estimated savings; if spills fail (read-only
+	// SpillDir) the achieved savings can drop below the gate. Re-check the
+	// achieved tool-result savings and recomputed kept suffix on the warm
+	// path before busting the cache for a sub-gate rewrite, and drop the
+	// piggybacked strip when its earlier boundary fails combined ROI.
+	if warmCache && !force {
+		toolKept := plan.keptSuffix
+		if toolFirst >= 0 {
+			_, toolKept = a.elisionInvalidation(live, toolFirst, achieved, env, toolSaves)
+		}
+		belowGate := achieved < pol.AgedGateWarmAt(ctxTok) &&
+			!(pol.Name == "compact" && achieved >= pol.ElideMinTokens)
+		if belowGate || (pol.Name != "compact" && !highPressure &&
+			!warmSweepWorthIt(achieved, toolKept, warmCacheRatio(a.model, lastCache), pol.WarmHorizonTurns)) {
+			return false, nil
+		}
+		if pol.Name != "compact" && piggySaved > 0 && piggyFirst >= 0 && piggyFirst < toolFirst {
+			combined := achieved + piggySaved
+			combinedSaves := append(append([]entrySave(nil), toolSaves...), piggy.saves...)
+			_, combinedKept := a.elisionInvalidation(live, piggyFirst, combined, env, combinedSaves)
+			if !highPressure && !warmSweepWorthIt(combined, combinedKept, warmCacheRatio(a.model, lastCache), pol.WarmHorizonTurns) {
+				piggySaved, piggyFirst, piggy = 0, -1, reasoningStripPlan{firstIdx: -1}
+			}
+		}
+	}
+	totalSaved := achieved + piggySaved
+	if !force && achieved < pol.ElideMinTokens && spilledAged == 0 {
 		return false, nil
 	}
-	if !shouldElide(saved, pol.ElideMinTokens, force, a.model.HistoryBound()) && !(spilledAged > 0 && saved > 0) {
+	if !shouldElide(achieved, pol.ElideMinTokens, force, a.model.HistoryBound()) && !(spilledAged > 0 && achieved > 0) {
 		return false, nil
 	}
-	el := &session.Elision{IDs: ids, Tokens: saved}
+	actualFirst := toolFirst
+	if piggySaved > 0 && piggyFirst >= 0 && (actualFirst < 0 || piggyFirst < actualFirst) {
+		actualFirst = piggyFirst
+	}
+	actualInvalidated, actualKept := 0, 0
+	if actualFirst >= 0 {
+		actualSaves := toolSaves
+		if piggySaved > 0 {
+			actualSaves = append(append([]entrySave(nil), toolSaves...), piggy.saves...)
+		}
+		actualInvalidated, actualKept = a.elisionInvalidation(live, actualFirst, totalSaved, env, actualSaves)
+	}
+	el := &session.Elision{IDs: ids, Tokens: totalSaved}
 	if len(stubs) > 0 {
 		el.Stubs = stubs
 	}
-	// A sweep that already mutates the prefix on a mid-loop-strip-safe route
-	// advances the thinking boundary for free: every assistant before the
-	// (N − K)-th drops its reasoning_content, keeping the newest K assistant
-	// turns' reasoning verbatim (K = 2 compact, 3 balanced/full).
-	if a.model.ReplaysThinkingOnWire() && a.model.MidLoopStripSafe() {
-		if tid := sweepThinkingTarget(live, pol); tid != "" {
-			el.StripThinkingBeforeID = tid
-		}
+	if piggySaved > 0 && piggy.targetID != "" {
+		el.StripThinkingBeforeID = piggy.targetID
 	}
 	if _, err := a.append(session.Entry{Type: session.TypeElision, Elision: el}); err != nil {
 		return false, err
 	}
-	a.logger().Info("elided", "results", len(ids), "saved", saved, "spilled", len(stubs),
-		"invalidated_est", plan.invalidated, "kept_suffix_est", plan.keptSuffix,
+	a.logger().Info("elided", "results", len(ids), "saved", totalSaved, "spilled", len(stubs),
+		"reasoning_tokens", piggySaved, "invalidated_est", actualInvalidated, "kept_suffix_est", actualKept,
 		"cache_ratio", warmCacheRatio(a.model, lastCache), "cold", cold, "high_pressure", highPressure)
 	a.mu.Lock()
-	a.anchorValid = false // the next request differs from what the anchor measured
+	a.anchorValid = false
+	a.rewriteSeq++
 	a.batchesSinceWarmElide = 0
-	a.lastElideSaved += saved
+	a.lastElideSaved += totalSaved
 	a.mu.Unlock()
 	return true, nil
 }
 
+// firstLiveIdx returns the earliest live index among ids, or -1.
+func firstLiveIdx(live []compact.Entry, ids []string) int {
+	byID := make(map[string]int, len(live))
+	for i, e := range live {
+		if e.ID == "" {
+			continue
+		}
+		if _, seen := byID[e.ID]; !seen {
+			byID[e.ID] = i
+		}
+	}
+	first := -1
+	for _, id := range ids {
+		if at, ok := byID[id]; ok && (first < 0 || at < first) {
+			first = at
+		}
+	}
+	return first
+}
+
 // thinkingCharsOnWire is one thinking block's character cost on the wire for
 // the route: the reasoning text on completions/anthropic, the opaque
-// encrypted payload (Signature) on openai-responses when present.
+// encrypted payload (Signature) on openai-responses when present. A block
+// stamped with another model is not wire thinking: TransformHistory drops or
+// converts it, so it counts 0 here.
 func thinkingCharsOnWire(c llm.ContentBlock, m provider.Model) int {
-	if c.Type != llm.BlockThinking {
+	if c.Type != llm.BlockThinking || c.Model != m.Qualified() {
 		return 0
 	}
-	if m.Protocol == "openai-responses" && c.Signature != "" {
+	if (m.Protocol == "openai-responses" || c.Redacted) && c.Signature != "" {
 		return len(c.Signature)
 	}
 	return len(c.Text)
@@ -925,59 +1281,38 @@ func liveAssistants(live []compact.Entry) []liveAssistant {
 	return out
 }
 
-// sweepThinkingTarget is the boundary a sweep's StripThinkingBeforeID should
-// advance to on a mid-loop-strip-safe route: the (N − K)-th live assistant,
-// keeping the newest K assistant turns' reasoning verbatim (K = 2 compact,
-// 3 balanced/full). Empty when there are not enough live assistants.
-func sweepThinkingTarget(live []compact.Entry, pol compact.Policy) string {
-	keep := 3
-	if pol.Name == "compact" {
-		keep = 2
-	}
-	as := liveAssistants(live)
-	if len(as) <= keep {
-		return ""
-	}
-	return as[len(as)-keep].e.ID
-}
-
-// strippedThinkingIDs is the set of assistant message ids whose persisted
-// thinking-strip boundary already hides their reasoning on the wire.
+// strippedThinkingIDs is the set of assistant message ids whose stored
+// thinking the request view hides (a persisted StripThinkingBefore boundary,
+// or a compaction's implicit strip when the route does not keep the tail's
+// thinking).
 func (a *Agent) strippedThinkingIDs() map[string]bool {
 	a.mu.Lock()
 	entries := append([]session.Entry(nil), a.entries...)
 	a.mu.Unlock()
-	b := session.StripThinkingBefore(entries)
-	if b <= 0 {
-		return nil
-	}
-	ids := map[string]bool{}
-	for _, e := range entries[:b] {
-		if e.Type == session.TypeMessage && e.Message != nil &&
-			e.Message.Role == llm.RoleAssistant && e.ID != "" {
-			ids[e.ID] = true
-		}
-	}
-	return ids
+	return session.StrippedThinkingIDs(entries, a.model.KeepsTailThinking())
 }
 
 // reasoningStripPlan is one planned standalone mid-loop thinking strip.
 type reasoningStripPlan struct {
 	targetID    string
-	firstIdx    int // live index of the earliest assistant whose thinking is newly hidden
-	stripped    int // S: thinking tokens newly hidden
-	invalidated int // I: cached suffix the mutation invalidates
-	keptSuffix  int // K: surviving suffix rebuilt uncached on turn +1
+	firstIdx    int         // live index of the earliest assistant whose thinking is newly hidden
+	stripped    int         // S: thinking tokens newly hidden
+	saves       []entrySave // per-assistant thinking savings by live index
+	invalidated int         // I: cached suffix the mutation invalidates
+	keptSuffix  int         // K: surviving suffix rebuilt uncached on turn +1
 }
 
 // planReasoningStrip plans hiding the on-wire thinking of every live
 // assistant before the assistant `keep` turns from the end (the standalone
 // sweep keeps the newest two, §14.2). Thinking already hidden by a persisted
 // boundary is not counted again.
-func (a *Agent) planReasoningStrip(live []compact.Entry, m provider.Model, stripped map[string]bool, keep int, cpt float64) reasoningStripPlan {
+func (a *Agent) planReasoningStrip(live []compact.Entry, m provider.Model, stripped map[string]bool, keep int, cpt float64, prev compact.Prev) reasoningStripPlan {
 	p := reasoningStripPlan{firstIdx: -1}
 	if !m.ReplaysThinkingOnWire() {
 		return p
+	}
+	if cpt <= 0 {
+		cpt = 4
 	}
 	as := liveAssistants(live)
 	if len(as) <= keep {
@@ -1004,18 +1339,21 @@ func (a *Agent) planReasoningStrip(live []compact.Entry, m provider.Model, strip
 			p.firstIdx = x.idx
 		}
 		chars += c
+		if toks := compact.TokensAt(c, cpt); toks > 0 {
+			p.saves = append(p.saves, entrySave{idx: x.idx, tokens: toks})
+		}
 	}
 	if p.firstIdx < 0 || chars == 0 {
 		return p
 	}
-	if cpt <= 0 {
-		cpt = 4
-	}
-	a.mu.Lock()
-	lastCache := a.lastCacheTokens
-	a.mu.Unlock()
+	env := a.sweepEnv(prev)
+	env.cpt = cpt
+	env.replays = m.ReplaysThinkingOnWire()
+	env.includeSig = m.Protocol == "openai-responses"
+	env.supportsVision = m.SupportsVision
+	env.stripped = stripped
 	p.stripped = compact.TokensAt(chars, cpt)
-	p.invalidated, p.keptSuffix = a.elisionInvalidation(live, p.firstIdx, p.stripped, lastCache, cpt)
+	p.invalidated, p.keptSuffix = a.elisionInvalidation(live, p.firstIdx, p.stripped, env, p.saves)
 	return p
 }
 
@@ -1025,7 +1363,7 @@ func (a *Agent) planReasoningStrip(live []compact.Entry, m provider.Model, strip
 // the thinking before assistant N − 2 when the same warm cache-amortization
 // gate a planned sweep uses admits the rewrite (a cold cache uses the cold
 // gate; compact and high pressure bypass the ROI check).
-func (a *Agent) stripReasoning(pol compact.Policy, cold, warmCache, highPressure bool, ctxTok, lastCache int, live []compact.Entry) error {
+func (a *Agent) stripReasoning(pol compact.Policy, cold, warmCache, highPressure bool, ctxTok, lastCache int, live []compact.Entry, prev compact.Prev) error {
 	if !a.model.ReplaysThinkingOnWire() || !a.model.MidLoopStripSafe() {
 		return nil
 	}
@@ -1043,7 +1381,7 @@ func (a *Agent) stripReasoning(pol compact.Policy, cold, warmCache, highPressure
 	if liveThinkingTokens(live, a.model, cpt, stripped) < capTok {
 		return nil
 	}
-	plan := a.planReasoningStrip(live, a.model, stripped, 2, cpt)
+	plan := a.planReasoningStrip(live, a.model, stripped, 2, cpt, prev)
 	if plan.stripped <= 0 || plan.targetID == "" {
 		return nil
 	}
@@ -1068,6 +1406,7 @@ func (a *Agent) stripReasoning(pol compact.Policy, cold, warmCache, highPressure
 		"cache_ratio", warmCacheRatio(a.model, lastCache), "cold", cold, "high_pressure", highPressure)
 	a.mu.Lock()
 	a.anchorValid = false // the next request differs from what the anchor measured
+	a.rewriteSeq++
 	a.batchesSinceWarmElide = 0
 	a.lastElideSaved += plan.stripped
 	a.mu.Unlock()
@@ -1088,18 +1427,29 @@ func (a *Agent) pruneProtected() error {
 		return nil
 	}
 	live, _ := a.liveEntries()
+	callInput := map[string]json.RawMessage{}
 	var ids []string
 	stubs := map[string]string{}
 	saved := 0
 	for _, e := range live {
+		if e.Kind == compact.KindToolUse && e.Call != nil {
+			callInput[e.Call.ID] = e.Call.Input
+		}
 		if e.Kind != compact.KindToolResult || e.Result == nil || e.Result.IsError || e.Elided {
 			continue
 		}
-		note, err := tools.Spill(a.opts.Env, "prune", e.Result.Content)
-		if err != nil || note == "" {
-			continue
+		var stub string
+		if len(e.Result.Images) > 0 {
+			// An image result needs no text spill: its factual image stub is
+			// built from metadata alone (L-4), even with no writable SpillDir.
+			stub = prunedImageStub(callInput[e.Result.CallID], e.Result.Images)
+		} else {
+			note, err := tools.Spill(a.opts.Env, "prune", e.Result.Content)
+			if err != nil || note == "" {
+				continue
+			}
+			stub = "[pruned: " + note + "]"
 		}
-		stub := "[pruned: " + note + "]"
 		ids = append(ids, e.ID)
 		stubs[e.ID] = stub
 		saved += max(0, compact.EntryTokens(e)-compact.Tokens(len(stub)))
@@ -1113,6 +1463,7 @@ func (a *Agent) pruneProtected() error {
 	a.logger().Info("pruned protected results", "results", len(ids), "saved", saved)
 	a.mu.Lock()
 	a.anchorValid = false
+	a.rewriteSeq++
 	a.mu.Unlock()
 	return nil
 }

@@ -49,7 +49,7 @@ usage:
     --check                    only report what would change
   moca skills                  list the skills discovery loads, in resolution order (project, global, built-in)
   moca skills fork <name>      copy a built-in skill into your own skills dir, to customise it
-  moca prune                   remove built-in skill extractions left behind by previous versions
+  moca prune [--empty-sessions]  remove old built-in skill extractions (and 24h+ empty sessions)
     --dry-run                  only list what would be removed
   moca config check            validate the user config and the trusted project one
   moca config sample           print a complete, commented user config (defaults shown)

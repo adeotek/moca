@@ -6,9 +6,13 @@
 package contextgate
 
 import (
+	"bytes"
 	"encoding/json"
 	"flag"
 	"fmt"
+	"image"
+	"image/color"
+	"image/png"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -61,19 +65,28 @@ func sseTools(w http.ResponseWriter, calls [][3]string) {
 // the body and hands it to work (which returns true when it answered). Work
 // requests without tools (summarizer) always get a fixed summary.
 type scriptProvider struct {
-	rec   *recorder
-	ctx   int
-	mu    sync.Mutex
-	works int
-	work  func(t *testing.T, w http.ResponseWriter, body []byte, workNo int) bool
+	rec    *recorder
+	ctx    int
+	vision bool
+	mu     sync.Mutex
+	works  int
+	work   func(t *testing.T, w http.ResponseWriter, body []byte, workNo int) bool
 }
 
 func newProvider(t *testing.T, ctxWindow int, work func(t *testing.T, w http.ResponseWriter, body []byte, workNo int) bool) (*scriptProvider, *httptest.Server) {
-	p := &scriptProvider{rec: &recorder{}, ctx: ctxWindow, work: work}
+	return newProviderMode(t, ctxWindow, false, work)
+}
+
+func newProviderMode(t *testing.T, ctxWindow int, vision bool, work func(t *testing.T, w http.ResponseWriter, body []byte, workNo int) bool) (*scriptProvider, *httptest.Server) {
+	p := &scriptProvider{rec: &recorder{}, ctx: ctxWindow, vision: vision, work: work}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet {
 			w.Header().Set("Content-Type", "application/json")
-			fmt.Fprintf(w, `{"data":[{"id":"m","limit":{"context":%d,"output":4096}}]}`, p.ctx)
+			mod := ""
+			if p.vision {
+				mod = `,"modalities":{"input":["text","image"]}`
+			}
+			fmt.Fprintf(w, `{"data":[{"id":"m","limit":{"context":%d,"output":4096}%s}]}`, p.ctx, mod)
 			return
 		}
 		body, err := io.ReadAll(r.Body)
@@ -120,12 +133,86 @@ func runMoca(t *testing.T, srv *httptest.Server, work, cfg string) string {
 	return out
 }
 
+// gateKey is the unique sentinel secret value for env:MOCA_T_KEY. Leak
+// checks scan for this value (not the variable name) in stdout, transcripts
+// and state logs (M-12).
+const gateKey = "sk-contextgate-canary-9f3a"
+
+// gateEnvDrop names environment variables the child must not inherit from the
+// host: provider credentials (which would make registry discovery fire live
+// HTTPS requests from built-in-provider legs) and moca overrides that would
+// leak host configuration into the run.
+var gateEnvDrop = map[string]bool{
+	"OPENAI_API_KEY":       true,
+	"OPENROUTER_API_KEY":   true,
+	"ANTHROPIC_API_KEY":    true,
+	"ANTHROPIC_AUTH_TOKEN": true,
+	"GEMINI_API_KEY":       true,
+	"GOOGLE_API_KEY":       true,
+	"MISTRAL_API_KEY":      true,
+	"DEEPSEEK_API_KEY":     true,
+	"XAI_API_KEY":          true,
+	"GROQ_API_KEY":         true,
+	"OPENCODE_API_KEY":     true,
+	"MOCA_CONFIG":          true,
+	"MOCA_MODEL":           true,
+	"MOCA_MODE":            true,
+	"MOCA_LOG":             true,
+	"MOCA_T_KEY":           true,
+	"MOCA_T_BROKEN":        true,
+}
+
+// gateChildEnv builds the isolated child environment: a scrubbed host env
+// plus per-test config/data/state/cache/home directories (M-12).
+func gateChildEnv(cfgDir, dataDir, stateDir, cacheDir, homeDir string) []string {
+	env := make([]string, 0, len(os.Environ())+7)
+	for _, kv := range os.Environ() {
+		name := kv
+		if i := strings.IndexByte(kv, '='); i >= 0 {
+			name = kv[:i]
+		}
+		if gateEnvDrop[strings.ToUpper(name)] {
+			continue
+		}
+		env = append(env, kv)
+	}
+	return append(env,
+		"XDG_CONFIG_HOME="+cfgDir,
+		"XDG_DATA_HOME="+dataDir,
+		"XDG_STATE_HOME="+stateDir,
+		"XDG_CACHE_HOME="+cacheDir,
+		"HOME="+homeDir,
+		"MOCA_T_KEY="+gateKey,
+		"MOCA_T_BROKEN=",
+	)
+}
+
+// scanTreeForSecret fails the test when any regular file under root contains
+// the canary secret.
+func scanTreeForSecret(t *testing.T, label, root, secret string) {
+	t.Helper()
+	_ = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		b, rerr := os.ReadFile(path)
+		if rerr == nil && bytes.Contains(b, []byte(secret)) {
+			t.Errorf("provider key leaked into %s: %s", label, path)
+		}
+		return nil
+	})
+}
+
 // runMocaDirs is runMoca returning the isolated XDG_DATA_HOME so a test can
-// inspect the session transcript.
+// inspect the session transcript. It also isolates HOME/XDG state and fails
+// the test on any canary-key leak into stdout, session files or state logs.
 func runMocaDirs(t *testing.T, srv *httptest.Server, work, cfg string) (out, dataDir string) {
 	t.Helper()
 	cfgDir := t.TempDir()
 	dataDir = t.TempDir()
+	stateDir := t.TempDir()
+	cacheDir := t.TempDir()
+	homeDir := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(cfgDir, "moca"), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -135,17 +222,18 @@ func runMocaDirs(t *testing.T, srv *httptest.Server, work, cfg string) (out, dat
 	}
 	cmd := exec.Command(*mocaBin, "-p", "read the files", "--approve")
 	cmd.Dir = work
-	cmd.Env = append(os.Environ(),
-		"XDG_CONFIG_HOME="+cfgDir,
-		"XDG_DATA_HOME="+dataDir,
-		"MOCA_T_KEY=k",
-		"MOCA_T_BROKEN=",
-	)
+	cmd.Env = gateChildEnv(cfgDir, dataDir, stateDir, cacheDir, homeDir)
 	b, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("moca -p: %v\n%s", err, b)
 	}
-	return string(b), dataDir
+	out = string(b)
+	if strings.Contains(out, gateKey) {
+		t.Fatalf("provider key leaked into run output: %s", out)
+	}
+	scanTreeForSecret(t, "session/state files", dataDir, gateKey)
+	scanTreeForSecret(t, "state logs", stateDir, gateKey)
+	return out, dataDir
 }
 
 func cfgJSON() string {
@@ -217,7 +305,7 @@ func TestContextGate(t *testing.T) {
 	if summaries == 0 {
 		t.Fatal("the compaction trigger must issue at least one summary request")
 	}
-	if strings.Contains(out, "MOCA_T_KEY") {
+	if strings.Contains(out, gateKey) {
 		t.Fatal("the provider key leaked into the run output")
 	}
 }
@@ -268,7 +356,7 @@ func TestContextGateSmallWindow32K(t *testing.T) {
 	if !sawDefault {
 		t.Fatalf("compact profile at 32K must default read to 150 lines; footers seen: %v (bodies %d)", footers, len(p.rec.all()))
 	}
-	if strings.Contains(out, "MOCA_T_KEY") {
+	if strings.Contains(out, gateKey) {
 		t.Fatal("the provider key leaked into the run output")
 	}
 }
@@ -312,7 +400,7 @@ func TestContextGateSoftTarget120K(t *testing.T) {
 	if summaries == 0 {
 		t.Fatal("crossing the 120K soft target must issue a compaction summary")
 	}
-	if strings.Contains(out, "MOCA_T_KEY") {
+	if strings.Contains(out, gateKey) {
 		t.Fatal("the provider key leaked into the run output")
 	}
 }
@@ -397,7 +485,7 @@ func TestContextGateWarmElisionCacheGuard(t *testing.T) {
 	cfg := `{"model":"fake/m","providers":{"fake":{"baseUrl":"SRVURL","protocol":"openai-completions","auth":"api_key","apiKey":"env:MOCA_T_KEY",
 		"models":{"m":{"contextWindow":200000,"maxOutputTokens":4096,"cost":{"input":0.15,"output":0.6,"cacheRead":0.003,"cacheWrite":0}}}}}}`
 	out, dataDir := runMocaDirs(t, srv, work, cfg)
-	if strings.Contains(out, "MOCA_T_KEY") {
+	if strings.Contains(out, gateKey) {
 		t.Fatal("the provider key leaked into the run output")
 	}
 	mu.Lock()
@@ -553,7 +641,7 @@ func TestContextGateThinkingReplayBound(t *testing.T) {
 	cfg := `{"model":"opencode-go/deepseek-v4.1-flash","context":{"progressNudgeAt":0},
 		"providers":{"opencode-go":{"baseUrl":"SRVURL","apiKey":"env:MOCA_T_KEY"}}}`
 	out, dataDir := runMocaDirs(t, srv, work, cfg)
-	if strings.Contains(out, "MOCA_T_KEY") {
+	if strings.Contains(out, gateKey) {
 		t.Fatal("the provider key leaked into the run output")
 	}
 	mu.Lock()
@@ -693,5 +781,199 @@ func TestContextGateThinkingReplayBound(t *testing.T) {
 		if got != thoughts[i] {
 			t.Fatalf("audit thinking %d differs from the produced reasoning (len %d vs %d)", i, len(got), len(thoughts[i]))
 		}
+	}
+}
+
+// writeTestPNG writes a small PNG image into dir for the image legs.
+func writeTestPNG(t *testing.T, dir, name string, w, h int) {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			img.SetRGBA(x, y, color.RGBA{uint8(x * 20), uint8(y * 20), 120, 255})
+		}
+	}
+	var b bytes.Buffer
+	if err := png.Encode(&b, img); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, name), b.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// transcriptToolImages walks every JSONL session file under dataDir and
+// returns the images arrays of every persisted tool_result entry.
+func transcriptTools(t *testing.T, dataDir string) (images [][]map[string]any, raw string) {
+	t.Helper()
+	var files []string
+	err := filepath.WalkDir(dataDir, func(path string, d os.DirEntry, err error) error {
+		if err == nil && !d.IsDir() && strings.HasSuffix(path, ".jsonl") {
+			files = append(files, path)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(files) == 0 {
+		t.Fatalf("no session transcript under %s", dataDir)
+	}
+	var all strings.Builder
+	for _, f := range files {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		all.Write(b)
+		for _, line := range strings.Split(string(b), "\n") {
+			line = strings.TrimSpace(line)
+			if line == "" {
+				continue
+			}
+			var e struct {
+				Type       string `json:"type"`
+				ToolResult *struct {
+					Images []map[string]any `json:"images"`
+				} `json:"toolResult"`
+			}
+			if json.Unmarshal([]byte(line), &e) != nil {
+				continue
+			}
+			if e.Type == "tool_result" && e.ToolResult != nil {
+				images = append(images, e.ToolResult.Images)
+			}
+		}
+	}
+	return images, all.String()
+}
+
+// Vision leg: the discovered image capability reaches read; the wire carries
+// the tool result text + synthetic user image message; the transcript keeps
+// only spill metadata (path + sha, no base64).
+func TestContextGateReadImageVision(t *testing.T) {
+	ToolGatePrereq(t)
+	p, srv := newProviderMode(t, 65536, true, func(t *testing.T, w http.ResponseWriter, body []byte, n int) bool {
+		switch n {
+		case 1:
+			sseTool(w, "call_img", "read", `{"path":"shot.png"}`)
+			return true
+		case 2:
+			s := string(body)
+			if !strings.Contains(s, "[image: shot.png,") || !strings.Contains(s, "image attached in the following user message") {
+				t.Errorf("second request lacks the image tool header/note: %s", s)
+			}
+			if !strings.Contains(s, `"image_url"`) || !strings.Contains(s, `data:image/png;base64,`) {
+				t.Errorf("second request lacks the synthetic user image_url: %s", s)
+			}
+			if !strings.Contains(s, "[images from read tool results above]") {
+				t.Errorf("second request lacks the synthetic user text part: %s", s)
+			}
+			sseText(w, "saw the image")
+			return true
+		}
+		return false
+	})
+	work := t.TempDir()
+	writeTestPNG(t, work, "shot.png", 6, 4)
+	// The builtin opencode-go provider pointed at the scripted gateway: its
+	// discovered row carries the vision capability, so read attaches images.
+	cfg := `{"model":"opencode-go/m","context":{"progressNudgeAt":0},
+		"providers":{"opencode-go":{"baseUrl":"SRVURL","apiKey":"env:MOCA_T_KEY"}}}`
+	out, dataDir := runMocaDirs(t, srv, work, cfg)
+	if strings.Contains(out, gateKey) {
+		t.Fatal("the provider key leaked into the run output")
+	}
+	if strings.Contains(out, "data:image/png;base64,") {
+		t.Fatalf("moca stdout leaked image base64: %s", out)
+	}
+	bodies := p.rec.all()
+	if len(bodies) < 2 {
+		t.Fatalf("requests = %d, want >= 2", len(bodies))
+	}
+	checkBodyCeiling(t, bodies, 65536*80/100)
+	if !strings.Contains(string(bodies[1]), `"role":"tool"`) {
+		t.Fatalf("second request has no tool message: %s", bodies[1])
+	}
+	images, raw := transcriptTools(t, dataDir)
+	var got []map[string]any
+	for _, arr := range images {
+		if len(arr) > 0 {
+			got = arr
+		}
+	}
+	if len(got) != 1 {
+		t.Fatalf("persisted tool_result images = %d, want 1 (raw=%d bytes)", len(got), len(raw))
+	}
+	img := got[0]
+	if img["mediaType"] != "image/png" || img["width"] != float64(6) || img["height"] != float64(4) {
+		t.Fatalf("image metadata = %+v", img)
+	}
+	if img["data"] != nil && img["data"] != "" {
+		t.Fatalf("transcript must not inline base64 image data: %+v", img)
+	}
+	path, _ := img["path"].(string)
+	if path == "" {
+		t.Fatalf("transcript image lacks spill path: %+v", img)
+	}
+	fi, err := os.Stat(path)
+	if err != nil || fi.Size() == 0 || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("spill blob %s: err=%v mode=%v", path, err, fi.Mode().Perm())
+	}
+	if strings.Contains(raw, "base64,") {
+		t.Fatal("session transcript leaked base64 image data")
+	}
+}
+
+// Text-only leg: read refuses the image with the diagnostic shape, the wire
+// carries no image blocks at all, and the transcript stores no image.
+func TestContextGateReadImageTextOnly(t *testing.T) {
+	ToolGatePrereq(t)
+	p, srv := newProvider(t, 65536, func(t *testing.T, w http.ResponseWriter, body []byte, n int) bool {
+		switch n {
+		case 1:
+			sseTool(w, "call_img", "read", `{"path":"shot.png"}`)
+			return true
+		case 2:
+			s := string(body)
+			for _, want := range []string{
+				"binary image",
+				"image/png",
+				"does not accept image inputs",
+				"6x4",
+			} {
+				if !strings.Contains(s, want) {
+					t.Errorf("text-only request missing %q: %s", want, s)
+				}
+			}
+			if strings.Contains(s, `"image_url"`) || strings.Contains(s, "data:image/") {
+				t.Errorf("text-only request leaked an image block: %s", s)
+			}
+			sseText(w, "cannot see images")
+			return true
+		}
+		return false
+	})
+	work := t.TempDir()
+	writeTestPNG(t, work, "shot.png", 6, 4)
+	out, dataDir := runMocaDirs(t, srv, work, cfgJSON())
+	if strings.Contains(out, "data:image/") {
+		t.Fatalf("moca stdout leaked an image payload: %s", out)
+	}
+	bodies := p.rec.all()
+	if len(bodies) < 2 {
+		t.Fatalf("requests = %d, want >= 2", len(bodies))
+	}
+	if !strings.Contains(string(bodies[1]), "binary image") {
+		t.Fatalf("second request lacks the refusal result: %s", bodies[1])
+	}
+	images, raw := transcriptTools(t, dataDir)
+	for _, arr := range images {
+		if len(arr) > 0 {
+			t.Fatalf("text-only transcript stored images: %+v", arr)
+		}
+	}
+	if strings.Contains(raw, "base64,") || strings.Contains(raw, `"images"`) {
+		t.Fatal("text-only transcript stored image metadata")
 	}
 }

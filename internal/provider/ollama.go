@@ -189,7 +189,7 @@ func modelFromShow(id string, sh ollamaShow, known bool, defaultWindow int) (m M
 	}
 	m = Model{Provider: "ollama", ID: id, Protocol: "openai-completions", ContextWindow: window,
 		WindowAssumed: assumed, MaxOutput: min(max(window/4, 2048), 16384), ThinkingMode: "none",
-		CostKnown: true} // a local server: free, and known to be
+		CostKnown: true, SupportsVision: slices.Contains(caps, "vision")} // a local server: free, and known to be
 	switch {
 	case sh.Thinking != nil && len(sh.Thinking.Values) > 0:
 		// Current servers publish the model's thinking controls: the level

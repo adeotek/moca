@@ -48,6 +48,11 @@ type Model struct {
 	// provider published none (16384): the startup warning and the picker both
 	// say so, and declaring a window clears it.
 	WindowAssumed bool
+	// SupportsVision is the discovered capability for image inputs (fail-closed
+	// false when unknown: read refuses images cleanly on text-only routes, and
+	// an image attached on a vision route is stripped when /model switches to
+	// a text-only one, §10/§14).
+	SupportsVision bool
 	// midLoopStrip marks a route where a live mid-run tool loop may drop
 	// older assistants' replayed reasoning_content without the provider
 	// rejecting the request. Set only by a quirk for live-probed routes
@@ -85,18 +90,24 @@ func (m Model) HistoryBound() bool { return m.ThinkingMode == "adaptive" }
 // must be passed back ... in all subsequent user interaction turns") rejects a
 // history whose own tool-call turns lost the field. 400 either way, and the
 // strip is a rewrite of exactly that history.
-func (m Model) KeepsTailThinking() bool { return m.HistoryBound() || m.ReplayReasoning }
+func (m Model) KeepsTailThinking() bool {
+	return m.HistoryBound() || (m.Protocol == "openai-completions" && m.ReplayReasoning)
+}
 
 // ReplaysThinkingOnWire reports whether the adapter sends stored thinking
-// blocks on the wire for this route: anthropic-messages (adaptive or budget
-// thinking), openai-responses (encrypted reasoning items), and
-// openai-completions only when ReplayReasoning echoes reasoning_content.
-// Every other completions route drops BlockThinking in the adapter, so its
-// stored reasoning buys no context tokens (§14.2).
+// blocks on the wire for this route: anthropic-messages and openai-responses
+// (signed/redacted thinking and encrypted reasoning items replay verbatim
+// whenever the history carries the model's own blocks, regardless of
+// ThinkingMode — disabling thinking stops generating new blocks, it does not
+// drop stored ones), and openai-completions when ReplayReasoning echoes
+// reasoning_content (the provider requires it back, which is independent of
+// whether new thinking is requested). Every other completions route drops
+// BlockThinking in the adapter, so its stored reasoning buys no context
+// tokens (§14.2).
 func (m Model) ReplaysThinkingOnWire() bool {
 	switch m.Protocol {
 	case "anthropic-messages", "openai-responses":
-		return m.ThinkingMode != "none"
+		return true
 	case "openai-completions":
 		return m.ReplayReasoning
 	}
@@ -108,7 +119,9 @@ func (m Model) ReplaysThinkingOnWire() bool {
 // boundary mid-loop on this route: verified by live probe (quirk-set only,
 // never inferred from !HistoryBound()). Anthropic adaptive/budget and
 // openai-responses routes stay false (§14.2).
-func (m Model) MidLoopStripSafe() bool { return m.midLoopStrip }
+func (m Model) MidLoopStripSafe() bool {
+	return m.midLoopStrip && m.Protocol == "openai-completions" && m.ReplayReasoning
+}
 
 func (m Model) ClampEffort(e llm.Effort) llm.Effort {
 	if m.ThinkingMode == "none" || len(m.ThinkingLevelMap) == 0 {
@@ -217,6 +230,9 @@ type quirk struct {
 	// window, price, or effort metadata published by the provider (such as
 	// Sign-in-with-ChatGPT subscription discovery).
 	FillGaps bool
+	// Vision marks a route known to accept image inputs when the provider's
+	// model payload omits image capability metadata (§6/§10).
+	Vision bool
 }
 
 func (q quirk) applies(providerName string) bool {
@@ -227,7 +243,7 @@ func (q quirk) applies(providerName string) bool {
 // not compile).
 func (q quirk) empty() bool {
 	return q.Protocol == "" && q.Window == 0 && q.MaxOutput == 0 && q.Cost == nil &&
-		q.Mode == "" && len(q.Levels) == 0 && !q.Replay && !q.MidLoopStrip
+		q.Mode == "" && len(q.Levels) == 0 && !q.Replay && !q.MidLoopStrip && !q.Vision
 }
 
 // catalogQuirks is what discovery cannot get right on its own. The model list
@@ -255,10 +271,12 @@ var catalogQuirks = map[string]quirk{
 	"qwen3.8-max": {Protocol: "openai-completions"},
 
 	// anthropic: prices only — adaptive-vs-budget arrives in its thinking
-	// capabilities, windows and effort levels in the model payload.
-	"claude-opus-5-5":   {Provider: "anthropic", Cost: costQ(4, 20, 0.2, 5)},
-	"claude-sonnet-5-5": {Provider: "anthropic", Cost: costQ(2, 10, 0.2, 2.5)},
-	"claude-haiku-4-5":  {Provider: "anthropic", Cost: costQ(1, 5, 0.1, 1.25)},
+	// capabilities, windows and effort levels in the model payload; Vision is
+	// the curated fallback when capabilities.image_input is omitted (the
+	// claude-* family is image-capable).
+	"claude-opus-5-5":   {Provider: "anthropic", Cost: costQ(4, 20, 0.2, 5), Vision: true},
+	"claude-sonnet-5-5": {Provider: "anthropic", Cost: costQ(2, 10, 0.2, 2.5), Vision: true},
+	"claude-haiku-4-5":  {Provider: "anthropic", Cost: costQ(1, 5, 0.1, 1.25), Vision: true},
 
 	// openai: /models with an API key publishes an id and a shutdown date,
 	// nothing else; a Sign-in-with-ChatGPT subscription publishes its own
@@ -267,28 +285,34 @@ var catalogQuirks = map[string]quirk{
 	// used to carry was 4x the real one and overflowed routes instead of
 	// compacting); its id-only API-key list publishes no window to fill.
 	"gpt-6-astra": {Provider: "openai", Window: 1_050_000, MaxOutput: 128_000,
-		Cost: costQ(10, 50, 1, 12.5), Mode: "openai", Levels: openaiReasoning, FillGaps: true},
+		Cost: costQ(10, 50, 1, 12.5), Mode: "openai", Levels: openaiReasoning, FillGaps: true, Vision: true},
 	"gpt-6-luna": {Provider: "openai", Window: 272_000, MaxOutput: 128_000,
-		Cost: costQ(0.1, 0.5, 0.01, 0.125), Mode: "openai", Levels: openaiReasoning, FillGaps: true},
+		Cost: costQ(0.1, 0.5, 0.01, 0.125), Mode: "openai", Levels: openaiReasoning, FillGaps: true, Vision: true},
 }
 
 // familyQuirk covers a vendor whose wire needs something no payload states:
 // DeepSeek's thinking mode requires the assistant's reasoning_content to be
-// passed back on every later turn (moca replays it), on either gateway. It
-// also tolerates omitting older assistants' reasoning_content inside an
-// active tool loop (probed live 2026-12-25 on opencode-go and opencode
-// deepseek-v4.1-flash: omitting or emptying assistant #1's field in a 3-turn
-// single-prompt loop answered HTTP 200 on both), so mid-loop strips are safe.
-func familyQuirk(id string) quirk {
-	if strings.HasPrefix(id, "deepseek-") {
-		return quirk{Replay: true, MidLoopStrip: true}
+// passed back on every later turn (moca replays it), on every provider.
+// Mid-loop omission is enabled ONLY on the two gateways probed live
+// 2026-12-25 (opencode-go and opencode deepseek-v4.1-flash: omitting or
+// emptying assistant #1's field in a 3-turn single-prompt loop answered
+// HTTP 200 on both). api.deepseek.com and strict vLLM/SGLang gateways enforce
+// interleaved reasoning validation and would 400 on omission, so another
+// provider needs its own recorded live probe before opting in here.
+func familyQuirk(providerName, id string) quirk {
+	if !strings.HasPrefix(id, "deepseek-") {
+		return quirk{}
 	}
-	return quirk{}
+	q := quirk{Replay: true}
+	if providerName == "opencode-go" || providerName == "opencode" {
+		q.MidLoopStrip = true
+	}
+	return q
 }
 
 // quirkFor merges the family rule with the id's own entry.
 func quirkFor(providerName, id string) (quirk, bool) {
-	q := familyQuirk(id)
+	q := familyQuirk(providerName, id)
 	own, ok := catalogQuirks[id]
 	if !ok || !own.applies(providerName) {
 		return q, !q.empty()
@@ -314,6 +338,7 @@ func quirkFor(providerName, id string) (quirk, bool) {
 	q.Replay = q.Replay || own.Replay
 	q.MidLoopStrip = q.MidLoopStrip || own.MidLoopStrip
 	q.FillGaps = own.FillGaps
+	q.Vision = q.Vision || own.Vision
 	return q, true
 }
 
@@ -321,11 +346,13 @@ func quirkFor(providerName, id string) (quirk, bool) {
 // quirk for an id the provider does not list is dead weight, not a model.
 // When q.FillGaps is set, window, price, protocol, and effort defaults apply
 // only where the discovered row had a gap (windowKnown, !CostKnown, empty
-// ThinkingLevelMap), preserving facts the provider itself published. windowKnown
-// is the payload's own fact (the cached row's ContextWindow > 0), not the merged
-// row's: a provider's configured defaultContextWindow fills a missing window
-// without making it a published one.
-func applyQuirk(m Model, q quirk, windowKnown bool) Model {
+// ThinkingLevelMap), preserving facts the provider itself published.
+// windowKnown and visionKnown are the payload's own facts (ContextWindow > 0;
+// the vision field was present and readable), not merged values: a configured
+// defaultContextWindow fills a missing window without making it a published
+// one, and a quirk's Vision fallback applies only when the payload carried no
+// vision metadata at all — an explicit false wins.
+func applyQuirk(m Model, q quirk, windowKnown, visionKnown bool) Model {
 	if q.Protocol != "" && (!q.FillGaps || m.Protocol == "") {
 		m.Protocol = q.Protocol
 	}
@@ -351,6 +378,9 @@ func applyQuirk(m Model, q quirk, windowKnown bool) Model {
 	}
 	if q.MidLoopStrip {
 		m.midLoopStrip = true
+	}
+	if q.Vision && !visionKnown {
+		m.SupportsVision = true
 	}
 	return m
 }
@@ -385,7 +415,7 @@ var fallbackCatalog = []Model{
 
 	{Provider: "anthropic", ID: "claude-sonnet-5-5", Protocol: "anthropic-messages",
 		ContextWindow: 1_000_000, MaxOutput: 128000, Cost: costM(2, 10, 0.2, 2.5),
-		ThinkingMode: "adaptive", ThinkingLevelMap: anthropicAdaptive, CostKnown: true},
+		ThinkingMode: "adaptive", ThinkingLevelMap: anthropicAdaptive, CostKnown: true, SupportsVision: true},
 
 	// The fallback for a fetch that never succeeded. The window is what a
 	// subscription account reports for this slug (`context_window`, measured
@@ -395,5 +425,5 @@ var fallbackCatalog = []Model{
 	// /models answers.
 	{Provider: "openai", ID: "gpt-6-luna", Protocol: "openai-responses",
 		ContextWindow: 272_000, MaxOutput: 128000, Cost: costM(0.1, 0.5, 0.01, 0.125),
-		ThinkingMode: "openai", ThinkingLevelMap: openaiReasoning, CostKnown: true},
+		ThinkingMode: "openai", ThinkingLevelMap: openaiReasoning, CostKnown: true, SupportsVision: true},
 }

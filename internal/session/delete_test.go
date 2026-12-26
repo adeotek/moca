@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/adeotek/moca/internal/llm"
 )
@@ -34,6 +35,35 @@ func TestDelete(t *testing.T) {
 	// session as success.
 	if err := Delete(held.Path()); err != nil {
 		t.Fatalf("a repeated delete must finish an interrupted one: %v", err)
+	}
+}
+
+// M-11: a checked delete whose transcript vanished before the lock returns
+// errDeleteNotFound instead of a phantom success; the verify hook receives the
+// locked descriptor and can compare it to the path (same inode).
+func TestDeleteCheckedNotFoundAndVerifiedDescriptor(t *testing.T) {
+	dir := t.TempDir()
+	missing := dir + "/gone.jsonl"
+	err := deleteChecked(missing, func(*os.File) bool { return true })
+	if !errors.Is(err, errDeleteNotFound) {
+		t.Fatalf("checked delete of missing file = %v, want errDeleteNotFound", err)
+	}
+	if err := deleteChecked(missing, nil); err != nil {
+		t.Fatalf("plain delete of missing file = %v, want nil", err)
+	}
+	p := writeSessionFile(t, dir, "ok.jsonl", time.Now(), sessionHeaderEntry())
+	called := false
+	err = deleteChecked(p, func(f *os.File) bool {
+		called = true
+		lfi, lerr := os.Lstat(p)
+		ffi, ferr := f.Stat()
+		return lerr == nil && ferr == nil && os.SameFile(lfi, ffi)
+	})
+	if err != nil || !called {
+		t.Fatalf("verified delete = %v called=%v", err, called)
+	}
+	if _, err := os.Stat(p); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("verified file survived delete: %v", err)
 	}
 }
 

@@ -116,7 +116,8 @@ const assumedWindow = config.MinContextWindow
 // payload carried one.
 func modelFromCached(pname string, cm CachedModel, defaultWindow int) Model {
 	m := Model{Provider: pname, ID: cm.ID, Protocol: cm.Protocol, ContextWindow: cm.Ctx,
-		MaxOutput: cm.MaxOut, Cost: cm.Cost, CostKnown: cm.CostKnown, ThinkingMode: cm.Mode}
+		MaxOutput: cm.MaxOut, Cost: cm.Cost, CostKnown: cm.CostKnown, ThinkingMode: cm.Mode,
+		SupportsVision: cm.Vision}
 	if m.Protocol == "" {
 		m.Protocol = defaultProtocolFor(pname)
 	}
@@ -438,7 +439,7 @@ func (r *Registry) mergeDiscovered(name string, models []CachedModel) {
 func (r *Registry) rowFor(name string, cm CachedModel) Model {
 	m := modelFromCached(name, cm, r.cfg.Providers[name].DefaultContextWindow)
 	if q, ok := quirkFor(name, cm.ID); ok {
-		m = applyQuirk(m, q, cm.Ctx > 0)
+		m = applyQuirk(m, q, cm.Ctx > 0, cm.VisionKnown)
 	}
 	// A provider-level protocol is the user's decision for every model the
 	// provider serves (a custom gateway on openai-responses or
@@ -590,8 +591,9 @@ func fetchAnthropicModels(ctx context.Context, hc *http.Client, base string, hdr
 		MaxInput   int    `json:"max_input_tokens"`
 		MaxTokens  int    `json:"max_tokens"`
 		Capability struct {
-			Effort   map[string]json.RawMessage `json:"effort"`
-			Thinking struct {
+			Effort     map[string]json.RawMessage `json:"effort"`
+			ImageInput json.RawMessage            `json:"image_input"`
+			Thinking   struct {
 				Types map[string]struct {
 					Supported bool `json:"supported"`
 				} `json:"types"`
@@ -618,7 +620,13 @@ func fetchAnthropicModels(ctx context.Context, hc *http.Client, base string, hdr
 			if m.Lifecycle != "" && m.Lifecycle != "active" {
 				continue
 			}
-			cm := CachedModel{ID: m.ID, Protocol: "anthropic-messages", Ctx: m.MaxInput, MaxOut: m.MaxTokens}
+			vision, visionKnown := capabilityFlag(m.Capability.ImageInput)
+			cm := CachedModel{ID: m.ID, Protocol: "anthropic-messages", Ctx: m.MaxInput, MaxOut: m.MaxTokens,
+				Vision: vision,
+				// A readable image_input (even an explicit false) is a
+				// published capability; omitted, null or an unrecognized
+				// shape stays unknown so the claude quirk fills it.
+				VisionKnown: visionKnown}
 			var levels []string
 			for _, lvl := range []string{"minimal", "low", "medium", "high", "xhigh", "max"} {
 				if raw, ok := m.Capability.Effort[lvl]; ok && capabilitySupported(raw) {
@@ -650,6 +658,27 @@ func fetchAnthropicModels(ctx context.Context, hc *http.Client, base string, hdr
 		slog.Warn("anthropic model list truncated", "provider", "anthropic", "pages", modelsMaxPages)
 	}
 	return out, nil
+}
+
+// capabilityFlag reads a capability entry that may be a bare boolean or an
+// object with {"supported": <bool>}; known is true only when the value was
+// actually readable as one of those two shapes (M-4), so an unrecognized
+// non-null schema never marks a capability as explicitly disabled.
+func capabilityFlag(raw json.RawMessage) (val, known bool) {
+	if isJSONNull(raw) || len(raw) == 0 {
+		return false, false
+	}
+	var b bool
+	if json.Unmarshal(raw, &b) == nil {
+		return b, true
+	}
+	var v struct {
+		Supported *bool `json:"supported"`
+	}
+	if json.Unmarshal(raw, &v) == nil && v.Supported != nil {
+		return *v.Supported, true
+	}
+	return false, false
 }
 
 // capabilitySupported reads one capability entry: `{"supported": false}` or
@@ -705,6 +734,7 @@ func fetchOpenAIModels(ctx context.Context, hc *http.Client, base string, hdr ht
 			Levels           []struct {
 				Effort string `json:"effort"`
 			} `json:"supported_reasoning_levels"`
+			InputModalities []string `json:"input_modalities"`
 		} `json:"models"`
 	}
 	if err := getJSON(ctx, hc, strings.TrimRight(base, "/")+"/models", hdr, &list); err != nil {
@@ -742,7 +772,8 @@ func fetchOpenAIModels(ctx context.Context, hc *http.Client, base string, hdr ht
 		// The subscription route publishes no output cap (it rejects
 		// max_output_tokens), so MaxOut stays 0 and the row gets the default.
 		out = append(out, CachedModel{ID: m.Slug, Protocol: defaultProtocolFor("openai"),
-			Ctx: ctxWindow, Efforts: efforts})
+			Ctx: ctxWindow, Efforts: efforts, Vision: slices.Contains(m.InputModalities, "image"),
+			VisionKnown: len(m.InputModalities) > 0})
 	}
 	return out, nil
 }
@@ -778,6 +809,7 @@ func fetchOpenAICompatibleModels(ctx context.Context, hc *http.Client, base stri
 		Cost         json.RawMessage `json:"cost"`
 		Capabilities json.RawMessage `json:"capabilities"`
 		API          json.RawMessage `json:"api"`
+		Modalities   json.RawMessage `json:"modalities"`
 	}
 	var list struct {
 		Data []json.RawMessage `json:"data"`
@@ -807,6 +839,15 @@ func fetchOpenAICompatibleModels(ctx context.Context, hc *http.Client, base stri
 			return true
 		}
 		cm := CachedModel{ID: r.ID}
+		var mod struct {
+			Input []string `json:"input"`
+		}
+		if field("modalities", r.Modalities, &mod) && len(mod.Input) > 0 {
+			cm.VisionKnown = true
+			if slices.Contains(mod.Input, "image") {
+				cm.Vision = true
+			}
+		}
 		var lim struct {
 			Context int `json:"context"`
 			Input   int `json:"input"`
@@ -839,8 +880,10 @@ func fetchOpenAICompatibleModels(ctx context.Context, hc *http.Client, base stri
 			}
 		}
 		var caps struct {
-			Tools     json.RawMessage `json:"tools"`
-			Reasoning json.RawMessage `json:"reasoning"`
+			Tools      json.RawMessage `json:"tools"`
+			Reasoning  json.RawMessage `json:"reasoning"`
+			Input      json.RawMessage `json:"input"`
+			ImageInput json.RawMessage `json:"image_input"`
 		}
 		if field("capabilities", r.Capabilities, &caps) {
 			var t struct {
@@ -860,6 +903,28 @@ func fetchOpenAICompatibleModels(ctx context.Context, hc *http.Client, base stri
 			if field("capabilities.reasoning", caps.Reasoning, &rs) {
 				cm.Reasons = rs.Supported == nil || *rs.Supported
 				cm.Efforts = rs.Effort
+			}
+			// Vision subtrees, decoded one at a time like every other field;
+			// unknown stays fail-closed false. image_input accepts a bare
+			// boolean or an object with supported, like every capability flag
+			// (L-4). Any present field (even an explicit false) marks the
+			// capability known, so a curated quirk never overrides it.
+			var in struct {
+				Image json.RawMessage `json:"image"`
+			}
+			if field("capabilities.input", caps.Input, &in) {
+				if v, ok := capabilityFlag(in.Image); ok {
+					cm.VisionKnown = true
+					if v {
+						cm.Vision = true
+					}
+				}
+			}
+			if v, ok := capabilityFlag(caps.ImageInput); ok {
+				cm.VisionKnown = true
+				if v {
+					cm.Vision = true
+				}
 			}
 		}
 		var api map[string]json.RawMessage
@@ -937,6 +1002,9 @@ func fetchOpenRouterModels(ctx context.Context, hc *http.Client, base string, hd
 				SupportedEfforts []string `json:"supported_efforts"`
 				Mandatory        bool     `json:"mandatory"`
 			} `json:"reasoning"`
+			Architecture *struct {
+				InputModalities []string `json:"input_modalities"`
+			} `json:"architecture"`
 		} `json:"data"`
 	}
 	if err := getJSON(ctx, hc, strings.TrimRight(base, "/")+"/models", hdr, &list); err != nil {
@@ -951,6 +1019,10 @@ func fetchOpenRouterModels(ctx context.Context, hc *http.Client, base string, hd
 			continue
 		}
 		cm := CachedModel{ID: m.ID, Protocol: "openai-completions", Ctx: m.ContextLen, MaxOut: m.TopProvider.MaxCompletion}
+		if m.Architecture != nil && len(m.Architecture.InputModalities) > 0 {
+			cm.Vision = slices.Contains(m.Architecture.InputModalities, "image")
+			cm.VisionKnown = true
+		}
 		in := perMillion(rawString(m.Pricing["prompt"]))
 		o := perMillion(rawString(m.Pricing["completion"]))
 		if in > 0 || o > 0 {

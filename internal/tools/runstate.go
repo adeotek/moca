@@ -10,6 +10,8 @@ import (
 	"strings"
 
 	"github.com/adeotek/moca/internal/llm"
+
+	"mvdan.cc/sh/v3/syntax"
 )
 
 // isTestPath reports whether p names a test file in any language the
@@ -345,39 +347,212 @@ const (
 	spinErrorHint  = "\n[hint: 4 consecutive failing calls without reading new evidence — pause, read the exact error and relevant source lines, and change hypothesis before retrying]"
 )
 
-// inlineShellScript reports a long (>200-char) inline interpreter payload:
-// python/perl/node/ruby/bash -c/-e/--eval or a heredoc.
+// inlineShellScript reports whether a long (>200 chars) shell command runs
+// an interpreter's inline script: the shell AST's command head (after
+// env/time/sudo wrappers) must be an interpreter with a -c/-e/--command/
+// --eval flag, or a heredoc redirection attached to that statement (L-3).
+// A word merely mentioning an interpreter inside an unrelated heredoc/commit
+// message does not count.
 func inlineShellScript(command string) bool {
 	if len(command) <= 200 {
 		return false
 	}
-	lc := strings.ToLower(command)
-	for _, prog := range []string{"python", "python3", "perl", "node", "ruby", "bash", "sh", "pwsh", "powershell"} {
-		for idx := 0; idx < len(lc); {
-			j := strings.Index(lc[idx:], prog)
-			if j < 0 {
-				break
-			}
-			j += idx
-			after := j + len(prog)
-			beforeOK := j == 0 || !isShellWordByte(lc[j-1])
-			afterOK := after >= len(lc) || !isShellWordByte(lc[after])
-			if beforeOK && afterOK {
-				rest := strings.TrimLeft(lc[after:], " \t")
-				if strings.HasPrefix(rest, "-c") || strings.HasPrefix(rest, "-e") ||
-					strings.HasPrefix(rest, "--command") || strings.HasPrefix(rest, "--eval") ||
-					strings.Contains(lc, "<<") {
-					return true
+	f, err := syntax.NewParser().Parse(strings.NewReader(command), "")
+	if err != nil {
+		return false
+	}
+	found := false
+	syntax.Walk(f, func(n syntax.Node) bool {
+		if found {
+			return false
+		}
+		st, ok := n.(*syntax.Stmt)
+		if !ok {
+			return true
+		}
+		call, ok := st.Cmd.(*syntax.CallExpr)
+		if !ok {
+			return true
+		}
+		if callInlineInterpreter(call, st.Redirs) {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+// callInlineInterpreter decides whether one simple command is an inline
+// interpreter invocation, skipping env/time/sudo wrappers and their flags.
+func callInlineInterpreter(call *syntax.CallExpr, redirs []*syntax.Redirect) bool {
+	words := make([]guardWord, len(call.Args))
+	for i, arg := range call.Args {
+		words[i] = guardWordOf(arg)
+	}
+	i := 0
+	for i < len(words) {
+		if !words[i].literal {
+			return false
+		}
+		base := strings.ToLower(strings.TrimSuffix(filepath.Base(words[i].lit), ".exe"))
+		switch base {
+		case "env":
+			i++
+			for i < len(words) && words[i].literal &&
+				(strings.HasPrefix(words[i].lit, "-") || strings.Contains(words[i].lit, "=")) {
+				switch words[i].lit {
+				case "-u", "--unset", "-C", "--chdir", "-S", "--split-string":
+					i += 2 // option with a value
+				default:
+					i++
 				}
 			}
-			idx = after
+		case "time":
+			i++
+			for i < len(words) && words[i].literal && strings.HasPrefix(words[i].lit, "-") {
+				i++
+			}
+		case "sudo":
+			i++
+			for i < len(words) && words[i].literal && strings.HasPrefix(words[i].lit, "-") {
+				switch words[i].lit {
+				case "-u", "-g", "-C", "-h", "-p", "-t", "-r":
+					i += 2 // option with a value
+				default:
+					i++
+				}
+			}
+		default:
+			switch base {
+			case "python", "python3", "perl", "node", "ruby", "bash", "sh", "pwsh", "powershell":
+				if interpreterInlineFlag(base, words[i+1:]) {
+					return true
+				}
+				for _, r := range redirs {
+					if r.Op == syntax.Hdoc || r.Op == syntax.DashHdoc {
+						return true
+					}
+				}
+			}
+			return false
 		}
 	}
 	return false
 }
 
-func isShellWordByte(b byte) bool {
-	return b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b == '_' || b == '-' || b == '.' || b == '/'
+// interpreterInlineFlag scans an interpreter's option list (the words after
+// its binary) for an inline-code flag (-c/-e/--command/--eval). The scan stops
+// at `--` or the first non-option argument — the script path — so a reusable
+// script invocation whose own arguments include -c/-e (`python3 bench.py -c
+// config.yaml`, `bash deploy.sh -e staging`) is not an inline script (L-1).
+// Value-taking interpreter options (python -W/-X/-m, perl -I/-M/-m, node -r,
+// bash/sh -o/+o) skip their operand, and combined short shell flags (-lc, -ec)
+// count as the inline flag.
+func interpreterInlineFlag(base string, args []guardWord) bool {
+	for i := 0; i < len(args); i++ {
+		w := args[i]
+		if !w.literal {
+			return false // dynamic word: could be a script path
+		}
+		lit := w.lit
+		if lit == "--" {
+			return false
+		}
+		if strings.HasPrefix(lit, "--") {
+			low := strings.ToLower(lit)
+			switch {
+			case low == "--eval" || strings.HasPrefix(low, "--eval=") ||
+				low == "--command" || strings.HasPrefix(low, "--command=") ||
+				(base == "node" && (low == "--print" || strings.HasPrefix(low, "--print="))):
+				return true
+			case base == "node" && (low == "--require" || low == "--loader" || low == "--import"):
+				i++ // option with a value
+			}
+			continue
+		}
+		if !strings.HasPrefix(lit, "-") || lit == "-" {
+			return false // first positional argument: the script path
+		}
+		rest := lit[1:]
+		switch base {
+		case "bash", "sh":
+			for j := 0; j < len(rest); j++ {
+				switch rest[j] {
+				case 'c':
+					return true
+				case 'o', 'O':
+					if j == len(rest)-1 {
+						i++ // -o optname / -O shopt takes the next word
+					}
+				}
+			}
+		case "python", "python3":
+			for j := 0; j < len(rest); j++ {
+				switch rest[j] {
+				case 'c':
+					return true
+				case 'm':
+					return false // -m runs a module: its own args are not python's
+				case 'W', 'X':
+					if j == len(rest)-1 {
+						i++ // -W arg / -X opt
+					}
+					j = len(rest) // attached operand consumes the rest of the token
+				}
+			}
+		case "perl":
+		perlFlags:
+			for j := 0; j < len(rest); j++ {
+				switch rest[j] {
+				case 'e', 'E':
+					return true
+				case 'I', 'M', 'm':
+					if j == len(rest)-1 {
+						i++
+					}
+					break perlFlags
+				}
+			}
+		case "node":
+		nodeFlags:
+			for j := 0; j < len(rest); j++ {
+				switch rest[j] {
+				case 'e', 'p':
+					return true
+				case 'r':
+					if j == len(rest)-1 {
+						i++
+					}
+					break nodeFlags
+				}
+			}
+		case "ruby":
+		rubyFlags:
+			for j := 0; j < len(rest); j++ {
+				switch rest[j] {
+				case 'e':
+					return true
+				case 'E', 'I', 'r':
+					if j == len(rest)-1 {
+						i++
+					}
+					break rubyFlags
+				}
+			}
+		case "pwsh", "powershell":
+			low := strings.ToLower(lit)
+			switch low {
+			case "-c", "-command", "-ec", "-enc", "-encodedcommand":
+				return true
+			case "-f", "-file":
+				return false // runs a script file
+			case "-configurationname", "-outputformat", "-inputformat", "-windowstyle":
+				i++ // option with a value
+			}
+		}
+	}
+	return false
 }
 
 // spinHint records the call in the bounded trace and returns the one-shot

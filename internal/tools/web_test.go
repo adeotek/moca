@@ -375,6 +375,13 @@ func TestWebHTMLChromeStripping(t *testing.T) {
 	if strings.Contains(got, "INNER_MENU") || strings.Contains(got, "AFTER_INNER") || !strings.Contains(got, "BODY_START") {
 		t.Errorf("nested nav leaked or main lost:\n%s", got)
 	}
+	// M-7: datalist is chrome (its options may legally omit </option>), and
+	// skipping it must not swallow the main content that follows.
+	datalist := `<datalist id="dl"><option value="a"><option value="b"><main><p>` + body + `</p></main>`
+	got = webHTMLToMarkdown(datalist)
+	if !strings.Contains(got, "BODY_START") || strings.Contains(got, `value="a"`) {
+		t.Errorf("datalist chrome swallowed main or leaked options:\n%s", got)
+	}
 	// A form wrapping <main> is not chrome.
 	wrapped := `<form><main><h1>Issue Title</h1><p>` + body + `</p></main></form>`
 	got = webHTMLToMarkdown(wrapped)
@@ -769,5 +776,41 @@ func TestWebFetchLogRedactsCredentials(t *testing.T) {
 	}
 	if strings.Contains(log.String(), "supersecret") {
 		t.Fatalf("web fetch debug log leaked credentials:\n%s", log.String())
+	}
+}
+
+// L-2: an unclosed chrome element followed by a closing </main>/</article>/
+// </body> must not swallow the rest of a malformed page; and a page with no
+// chrome keeps the single-pass result identical.
+// L-3: an unclosed <nav> whose subtree is broken by </div> must not swallow a
+// following <main> (HTML5 forbids <main> inside nav/aside/header/footer).
+func TestWebHTMLUnclosedChromeMain(t *testing.T) {
+	lead := "<p>" + strings.Repeat("lead-in content before the broken nav ", 8) + "</p>"
+	article := strings.Repeat("real article content after the broken nav ", 10)
+	page := `<title>Broken</title><body>` + lead +
+		`<div><nav><a href="/">Home</a></div><main><h1>Headline</h1><p>` + article + `</p></main></body>`
+	got := webHTMLToMarkdown(page)
+	if !strings.Contains(got, "real article content after the broken nav") || !strings.Contains(got, "Headline") {
+		t.Fatalf("main after an unclosed nav was swallowed: %q", got[:min(len(got), 200)])
+	}
+	if strings.Contains(got, "Home") {
+		t.Fatalf("chrome nav leaked: %q", got[:min(len(got), 200)])
+	}
+}
+
+func TestWebHTMLUnclosedChromeRecovers(t *testing.T) {
+	body := strings.Repeat("real article content after the broken nav ", 10)
+	page := `<title>Broken</title><body><nav>menu marker <p>lost</p></main><p>` + body + `</p></body>`
+	got := webHTMLToMarkdown(page)
+	if strings.Contains(got, "menu marker") {
+		t.Fatalf("chrome inside the unclosed nav leaked after </main> recovery: %q", got[:min(len(got), 120)])
+	}
+	if !strings.Contains(got, "real article content after the broken nav") {
+		t.Fatalf("content after mismatched </main> was swallowed: %q", got)
+	}
+	// No chrome tags at all: the single prepared pass renders the same page.
+	plain := `<p>Hello <b>world</b>!</p>`
+	if got := webHTMLToMarkdown(plain); got != "Hello **world**!" {
+		t.Fatalf("no-chrome render changed: %q", got)
 	}
 }

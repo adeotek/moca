@@ -25,6 +25,9 @@ type Result struct {
 	IsError bool
 	Summary string
 	Detail  string
+	// Images are the normalized image attachments a successful vision-model
+	// read returns (base64 Data for the wire, or a spilled Path on disk).
+	Images []llm.Image
 	// ReadStamp carries the on-disk state a successful read/write/edit
 	// verified (the exact bytes and digest already hashed), so the agent can
 	// persist it and a resumed session can restore the ReadTracker without
@@ -254,6 +257,10 @@ type Env struct {
 	// temp roots writable) from start.go to the agent's checker setup; nil
 	// for Envs built by hand.
 	AutoJail PathChecker
+	// SupportsVision gates image reads: true only when the active model's
+	// discovered capability says it accepts image inputs (fail-closed false
+	// on every unknown/text-only route, §5/§6).
+	SupportsVision bool
 	// WebProvider/WebKey are the resolved web.search config for the web
 	// tool (tavily|exa; the empty key is tavily's keyless mode).
 	WebProvider string

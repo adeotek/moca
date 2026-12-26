@@ -28,6 +28,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"sort"
 	"strings"
@@ -1027,19 +1028,28 @@ func shortDigest(d string) string {
 	return d
 }
 
+// hasJournalSidecar reports whether any sidecar beside the transcript exists:
+// the journal, its deletion tombstone, or the ownership lock. It uses Lstat
+// (a dangling symlink still counts) and fails closed on any error other than
+// ENOENT (M-10).
+func hasJournalSidecar(transcript string) bool {
+	jp := ChangesetJournalPath(transcript)
+	for _, p := range []string{jp, jp + journalTombstoneSuffix, ChangesetLockPath(transcript)} {
+		if _, err := os.Lstat(p); err == nil || !errors.Is(err, fs.ErrNotExist) {
+			return true
+		}
+	}
+	return false
+}
+
 // claimJournalDeletion acquires the sidecar's verified ownership without
 // removing anything, so a delete can hold both ownership checks before its
 // first unlink. It returns (nil, nil) when the transcript never had a sidecar.
 func claimJournalDeletion(transcript string) (*Journal, error) {
-	path, lockPath := ChangesetJournalPath(transcript), ChangesetLockPath(transcript)
-	tomb := path + journalTombstoneSuffix
-	_, jerr := os.Stat(path)
-	_, terr := os.Stat(tomb)
-	_, lerr := os.Stat(lockPath)
-	if errors.Is(jerr, os.ErrNotExist) && errors.Is(terr, os.ErrNotExist) && errors.Is(lerr, os.ErrNotExist) {
+	if !hasJournalSidecar(transcript) {
 		return nil, nil
 	}
-	j := &Journal{transcript: transcript, path: path, lockPath: lockPath}
+	j := &Journal{transcript: transcript, path: ChangesetJournalPath(transcript), lockPath: ChangesetLockPath(transcript)}
 	if err := j.claim(); err != nil {
 		return nil, err
 	}

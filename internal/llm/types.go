@@ -47,10 +47,35 @@ type ToolCall struct {
 	Input json.RawMessage `json:"input"`
 }
 
+// Image is one image attached to a tool result. Data is base64, wire/in-memory
+// only; when Path is set (a session SpillDir blob) the persisted JSONL leaves
+// Data empty to keep the transcript lightweight. SHA256 is the hex digest of
+// the normalized image bytes; Width/Height/Bytes describe them.
+type Image struct {
+	MediaType string `json:"mediaType"`        // "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+	Data      string `json:"data,omitempty"`   // base64; empty in JSONL when Path is set
+	Path      string `json:"path,omitempty"`   // persisted blob path inside the session SpillDir
+	SHA256    string `json:"sha256,omitempty"` // hex digest of normalized image bytes
+	Width     int    `json:"width,omitempty"`
+	Height    int    `json:"height,omitempty"`
+	Bytes     int    `json:"bytes,omitempty"` // normalized raw byte size
+}
+
+// IsSupportedImageMediaType reports whether mt is one of the four image types
+// the wire adapters are allowed to send (SPECS §7).
+func IsSupportedImageMediaType(mt string) bool {
+	switch mt {
+	case "image/png", "image/jpeg", "image/gif", "image/webp":
+		return true
+	}
+	return false
+}
+
 type ToolResult struct {
-	CallID  string `json:"callId"`
-	Content string `json:"content"`
-	IsError bool   `json:"isError,omitempty"`
+	CallID  string  `json:"callId"`
+	Content string  `json:"content"`
+	IsError bool    `json:"isError,omitempty"`
+	Images  []Image `json:"images,omitempty"`
 }
 
 type Message struct {

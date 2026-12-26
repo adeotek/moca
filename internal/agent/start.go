@@ -446,7 +446,8 @@ func build(o StartOptions, st *setup, w *session.Writer, system, model string, e
 	// Replay persisted read stamps into the in-memory ReadTracker: after
 	// --resume an unchanged file edits on turn 1 without a re-read, while a
 	// file changed on disk still fails the size+digest check and is refused.
-	// The jail resolves each path without touching the filesystem.
+	// The jail resolves each path through the filesystem (EvalSymlinks/Lstat)
+	// without reading or hashing the file contents.
 	for _, e := range prior {
 		rs := e.ReadStamp
 		if rs == nil || rs.Path == "" {

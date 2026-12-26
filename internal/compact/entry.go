@@ -30,7 +30,7 @@ func EntryTokens(e Entry) int {
 	case e.Call != nil:
 		n = len(e.Call.Name) + len(e.Call.Input)
 	case e.Result != nil:
-		n = len(e.Result.Content)
+		n = ResultChars(e.Result)
 	}
 	return Tokens(n)
 }

@@ -244,6 +244,11 @@ type Agent struct {
 	anchorTokens  int
 	anchorEntries int
 	anchorValid   bool
+	// rewriteSeq increments on every in-place history rewrite or model switch
+	// (any anchorValid=false write): prepareRequest compares it across its own
+	// preflight so foldAndPruneToTarget knows the prompt cache is already
+	// forfeit and must not apply the warm-cache ROI guard. Guarded by mu.
+	rewriteSeq uint64
 	// charsPerToken is the session-local estimator ratio learned from
 	// provider usage; 0 means the cold-start chars/4. It is not persisted:
 	// resume restarts cold. Guarded by mu.
@@ -500,7 +505,7 @@ func (a *Agent) request(choice llm.ToolChoice) llm.Request {
 		Model:       a.model.ID,
 		System:      system,
 		SystemTail:  tail,
-		Messages:    TransformHistory(msgs, a.model.Qualified()),
+		Messages:    a.prepareImages(TransformHistory(msgs, a.model.Qualified())),
 		Tools:       a.opts.Tools.Specs(),
 		ToolChoice:  choice,
 		CacheKey:    a.cacheKey(),
@@ -579,7 +584,11 @@ func (a *Agent) turn(ctx context.Context, choice llm.ToolChoice) (llm.Response, 
 	// The calibration compares against the provider's billed input, so count
 	// only what the route actually sends on the wire: a completions route
 	// without ReplayReasoning drops stored thinking blocks in the adapter.
-	reqChars := compact.RequestCharsOnWire(req.System+req.SystemTail, req.Tools, req.Messages, a.model.ReplaysThinkingOnWire())
+	// Image-bearing turns skip calibration entirely (M-1): the fixed
+	// per-image token estimates would skew the text chars/token ratio.
+	replays, includeSig := a.model.ReplaysThinkingOnWire(), a.model.Protocol == "openai-responses"
+	reqChars := compact.RequestTextCharsOnWire(req.System+req.SystemTail, req.Tools, req.Messages, replays, includeSig)
+	requestImgs := compact.MessagesImageTokens(req.Messages, a.model.SupportsVision)
 	resp, err := a.adapter.Stream(ctx, req, func(e llm.Event) {
 		switch e.Type {
 		case llm.EventText:
@@ -669,17 +678,29 @@ func (a *Agent) turn(ctx context.Context, choice llm.ToolChoice) (llm.Response, 
 	a.mu.Lock()
 	n := compact.UsageTokens(resp.Usage)
 	a.anchorTokens, a.anchorEntries, a.anchorValid = n, len(a.entries), n > 0
-	a.lastReq = req
+	// Retaining the hydrated request is only useful for keepalive (H-4/L-4):
+	// on routes without it, drop the base64 image payloads instead of pinning
+	// them in heap memory across idle periods.
+	if _, ok := a.adapter.(provider.KeepaliveAdapter); ok && a.opts.Config.Context.CacheKeepalive() > 0 && !a.keepaliveOff {
+		a.lastReq = req
+	} else {
+		a.lastReq = llm.Request{}
+	}
 	// Tokens the turn wrote to the cache are warm for the next request;
 	// only input read outside the cache stays uncached (H-3).
 	a.lastCacheTokens, a.lastUncachedTokens = recordCacheAccounting(resp.Usage, req.NoCacheWrite)
 	// Calibrate the fallback from this request's character count and the
 	// provider's input usage. 0.95 is a conservative margin; a ratio outside
-	// [1,20] is not trustworthy and keeps the previous value.
-	if input := resp.Usage.Input + resp.Usage.CacheRead + resp.Usage.CacheWrite; input > 0 && reqChars > 0 {
-		ratio := float64(reqChars) / float64(input) * 0.95
-		if ratio >= 1 && ratio <= 20 {
-			a.charsPerToken = ratio
+	// [1,20] is not trustworthy and keeps the previous value. Image turns are
+	// skipped entirely (M-1): the fixed Anthropic-style image heuristic is
+	// wrong on cheaper-tokenization vision models, and subtracting it can
+	// calibrate the ratio to 17+.
+	if requestImgs == 0 {
+		if input := resp.Usage.Input + resp.Usage.CacheRead + resp.Usage.CacheWrite; input > 0 && reqChars > 0 {
+			ratio := float64(reqChars) / float64(input) * 0.95
+			if ratio >= 1 && ratio <= 20 {
+				a.charsPerToken = ratio
+			}
 		}
 	}
 	a.lastTurnAt = a.clock()()
@@ -704,7 +725,7 @@ func (a *Agent) result(call llm.ToolCall, r tools.Result) error {
 // the historic unsynced append.
 func (a *Agent) resultWithJournal(call llm.ToolCall, r tools.Result, j *session.Journal) error {
 	e := session.Entry{Type: session.TypeToolResult,
-		ToolResult: &llm.ToolResult{CallID: call.ID, Content: r.Content, IsError: r.IsError},
+		ToolResult: &llm.ToolResult{CallID: call.ID, Content: r.Content, IsError: r.IsError, Images: r.Images},
 		ReadStamp:  a.resultReadStamp(r)}
 	if j != nil {
 		a.mu.Lock()

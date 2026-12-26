@@ -23,6 +23,19 @@ func newAnthropic(m Model, baseURL string, cred CredentialFunc, hc *http.Client)
 	return &anthropicAdapter{m: m, url: strings.TrimRight(baseURL, "/") + "/v1/messages", cred: cred, hc: hc}
 }
 
+// usableImages filters a tool result's images to complete attachments; an
+// unhydrated entry (empty Data or unsupported MediaType) would serialize as
+// an empty image block the provider rejects with HTTP 400.
+func usableImages(imgs []llm.Image) []llm.Image {
+	var out []llm.Image
+	for _, img := range imgs {
+		if llm.IsSupportedImageMediaType(img.MediaType) && img.Data != "" {
+			out = append(out, img)
+		}
+	}
+	return out
+}
+
 var ephemeral = map[string]string{"type": "ephemeral"}
 
 func (a *anthropicAdapter) body(req llm.Request) map[string]any {
@@ -85,8 +98,22 @@ func (a *anthropicAdapter) body(req llm.Request) map[string]any {
 			case llm.BlockToolUse:
 				blocks = append(blocks, map[string]any{"type": "tool_use", "id": c.ToolCall.ID, "name": c.ToolCall.Name, "input": toolInput(c.ToolCall.Input)})
 			case llm.BlockToolResult:
+				content := any(c.ToolResult.Content)
+				if imgs := usableImages(c.ToolResult.Images); len(imgs) > 0 {
+					// Anthropic rejects an empty text block (HTTP 400): only
+					// prepend the text part when the result carries one (L-4).
+					var parts []map[string]any
+					if c.ToolResult.Content != "" {
+						parts = append(parts, map[string]any{"type": "text", "text": c.ToolResult.Content})
+					}
+					for _, img := range imgs {
+						parts = append(parts, map[string]any{"type": "image",
+							"source": map[string]any{"type": "base64", "media_type": img.MediaType, "data": img.Data}})
+					}
+					content = parts
+				}
 				blocks = append(blocks, map[string]any{"type": "tool_result", "tool_use_id": c.ToolResult.CallID,
-					"content": c.ToolResult.Content, "is_error": c.ToolResult.IsError})
+					"content": content, "is_error": c.ToolResult.IsError})
 			}
 		}
 		if len(blocks) == 0 {

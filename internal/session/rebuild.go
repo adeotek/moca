@@ -85,6 +85,52 @@ func StripThinkingBefore(entries []Entry) int {
 	return stripBeforeIdx
 }
 
+// StrippedThinkingIDs returns the assistant entry ids whose stored thinking
+// blocks the request view hides: the persisted StripThinkingBefore boundary,
+// plus — when the route does not keep the kept tail's thinking — the
+// compaction's implicit strip of every assistant before the compaction
+// boundary except the preserved open tool turn (mirroring messages()).
+// Elision accounting uses it so hidden thinking is not priced as wire bytes.
+func StrippedThinkingIDs(entries []Entry, keepTailThinking bool) map[string]bool {
+	start, compactionIdx := 0, -1
+	if c, idx := LatestCompaction(entries); c != nil {
+		compactionIdx = idx
+		found := false
+		if c.FirstKeptEntryID == "" {
+			start, found = idx+1, true
+		} else {
+			for i, e := range entries {
+				if e.ID == c.FirstKeptEntryID {
+					start, found = i, true
+					break
+				}
+			}
+		}
+		if !found {
+			start = idx
+		}
+	}
+	keepIdx := -1
+	if !keepTailThinking && compactionIdx >= 0 {
+		keepIdx = openToolTurn(entries, start, compactionIdx)
+	}
+	boundary := StripThinkingBefore(entries)
+	ids := map[string]bool{}
+	for i, e := range entries {
+		if e.Type != TypeMessage || e.Message == nil || e.Message.Role != llm.RoleAssistant || e.ID == "" {
+			continue
+		}
+		if (!keepTailThinking && compactionIdx >= 0 && i >= start && i < compactionIdx && i != keepIdx) ||
+			(boundary >= 0 && i < boundary) {
+			ids[e.ID] = true
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	return ids
+}
+
 // Trims collects request-only trim windows by entry id; the latest record
 // wins. The audit renderer ignores them.
 func Trims(entries []Entry) map[string]Trim {
@@ -269,8 +315,10 @@ func messages(entries []Entry, extra func(Entry) []llm.ContentBlock, keepTailThi
 			r := *e.ToolResult
 			if stub, ok := stubs[e.ID]; ok {
 				r.Content = stub
+				r.Images = nil
 			} else if elided[e.ID] {
 				r.Content = ElidedStub
+				r.Images = nil
 			} else if t, ok := trims[e.ID]; ok {
 				r.Content = ApplyTrim(r.Content, t)
 			}
