@@ -20,10 +20,11 @@ func TestBuildSystemPromptLineBudget(t *testing.T) {
 	//
 	// Two ceilings, because lines are a proxy and bytes are the thing paid for:
 	// a 200-byte line and a 20-byte line cost ten times apart. 37 lines and
-	// 4600 bytes are the post-trim built prompt (36 newlines / 4521 bytes after
+	// 4600 bytes are the post-trim built prompt (36 newlines / 4576 bytes after
 	// the Part 2B rewrite that dropped schema duplication, the SQLite WAL
-	// bullet, the shortcut marker and the duplicated injection rule) plus one
-	// line / ~80 bytes of headroom. Raise either only with a measured reason,
+	// bullet, the shortcut marker and the duplicated injection rule, plus the
+	// 2026-12-25 pre-finish constraint re-check clause) plus one line / ~24
+	// bytes of headroom. Raise either only with a measured reason,
 	// never to fit a new rule; TestBuildSystemPrompt's 60-newline cap is the
 	// older, looser guard.
 	built := BuildSystemPrompt(PromptInput{})

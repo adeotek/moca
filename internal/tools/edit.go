@@ -126,9 +126,12 @@ func (editTool) Run(ctx context.Context, env *Env, input json.RawMessage) Result
 			slog.Debug("edit: landed file could not be journaled; a resume reports it unknown", "path", a.Path, "err", err)
 		}
 	}
+	var stamp *ReadStamp
 	if env.Reads != nil {
 		if now, serr := os.Stat(abs); serr == nil && now.Size() == int64(len(out)) {
-			env.Reads.RecordStamp(abs, now.ModTime(), int64(len(out)), sha256.Sum256(out))
+			sum := sha256.Sum256(out)
+			env.Reads.RecordStamp(abs, now.ModTime(), int64(len(out)), sum)
+			stamp = &ReadStamp{AbsPath: abs, Size: int64(len(out)), SHA256: sum}
 		}
 	}
 	if env.Plan {
@@ -140,16 +143,27 @@ func (editTool) Run(ctx context.Context, env *Env, input json.RawMessage) Result
 		return splitLines(strings.ReplaceAll(strings.TrimPrefix(string(b), "\ufeff"), "\r\n", "\n"))
 	}
 	oL, nL := norm(orig), norm(out)
-	diff := formatDiff(a.Path, oL, nL, hunks)
-	detail := Truncate(diff, shellDetailMax)
+	fullDiff := formatDiff(a.Path, oL, nL, hunks)
+	detail := Truncate(fullDiff, shellDetailMax)
 	adds, dels := 0, 0
-	for _, l := range strings.Split(diff, "\n")[2:] { // skip the ---/+++ header
+	for _, l := range strings.Split(fullDiff, "\n")[2:] { // skip the ---/+++ header
 		switch {
 		case strings.HasPrefix(l, "+"):
 			adds++
 		case strings.HasPrefix(l, "-"):
 			dels++
 		}
+	}
+	if env.editCounts == nil {
+		env.editCounts = map[string]int{}
+	}
+	env.editCounts[abs]++
+	modelDiff := fullDiff
+	if env.editCounts[abs] >= 3 {
+		// Third and later edit of the same file this run: compact context
+		// (1 line, long unchanged lines clipped) while Detail keeps the full
+		// 2-line render for the TUI pager.
+		modelDiff = formatDiffWithContext(a.Path, oL, nL, hunks, 1, 160)
 	}
 	var ranges []string
 	shift := 0
@@ -158,26 +172,27 @@ func (editTool) Run(ctx context.Context, env *Env, input json.RawMessage) Result
 		ranges = append(ranges, fmt.Sprintf("%d-%d", start, start+max(len(h.New), 1)-1))
 		shift += len(h.New) - len(h.Old)
 	}
-	body := diff
+	body := modelDiff
 	tail := fmt.Sprintf("changed lines %s; file now %d lines", strings.Join(ranges, ", "), len(nL))
-	if len(diff)+len(tail) > editMaxOutput {
+	capOut := env.ResultCap(editMaxOutput)
+	if len(modelDiff)+len(tail) > capOut {
 		note := ""
-		if n, _ := Spill(env, "edit", diff); n != "" {
+		if n, _ := Spill(env, "edit", fullDiff); n != "" {
 			note = n + "\n"
 		}
-		// The whole model-facing result stays within editMaxOutput bytes —
-		// the spill note and summary included — so a capped edit is not
-		// itself a big tool result. 64 bytes cover Truncate's omission marker.
-		budget := editMaxOutput - len(tail) - len(note) - 64
+		// The whole model-facing result stays within the (profile-scaled)
+		// edit cap — the spill note and summary included — so a capped edit
+		// is not itself a big tool result. 64 bytes cover Truncate's marker.
+		budget := capOut - len(tail) - len(note) - 64
 		if budget < 0 {
 			budget = 0
 		}
-		body = Truncate(diff, budget)
+		body = Truncate(modelDiff, budget)
 		if !strings.HasSuffix(body, "\n") {
 			body += "\n"
 		}
 		body += note
 	}
 	content := body + tail
-	return Result{Content: content, Summary: fmt.Sprintf("%s [+%d −%d]", a.Path, adds, dels), Detail: detail}
+	return Result{Content: content, Summary: fmt.Sprintf("%s [+%d −%d]", a.Path, adds, dels), Detail: detail, ReadStamp: stamp}
 }

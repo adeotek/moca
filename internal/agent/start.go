@@ -443,6 +443,27 @@ func build(o StartOptions, st *setup, w *session.Writer, system, model string, e
 		ShellEnv:    tools.ShellEnv(os.Environ(), config.EnvRefs(cfg)),
 		WebProvider: cfg.Web.Search.Provider, WebKey: webKey,
 		SpillDir: st.spillDir, SpillPrefix: w.ID8() + "-"}
+	// Replay persisted read stamps into the in-memory ReadTracker: after
+	// --resume an unchanged file edits on turn 1 without a re-read, while a
+	// file changed on disk still fails the size+digest check and is refused.
+	// The jail resolves each path without touching the filesystem.
+	for _, e := range prior {
+		rs := e.ReadStamp
+		if rs == nil || rs.Path == "" {
+			continue
+		}
+		abs, rerr := env.Paths.Resolve(rs.Path, false)
+		if rerr != nil {
+			continue
+		}
+		dig, derr := hex.DecodeString(rs.SHA256)
+		if derr != nil || len(dig) != 32 {
+			continue
+		}
+		var sum [32]byte
+		copy(sum[:], dig)
+		env.Reads.RecordDigest(abs, rs.Size, sum)
+	}
 	shellRules, err := rules(cfg, o.Trusted)
 	if err != nil {
 		return nil, err

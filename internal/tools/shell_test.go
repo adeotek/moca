@@ -881,3 +881,57 @@ func TestShellCompressedOutputRespectsSmallCapWithDeepSpillDir(t *testing.T) {
 		t.Fatalf("compressed result is %d bytes, over the %d-byte cap", len(r.Content), env.MaxResultBytes)
 	}
 }
+
+func TestShellTimeoutHints(t *testing.T) {
+	// The default-30s hint fires when the call omitted timeout; with an
+	// explicit timeout only a long blind sleep gets the sleep-loop hint.
+	one := 1
+	if got := shellTimeoutHint(nil, "go test ./..."); !strings.Contains(got, "timed out at the default 30s") {
+		t.Errorf("default hint = %q", got)
+	}
+	if got := shellTimeoutHint(&one, "sleep 45"); !strings.Contains(got, "avoid blind long sleep loops") {
+		t.Errorf("long-sleep hint = %q", got)
+	}
+	if got := shellTimeoutHint(&one, "make test"); got != "" {
+		t.Errorf("explicit timeout without long sleep = %q, want empty", got)
+	}
+	for cmd, want := range map[string]bool{
+		"sleep 45":                   true,
+		"cd /tmp && sleep 30":        true,
+		"time sleep 45":              true,
+		"nice -n 5 sleep 45":         true,
+		"sleep 1m":                   true,
+		"sleep 29":                   false,
+		"sleep 0.5":                  false,
+		"echo sleep 60":              false,
+		"sleep $N":                   false,
+		"sleep 45ms":                 false,
+		"go test ./... -timeout":     false,
+		"sleep 10 && echo done":      false,
+		"FOO=1 nice sleep 60":        true,
+		"timeout 5 sleep 45":         false,
+		"echo hi; nice sleep 3":      false,
+		"if true; then sleep 60; fi": true,
+		"an unrelated string 30m":    false,
+	} {
+		if got := hasLongSleep(cmd); got != want {
+			t.Errorf("hasLongSleep(%q) = %v, want %v", cmd, got, want)
+		}
+	}
+}
+
+// End-to-end: a timed-out explicit call with a long sleep carries the hint,
+// while an explicit short timeout without one stays hint-free.
+func TestShellTimeoutHintWired(t *testing.T) {
+	env, _ := testEnv(t)
+	env.ShellEnv = os.Environ()
+	env.Commands = &fakeCmds{}
+	r := run(t, shellTool{}, env, map[string]any{"command": "sleep 45", "timeout": 1})
+	if !r.IsError || !strings.Contains(r.Content, "timed out after 1s") || !strings.Contains(r.Content, "avoid blind long sleep loops") {
+		t.Fatalf("explicit timeout + long sleep: %q", r.Content)
+	}
+	r = run(t, shellTool{}, env, map[string]any{"command": "sleep 5", "timeout": 1})
+	if !r.IsError || strings.Contains(r.Content, "hint:") {
+		t.Fatalf("short sleep under explicit timeout must not hint: %q", r.Content)
+	}
+}

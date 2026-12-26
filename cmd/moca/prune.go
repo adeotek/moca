@@ -1,49 +1,73 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
+	"path/filepath"
+	"time"
 
 	"github.com/adeotek/moca/internal/config"
+	"github.com/adeotek/moca/internal/session"
 	"github.com/adeotek/moca/internal/skills"
 )
 
-// runPrune implements `moca prune [--dry-run]`: it removes what previous
-// versions left in the data dir. Today that is the built-in skill
-// extractions — each binary version extracts to its own content-hashed
+// runPrune implements `moca prune [--empty-sessions] [--dry-run]`: it removes
+// what previous versions left in the data dir — the built-in skill
+// extractions (each binary version extracts to its own content-hashed
 // directory and keeps the older ones so a still-running moca can finish
-// reading its own — plus the legacy version-keyed layout and crashed
-// extractions. Sessions, snapshots, history, trust and everything under the
-// config dir (seeded skills included) are never touched. Like `update` it
-// needs no config.
+// reading its own, plus the legacy version-keyed layout and crashed
+// extractions). Plain `moca prune` leaves sessions, snapshots, history, trust
+// and everything under the config dir untouched; `--empty-sessions` adds
+// zero-turn session files older than 24h that hold no journal. Like `update`
+// it needs no config.
 func runPrune(o Options, stdout, stderr io.Writer) int {
-	dry := false
+	dry, emptySessions := false, false
 	for _, a := range o.Sub[1:] {
-		if a != "--dry-run" {
-			fmt.Fprintln(stderr, "moca: usage: moca prune [--dry-run]")
+		switch a {
+		case "--dry-run":
+			dry = true
+		case "--empty-sessions":
+			emptySessions = true
+		default:
+			fmt.Fprintln(stderr, "moca: usage: moca prune [--empty-sessions] [--dry-run]")
 			return exitUsage
 		}
-		dry = true
 	}
+	type item struct {
+		path  string
+		bytes int64
+	}
+	var items []item
 	removed, err := skills.PruneBuiltins(config.DataDir(), dry)
+	for _, p := range removed {
+		items = append(items, item{p.Path, p.Bytes})
+	}
+	if emptySessions {
+		sessions, serr := session.PruneEmpty(filepath.Join(config.DataDir(), "sessions"), 24*time.Hour, dry)
+		for _, p := range sessions {
+			items = append(items, item{p.Path, p.Bytes})
+		}
+		err = errors.Join(err, serr)
+	}
 	verb, done := "removed", "pruned"
 	if dry {
 		verb, done = "would remove", "would remove"
 	}
 	var total int64
-	for _, p := range removed {
-		fmt.Fprintf(stdout, "%s %s (%s)\n", verb, p.Path, formatBytes(p.Bytes))
-		total += p.Bytes
+	for _, p := range items {
+		fmt.Fprintf(stdout, "%s %s (%s)\n", verb, p.path, formatBytes(p.bytes))
+		total += p.bytes
 	}
 	switch {
-	case len(removed) == 0 && err == nil:
+	case len(items) == 0 && err == nil:
 		fmt.Fprintln(stdout, "nothing to prune")
-	case len(removed) > 0:
+	case len(items) > 0:
 		noun := "entries"
-		if len(removed) == 1 {
+		if len(items) == 1 {
 			noun = "entry"
 		}
-		fmt.Fprintf(stdout, "%s %d %s (%s)", done, len(removed), noun, formatBytes(total))
+		fmt.Fprintf(stdout, "%s %d %s (%s)", done, len(items), noun, formatBytes(total))
 		if dry {
 			fmt.Fprint(stdout, " — run without --dry-run to delete")
 		}

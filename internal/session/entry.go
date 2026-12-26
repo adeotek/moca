@@ -167,6 +167,17 @@ type Elision struct {
 	StripThinkingUpToSelf bool `json:"stripThinkingUpToSelf,omitempty"`
 }
 
+// ReadStamp is the persisted freshness identity of a file a successful
+// read/write/edit verified: path (workdir-relative when inside it), byte
+// size and SHA-256 hex digest. Metadata only, never sent on the wire; a
+// resumed session replays it into the ReadTracker so an unchanged file needs
+// no re-read while a changed one is still refused.
+type ReadStamp struct {
+	Path   string `json:"path"`
+	Size   int64  `json:"size"`
+	SHA256 string `json:"sha256"`
+}
+
 type ModelChange struct {
 	Model  string `json:"model"`
 	Effort string `json:"effort"`
@@ -248,6 +259,10 @@ type Entry struct {
 	// request rendering appends that entry's plan envelope right after its own
 	// blocks, so toggling plan mode never rewrites an earlier message (§14).
 	Plan bool `json:"plan,omitempty"`
+	// ReadStamp carries the on-disk freshness identity a successful read,
+	// write or edit tool result verified. Metadata only, never wire content;
+	// resume replays it into the in-memory ReadTracker (§10).
+	ReadStamp *ReadStamp `json:"readStamp,omitempty"`
 	// ThinkingDropped counts the thinking blocks the provider reported
 	// dropping for this turn (anthropic input_transformations,
 	// prefix_binding_mismatch) — a preserved-thinking route's signal that the

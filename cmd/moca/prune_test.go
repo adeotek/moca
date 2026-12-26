@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/adeotek/moca/internal/session"
 )
@@ -86,7 +87,7 @@ func TestRunPruneRejectsUnknownArgs(t *testing.T) {
 	base := pruneEnv(t)
 	for _, args := range [][]string{{"--bogus"}, {"extra"}} {
 		code, _, errb := execPrune(t, args...)
-		if code != exitUsage || !strings.Contains(errb, "usage: moca prune [--dry-run]") {
+		if code != exitUsage || !strings.Contains(errb, "usage: moca prune [--empty-sessions] [--dry-run]") {
 			t.Errorf("%v: exit %d, stderr: %s", args, code, errb)
 		}
 	}
@@ -152,5 +153,50 @@ func TestPruneKeepsSessionsAndJournals(t *testing.T) {
 		if _, err := os.Stat(p); err != nil {
 			t.Fatalf("prune removed recoverable evidence %s: %v", p, err)
 		}
+	}
+}
+
+// --empty-sessions adds zero-turn session cleanup: plain prune still leaves
+// sessions alone, the dry run reports without deleting, and the real run
+// removes only the eligible file.
+func TestRunPruneEmptySessions(t *testing.T) {
+	data := t.TempDir()
+	t.Setenv("XDG_DATA_HOME", data)
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	dir := filepath.Join(data, "moca", "sessions")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	line := `{"id":"s1","ts":"2025-01-02T03:04:05Z","type":"session","session":{"workdir":"/w","provider":"p","model":"p/m","startedAt":"2025-01-02T03:04:05Z","mocaVersion":"v0","systemPrompt":"SYS"}}` + "\n"
+	p := filepath.Join(dir, "old.jsonl")
+	if err := os.WriteFile(p, []byte(line), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-48 * time.Hour)
+	if err := os.Chtimes(p, old, old); err != nil {
+		t.Fatal(err)
+	}
+
+	if code, out, errb := execPrune(t); code != exitOK || !strings.Contains(out, "nothing to prune") {
+		t.Fatalf("plain prune must ignore sessions: exit %d out=%q err=%q", code, out, errb)
+	}
+	if _, err := os.Stat(p); err != nil {
+		t.Fatalf("plain prune removed a session file: %v", err)
+	}
+
+	code, out, errb := execPrune(t, "--empty-sessions", "--dry-run")
+	if code != exitOK || !strings.Contains(out, "would remove "+p) || !strings.Contains(out, "would remove 1 entry") {
+		t.Fatalf("dry run: exit %d out=%q err=%q", code, out, errb)
+	}
+	if _, err := os.Stat(p); err != nil {
+		t.Fatalf("dry run removed the session file: %v", err)
+	}
+
+	code, out, errb = execPrune(t, "--empty-sessions")
+	if code != exitOK || !strings.Contains(out, "removed "+p) || !strings.Contains(out, "pruned 1 entry") {
+		t.Fatalf("real run: exit %d out=%q err=%q", code, out, errb)
+	}
+	if _, err := os.Stat(p); !os.IsNotExist(err) {
+		t.Fatalf("eligible zero-turn session survived: %v", err)
 	}
 }

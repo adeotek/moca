@@ -31,6 +31,10 @@ func TestExecutedSegments(t *testing.T) {
 		{"rtk proxy go test ./...", []string{"go test ./..."}},
 		{"rtk git status", []string{"git status"}},
 		{"CALC_STRICT=1 go test ./... | tee out.log", []string{"go test ./...", "tee out.log"}},
+		// A standalone stderr-to-stdout merge is not a cited command token.
+		{"make test 2>&1", []string{"make test"}},
+		{"make test 2>&1 | tail -20", []string{"make test", "tail -20"}},
+		{"go test ./... 2>&1 | tee out.log", []string{"go test ./...", "tee out.log"}},
 		{"   ", nil},
 	} {
 		if got := ExecutedSegments(c.cmd); !reflect.DeepEqual(got, c.want) {

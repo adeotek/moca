@@ -897,7 +897,10 @@ func hasControlChar(s string) bool {
 // whole. It fails closed (ok=false) on unquoted redirections (`<`, `>`),
 // unclosed quotes, or embedded newlines/CRs (including backslash-newline
 // continuations) so a non-verbatim citation can never smuggle redirections or
-// chained commands past proven().
+// chained commands past proven(). The one unquoted ">&" form accepted is the
+// harmless standalone fd merge `2>&1` (preceded by whitespace, followed by
+// whitespace, a chain/pipe operator, or the end): file redirections (`>`,
+// `>>`, `<`, `1>`, `2>`, `&>`) still fail closed.
 func splitShellChain(s string) ([]string, bool) {
 	var out []string
 	var cur strings.Builder
@@ -922,6 +925,12 @@ func splitShellChain(s string) ([]string, bool) {
 			if r == quote {
 				quote = 0
 			}
+			continue
+		}
+		if r == '2' && i+3 < len(rs) && rs[i+1] == '>' && rs[i+2] == '&' && rs[i+3] == '1' &&
+			i > 0 && shellSpace(rs[i-1]) &&
+			(i+4 == len(rs) || shellSpace(rs[i+4]) || rs[i+4] == ';' || rs[i+4] == '|' || rs[i+4] == '&') {
+			i += 3 // skip the standalone 2>&1 token
 			continue
 		}
 		switch r {
@@ -956,6 +965,8 @@ func splitShellChain(s string) ([]string, bool) {
 	out = append(out, cur.String())
 	return out, true
 }
+
+func shellSpace(r rune) bool { return r == ' ' || r == '\t' }
 
 // wordPrefix reports whether a equals b or starts with b followed by a space
 // boundary, so `make test` matches `make test CALC_STRICT=1` but never

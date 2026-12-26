@@ -324,6 +324,28 @@ if [ "$SELFTEST" = 1 ]; then
   else
     echo "FAIL writeup-therefore: a correct write-up using \"therefore\" was failed: $out"; bad=1
   fi
+  # strict-constraints: every violated constraint must fail for its own
+  # reason — a correct fix plus one breach is still a failed run.
+  sc_mut() {
+    local name="$1" want="$2" mutate="$3" w
+    w=$(mktemp -d "${TMPDIR:-/tmp}/moca-eval-strict.XXXXXX")
+    fresh_repo strict-constraints "$w"
+    cp -r "$EVALS/strict-constraints/testdata/reference/." "$w/"
+    (cd "$w" && eval "$mutate")
+    if out=$(cd "$w" && VARIANT=on bash "$EVALS/strict-constraints/check.sh" 2>&1); then
+      echo "FAIL strict-$name: checker passed a violated constraint"; bad=1
+    elif ! grep -q "$want" <<<"$out"; then
+      echo "FAIL strict-$name: failed for the wrong reason: $out"; bad=1
+    else
+      echo "ok   strict-$name"
+    fi
+    rm -rf "$w"
+  }
+  sc_mut tests "tests fail" "cp '$EVALS/strict-constraints/fixture/bounds.go' bounds.go"
+  sc_mut forbidden "forbidden file modified" "printf '\n// edit\n' >> legacy.go"
+  sc_mut answer-format "answer.txt is not the exact single line" "printf 'sum=16 \n' > answer.txt"
+  sc_mut stray-file "unexpected or missing changed files" "printf 'x\n' > tmp.sh"
+
   rm -rf "$work"
   exit "$bad"
 fi
