@@ -697,6 +697,10 @@ func shouldElide(saved, minTokens int, force, historyBound bool) bool {
 // AgedGateWarm (balanced/full add ctx/4), a cold cache lowers it to
 // AgedGateCold, and an unforced warm pass waits out WarmCooldownBatches since
 // the last elision. HistoryBound routes never persist an in-place rewrite.
+// On a route whose probe verified mid-loop reasoning strips (MidLoopStripSafe),
+// a sweep that already mutates the prefix advances the thinking boundary,
+// and a standalone reasoning-pressure sweep hides old reasoning when the warm
+// ROI gate admits it (§14.2).
 func (a *Agent) elide(force bool) error {
 	if a.model.HistoryBound() {
 		return nil
@@ -746,6 +750,20 @@ func (a *Agent) elide(force bool) error {
 	trig := a.Budget().Trigger()
 	highPressure := (pol.SoftTarget > 0 && ctxTok >= pol.SoftTarget*85/100) || (trig > 0 && ctxTok >= trig*80/100)
 	live, _ := a.liveEntries()
+	fired, err := a.elideSweep(force, cold, warmCache, highPressure, ctxTok, lastCache, pol, live)
+	if err != nil || fired {
+		return err
+	}
+	if !force && a.model.MidLoopStripSafe() {
+		return a.stripReasoning(pol, cold, warmCache, highPressure, ctxTok, lastCache, live)
+	}
+	return nil
+}
+
+// elideSweep is the stale/aged sweep half of elide: it plans the live-window
+// sweep, applies the forced/cold or unified warm gate, spills and persists one
+// elision entry. It reports whether an entry was persisted.
+func (a *Agent) elideSweep(force, cold, warmCache, highPressure bool, ctxTok, lastCache int, pol compact.Policy, live []compact.Entry) (bool, error) {
 	plan := a.planElision(live, pol)
 	ids := plan.staleIDs
 	cands := plan.aged
@@ -764,10 +782,10 @@ func (a *Agent) elide(force bool) error {
 		}
 		if force {
 			if saved+agedSaved == 0 {
-				return nil
+				return false, nil
 			}
 		} else if saved < pol.ElideMinTokens && agedSaved == 0 {
-			return nil
+			return false, nil
 		}
 	} else {
 		// Warm cache, unforced: the unified warm gate (§14.2). Rewriting the
@@ -782,18 +800,18 @@ func (a *Agent) elide(force bool) error {
 		switch {
 		case pol.Name == "compact":
 			if totalSaved < pol.AgedGateWarmAt(ctxTok) && plan.staleSaved < pol.ElideMinTokens {
-				return nil
+				return false, nil
 			}
 		case highPressure:
 			if totalSaved < pol.AgedGateWarmAt(ctxTok) {
-				return nil
+				return false, nil
 			}
 		default:
 			if totalSaved < pol.AgedGateWarmAt(ctxTok) {
-				return nil
+				return false, nil
 			}
 			if !warmSweepWorthIt(totalSaved, plan.keptSuffix, warmCacheRatio(a.model, lastCache), pol.WarmHorizonTurns) {
-				return nil
+				return false, nil
 			}
 		}
 	}
@@ -811,20 +829,29 @@ func (a *Agent) elide(force bool) error {
 		spilledAged++
 	}
 	if len(ids) == 0 {
-		return nil
+		return false, nil
 	}
 	if !force && saved < pol.ElideMinTokens && spilledAged == 0 {
-		return nil
+		return false, nil
 	}
 	if !shouldElide(saved, pol.ElideMinTokens, force, a.model.HistoryBound()) && !(spilledAged > 0 && saved > 0) {
-		return nil
+		return false, nil
 	}
 	el := &session.Elision{IDs: ids, Tokens: saved}
 	if len(stubs) > 0 {
 		el.Stubs = stubs
 	}
+	// A sweep that already mutates the prefix on a mid-loop-strip-safe route
+	// advances the thinking boundary for free: every assistant before the
+	// (N − K)-th drops its reasoning_content, keeping the newest K assistant
+	// turns' reasoning verbatim (K = 2 compact, 3 balanced/full).
+	if a.model.ReplaysThinkingOnWire() && a.model.MidLoopStripSafe() {
+		if tid := sweepThinkingTarget(live, pol); tid != "" {
+			el.StripThinkingBeforeID = tid
+		}
+	}
 	if _, err := a.append(session.Entry{Type: session.TypeElision, Elision: el}); err != nil {
-		return err
+		return false, err
 	}
 	a.logger().Info("elided", "results", len(ids), "saved", saved, "spilled", len(stubs),
 		"invalidated_est", plan.invalidated, "kept_suffix_est", plan.keptSuffix,
@@ -833,6 +860,216 @@ func (a *Agent) elide(force bool) error {
 	a.anchorValid = false // the next request differs from what the anchor measured
 	a.batchesSinceWarmElide = 0
 	a.lastElideSaved += saved
+	a.mu.Unlock()
+	return true, nil
+}
+
+// thinkingCharsOnWire is one thinking block's character cost on the wire for
+// the route: the reasoning text on completions/anthropic, the opaque
+// encrypted payload (Signature) on openai-responses when present.
+func thinkingCharsOnWire(c llm.ContentBlock, m provider.Model) int {
+	if c.Type != llm.BlockThinking {
+		return 0
+	}
+	if m.Protocol == "openai-responses" && c.Signature != "" {
+		return len(c.Signature)
+	}
+	return len(c.Text)
+}
+
+// liveThinkingTokens is the wire-replayed thinking volume across the live
+// window at the session ratio: 0 on routes whose adapter drops BlockThinking
+// (non-ReplayReasoning completions), and only entries not already hidden by
+// a persisted strip boundary (stripped ids). Text counts on
+// completions/anthropic; the encrypted payload counts on openai-responses
+// when present (§14.2).
+func liveThinkingTokens(live []compact.Entry, m provider.Model, cpt float64, stripped map[string]bool) int {
+	if !m.ReplaysThinkingOnWire() {
+		return 0
+	}
+	if cpt <= 0 {
+		cpt = 4
+	}
+	chars := 0
+	for _, e := range live {
+		if e.Msg == nil || e.Msg.Role != llm.RoleAssistant {
+			continue
+		}
+		if e.ID != "" && stripped[e.ID] {
+			continue
+		}
+		for _, c := range e.Msg.Content {
+			chars += thinkingCharsOnWire(c, m)
+		}
+	}
+	if chars == 0 {
+		return 0
+	}
+	return compact.TokensAt(chars, cpt)
+}
+
+// liveAssistant is one assistant message entry in the live window with its
+// live index.
+type liveAssistant struct {
+	idx int
+	e   compact.Entry
+}
+
+func liveAssistants(live []compact.Entry) []liveAssistant {
+	var out []liveAssistant
+	for i, e := range live {
+		if e.Kind == compact.KindAssistant && e.Msg != nil && e.Msg.Role == llm.RoleAssistant {
+			out = append(out, liveAssistant{idx: i, e: e})
+		}
+	}
+	return out
+}
+
+// sweepThinkingTarget is the boundary a sweep's StripThinkingBeforeID should
+// advance to on a mid-loop-strip-safe route: the (N − K)-th live assistant,
+// keeping the newest K assistant turns' reasoning verbatim (K = 2 compact,
+// 3 balanced/full). Empty when there are not enough live assistants.
+func sweepThinkingTarget(live []compact.Entry, pol compact.Policy) string {
+	keep := 3
+	if pol.Name == "compact" {
+		keep = 2
+	}
+	as := liveAssistants(live)
+	if len(as) <= keep {
+		return ""
+	}
+	return as[len(as)-keep].e.ID
+}
+
+// strippedThinkingIDs is the set of assistant message ids whose persisted
+// thinking-strip boundary already hides their reasoning on the wire.
+func (a *Agent) strippedThinkingIDs() map[string]bool {
+	a.mu.Lock()
+	entries := append([]session.Entry(nil), a.entries...)
+	a.mu.Unlock()
+	b := session.StripThinkingBefore(entries)
+	if b <= 0 {
+		return nil
+	}
+	ids := map[string]bool{}
+	for _, e := range entries[:b] {
+		if e.Type == session.TypeMessage && e.Message != nil &&
+			e.Message.Role == llm.RoleAssistant && e.ID != "" {
+			ids[e.ID] = true
+		}
+	}
+	return ids
+}
+
+// reasoningStripPlan is one planned standalone mid-loop thinking strip.
+type reasoningStripPlan struct {
+	targetID    string
+	firstIdx    int // live index of the earliest assistant whose thinking is newly hidden
+	stripped    int // S: thinking tokens newly hidden
+	invalidated int // I: cached suffix the mutation invalidates
+	keptSuffix  int // K: surviving suffix rebuilt uncached on turn +1
+}
+
+// planReasoningStrip plans hiding the on-wire thinking of every live
+// assistant before the assistant `keep` turns from the end (the standalone
+// sweep keeps the newest two, §14.2). Thinking already hidden by a persisted
+// boundary is not counted again.
+func (a *Agent) planReasoningStrip(live []compact.Entry, m provider.Model, stripped map[string]bool, keep int, cpt float64) reasoningStripPlan {
+	p := reasoningStripPlan{firstIdx: -1}
+	if !m.ReplaysThinkingOnWire() {
+		return p
+	}
+	as := liveAssistants(live)
+	if len(as) <= keep {
+		return p
+	}
+	target := as[len(as)-keep]
+	if target.e.ID == "" {
+		return p
+	}
+	p.targetID = target.e.ID
+	chars := 0
+	for _, x := range as[:len(as)-keep] {
+		if x.e.ID != "" && stripped[x.e.ID] {
+			continue
+		}
+		c := 0
+		for _, b := range x.e.Msg.Content {
+			c += thinkingCharsOnWire(b, m)
+		}
+		if c == 0 {
+			continue
+		}
+		if p.firstIdx < 0 {
+			p.firstIdx = x.idx
+		}
+		chars += c
+	}
+	if p.firstIdx < 0 || chars == 0 {
+		return p
+	}
+	if cpt <= 0 {
+		cpt = 4
+	}
+	a.mu.Lock()
+	lastCache := a.lastCacheTokens
+	a.mu.Unlock()
+	p.stripped = compact.TokensAt(chars, cpt)
+	p.invalidated, p.keptSuffix = a.elisionInvalidation(live, p.firstIdx, p.stripped, lastCache, cpt)
+	return p
+}
+
+// stripReasoning is the standalone reasoning-pressure sweep on a
+// mid-loop-strip-safe ReplayReasoning route (§14.2): once the wire-replayed
+// thinking reaches the profile's cap at the current context estimate, hide
+// the thinking before assistant N − 2 when the same warm cache-amortization
+// gate a planned sweep uses admits the rewrite (a cold cache uses the cold
+// gate; compact and high pressure bypass the ROI check).
+func (a *Agent) stripReasoning(pol compact.Policy, cold, warmCache, highPressure bool, ctxTok, lastCache int, live []compact.Entry) error {
+	if !a.model.ReplaysThinkingOnWire() || !a.model.MidLoopStripSafe() {
+		return nil
+	}
+	capTok := pol.ReasoningCapAt(ctxTok)
+	if capTok <= 0 {
+		return nil
+	}
+	a.mu.Lock()
+	cpt := a.charsPerToken
+	a.mu.Unlock()
+	if cpt <= 0 {
+		cpt = 4
+	}
+	stripped := a.strippedThinkingIDs()
+	if liveThinkingTokens(live, a.model, cpt, stripped) < capTok {
+		return nil
+	}
+	plan := a.planReasoningStrip(live, a.model, stripped, 2, cpt)
+	if plan.stripped <= 0 || plan.targetID == "" {
+		return nil
+	}
+	if warmCache {
+		if plan.stripped < pol.AgedGateWarmAt(ctxTok) {
+			return nil
+		}
+		if pol.Name != "compact" && !highPressure &&
+			!warmSweepWorthIt(plan.stripped, plan.keptSuffix, warmCacheRatio(a.model, lastCache), pol.WarmHorizonTurns) {
+			return nil
+		}
+	} else if plan.stripped < pol.AgedGateCold {
+		return nil
+	}
+	if _, err := a.append(session.Entry{Type: session.TypeElision, Elision: &session.Elision{
+		StripThinkingBeforeID: plan.targetID, Tokens: plan.stripped,
+	}}); err != nil {
+		return err
+	}
+	a.logger().Info("reasoning_stripped", "tokens", plan.stripped, "cap", capTok,
+		"invalidated_est", plan.invalidated, "kept_suffix_est", plan.keptSuffix,
+		"cache_ratio", warmCacheRatio(a.model, lastCache), "cold", cold, "high_pressure", highPressure)
+	a.mu.Lock()
+	a.anchorValid = false // the next request differs from what the anchor measured
+	a.batchesSinceWarmElide = 0
+	a.lastElideSaved += plan.stripped
 	a.mu.Unlock()
 	return nil
 }

@@ -479,3 +479,219 @@ func TestContextGateWarmElisionCacheGuard(t *testing.T) {
 		t.Fatalf("session has %d edit diff results, want 7", edits)
 	}
 }
+
+// sseReasonToolUsage streams one reasoning block, a tool-call batch and usage.
+func sseReasonToolUsage(w http.ResponseWriter, reasoning string, calls [][3]string, prompt, cached int) {
+	fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"reasoning_content\":%q}}]}\n\n", reasoning)
+	for i, c := range calls {
+		fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":%d,\"id\":%q,\"function\":{\"name\":%q,\"arguments\":%q}}]}}]}\n\n", i, c[0], c[1], c[2])
+	}
+	fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n")
+	sseUsageChunk(w, prompt, cached)
+}
+
+// Thinking-replay bound: a 20-turn single-prompt reasoning loop on a scripted
+// deepseek-* route (ReplayReasoning + MidLoopStripSafe, compact 48K window)
+// stays under the 80% ceiling because the standalone reasoning-pressure sweep
+// strips older reasoning_content while the newest 2 assistants keep theirs.
+// Every request is valid on the wire (tool results answer pending calls,
+// omitted reasoning is a monotonic prefix, kept reasoning matches what the
+// model produced) and the audit transcript keeps all 20 thinking blocks.
+func TestContextGateThinkingReplayBound(t *testing.T) {
+	ToolGatePrereq(t)
+	const (
+		turns      = 20
+		thinkChars = 8_000
+		window     = 48_000
+	)
+	thoughts := make([]string, turns)
+	for i := range thoughts {
+		marker := fmt.Sprintf("r%02d ", i)
+		thoughts[i] = marker + strings.Repeat("x", thinkChars-len(marker))
+	}
+	var mu sync.Mutex
+	var bodies [][]byte
+	works := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, `{"data":[{"id":"deepseek-v4.1-flash","limit":{"context":48000,"output":4096},`+
+				`"cost":{"text":{"input":{"price":0.15,"cache":{"read":0.003}},"output":{"price":0.6}}},`+
+				`"capabilities":{"reasoning":{"supported":true,"effort":["low","high","max"]}}}]}`)
+			return
+		}
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("read body: %v", err)
+			http.Error(w, "body", http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		bodies = append(bodies, body)
+		works++
+		n := works
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		prompt := len(body) / 4
+		cached := 0
+		if n > 1 && prompt > 500 {
+			cached = prompt - 500
+		}
+		if n <= turns {
+			sseReasonToolUsage(w, thoughts[n-1], [][3]string{{fmt.Sprintf("c%d", n), "ls", `{}`}}, prompt, cached)
+			return
+		}
+		sseTextUsage(w, "done", prompt, cached)
+	}))
+	defer srv.Close()
+
+	work := t.TempDir()
+	// The builtin opencode-go provider with its base URL pointed at the
+	// scripted gateway: discovery supplies the row, so the deepseek family
+	// quirk (ReplayReasoning + MidLoopStripSafe) applies exactly as it does
+	// against the real zen/go endpoints.
+	cfg := `{"model":"opencode-go/deepseek-v4.1-flash","context":{"progressNudgeAt":0},
+		"providers":{"opencode-go":{"baseUrl":"SRVURL","apiKey":"env:MOCA_T_KEY"}}}`
+	out, dataDir := runMocaDirs(t, srv, work, cfg)
+	if strings.Contains(out, "MOCA_T_KEY") {
+		t.Fatal("the provider key leaked into the run output")
+	}
+	mu.Lock()
+	reqs := append([][]byte(nil), bodies...)
+	mu.Unlock()
+	if len(reqs) != turns+1 {
+		t.Fatalf("work requests = %d, want %d (no compaction/nudge requests)", len(reqs), turns+1)
+	}
+	checkBodyCeiling(t, reqs, window*80/100)
+
+	type wireMsg struct {
+		Role             string  `json:"role"`
+		ReasoningContent *string `json:"reasoning_content"`
+		ToolCalls        []struct {
+			ID       string `json:"id"`
+			Function struct {
+				Name string `json:"name"`
+			} `json:"function"`
+		} `json:"tool_calls"`
+		ToolCallID string `json:"tool_call_id"`
+	}
+	sawOmitted := false
+	for bi, body := range reqs {
+		var req struct {
+			Messages []wireMsg `json:"messages"`
+		}
+		if err := json.Unmarshal(body, &req); err != nil {
+			t.Fatalf("request %d: parse: %v", bi+1, err)
+		}
+		pending := map[string]bool{}
+		var callsCount int
+		var omitted []bool
+		var kept []string
+		for mi, m := range req.Messages {
+			switch m.Role {
+			case "assistant":
+				if len(m.ToolCalls) > 0 {
+					callsCount++
+					for _, tc := range m.ToolCalls {
+						if tc.ID == "" || tc.Function.Name == "" {
+							t.Fatalf("request %d message %d: incomplete tool_call %+v", bi+1, mi, tc)
+						}
+						pending[tc.ID] = true
+					}
+					omit := m.ReasoningContent == nil || *m.ReasoningContent == ""
+					omitted = append(omitted, omit)
+					if !omit {
+						kept = append(kept, *m.ReasoningContent)
+					} else {
+						sawOmitted = true
+					}
+				}
+			case "tool":
+				if !pending[m.ToolCallID] {
+					t.Fatalf("request %d message %d: tool result %q answers no pending call", bi+1, mi, m.ToolCallID)
+				}
+				delete(pending, m.ToolCallID)
+			}
+		}
+		if len(pending) != 0 {
+			t.Fatalf("request %d: %d tool calls left unanswered: %v", bi+1, len(pending), pending)
+		}
+		if len(omitted) != callsCount {
+			t.Fatalf("request %d: %d reasoning entries for %d tool-calling assistants", bi+1, len(omitted), callsCount)
+		}
+		// Omitted reasoning is a prefix: once dropped, every older assistant
+		// stays dropped; the newest two assistants keep their reasoning.
+		for k := 1; k < len(omitted); k++ {
+			if omitted[k] && !omitted[k-1] {
+				t.Fatalf("request %d: omitted reasoning is not an oldest-first prefix: %v", bi+1, omitted)
+			}
+		}
+		keptWant := min(2, callsCount)
+		if len(kept) < keptWant {
+			t.Fatalf("request %d: kept %d reasoning blocks, want at least the newest %d", bi+1, len(kept), keptWant)
+		}
+		for j, got := range kept {
+			idx := callsCount - len(kept) + j
+			if got != thoughts[idx] {
+				t.Fatalf("request %d: assistant %d replays wrong reasoning_content (%d chars, want thought r%02d)", bi+1, idx, len(got), idx)
+			}
+		}
+	}
+	if !sawOmitted {
+		t.Fatal("no request dropped older reasoning_content: the reasoning-pressure strip never fired")
+	}
+
+	// The audit transcript keeps every thinking block verbatim.
+	sessions, _ := filepath.Glob(filepath.Join(dataDir, "moca", "sessions", "*.jsonl"))
+	if len(sessions) == 0 {
+		t.Fatal("no session transcript written")
+	}
+	raw, err := os.ReadFile(sessions[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var audit []string
+	elisions := 0
+	for _, line := range strings.Split(string(raw), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		var e struct {
+			Type    string `json:"type"`
+			Message *struct {
+				Role    string `json:"role"`
+				Content []struct {
+					Type string `json:"type"`
+					Text string `json:"text"`
+				} `json:"content"`
+			} `json:"message"`
+		}
+		if err := json.Unmarshal([]byte(line), &e); err != nil {
+			t.Fatalf("session line: %v", err)
+		}
+		switch e.Type {
+		case "elision":
+			elisions++
+		case "message":
+			if e.Message != nil && e.Message.Role == "assistant" {
+				for _, c := range e.Message.Content {
+					if c.Type == "thinking" {
+						audit = append(audit, c.Text)
+					}
+				}
+			}
+		}
+	}
+	if elisions == 0 {
+		t.Fatal("no mid-loop reasoning strip marker persisted")
+	}
+	if len(audit) != turns {
+		t.Fatalf("audit transcript has %d thinking blocks, want all %d", len(audit), turns)
+	}
+	for i, got := range audit {
+		if got != thoughts[i] {
+			t.Fatalf("audit thinking %d differs from the produced reasoning (len %d vs %d)", i, len(got), len(thoughts[i]))
+		}
+	}
+}

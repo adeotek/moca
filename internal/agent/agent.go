@@ -574,7 +574,10 @@ func rescueLevel(e llm.Effort, m provider.Model) llm.Effort {
 // session's totals still include it.
 func (a *Agent) turn(ctx context.Context, choice llm.ToolChoice) (llm.Response, []llm.ToolCall, []session.Entry, error) {
 	req := a.request(choice)
-	reqChars := compact.RequestChars(req.System+req.SystemTail, req.Tools, req.Messages)
+	// The calibration compares against the provider's billed input, so count
+	// only what the route actually sends on the wire: a completions route
+	// without ReplayReasoning drops stored thinking blocks in the adapter.
+	reqChars := compact.RequestCharsOnWire(req.System+req.SystemTail, req.Tools, req.Messages, a.model.ReplaysThinkingOnWire())
 	resp, err := a.adapter.Stream(ctx, req, func(e llm.Event) {
 		switch e.Type {
 		case llm.EventText:

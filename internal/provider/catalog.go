@@ -48,6 +48,13 @@ type Model struct {
 	// provider published none (16384): the startup warning and the picker both
 	// say so, and declaring a window clears it.
 	WindowAssumed bool
+	// midLoopStrip marks a route where a live mid-run tool loop may drop
+	// older assistants' replayed reasoning_content without the provider
+	// rejecting the request. Set only by a quirk for live-probed routes
+	// (deepseek-*: probed 2026-12-25 on both opencode-go and opencode —
+	// omitting or emptying assistant #1's reasoning_content in a 3-turn
+	// single-prompt tool loop answered HTTP 200 on both). Never inferred.
+	midLoopStrip bool
 }
 
 func (m Model) Qualified() string { return m.Provider + "/" + m.ID }
@@ -79,6 +86,29 @@ func (m Model) HistoryBound() bool { return m.ThinkingMode == "adaptive" }
 // history whose own tool-call turns lost the field. 400 either way, and the
 // strip is a rewrite of exactly that history.
 func (m Model) KeepsTailThinking() bool { return m.HistoryBound() || m.ReplayReasoning }
+
+// ReplaysThinkingOnWire reports whether the adapter sends stored thinking
+// blocks on the wire for this route: anthropic-messages (adaptive or budget
+// thinking), openai-responses (encrypted reasoning items), and
+// openai-completions only when ReplayReasoning echoes reasoning_content.
+// Every other completions route drops BlockThinking in the adapter, so its
+// stored reasoning buys no context tokens (§14.2).
+func (m Model) ReplaysThinkingOnWire() bool {
+	switch m.Protocol {
+	case "anthropic-messages", "openai-responses":
+		return m.ThinkingMode != "none"
+	case "openai-completions":
+		return m.ReplayReasoning
+	}
+	return false
+}
+
+// MidLoopStripSafe reports whether an already-mutating elision sweep (or a
+// standalone reasoning-pressure sweep) may advance a StripThinkingBeforeID
+// boundary mid-loop on this route: verified by live probe (quirk-set only,
+// never inferred from !HistoryBound()). Anthropic adaptive/budget and
+// openai-responses routes stay false (§14.2).
+func (m Model) MidLoopStripSafe() bool { return m.midLoopStrip }
 
 func (m Model) ClampEffort(e llm.Effort) llm.Effort {
 	if m.ThinkingMode == "none" || len(m.ThinkingLevelMap) == 0 {
@@ -179,6 +209,9 @@ type quirk struct {
 	Mode      string
 	Levels    map[llm.Effort]string
 	Replay    bool
+	// MidLoopStrip marks a live-probed route that tolerates dropping older
+	// assistants' reasoning_content inside an active tool loop (§14.2).
+	MidLoopStrip bool
 	// FillGaps marks a quirk whose metadata fills gaps in an id-only payload
 	// (api.openai.com/v1/models with an API key) without clobbering real
 	// window, price, or effort metadata published by the provider (such as
@@ -194,7 +227,7 @@ func (q quirk) applies(providerName string) bool {
 // not compile).
 func (q quirk) empty() bool {
 	return q.Protocol == "" && q.Window == 0 && q.MaxOutput == 0 && q.Cost == nil &&
-		q.Mode == "" && len(q.Levels) == 0 && !q.Replay
+		q.Mode == "" && len(q.Levels) == 0 && !q.Replay && !q.MidLoopStrip
 }
 
 // catalogQuirks is what discovery cannot get right on its own. The model list
@@ -241,10 +274,14 @@ var catalogQuirks = map[string]quirk{
 
 // familyQuirk covers a vendor whose wire needs something no payload states:
 // DeepSeek's thinking mode requires the assistant's reasoning_content to be
-// passed back on every later turn (moca replays it), on either gateway.
+// passed back on every later turn (moca replays it), on either gateway. It
+// also tolerates omitting older assistants' reasoning_content inside an
+// active tool loop (probed live 2026-12-25 on opencode-go and opencode
+// deepseek-v4.1-flash: omitting or emptying assistant #1's field in a 3-turn
+// single-prompt loop answered HTTP 200 on both), so mid-loop strips are safe.
 func familyQuirk(id string) quirk {
 	if strings.HasPrefix(id, "deepseek-") {
-		return quirk{Replay: true}
+		return quirk{Replay: true, MidLoopStrip: true}
 	}
 	return quirk{}
 }
@@ -275,6 +312,7 @@ func quirkFor(providerName, id string) (quirk, bool) {
 		q.Levels = own.Levels
 	}
 	q.Replay = q.Replay || own.Replay
+	q.MidLoopStrip = q.MidLoopStrip || own.MidLoopStrip
 	q.FillGaps = own.FillGaps
 	return q, true
 }
@@ -311,6 +349,9 @@ func applyQuirk(m Model, q quirk, windowKnown bool) Model {
 	if q.Replay {
 		m.ReplayReasoning = true
 	}
+	if q.MidLoopStrip {
+		m.midLoopStrip = true
+	}
 	return m
 }
 
@@ -330,7 +371,7 @@ var fallbackCatalog = []Model{
 		ThinkingMode: "openai", ThinkingLevelMap: glmThinking, CostKnown: true},
 	{Provider: "opencode-go", ID: "deepseek-v4.1-flash", Protocol: "openai-completions",
 		ContextWindow: 1_000_000, MaxOutput: 384000, Cost: costM(0.15, 0.6, 0.003, 0),
-		ThinkingMode: "openai", ReplayReasoning: true, ThinkingLevelMap: deepseekThinking, CostKnown: true},
+		ThinkingMode: "openai", ReplayReasoning: true, midLoopStrip: true, ThinkingLevelMap: deepseekThinking, CostKnown: true},
 	{Provider: "opencode-go", ID: "kimi-k3", Protocol: "openai-completions",
 		ContextWindow: 1_048_576, MaxOutput: 131072, Cost: costM(3, 15, 0.3, 0),
 		ThinkingMode: "openai", ThinkingLevelMap: kimiThinking, CostKnown: true},
@@ -340,7 +381,7 @@ var fallbackCatalog = []Model{
 		ThinkingMode: "openai", ThinkingLevelMap: glmFlashThinking, CostKnown: true},
 	{Provider: "opencode", ID: "deepseek-v4.1-flash", Protocol: "openai-completions",
 		ContextWindow: 1_000_000, MaxOutput: 384000, Cost: costM(0.3, 1.2, 0.006, 0),
-		ThinkingMode: "openai", ReplayReasoning: true, ThinkingLevelMap: deepseekThinking, CostKnown: true},
+		ThinkingMode: "openai", ReplayReasoning: true, midLoopStrip: true, ThinkingLevelMap: deepseekThinking, CostKnown: true},
 
 	{Provider: "anthropic", ID: "claude-sonnet-5-5", Protocol: "anthropic-messages",
 		ContextWindow: 1_000_000, MaxOutput: 128000, Cost: costM(2, 10, 0.2, 2.5),

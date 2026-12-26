@@ -21,9 +21,12 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/adeotek/moca/internal/compact"
 	"github.com/adeotek/moca/internal/config"
 	"github.com/adeotek/moca/internal/llm"
+	"github.com/adeotek/moca/internal/provider"
 	"github.com/adeotek/moca/internal/session"
 )
 
@@ -348,4 +351,368 @@ func TestCompactDeterministicPersistsStripMarkerAndResetsBatches(t *testing.T) {
 	if len(got) != 1 || got[0] != "active reasoning" {
 		t.Fatalf("active tool turn must keep its thinking while the completed turn stays stripped: %q", got)
 	}
+}
+
+// appendThinkCall appends one assistant message carrying a thinking block
+// and a tool call, its tool_use entry and its result — the shape a
+// reasoning-replay tool loop persists.
+func appendThinkCall(t *testing.T, a *Agent, think, cmd, result string) session.Entry {
+	t.Helper()
+	call := llm.ToolCall{ID: "call-" + cmd, Name: "shell", Input: json.RawMessage(fmt.Sprintf(`{"command":%q}`, cmd))}
+	msg, err := a.append(session.Entry{Type: session.TypeMessage, Message: &llm.Message{Role: llm.RoleAssistant,
+		Content: []llm.ContentBlock{
+			{Type: llm.BlockThinking, Text: think, Model: a.model.Qualified()},
+			{Type: llm.BlockToolUse, ToolCall: &call},
+		}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.append(session.Entry{Type: session.TypeToolUse, ToolUse: &session.ToolUse{MessageID: msg.ID, Call: call}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.append(session.Entry{Type: session.TypeToolResult, ToolResult: &llm.ToolResult{CallID: call.ID, Content: result}}); err != nil {
+		t.Fatal(err)
+	}
+	return msg
+}
+
+func thinkingTexts(msgs []llm.Message) []string {
+	var out []string
+	for _, m := range msgs {
+		for _, c := range m.Content {
+			if c.Type == llm.BlockThinking {
+				out = append(out, c.Text)
+			}
+		}
+	}
+	return out
+}
+
+// Wire-replayed thinking accounting by protocol (§14.2): completions echoes
+// reasoning text only when ReplayReasoning is on, anthropic counts the text,
+// openai-responses counts the opaque encrypted payload when present, and a
+// persisted strip boundary excludes the hidden entries.
+func TestThinkingWireAccountingByProtocol(t *testing.T) {
+	think := llm.ContentBlock{Type: llm.BlockThinking, Text: "abcdefgh", Signature: strings.Repeat("s", 400)}
+	live := []compact.Entry{
+		{ID: "u1", Kind: compact.KindUser, Msg: userText("go")},
+		{ID: "a1", Kind: compact.KindAssistant, Msg: &llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{think}}},
+	}
+	completionsReplay := provider.Model{Protocol: "openai-completions", ReplayReasoning: true}
+	completionsPlain := provider.Model{Protocol: "openai-completions"}
+	anthropic := provider.Model{Protocol: "anthropic-messages", ThinkingMode: "budget"}
+	responses := provider.Model{Protocol: "openai-responses", ThinkingMode: "openai"}
+	if got := liveThinkingTokens(live, completionsReplay, 4, nil); got != 2 {
+		t.Fatalf("completions replay liveThinkingTokens = %d, want 2 (text only)", got)
+	}
+	if got := liveThinkingTokens(live, completionsPlain, 4, nil); got != 0 {
+		t.Fatalf("plain completions liveThinkingTokens = %d, want 0", got)
+	}
+	if got := liveThinkingTokens(live, anthropic, 4, nil); got != 2 {
+		t.Fatalf("anthropic liveThinkingTokens = %d, want 2", got)
+	}
+	if got := liveThinkingTokens(live, responses, 4, nil); got != 100 {
+		t.Fatalf("responses liveThinkingTokens = %d, want 100 (Signature 400/4)", got)
+	}
+	if got := liveThinkingTokens(live, completionsReplay, 4, map[string]bool{"a1": true}); got != 0 {
+		t.Fatalf("stripped boundary: liveThinkingTokens = %d, want 0", got)
+	}
+}
+
+// Non-ReplayReasoning openai-completions routes already drop BlockThinking
+// on the wire: liveThinkingTokens is zero and no reasoning sweep ever runs.
+func TestNonReplayCompletionsReportsZeroThinkingAndNeverSweeps(t *testing.T) {
+	a, _, _ := startTestWith(t, newScript(t), "", "")
+	if a.model.Protocol != "openai-completions" || a.model.ReplayReasoning {
+		t.Fatalf("setup: model %+v, want a plain openai-completions route", a.model)
+	}
+	if a.model.ReplaysThinkingOnWire() {
+		t.Fatal("plain openai-completions must not report wire-replayed thinking")
+	}
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	a.now = func() time.Time { return now }
+	a.lastTurnAt = now.Add(-time.Minute)
+	appendUser(t, a, "go")
+	for i := 0; i < 8; i++ {
+		appendThinkCall(t, a, fmt.Sprintf("think-%02d ", i)+strings.Repeat("t", 20_000), fmt.Sprintf("probe %d", i), "ok")
+	}
+	live, _ := a.liveEntries()
+	if got := liveThinkingTokens(live, a.model, 4, nil); got != 0 {
+		t.Fatalf("liveThinkingTokens = %d, want 0 on a dropping route", got)
+	}
+	a.batchesSinceWarmElide = a.Policy().WarmCooldownBatches
+	if err := a.elide(false); err != nil {
+		t.Fatal(err)
+	}
+	if n := countElisionEntries(a); n != 0 {
+		t.Fatalf("plain completions route wrote %d elision entries, want 0", n)
+	}
+	// The unanchored estimate does not inflate with dropped thinking text.
+	msg := llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{
+		{Type: llm.BlockThinking, Text: strings.Repeat("x", 40_000)},
+		{Type: llm.BlockText, Text: "hi"},
+	}}
+	if got := compact.MessageCharsOnWire(msg, a.model.ReplaysThinkingOnWire()); got != 2 {
+		t.Fatalf("MessageCharsOnWire on a dropping route = %d, want 2", got)
+	}
+}
+
+// Anthropic adaptive/budget and openai-responses routes never strip
+// reasoning mid-loop: adaptive is HistoryBound (no in-place rewrite at all),
+// budget and responses are not live-probed strip-safe.
+func TestMidLoopStripNeverOnUnverifiedRoutes(t *testing.T) {
+	for _, tc := range []struct {
+		name, protocol, mode string
+	}{
+		{"anthropic adaptive", "anthropic-messages", "adaptive"},
+		{"anthropic budget", "anthropic-messages", "budget"},
+		{"openai responses", "openai-responses", "openai"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, _, _ := startTestWith(t, newScript(t), "", "")
+			a.model.Protocol = tc.protocol
+			a.model.ThinkingMode = tc.mode
+			a.model.ReplayReasoning = false
+			if a.model.MidLoopStripSafe() {
+				t.Fatal("setup: an unverified route must not be MidLoopStripSafe")
+			}
+			if !a.model.ReplaysThinkingOnWire() {
+				t.Fatal("setup: the route replays thinking on the wire")
+			}
+			now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+			a.now = func() time.Time { return now }
+			a.lastTurnAt = now.Add(-time.Minute)
+			appendUser(t, a, "go")
+			for i := 0; i < 8; i++ {
+				appendThinkCall(t, a, fmt.Sprintf("think-%02d ", i)+strings.Repeat("t", 24_000), fmt.Sprintf("probe %d", i), "ok")
+			}
+			pol := a.Policy()
+			a.batchesSinceWarmElide = pol.WarmCooldownBatches
+			live, _ := a.liveEntries()
+			ctx := a.ContextTokens()
+			capTok := pol.ReasoningCapAt(ctx)
+			if capTok <= 0 || liveThinkingTokens(live, a.model, 4, nil) < capTok {
+				t.Fatalf("setup: cap %d must be reached by thinking at ctx %d", capTok, ctx)
+			}
+			if err := a.elide(false); err != nil {
+				t.Fatal(err)
+			}
+			if n := countElisionEntries(a); n != 0 {
+				t.Fatalf("%s wrote %d elision entries, want 0", tc.name, n)
+			}
+		})
+	}
+}
+
+// A sweep that already mutates the prefix on a MidLoopStripSafe route
+// advances StripThinkingBeforeID for free: the (N − K)-th live assistant
+// becomes the boundary, keeping the newest K assistant turns' reasoning (K = 3
+// balanced, K = 2 compact) while the audit view keeps every block.
+func TestSweepPiggybacksThinkingStripBoundary(t *testing.T) {
+	run := func(t *testing.T, profile string, resultChars, wantKeep int) {
+		t.Helper()
+		a := startReasoning(t, newScript(t))
+		if !a.model.MidLoopStripSafe() || !a.model.ReplaysThinkingOnWire() {
+			t.Fatalf("setup: %s must be mid-loop-strip-safe (model %+v)", a.model.Qualified(), a.model)
+		}
+		if profile != "" {
+			a.opts.Config.Context.Profile = profile
+			a.syncToolCaps()
+		}
+		pol := a.Policy()
+		now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+		a.now = func() time.Time { return now }
+		a.lastTurnAt = now.Add(-time.Minute)
+		appendUser(t, a, "go")
+		var assistants []session.Entry
+		for i := 0; i < 4; i++ {
+			asst := appendThinkCall(t, a, fmt.Sprintf("thought-%02d ", i)+strings.Repeat("t", 400),
+				"same command", strings.Repeat("z", resultChars))
+			assistants = append(assistants, asst)
+		}
+		a.batchesSinceWarmElide = pol.WarmCooldownBatches
+		if err := a.elide(false); err != nil {
+			t.Fatal(err)
+		}
+		var el *session.Elision
+		for _, e := range a.entries {
+			if e.Type == session.TypeElision && e.Elision != nil {
+				el = e.Elision
+			}
+		}
+		if el == nil {
+			t.Fatal("setup: the warm sweep must fire")
+		}
+		want := assistants[len(assistants)-wantKeep].ID
+		if el.StripThinkingBeforeID != want {
+			t.Fatalf("StripThinkingBeforeID = %q, want the (N-%d)-th assistant %q", el.StripThinkingBeforeID, wantKeep, want)
+		}
+		entries, err := session.ReadFile(a.Session().Path())
+		if err != nil {
+			t.Fatal(err)
+		}
+		auditT := thinkingTexts(session.Messages(entries))
+		reqT := thinkingTexts(session.MessagesRequest(entries, nil, a.model.KeepsTailThinking()))
+		if len(auditT) != 4 {
+			t.Fatalf("audit view lost thinking: %d blocks, want 4", len(auditT))
+		}
+		if len(reqT) != wantKeep {
+			t.Fatalf("request thinking blocks = %d, want the newest %d", len(reqT), wantKeep)
+		}
+		for i := range reqT {
+			if wantText := fmt.Sprintf("thought-%02d ", 4-wantKeep+i); !strings.HasPrefix(reqT[i], wantText) {
+				t.Fatalf("request kept thinking %q, want %q", reqT[i][:min(len(reqT[i]), 12)], wantText)
+			}
+		}
+		pre, _ := json.Marshal(a.request(llm.ToolChoiceAuto).Messages)
+		post, _ := json.Marshal(TransformHistory(session.MessagesRequest(entries, nil, a.model.KeepsTailThinking()), a.model.Qualified()))
+		if string(pre) != string(post) {
+			t.Fatalf("resumed request differs from the original:\npre:  %s\npost: %s", pre, post)
+		}
+	}
+	t.Run("balanced keeps newest 3", func(t *testing.T) { run(t, "", 120_000, 3) })
+	t.Run("compact keeps newest 2", func(t *testing.T) { run(t, "compact", 20_000, 2) })
+}
+
+// buildReasoningPressureAgent builds a balanced deepseek transcript whose
+// wire-replayed thinking dominates: the six older assistants carry ~6K
+// tokens each and the newest two ~20K tokens each (~76K thinking total).
+func buildReasoningPressureAgent(t *testing.T, prompt string) (*Agent, []session.Entry, []string) {
+	t.Helper()
+	a := startReasoning(t, newScript(t))
+	if !a.model.MidLoopStripSafe() {
+		t.Fatal("setup: deepseek must be mid-loop-strip-safe")
+	}
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	a.now = func() time.Time { return now }
+	a.lastTurnAt = now.Add(-time.Minute)
+	appendUser(t, a, prompt)
+	var assistants []session.Entry
+	var thoughts []string
+	for i := 0; i < 8; i++ {
+		chars := 24_000
+		if i >= 6 {
+			chars = 80_000
+		}
+		think := fmt.Sprintf("thought-%02d ", i) + strings.Repeat(string(rune('a'+i)), chars)
+		thoughts = append(thoughts, think)
+		assistants = append(assistants, appendThinkCall(t, a, think, fmt.Sprintf("cmd %d", i), "ok"))
+	}
+	return a, assistants, thoughts
+}
+
+// The standalone reasoning-pressure sweep (§14.2): it fires only when the
+// wire-replayed thinking reaches the profile cap, and only through the same
+// warm gate a planned sweep uses — a warm net-negative strip is blocked
+// below high pressure, high pressure bypasses the ROI check, the audit view
+// keeps every thinking block, the request view strips cleanly, and resume
+// replays byte-identically.
+func TestStandaloneReasoningPressureSweep(t *testing.T) {
+	t.Run("warm ROI blocks a net-negative strip", func(t *testing.T) {
+		a, _, _ := buildReasoningPressureAgent(t, "go")
+		pol := a.Policy()
+		if pol.Name != "balanced" {
+			t.Fatalf("setup: profile %q, want balanced", pol.Name)
+		}
+		ctx := a.ContextTokens()
+		if ctx >= pol.SoftTarget*85/100 {
+			t.Fatalf("setup: ctx %d must stay below 85%% SoftTarget %d", ctx, pol.SoftTarget)
+		}
+		live, _ := a.liveEntries()
+		capTok := pol.ReasoningCapAt(ctx)
+		if capTok <= 0 || liveThinkingTokens(live, a.model, 4, nil) < capTok {
+			t.Fatalf("setup: cap %d must be reached by thinking at ctx %d", capTok, ctx)
+		}
+		plan := a.planReasoningStrip(live, a.model, nil, 2, 4)
+		if plan.stripped < 35_000 || plan.stripped > 37_000 {
+			t.Fatalf("setup: stripped S = %d, want ≈36K (six older assistants)", plan.stripped)
+		}
+		if plan.stripped < pol.AgedGateWarmAt(ctx) {
+			t.Fatalf("setup: S=%d must cross the warm gate %d to exercise the ROI check", plan.stripped, pol.AgedGateWarmAt(ctx))
+		}
+		r := warmCacheRatio(a.model, 0)
+		if r != 20 {
+			t.Fatalf("warmCacheRatio = %v, want 20 for deepseek pricing", r)
+		}
+		if warmSweepWorthIt(plan.stripped, plan.keptSuffix, r, pol.WarmHorizonTurns) {
+			t.Fatalf("setup: strip must fail ROI (S=%d K=%d R=%v)", plan.stripped, plan.keptSuffix, r)
+		}
+		a.batchesSinceWarmElide = pol.WarmCooldownBatches
+		if err := a.elide(false); err != nil {
+			t.Fatal(err)
+		}
+		if n := countElisionEntries(a); n != 0 {
+			t.Fatalf("a warm net-negative reasoning strip must not fire: %d entries", n)
+		}
+	})
+	t.Run("high pressure bypasses ROI, audit preserved, resume identical", func(t *testing.T) {
+		a, assistants, thoughts := buildReasoningPressureAgent(t, "go "+strings.Repeat("p", 120_000))
+		pol := a.Policy()
+		ctx := a.ContextTokens()
+		if ctx < pol.SoftTarget*85/100 {
+			t.Fatalf("setup: ctx %d must reach 85%% SoftTarget %d", ctx, pol.SoftTarget)
+		}
+		live, _ := a.liveEntries()
+		capTok := pol.ReasoningCapAt(ctx)
+		if capTok <= 0 || liveThinkingTokens(live, a.model, 4, nil) < capTok {
+			t.Fatalf("setup: cap %d must be reached by thinking at ctx %d", capTok, ctx)
+		}
+		plan := a.planReasoningStrip(live, a.model, nil, 2, 4)
+		if plan.stripped < 35_000 || plan.stripped < pol.AgedGateWarmAt(ctx) {
+			t.Fatalf("setup: S=%d must cross the warm gate %d", plan.stripped, pol.AgedGateWarmAt(ctx))
+		}
+		if warmSweepWorthIt(plan.stripped, plan.keptSuffix, warmCacheRatio(a.model, 0), pol.WarmHorizonTurns) {
+			t.Fatalf("setup: slice must fail ROI (S=%d K=%d)", plan.stripped, plan.keptSuffix)
+		}
+		a.batchesSinceWarmElide = pol.WarmCooldownBatches
+		if err := a.elide(false); err != nil {
+			t.Fatal(err)
+		}
+		var el *session.Elision
+		for _, e := range a.entries {
+			if e.Type == session.TypeElision && e.Elision != nil {
+				el = e.Elision
+			}
+		}
+		if el == nil || el.StripThinkingBeforeID != assistants[6].ID {
+			t.Fatalf("standalone strip = %+v, want StripThinkingBeforeID %q (assistant N-2)", el, assistants[6].ID)
+		}
+		if len(el.IDs) != 0 || len(el.Stubs) != 0 {
+			t.Fatalf("standalone reasoning strip must not stub results: %+v", el)
+		}
+		if el.Tokens != plan.stripped {
+			t.Fatalf("persisted Tokens = %d, want stripped S=%d", el.Tokens, plan.stripped)
+		}
+		entries, err := session.ReadFile(a.Session().Path())
+		if err != nil {
+			t.Fatal(err)
+		}
+		auditT := thinkingTexts(session.Messages(entries))
+		if len(auditT) != 8 {
+			t.Fatalf("audit view lost thinking: %d blocks, want 8", len(auditT))
+		}
+		for i := range auditT {
+			if auditT[i] != thoughts[i] {
+				t.Fatalf("audit thinking %d differs from what the model produced", i)
+			}
+		}
+		reqT := thinkingTexts(session.MessagesRequest(entries, nil, a.model.KeepsTailThinking()))
+		if len(reqT) != 2 || !strings.HasPrefix(reqT[0], "thought-06 ") || !strings.HasPrefix(reqT[1], "thought-07 ") {
+			t.Fatalf("request view must keep only the newest 2 assistants' thinking, got %d blocks", len(reqT))
+		}
+		pre, _ := json.Marshal(a.request(llm.ToolChoiceAuto).Messages)
+		post, _ := json.Marshal(TransformHistory(session.MessagesRequest(entries, nil, a.model.KeepsTailThinking()), a.model.Qualified()))
+		if string(pre) != string(post) {
+			t.Fatalf("resumed request differs from the original:\npre:  %s\npost: %s", pre, post)
+		}
+		// A second pass after the cooldown is a no-op: the boundary already
+		// hides every assistant before N-2, so there is nothing new to strip.
+		a.batchesSinceWarmElide = pol.WarmCooldownBatches
+		if err := a.elide(false); err != nil {
+			t.Fatal(err)
+		}
+		if n := countElisionEntries(a); n != 1 {
+			t.Fatalf("a repeat pass wrote %d elision entries, want the one boundary", n)
+		}
+	})
 }
