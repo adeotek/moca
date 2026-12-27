@@ -152,6 +152,7 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		fmt.Fprintln(stderr, "moca:", err)
 		return exitUsage
 	}
+	applyNoWeb(&cfg, o.NoWeb)
 	if o.Model != "" {
 		cfg.Model = o.Model
 		// F-1: after the override, before Validate. `--model ollama/qwen3` is

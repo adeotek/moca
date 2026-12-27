@@ -34,6 +34,33 @@ func TestWebConfigValidation(t *testing.T) {
 	}
 }
 
+func TestWebEnabledConfig(t *testing.T) {
+	c, err := Parse([]byte(`{"model":"anthropic/x"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c.Web.IsEnabled() {
+		t.Fatal("web.enabled absent must default to true")
+	}
+	c, err = Parse([]byte(`{"model":"anthropic/x","web":{"enabled":false}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Web.IsEnabled() {
+		t.Fatal("web.enabled:false must disable the web tool")
+	}
+	c, err = Parse([]byte(`{"model":"anthropic/x","web":{"enabled":true}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c.Web.IsEnabled() {
+		t.Fatal("web.enabled:true must keep the web tool on")
+	}
+	if _, err := Parse([]byte(`{"model":"anthropic/x","web":{"enabled":"no"}}`)); err == nil {
+		t.Fatal("web.enabled must be a boolean (strict decode)")
+	}
+}
+
 func TestWebSearchKeyRefStrippedFromShellEnv(t *testing.T) {
 	c, err := Parse([]byte(`{"model":"anthropic/x","web":{"search":{"apiKey":"env:TAVILY_API_KEY"}}}`))
 	if err != nil {

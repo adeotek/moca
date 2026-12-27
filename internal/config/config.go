@@ -361,11 +361,19 @@ type ShellConfig struct {
 	Allow []string `json:"allow"`
 }
 
-// WebConfig configures the web tool's search op (§4, rev 19). fetch needs
-// no config.
+// WebConfig configures the web tool (§4, rev 19). fetch needs no config.
 type WebConfig struct {
-	Search WebSearchConfig `json:"search"`
+	// Enabled is the web tool switch: absent means on. false turns the tool
+	// off for good (the agent leaves it out of the session registry and
+	// webTool.Run refuses a hand-issued call, §10) — an air-gapped run then
+	// reaches neither the network nor a missing search key. --no-web
+	// overrides it for one process.
+	Enabled *bool           `json:"enabled,omitempty"`
+	Search  WebSearchConfig `json:"search"`
 }
+
+// IsEnabled reports whether the web tool is on: an absent key is true.
+func (w WebConfig) IsEnabled() bool { return w.Enabled == nil || *w.Enabled }
 
 type WebSearchConfig struct {
 	Provider string `json:"provider,omitempty"` // "tavily" (default; keyless when apiKey is omitted) | "exa"

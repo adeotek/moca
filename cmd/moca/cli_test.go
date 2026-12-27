@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -87,7 +88,7 @@ func TestHelpListsSurface(t *testing.T) {
 		if code != 0 {
 			t.Fatalf("%s: exit %d stderr %q", arg, code, errb.String())
 		}
-		for _, want := range []string{"moca -p", "--model", "--effort", "--approve", "--mode", "ask | auto | yolo | plan", "--resume", "--continue",
+		for _, want := range []string{"moca -p", "--model", "--effort", "--approve", "--mode", "ask | auto | yolo | plan", "--no-web", "--resume", "--continue",
 			"moca login", "moca logout", "moca update", "moca acp", "moca mcp import", "moca mcp index", "moca prune", "--empty-sessions", "moca --version", "MOCA_LOG"} {
 			if !strings.Contains(out.String(), want) {
 				t.Errorf("%s: usage missing %q", arg, want)
@@ -99,6 +100,84 @@ func TestHelpListsSurface(t *testing.T) {
 				t.Errorf("%s: usage still documents %q", arg, gone)
 			}
 		}
+	}
+}
+
+// --no-web disables the web tool for the whole process (SPECS §3): it parses
+// on the root flags, after `execute <plan.md>`, and on the acp subcommand
+// (directly or inherited from the top level), and overrides web.enabled: true
+// in the config for every front end.
+func TestNoWebFlagParsing(t *testing.T) {
+	on := true
+	for _, args := range [][]string{{"--no-web", "-p", "x"}, {"execute", "plan.md", "--no-web"}} {
+		o, err := parseArgs(args, nil)
+		if err != nil {
+			t.Fatalf("%v: %v", args, err)
+		}
+		if !o.NoWeb {
+			t.Fatalf("%v: --no-web not parsed", args)
+		}
+		cfg := config.Config{Web: config.WebConfig{Enabled: &on}}
+		applyNoWeb(&cfg, o.NoWeb)
+		if cfg.Web.IsEnabled() {
+			t.Fatalf("%v: --no-web must override web.enabled: true", args)
+		}
+	}
+	o, err := parseArgs([]string{"-p", "x"}, nil)
+	if err != nil || o.NoWeb {
+		t.Fatalf("--no-web must default off: %+v %v", o, err)
+	}
+	// moca acp --no-web, and the inherited top-level spelling: the acp flag
+	// defaults to the root value, the config loses web before startLog, and
+	// the debug config line reports it.
+	t.Setenv("MOCA_LOG", "debug")
+	isolate(t)
+	prev := slog.Default()
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	cfg := writeCfg(t, strings.Replace(acpCfg, `"model":"loc/m"`, `"model":"loc/m","web":{"enabled":true}`, 1))
+	t.Setenv("MOCA_T_KEY", "k")
+	initReq := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}` + "\n"
+	for _, args := range [][]string{
+		{"--config", cfg, "acp", "--no-web"},
+		{"--no-web", "--config", cfg, "acp"},
+	} {
+		state := t.TempDir()
+		t.Setenv("XDG_STATE_HOME", state)
+		var out, errb bytes.Buffer
+		if code := run(context.Background(), args, strings.NewReader(initReq), &out, &errb); code != exitOK {
+			t.Fatalf("%v: exit %d stderr %q", args, code, errb.String())
+		}
+		if log := readLog(t, state); !strings.Contains(log, "web=disabled") {
+			t.Fatalf("%v: debug config line must report web=disabled:\n%s", args, log)
+		}
+	}
+	// The one-shot front end, end to end: run() applies the flag to the loaded
+	// config before the run starts, so a config whose enabled web search names
+	// an unset env: key fails without it and starts without the web tool when
+	// it is passed (SPECS §3, §4). Deleting the applyNoWeb call from run()
+	// leaves every assertion above green — this is the call-site pin.
+	t.Setenv("MOCA_T_WEB_UNSET_KEY", "")
+	bodies := make(chan string, 4)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		bodies <- string(b)
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+	}))
+	defer srv.Close()
+	webCfg := writeCfg(t, `{"model":"loc/m","providers":{"loc":{"baseUrl":"`+srv.URL+`","protocol":"openai-completions","auth":"api_key","apiKey":"env:MOCA_T_KEY","models":{"m":{"contextWindow":32768}}}},"web":{"enabled":true,"search":{"provider":"exa","apiKey":"env:MOCA_T_WEB_UNSET_KEY"}}}`)
+	var o2, e2 bytes.Buffer
+	if code := run(context.Background(), []string{"--config", webCfg, "-p", "x"}, nil, &o2, &e2); code != exitUsage || !strings.Contains(e2.String(), "web.search.apiKey") {
+		t.Fatalf("without --no-web: exit %d stderr %q — want the unset web search key error", code, e2.String())
+	}
+	o2.Reset()
+	e2.Reset()
+	if code := run(context.Background(), []string{"--config", webCfg, "--no-web", "-p", "x"}, nil, &o2, &e2); code != exitOK || !strings.Contains(o2.String(), "hello") {
+		t.Fatalf("with --no-web: exit %d stdout %q stderr %q", code, o2.String(), e2.String())
+	}
+	first := <-bodies
+	if strings.Contains(first, `"name":"web"`) || !strings.Contains(first, `"name":"read"`) {
+		t.Fatalf("the --no-web request must offer the other tools and no web: %.300s", first)
 	}
 }
 

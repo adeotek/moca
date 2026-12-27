@@ -71,6 +71,15 @@ func (webTool) Spec() llm.ToolSpec {
 }
 
 func (webTool) Run(ctx context.Context, env *Env, input json.RawMessage) Result {
+	// A disabled web tool refuses before the decode and before any HTTP/DNS/
+	// approval step: the switch is air-gap grade, so no input can reach the
+	// network and an unset search key cannot surface here (§10). The refusal
+	// is internal — the model has no remedy to offer — so the skill hint
+	// must stay unarmed (Registry.Run reads internalRefusal).
+	if env != nil && env.WebDisabled {
+		env.internalRefusal = true
+		return errorf("refused: web tool is disabled (web.enabled is false or --no-web was passed)")
+	}
 	var a struct {
 		Op         string `json:"op"`
 		URL        string `json:"url"`

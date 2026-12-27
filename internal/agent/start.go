@@ -429,9 +429,15 @@ func discoverModels(reg *provider.Registry, cfg config.Config, emit func(Event),
 func build(o StartOptions, st *setup, w *session.Writer, system, model string, effort llm.Effort, prior []session.Entry, snapshotDir string) (*Agent, error) {
 	cfg, jail := st.cfg, st.jail
 	snaps := session.NewSnapshots(w, snapshotDir, prior)
-	webKey, err := webSearchKey(cfg)
-	if err != nil {
-		return nil, err
+	// A disabled web tool resolves no search key: an air-gapped config may
+	// leave the env: variable unset, and Start must not fail on it
+	// (web.enabled:false / --no-web, §4/§10).
+	var webKey string
+	if cfg.Web.IsEnabled() {
+		var err error
+		if webKey, err = webSearchKey(cfg); err != nil {
+			return nil, err
+		}
 	}
 	m := o.mode()
 	// ConfigFile keeps the session allow away from the file that holds the
@@ -441,7 +447,7 @@ func build(o StartOptions, st *setup, w *session.Writer, system, model string, e
 		Ask: o.Ask, Reads: tools.NewReadTracker(), Snap: snaps, ConfigFile: config.ConfigFile(),
 		Trusted:     o.Trusted,
 		ShellEnv:    tools.ShellEnv(os.Environ(), config.EnvRefs(cfg)),
-		WebProvider: cfg.Web.Search.Provider, WebKey: webKey,
+		WebProvider: cfg.Web.Search.Provider, WebKey: webKey, WebDisabled: !cfg.Web.IsEnabled(),
 		SpillDir: st.spillDir, SpillPrefix: w.ID8() + "-"}
 	// Replay persisted read stamps into the in-memory ReadTracker: after
 	// --resume an unchanged file edits on turn 1 without a re-read, while a
@@ -539,7 +545,17 @@ func build(o StartOptions, st *setup, w *session.Writer, system, model string, e
 		env.SkillGuard = refusingAutoGuard(dir)
 		env.SkillGuardRefusing = true
 	}
-	reg := tools.NewRegistry(tools.Builtins()...)
+	// A disabled web tool is not registered at all (web.enabled:false /
+	// --no-web, §10): the model never sees its schema (~120 tokens/turn) and
+	// an invented call fails as an unknown tool. With it on (the default),
+	// the registry is the same eight built-ins in the same order as before.
+	reg := tools.NewRegistry()
+	for _, t := range tools.Builtins() {
+		if t.Spec().Name == "web" && !cfg.Web.IsEnabled() {
+			continue
+		}
+		reg.Register(t)
+	}
 	var mgr *mcp.Manager
 	// With servers configured, the frozen `mcp` stub is replaced by the lazy
 	// proxy (§10.5): nothing starts here, and no server tool schema ever

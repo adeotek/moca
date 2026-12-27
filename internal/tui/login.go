@@ -408,6 +408,12 @@ func (m *model) loginFlipAuth() tea.Cmd {
 	}
 	note := "restart moca to use your subscription"
 	if cfg, err := config.Load(path); err == nil {
+		// --no-web is a process switch, not a config value: the reload must
+		// not turn the web tool back on for the /clear that follows (§3, §4).
+		if !m.start.Config.Web.IsEnabled() {
+			f := false
+			cfg.Web.Enabled = &f
+		}
 		m.start.Config, m.opts.Start.Config = cfg, cfg
 		m.setupReg = nil // the cached setup registry holds the pre-reload copy
 		note = "a /clear (or a restart) starts the next session on your subscription"

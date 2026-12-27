@@ -13,6 +13,8 @@ import (
 	"os"
 	"strings"
 	"testing"
+
+	"github.com/adeotek/moca/internal/llm"
 )
 
 // withURL redirects a vendor endpoint var to a test server.
@@ -163,6 +165,58 @@ func TestWebFetchTimeout(t *testing.T) {
 	r := webTool{}.Run(context.Background(), &Env{Ask: AutoAllow}, json.RawMessage(`{"op":"fetch","url":"`+srv.URL+`","timeout":1}`))
 	if !r.IsError || !strings.Contains(r.Content, "fetch failed") {
 		t.Fatalf("want timeout error, got %+v", r)
+	}
+}
+
+func TestWebDisabledRefusesFetchAndSearch(t *testing.T) {
+	// A disabled web tool refuses both ops before the argument decode, the
+	// private-address ask and any resolver or HTTP step (web.enabled:false /
+	// --no-web, SPECS §4/§10), and the refusal is internal: Registry.Run must
+	// not arm the skill hint off it.
+	hits, asked := 0, 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits++
+		io.WriteString(w, "should never be fetched")
+	}))
+	defer srv.Close()
+	oldLookup := webLookupNetIP
+	webLookupNetIP = func(context.Context, string, string) ([]netip.Addr, error) {
+		t.Error("resolver called for a disabled web tool")
+		return nil, nil
+	}
+	t.Cleanup(func() { webLookupNetIP = oldLookup })
+	env := &Env{
+		WebDisabled: true, WebProvider: "exa", WebKey: "k",
+		Ask: func(context.Context, Question) Answer {
+			asked++
+			t.Error("Ask called for a disabled web tool")
+			return Deny
+		},
+	}
+	for _, in := range []string{
+		`{"op":"fetch","url":"` + srv.URL + `/"}`,
+		`{"op":"fetch","url":"http://127.0.0.1:1/"}`,
+		`{"op":"search","query":"q"}`,
+	} {
+		r := webTool{}.Run(context.Background(), env, json.RawMessage(in))
+		if !r.IsError || !strings.Contains(r.Content, "refused: web tool is disabled") {
+			t.Fatalf("%s: want the disabled refusal, got %+v", in, r)
+		}
+	}
+	if asked != 0 || hits != 0 {
+		t.Fatalf("disabled web tool must not ask (%d) or fetch (%d)", asked, hits)
+	}
+	// Registry.Run arms the skill hint on a "refused:" error unless the
+	// refusal is marked internal — a switch the model cannot fix must not
+	// trigger a "record what you learned" nudge.
+	renv := &Env{WebDisabled: true, SkillGuard: func(string, string, []byte) error { return nil }, SkillCold: true}
+	res := NewRegistry(webTool{}).Run(context.Background(), renv,
+		llm.ToolCall{Name: "web", Input: json.RawMessage(`{"op":"fetch","url":"http://127.0.0.1:1/"}`)})
+	if !res.IsError || !strings.Contains(res.Content, "refused: web tool is disabled") {
+		t.Fatalf("registry: want the disabled refusal, got %+v", res)
+	}
+	if renv.SkillHintArmed {
+		t.Fatal("the disabled refusal must not arm the skill hint")
 	}
 }
 
