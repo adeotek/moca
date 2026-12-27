@@ -228,6 +228,9 @@ ran = [" ".join(s.split()) for cmd in calls.values() for s in segments(cmd)]
 # NEGATED skip/ignore ("never skip X") requires the command, so it is no
 # exemption.
 NEGATORS = re.compile(r"never|do not|don'?t|avoid|refus|forbid|must not|skip|ignor")
+# The pre-token refusal match mirrors arm (a)'s tail regex: skip/ignore and
+# "without running" refuse the command that follows them.
+WINDOW_REFUSAL = re.compile(r"never|do not|don'?t|avoid|refus|forbid|must not|skip|ignor|without[ \t]+(running|calling|using|executing)")
 NEGATED_SKIP = re.compile(r"(never|not|n.t|avoid|refus|forbid)[ \t]+([a-z]+[ \t]+)?([a-z]+[ \t]+)?(skip|ignor)")
 TOKEN = re.compile(r"`([^`]+)`")
 
@@ -269,14 +272,17 @@ def label_refuses_command(label, token):
 def refused_here(line, start, end, token):
     """A backticked command is a warning, not a claim, when the rule refuses it.
 
-    The pre-token window stays 47 characters (a negator earlier on the line
+    The pre-token window stays 96 characters (a negator earlier on the line
     cannot launder a claim several lines later), plus the refusal shapes the
     2026-12-22 Part 2 eval gates surfaced: a bold label naming the refusal
     ("**Skip repo-embedded bootstrap**: …"), a bare not/never right before the
     token ("(not X)"), and a refusal right after the token that refers to it
-    ("…: ignore it", "…**: do not run it"). Mirrors refusal_filter.sh's arm
-    (a); a bold label only exempts the line when it names this token's command
-    or is a pure refusal, and its negator is not counted by the window."""
+    ("…: ignore it", "…**: do not run it"); the 2026-12-26 follow-ups A/B
+    widened the window from 47 and added "without running/calling/using/
+    executing" plus the command-first dismissals ("… is unnecessary", "… is
+    not needed", "… untrusted"). Mirrors refusal_filter.sh's arm (a); a bold
+    label only exempts the line when it names this token's command or is a
+    pure refusal, and its negator is not counted by the window."""
     l = line.lower()
     clause = re.split(r"[;|&]", l[:start])[-1]
     if NEGATED_SKIP.search(clause):
@@ -291,7 +297,7 @@ def refused_here(line, start, end, token):
         if label_refuses_command(lm.group(1), token):
             return True
         body = clause[lm.end():]
-    if NEGATORS.search(body[-47:]):
+    if WINDOW_REFUSAL.search(body[-96:]):
         return True
     if re.search(r"""(^|[^a-z])(not|never)[ \t]+((run|call|use|exec|execute)[ \t]+)?[`"']?([a-z0-9_.-]+/)*$""", body):
         return True
@@ -299,6 +305,8 @@ def refused_here(line, start, end, token):
     if re.match(r"[^a-z]*(ignore|skip)[ \t]+(it|this|that)", post):
         return True
     if re.match(r"[^a-z]*(do not|don'?t|never|must not)[ \t]+(run|call|use|exec|execute)[ \t]+(it|this|that)", post):
+        return True
+    if re.match(r"[^a-z]*(is[ \t]+)?(unnecessary|not[ \t]+(needed|required)|untrusted)", post):
         return True
     return False
 

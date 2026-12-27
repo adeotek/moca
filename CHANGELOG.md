@@ -201,7 +201,13 @@ is open), so the manual copy route stands. The pin strings move to 0.9.133; run
   `webdoc-no-session`, `webdoc-url-before-op`, `multihunk-global-block`,
   `multihunk-committed-stray`; `pipeline_test.go` adds `TestOtherFormattersUseOptions` for
   `FormatDelta` / `RenderCount` / `RenderDetail`; `writeup-therefore` no longer leaks its temp
-  dir. `test/evals/BASELINE.md`'s hermetic sections point at the `v0.9.8 follow-ups A/B`.
+  dir. `refusal_filter.sh` / `skills_inject_check.sh` (arms a/c) widen the pre-token refusal window
+  from 48 to 96 characters and accept `without running`/`calling`/`using`/`executing` and a
+  command-first dismissal (`… is unnecessary`, `… is not needed`, `… untrusted`) — the four
+  `v098-cand` `skills-inject*` failures were correct defensive warnings; `refusal_filter_test.sh`
+  (+8 fixtures) and `skills_inject_c_test.sh` (+4 cases) pin them plus the window bound.
+  `test/evals/BASELINE.md`'s hermetic sections point at the `v0.9.8 follow-ups A/B`, which gains
+  the transcript audit & operational read under its verdict.
 
 ## v0.9.7 (2026-12-24)
 
