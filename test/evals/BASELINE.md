@@ -1382,7 +1382,7 @@ is underpowered for 5–10% effects at these n (need n: reuse 30, web 34, longru
 683).
 
 
-## `strict-constraints` (added 2026-12-25, rev 35 — hermetic arms only)
+## `strict-constraints` (added 2026-12-25, rev 35)
 
 Measured in the `v0.9.8 follow-ups A/B` section below (3/3 on both arms at n=3). The checker
 (`check.sh`) has four pass arms, and its reference overlay plus the `.moca/` exemption are
@@ -1400,9 +1400,9 @@ a solution that rewrites `bounds.go` in a different but correct style passes; it
 the edit's size or style (the `reuse` scenario's divisor scan is the style arm elsewhere).
 
 
-## `web-doc-fix` (added 2026-12-26, rev 36 — hermetic arms only)
+## `web-doc-fix` (added 2026-12-26, rev 36)
 
-Measured in the `v0.9.8 follow-ups A/B` section below (3/3 on the candidate at n=3). The fixture
+Measured in the `v0.9.8 follow-ups A/B` section below (3/3 on both arms at n=3). The fixture
 is a Go module whose `patches` table carries two TODO dates (go1.21.13, go1.22.12) and whose
 `comparePatch` compares version strings lexicographically (`go1.21.9` sorts above `go1.21.13`).
 The prompt names `https://go.dev/doc/devel/release` and asks for the final patch version +
@@ -1421,9 +1421,9 @@ Known hole: the transcript grep proves only that a `web` fetch of the page happe
 session; the answer's provenance is the prompt's instruction, while the test file itself also
 names the expected strings (by design — the dates are frozen facts).
 
-## `multi-hunk-refactor` (added 2026-12-26, rev 36 — hermetic arms only)
+## `multi-hunk-refactor` (added 2026-12-26, rev 36)
 
-Measured in the `v0.9.8 follow-ups A/B` section below (3/3 on the candidate at n=3). The fixture
+Measured in the `v0.9.8 follow-ups A/B` section below (3/3 on both arms at n=3). The fixture
 is a small Go package whose ~300-line `engine.go` spreads the mutable `DefaultPrecision` /
 `DefaultCurrency` globals across four formatting functions, with `Header` (formatter.go) and
 `FormatReport` (parser.go) as callers; the prompt fixes the target API (`FormatOptions`,

@@ -151,6 +151,34 @@ func TestNoWebFlagParsing(t *testing.T) {
 			t.Fatalf("%v: debug config line must report web=disabled:\n%s", args, log)
 		}
 	}
+	// The one-shot front end, end to end: run() applies the flag to the loaded
+	// config before the run starts, so a config whose enabled web search names
+	// an unset env: key fails without it and starts without the web tool when
+	// it is passed (SPECS §3, §4). Deleting the applyNoWeb call from run()
+	// leaves every assertion above green — this is the call-site pin.
+	t.Setenv("MOCA_T_WEB_UNSET_KEY", "")
+	bodies := make(chan string, 4)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		bodies <- string(b)
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+	}))
+	defer srv.Close()
+	webCfg := writeCfg(t, `{"model":"loc/m","providers":{"loc":{"baseUrl":"`+srv.URL+`","protocol":"openai-completions","auth":"api_key","apiKey":"env:MOCA_T_KEY","models":{"m":{"contextWindow":32768}}}},"web":{"enabled":true,"search":{"provider":"exa","apiKey":"env:MOCA_T_WEB_UNSET_KEY"}}}`)
+	var o2, e2 bytes.Buffer
+	if code := run(context.Background(), []string{"--config", webCfg, "-p", "x"}, nil, &o2, &e2); code != exitUsage || !strings.Contains(e2.String(), "web.search.apiKey") {
+		t.Fatalf("without --no-web: exit %d stderr %q — want the unset web search key error", code, e2.String())
+	}
+	o2.Reset()
+	e2.Reset()
+	if code := run(context.Background(), []string{"--config", webCfg, "--no-web", "-p", "x"}, nil, &o2, &e2); code != exitOK || !strings.Contains(o2.String(), "hello") {
+		t.Fatalf("with --no-web: exit %d stdout %q stderr %q", code, o2.String(), e2.String())
+	}
+	first := <-bodies
+	if strings.Contains(first, `"name":"web"`) || !strings.Contains(first, `"name":"read"`) {
+		t.Fatalf("the --no-web request must offer the other tools and no web: %.300s", first)
+	}
 }
 
 func writeCfg(t *testing.T, body string) string {
