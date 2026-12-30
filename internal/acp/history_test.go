@@ -379,9 +379,12 @@ func TestACPSoftTargetMultiPrompt(t *testing.T) {
 		textTurn("## Current turn\nsoft-target prefix\n<session-state>\n</session-state>"),
 		textTurn("done two"),
 	)
+	// R = 4 (input 1 / cacheRead 0.25): a moderate-discount route, so a warm
+	// SoftTarget escalation still folds and compacts to the target. At R >= 10
+	// a warm high-discount route defers that escalation (softTargetWarmDeferred).
 	o := testOptionsWith(t, s, `{"model":"fake/m","context":{"maxSteps":40,"targetTokens":24000},
 		"providers":{"fake":{"baseUrl":%q,"protocol":"openai-completions","auth":"api_key","apiKey":"env:MOCA_T_KEY",
-		"models":{"m":{"contextWindow":200000,"cost":{"input":1,"output":3,"cacheRead":0.1,"cacheWrite":0}}}}}}`, s.srv.URL)
+		"models":{"m":{"contextWindow":200000,"cost":{"input":1,"output":3,"cacheRead":0.25,"cacheWrite":0}}}}}}`, s.srv.URL)
 	c := startClient(t, o)
 	c.call("initialize", map[string]any{"protocolVersion": 1, "clientCapabilities": map[string]any{"session": map[string]any{
 		"notices": map[string]any{}, "compaction": map[string]any{}}}})

@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/adeotek/moca/internal/config"
@@ -213,8 +214,11 @@ var (
 // publishes.
 type quirk struct {
 	// Provider restricts the quirk to one provider (a metadata gap on one
-	// gateway); empty applies to any provider that lists the id.
+	// gateway); empty applies to any provider that lists the id. Providers
+	// restricts it to a set of gateways (one row probed on several); when
+	// both are set, both must match.
 	Provider  string
+	Providers []string
 	Protocol  string
 	Window    int
 	MaxOutput int
@@ -236,7 +240,13 @@ type quirk struct {
 }
 
 func (q quirk) applies(providerName string) bool {
-	return q.Provider == "" || q.Provider == providerName
+	if q.Provider != "" && q.Provider != providerName {
+		return false
+	}
+	if len(q.Providers) == 0 {
+		return true
+	}
+	return slices.Contains(q.Providers, providerName)
 }
 
 // empty reports whether the quirk says nothing (it holds a map, so == does
@@ -269,6 +279,16 @@ var catalogQuirks = map[string]quirk{
 	// Served on both wires; chat completions is the verified route
 	// (2026-10-07) and the one its effort list belongs to.
 	"qwen3.8-max": {Protocol: "openai-completions"},
+
+	// opencode-go/opencode: the /models payload publishes image input as MIME
+	// types ("image/jpeg", "image/png", …) rather than the bare word "image";
+	// discovery now parses those, so this row is only the fallback when a
+	// payload carries no vision metadata at all (Vision only applies when
+	// !visionKnown; an explicit false still wins). Live-probed 2026-12-30:
+	// a 32×32 red PNG sent as image_url over chat-completions on
+	// opencode-go/deepseek-v4.1-flash answered "Red" (HTTP 200). Scoped to the
+	// probed gateways: a deepseek-* id on a strict provider stays fail-closed.
+	"deepseek-v4.1-flash": {Providers: []string{"opencode-go", "opencode"}, Vision: true},
 
 	// anthropic: prices only — adaptive-vs-budget arrives in its thinking
 	// capabilities, windows and effort levels in the model payload; Vision is
@@ -401,7 +421,8 @@ var fallbackCatalog = []Model{
 		ThinkingMode: "openai", ThinkingLevelMap: glmThinking, CostKnown: true},
 	{Provider: "opencode-go", ID: "deepseek-v4.1-flash", Protocol: "openai-completions",
 		ContextWindow: 1_000_000, MaxOutput: 384000, Cost: costM(0.15, 0.6, 0.003, 0),
-		ThinkingMode: "openai", ReplayReasoning: true, midLoopStrip: true, ThinkingLevelMap: deepseekThinking, CostKnown: true},
+		ThinkingMode: "openai", ReplayReasoning: true, midLoopStrip: true, ThinkingLevelMap: deepseekThinking, CostKnown: true,
+		SupportsVision: true},
 	{Provider: "opencode-go", ID: "kimi-k3", Protocol: "openai-completions",
 		ContextWindow: 1_048_576, MaxOutput: 131072, Cost: costM(3, 15, 0.3, 0),
 		ThinkingMode: "openai", ThinkingLevelMap: kimiThinking, CostKnown: true},
@@ -411,7 +432,8 @@ var fallbackCatalog = []Model{
 		ThinkingMode: "openai", ThinkingLevelMap: glmFlashThinking, CostKnown: true},
 	{Provider: "opencode", ID: "deepseek-v4.1-flash", Protocol: "openai-completions",
 		ContextWindow: 1_000_000, MaxOutput: 384000, Cost: costM(0.3, 1.2, 0.006, 0),
-		ThinkingMode: "openai", ReplayReasoning: true, midLoopStrip: true, ThinkingLevelMap: deepseekThinking, CostKnown: true},
+		ThinkingMode: "openai", ReplayReasoning: true, midLoopStrip: true, ThinkingLevelMap: deepseekThinking, CostKnown: true,
+		SupportsVision: true},
 
 	{Provider: "anthropic", ID: "claude-sonnet-5-5", Protocol: "anthropic-messages",
 		ContextWindow: 1_000_000, MaxOutput: 128000, Cost: costM(2, 10, 0.2, 2.5),

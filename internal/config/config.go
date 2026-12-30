@@ -683,7 +683,7 @@ func (c *Config) applyDefaults() {
 		c.MCP.IdleTimeout = 600
 	}
 	if c.Context.ReserveTokens == 0 {
-		c.Context.ReserveTokens = 16384
+		c.Context.ReserveTokens = 32768
 	}
 	if c.Context.KeepRecentTokens == 0 {
 		c.Context.KeepRecentTokens = 20000

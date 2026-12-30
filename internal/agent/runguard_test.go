@@ -400,9 +400,10 @@ func TestEmptyTurnIsRetriedOnce(t *testing.T) {
 // previous turn.
 func TestTruncationRescueWarningIgnoresStalePreflightCap(t *testing.T) {
 	s := newScript(t, truncatedTurn(""), textTurn("done"))
-	// 32768 window, maxOutputTokens 65536 -> configured base is reserve (16384),
-	// first rescue doubles to 32768.
-	a, _, evs := startTestWith(t, s, `"model":"fake/m2"`, `"m2":{"contextWindow":32768,"maxOutputTokens":65536}`)
+	// 32768 window, maxOutputTokens 65536, explicit reserve 16384 (the default
+	// 32768 would be clamped to effective/4 = 8192) -> configured base is
+	// 16384, first rescue doubles to 32768.
+	a, _, evs := startTestWith(t, s, `"model":"fake/m2","context":{"reserveTokens":16384}`, `"m2":{"contextWindow":32768,"maxOutputTokens":65536}`)
 	// Seed an anchor at 30000 (fixed-overhead exception) so turn 1's preflight
 	// sets preflightMaxTokens = 2768; turn 1 returns StopLength with low usage
 	// (10/5) so it takes the truncation-rescue branch.

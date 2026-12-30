@@ -310,11 +310,13 @@ func TestParseCompactArgs(t *testing.T) {
 func TestSoftTargetHonorsCompactAtPercent(t *testing.T) {
 	a, _, _ := startTestWith(t, newScript(t),
 		`"model":"fake/m2"`,
-		`"m2":{"contextWindow":150000,"maxOutputTokens":4096,"cost":{"input":1,"output":3,"cacheRead":0.1,"cacheWrite":0}}`)
+		`"m2":{"contextWindow":160000,"maxOutputTokens":4096,"cost":{"input":1,"output":3,"cacheRead":0.1,"cacheWrite":0}}`)
 	if got := a.Policy().SoftTarget; got != 0 {
-		t.Fatalf("default 75%% trigger (112500) with a 120000 target: SoftTarget = %d, want 0", got)
+		// Default 75% trigger (120000, equal to the target) leaves the target
+		// inactive: SoftTarget needs targetTokens < trigger.
+		t.Fatalf("default 75%% trigger (120000) with a 120000 target: SoftTarget = %d, want 0", got)
 	}
-	pct := 85 // trigger 127500: the 120000 target becomes active
+	pct := 85 // trigger 136000, reserve-capped to 127232: the 120000 target becomes active
 	a.opts.Config.Context.CompactAtPercent = &pct
 	for _, tc := range []struct {
 		name string
@@ -325,7 +327,7 @@ func TestSoftTargetHonorsCompactAtPercent(t *testing.T) {
 		{"PolicyFor(balanced)", a.PolicyFor("balanced")},
 	} {
 		if tc.pol.SoftTarget != 120_000 {
-			t.Fatalf("%s.SoftTarget = %d at 85%% compactAtPercent (trigger 127500), want 120000", tc.name, tc.pol.SoftTarget)
+			t.Fatalf("%s.SoftTarget = %d at 85%% compactAtPercent (trigger 127232), want 120000", tc.name, tc.pol.SoftTarget)
 		}
 	}
 }

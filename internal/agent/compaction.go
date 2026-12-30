@@ -480,6 +480,23 @@ func (a *Agent) autoCompact(ctx context.Context, o CompactOpts) error {
 	return nil
 }
 
+// softTargetWarmDeferred reports whether the SoftTarget escalation must be
+// skipped: on a warm high-discount route (R >= 10) the soft target is a
+// working-set preference, not real window pressure, so folding, pruning or
+// compacting to reach it would repay an R×-priced cache rebuild to shave
+// cheaply cached tokens (~$0.00009/turn at 50×). Genuine window pressure
+// (>= 80% of the compaction trigger), a cold cache, an unpriced/cheap route
+// (R < 10) or a profile without a warm horizon (compact) keep the escalation.
+func (a *Agent) softTargetWarmDeferred(est int, b compact.Budget) bool {
+	if !a.warmCacheNow() || !a.model.CostKnown || b.Trigger() <= 0 || est >= b.Trigger()*80/100 {
+		return false
+	}
+	a.mu.Lock()
+	lastCache := a.lastCacheTokens
+	a.mu.Unlock()
+	return warmCacheRatio(a.model, lastCache) >= 10
+}
+
 // foldAndPruneToTarget is the SoftTarget escalation's deterministic step
 // (§3.4): fold completed turns, then force the stale/aged prune, until the
 // estimate drops below the target or nothing more is eligible. The forced
@@ -537,11 +554,14 @@ func (a *Agent) foldAndPruneToTarget(pol compact.Policy, seq uint64) {
 	if combinedSaved <= 0 || est-combinedSaved > pol.SoftTarget {
 		return
 	}
-	if est-combinedSaved > pol.SoftTarget*80/100 && a.rewriteSeqUnchanged(seq) && a.warmCacheNow() {
+	if a.rewriteSeqUnchanged(seq) && a.warmCacheNow() {
 		env := a.sweepEnv(prev)
-		_, kept := a.elisionInvalidation(live, combinedFirst, combinedSaved, env, combinedSaves)
-		if !warmSweepWorthIt(combinedSaved, kept, warmCacheRatio(a.model, env.lastCache), pol.WarmHorizonTurns) {
-			return
+		highDiscount := a.model.CostKnown && warmCacheRatio(a.model, env.lastCache) >= 10
+		if est-combinedSaved > pol.SoftTarget*80/100 || highDiscount {
+			_, kept := a.elisionInvalidation(live, combinedFirst, combinedSaved, env, combinedSaves)
+			if !warmSweepWorthIt(combinedSaved, kept, warmCacheRatio(a.model, env.lastCache), pol.WarmHorizonTurns) {
+				return
+			}
 		}
 	}
 	if fp.saved > 0 {
@@ -622,7 +642,13 @@ func (a *Agent) prepareRequest(ctx context.Context, allowCompact bool) error {
 			a.foldAndPruneToTarget(pol, seq)
 			est = a.ContextTokens()
 		}
-		if est > pol.SoftTarget && allowCompact {
+		// On a warm high-discount route the soft target is a working-set
+		// preference, not pressure: foldAndPruneToTarget already required a
+		// profitable sweep there (warmSweepWorthIt), and once the deterministic
+		// reduction cannot reach the target, compacting to it would pay a
+		// summary plus an R×-priced rebuild to shave cheaply cached tokens.
+		// Wait for genuine window pressure instead.
+		if est > pol.SoftTarget && allowCompact && !a.softTargetWarmDeferred(est, b) {
 			if err := a.autoCompact(ctx, CompactOpts{Reason: fmt.Sprintf("target %s", fmtTokensShort(pol.SoftTarget))}); err != nil {
 				return err
 			}

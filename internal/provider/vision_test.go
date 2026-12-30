@@ -96,6 +96,9 @@ func TestFetchVisionCapabilities(t *testing.T) {
 	compat := jsonServer(t, nil, func(*http.Request) (int, string) {
 		return 200, `{"data":[
 			{"id":"mod","modalities":{"input":["text","image"]}},
+			{"id":"mod-mime","modalities":{"input":["text","image/png"]}},
+			{"id":"mod-mime-list","modalities":{"input":["text","image/jpeg","image/png","image/gif","image/webp"]}},
+			{"id":"mod-non-image","modalities":{"input":["text","application/pdf"]}},
 			{"id":"cap-bool","capabilities":{"input":{"image":true}}},
 			{"id":"cap-obj","capabilities":{"input":{"image":{"supported":true}}}},
 			{"id":"img-input","capabilities":{"image_input":{"supported":true}}},
@@ -112,7 +115,7 @@ func TestFetchVisionCapabilities(t *testing.T) {
 	for _, m := range got {
 		byID[m.ID] = m
 	}
-	want := map[string]bool{"mod": true, "cap-bool": true, "cap-obj": true,
+	want := map[string]bool{"mod": true, "mod-mime": true, "mod-mime-list": true, "mod-non-image": false, "cap-bool": true, "cap-obj": true,
 		"img-input": true, "img-input-bare": true, "img-input-false": false, "img-input-false-bare": false, "none": false}
 	for id, w := range want {
 		if byID[id].Vision != w {
@@ -138,13 +141,10 @@ func TestVisionQuirksAndFallbacks(t *testing.T) {
 	for _, m := range fallbackCatalog {
 		byKey[m.Provider+"/"+m.ID] = m
 	}
-	for _, key := range []string{"anthropic/claude-sonnet-5-5", "openai/gpt-6-luna"} {
+	for _, key := range []string{"anthropic/claude-sonnet-5-5", "openai/gpt-6-luna", "opencode-go/deepseek-v4.1-flash", "opencode/deepseek-v4.1-flash"} {
 		if !byKey[key].SupportsVision {
 			t.Errorf("fallback %s must be vision-capable", key)
 		}
-	}
-	if byKey["opencode-go/deepseek-v4.1-flash"].SupportsVision {
-		t.Error("fallback deepseek route must stay text-only")
 	}
 }
 

@@ -386,6 +386,64 @@ func TestImageElisionClearsImagesAndAccountsTokens(t *testing.T) {
 	}
 }
 
+// Workstream 3 (2026-12-30): the live-image cap bounds concurrent images at
+// 3 — a screenshot loop keeps only its newest 3 live images, and older ones
+// become aged candidates regardless of the token protect window or the
+// read/batch half-life, each with its image token credit.
+func TestAgedImageCapKeepsNewestThreeLive(t *testing.T) {
+	img := llm.Image{MediaType: "image/png", Width: 4000, Height: 4000, Bytes: 2048, SHA256: "s"}
+	// Two images on a fresh agent: both stay live (inside the cap and the
+	// token protect window), so the cap changes nothing below it.
+	two, _, _ := startTestWith(t, newScript(t), "", "")
+	two.model.SupportsVision = true
+	two.syncToolCaps()
+	appendUser(t, two, "screens")
+	appendImageTurn(t, two, "cap-a", "shot-a.png", img, "")
+	appendImageTurn(t, two, "cap-b", "shot-b.png", img, "")
+	live, _ := two.liveEntries()
+	cands, saved := agedResults(live, two.Policy())
+	if len(cands) != 0 || saved != 0 {
+		t.Fatalf("two images: cands=%d saved=%d, want 0/0", len(cands), saved)
+	}
+	// Six images: the newest 3 stay live, the oldest 3 are aged candidates.
+	a, _, _ := startTestWith(t, newScript(t), "", "")
+	a.model.SupportsVision = true
+	a.syncToolCaps()
+	pol := a.Policy()
+	appendUser(t, a, "screens")
+	const n = 6
+	ids := make([]string, 0, n)
+	for i := 0; i < n; i++ {
+		e := appendImageTurn(t, a, fmt.Sprintf("cap-%d", i), fmt.Sprintf("shot-%d.png", i), img, "")
+		ids = append(ids, e.ID)
+	}
+	live, _ = a.liveEntries()
+	cands, saved = agedResults(live, pol)
+	if len(cands) != n-liveImages {
+		t.Fatalf("six images: cands=%d, want %d (cap %d)", len(cands), n-liveImages, liveImages)
+	}
+	stubbed := map[string]bool{}
+	for _, c := range cands {
+		stubbed[c.id] = true
+		if len(c.images) != 1 || c.tokens < compact.ImageTokens(img) {
+			t.Fatalf("aged image candidate must keep metadata and token credit: %+v", c)
+		}
+	}
+	for _, id := range ids[:n-liveImages] {
+		if !stubbed[id] {
+			t.Fatalf("older image %s must be an aged candidate under the cap", id)
+		}
+	}
+	for _, id := range ids[n-liveImages:] {
+		if stubbed[id] {
+			t.Fatalf("newest image %s must stay live under the cap", id)
+		}
+	}
+	if saved < (n-liveImages)*(compact.ImageTokens(img)-80) {
+		t.Fatalf("saved = %d, want >= %d", saved, (n-liveImages)*(compact.ImageTokens(img)-80))
+	}
+}
+
 // Re-reading the same image path supersedes the older image result as stale,
 // and the saved estimate credits its ImageTokens.
 func TestImageStaleReReadElidesOlder(t *testing.T) {

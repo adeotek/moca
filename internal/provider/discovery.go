@@ -844,7 +844,7 @@ func fetchOpenAICompatibleModels(ctx context.Context, hc *http.Client, base stri
 		}
 		if field("modalities", r.Modalities, &mod) && len(mod.Input) > 0 {
 			cm.VisionKnown = true
-			if slices.Contains(mod.Input, "image") {
+			if slices.ContainsFunc(mod.Input, isImageModality) {
 				cm.Vision = true
 			}
 		}
@@ -934,6 +934,15 @@ func fetchOpenAICompatibleModels(ctx context.Context, hc *http.Client, base stri
 		out = append(out, cm)
 	}
 	return out, nil
+}
+
+// isImageModality reports whether one modalities.input entry names image
+// input. Payloads use both the bare word ("image") and MIME types
+// ("image/jpeg", "image/png", "image/gif", "image/webp") — opencode-go's
+// /models publishes the MIME list for deepseek-v4.1-flash (live-probed
+// 2026-12-30: a 32×32 red PNG answered "Red" over chat-completions).
+func isImageModality(s string) bool {
+	return s == "image" || strings.HasPrefix(s, "image/")
 }
 
 // priceValue reads a price that is either a number or an object keyed by a

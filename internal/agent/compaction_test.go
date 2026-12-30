@@ -1422,8 +1422,11 @@ func TestSoftTargetColdCachePruneAvoidsCompaction(t *testing.T) {
 // on the full un-stubbed history (no elide-then-compact sawtooth).
 func TestSoftTargetUnsavableSkipsPreCompactionElision(t *testing.T) {
 	s := newScript(t, textTurn("## Goal\nS"))
+	// A moderate cache-discount route (R = 5 < 10) keeps the SoftTarget
+	// escalation active; at R >= 10 a warm high-discount route defers it
+	// (TestSoftTargetWarmHighDiscountDefersEscalation).
 	a, _, evs := startTestWith(t, s, `"model":"fake/m2"`,
-		`"m2":{"contextWindow":200000,"maxOutputTokens":4096,"cost":{"input":1,"output":3,"cacheRead":0.1,"cacheWrite":5}}`)
+		`"m2":{"contextWindow":200000,"maxOutputTokens":4096,"cost":{"input":1,"output":3,"cacheRead":0.1,"cacheWrite":0.5}}`)
 	a.opts.Env.Commands = allowAll{}
 	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
 	a.now = func() time.Time { return now }
@@ -1496,6 +1499,10 @@ func TestSoftTargetUnsavableSkipsPreCompactionElision(t *testing.T) {
 func TestSoftTargetPiggybackPreviewAvoidsCompaction(t *testing.T) {
 	s := newScript(t)
 	a := startReasoning(t, s)
+	// A moderate cache-discount route (R = 8 < 10): crossing 80% of SoftTarget
+	// is what skips the warm ROI guard. A high-discount route (R >= 10, e.g.
+	// deepseek's 50× pricing) keeps the ROI guard even past 80%.
+	a.model.Cost = config.CostConfig{Input: 2, Output: 3, CacheRead: 0.2, CacheWrite: 1.6}
 	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
 	a.now = func() time.Time { return now }
 	a.lastTurnAt = now.Add(-time.Minute)
@@ -1549,5 +1556,56 @@ func TestSoftTargetPiggybackPreviewAvoidsCompaction(t *testing.T) {
 	}
 	if got := a.ContextTokens(); got > pol.SoftTarget {
 		t.Fatalf("estimate after the sweep = %d, want <= SoftTarget %d", got, pol.SoftTarget)
+	}
+}
+
+// softTargetWarmDeferred pins the deferral predicate's branches: on a warm
+// budget below window pressure, SoftTarget compaction is deferred only for a
+// priced route whose published cache prices give R >= 10; a cold cache, a
+// resumed first request, an unpriced route, a moderate-discount route and
+// genuine window pressure (>= 80% of the trigger) all keep the escalation.
+// The end-to-end behavior is TestWarmHighDiscountRouteRespectsROI's 125k arm.
+func TestSoftTargetWarmHighDiscountDefersEscalation(t *testing.T) {
+	const highDiscount = `"m2":{"contextWindow":1000000,"maxOutputTokens":65536,"cost":{"input":0.15,"output":1.2,"cacheRead":0.003,"cacheWrite":0.15}}`
+	s := newScript(t)
+	a, _, _ := startTestWith(t, s, `"model":"fake/m2"`, highDiscount)
+	if !a.model.CostKnown || warmCacheRatio(a.model, 0) != 50 {
+		t.Fatalf("setup: fake/m2 must be priced at R=50 (known=%v ratio=%v)", a.model.CostKnown, warmCacheRatio(a.model, 0))
+	}
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	a.now = func() time.Time { return now }
+	a.lastTurnAt = now.Add(-time.Minute)
+	b := a.Budget()
+	est := b.Trigger() / 2
+	if est <= 0 {
+		t.Fatalf("setup: trigger %d too small", b.Trigger())
+	}
+	if !a.softTargetWarmDeferred(est, b) {
+		t.Fatalf("warm R=50 route below window pressure must defer (est %d trigger %d)", est, b.Trigger())
+	}
+	if a.softTargetWarmDeferred(b.Trigger()*80/100, b) {
+		t.Fatal("window pressure (>= 80% of trigger) must not defer")
+	}
+	if a.softTargetWarmDeferred(est, compact.Budget{}) {
+		t.Fatal("a budget without a trigger must not defer")
+	}
+	a.lastTurnAt = now.Add(-anthropicCacheTTL) // exactly the write-billed TTL: cold
+	if a.softTargetWarmDeferred(est, b) {
+		t.Fatal("a cold cache must not defer")
+	}
+	a.resumed = true
+	a.lastTurnAt = now.Add(-time.Minute)
+	if a.softTargetWarmDeferred(est, b) {
+		t.Fatal("a resumed session's first request must not defer")
+	}
+	a.resumed = false
+	a.model.Cost = config.CostConfig{Input: 1, Output: 3, CacheRead: 0.1, CacheWrite: 0.5} // R = 5
+	if a.softTargetWarmDeferred(est, b) {
+		t.Fatal("a moderate-discount route (R=5 < 10) must not defer")
+	}
+	a.model.Cost = config.CostConfig{Input: 0.15, Output: 1.2, CacheRead: 0.003, CacheWrite: 0.15}
+	a.model.CostKnown = false
+	if a.softTargetWarmDeferred(est, b) {
+		t.Fatal("an unpriced route must not defer")
 	}
 }

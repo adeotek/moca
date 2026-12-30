@@ -95,6 +95,11 @@ func TestQuirkAndFallbackTablesSane(t *testing.T) {
 				t.Fatalf("%s: quirk names unknown provider %q", id, q.Provider)
 			}
 		}
+		for _, p := range q.Providers {
+			if _, ok := config.BuiltinProviders[p]; !ok {
+				t.Fatalf("%s: quirk names unknown provider %q", id, p)
+			}
+		}
 		for lvl := range q.Levels {
 			if lvl.Rank() < 0 {
 				t.Fatalf("%s: unknown effort level %q", id, lvl)
@@ -379,5 +384,41 @@ func TestMidLoopStripScopedToProbedGateways(t *testing.T) {
 				t.Errorf("%s/%s row = %+v, want replay on wire but not mid-loop-strip-safe", providerName, id, m)
 			}
 		}
+	}
+}
+
+// The deepseek-v4.1-flash vision quirk is scoped to the two gateways
+// live-probed on 2026-12-30 (opencode-go, opencode); a deepseek-* id on any
+// other provider stays fail-closed text-only when its payload omits vision.
+func TestVisionQuirkScopedToProbedGateways(t *testing.T) {
+	for _, providerName := range []string{"opencode-go", "opencode"} {
+		q, ok := quirkFor(providerName, "deepseek-v4.1-flash")
+		if !ok || !q.Vision {
+			t.Errorf("%s deepseek-v4.1-flash quirk = %+v (ok=%v), want Vision", providerName, q, ok)
+		}
+		m := applyQuirk(Model{Provider: providerName, ID: "deepseek-v4.1-flash", Protocol: "openai-completions"}, q, true, false)
+		if !m.SupportsVision {
+			t.Errorf("%s/deepseek-v4.1-flash must be vision-capable when the payload omits the capability", providerName)
+		}
+	}
+	// Unprobed providers and other ids stay fail-closed.
+	for _, tc := range []struct{ provider, id string }{
+		{"custom", "deepseek-v4.1-flash"},
+		{"api.deepseek.com", "deepseek-v4.1-flash"},
+		{"deepseek", "deepseek-v4.1-flash"},
+		{"vllm", "deepseek-v4.1-flash"},
+		{"opencode-go", "deepseek-r1"},
+	} {
+		q, _ := quirkFor(tc.provider, tc.id)
+		m := applyQuirk(Model{Provider: tc.provider, ID: tc.id, Protocol: "openai-completions"}, q, true, false)
+		if q.Vision || m.SupportsVision {
+			t.Errorf("%s/%s = quirk %+v model.SupportsVision=%v, want fail-closed", tc.provider, tc.id, q, m.SupportsVision)
+		}
+	}
+	// An explicit payload false still beats the quirk even on a probed gateway.
+	q, _ := quirkFor("opencode-go", "deepseek-v4.1-flash")
+	m := applyQuirk(Model{Provider: "opencode-go", ID: "deepseek-v4.1-flash", Protocol: "openai-completions"}, q, true, true)
+	if m.SupportsVision {
+		t.Error("explicit payload vision=false must win over the quirk")
 	}
 }

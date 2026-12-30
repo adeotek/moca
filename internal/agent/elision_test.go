@@ -1233,7 +1233,7 @@ func TestWarmElisionBlocksLowYieldStaleBypass(t *testing.T) {
 		wantRatio float64
 	}{
 		{"R12.5", `"cost":{"input":2,"output":10,"cacheRead":0.2,"cacheWrite":2.5}`, 12.5},
-		{"R50", `"cost":{"input":1,"output":3,"cacheRead":0.1,"cacheWrite":5}`, 20},
+		{"R50", `"cost":{"input":1,"output":3,"cacheRead":0.1,"cacheWrite":5}`, 50},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a, _ := foldAgent(t, `"model":"fake/m2"`,
@@ -1282,8 +1282,8 @@ func TestWarmElisionBlocksLowYieldStaleBypass(t *testing.T) {
 }
 
 // Reproduces the mailman__AgALbDf profile: an aged sweep saves ~18.9K behind a
-// surviving suffix of ~41.35K at R = 50 (clamped 20), so S·H (18.9K·8) loses to
-// K·(R−1) (41.35K·19). Blocked while warm, fires when cold or forced.
+// surviving suffix of ~41.35K at R = 50, so S·H (18.9K·8) loses to
+// K·(R−1) (41.35K·49). Blocked while warm, fires when cold or forced.
 func TestWarmElisionBlocksNetNegativeAgedSweep(t *testing.T) {
 	build := func(t *testing.T) (*Agent, time.Time) {
 		t.Helper()
@@ -1330,8 +1330,8 @@ func TestWarmElisionBlocksNetNegativeAgedSweep(t *testing.T) {
 			t.Fatalf("setup: totalSaved %d must cross the warm gate %d to exercise ROI", plan.totalSaved, pol.AgedGateWarmAt(ctx))
 		}
 		r := warmCacheRatio(a.model, 0)
-		if r != 20 {
-			t.Fatalf("warmCacheRatio = %v, want the 20 clamp", r)
+		if r != 50 {
+			t.Fatalf("warmCacheRatio = %v, want the published 50x ratio", r)
 		}
 		if warmSweepWorthIt(plan.totalSaved, plan.keptSuffix, r, pol.WarmHorizonTurns) {
 			t.Fatalf("setup: net-negative sweep must fail ROI (S=%d K=%d R=%v)", plan.totalSaved, plan.keptSuffix, r)
@@ -1370,9 +1370,9 @@ func TestWarmElisionBlocksNetNegativeAgedSweep(t *testing.T) {
 	})
 }
 
-// A high-yield warm sweep repays its rebuild and passes the ROI gate; at high
-// pressure (≥85% SoftTarget) the ROI gate is bypassed so a nearly-full window
-// can still avoid a compaction summary.
+// A high-yield warm sweep repays its rebuild and passes the ROI gate; at
+// genuine window pressure (≥80% of the compaction trigger) the ROI gate is
+// bypassed so a nearly-full window can still avoid a compaction summary.
 func TestWarmElisionAllowsHighYieldOrHighPressureSweep(t *testing.T) {
 	const model = `"m2":{"contextWindow":200000,"maxOutputTokens":4096,"cost":{"input":2,"output":10,"cacheRead":0.2,"cacheWrite":2.5}}`
 	t.Run("high yield passes warm", func(t *testing.T) {
@@ -1407,20 +1407,25 @@ func TestWarmElisionAllowsHighYieldOrHighPressureSweep(t *testing.T) {
 			t.Fatal("a high-yield warm sweep must elide the aged result")
 		}
 	})
-	t.Run("high pressure bypasses ROI", func(t *testing.T) {
+	t.Run("window pressure bypasses ROI", func(t *testing.T) {
 		a, _ := foldAgent(t, `"model":"fake/m2"`, model)
+		// SoftTarget no longer bypasses the warm ROI gate on a high-discount
+		// route: only true window pressure (>= 80% of the compaction trigger)
+		// does. compactAtPercent 25 puts the 200K trigger at 50k.
+		pct := 25
+		a.opts.Config.Context.CompactAtPercent = &pct
 		now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
 		a.now = func() time.Time { return now }
 		a.lastTurnAt = now.Add(-time.Minute)
-		appendUser(t, a, "go "+strings.Repeat("p", 80_000))                        // pushes ctx over 85% SoftTarget
+		appendUser(t, a, "go "+strings.Repeat("p", 80_000))
 		old := appendToolResult(t, a, "big old", strings.Repeat("o", 120_000), "") // ≈30K tokens
 		for i := 0; i < 4; i++ {
 			appendErrorToolResult(t, a, fmt.Sprintf("tail %d", i), strings.Repeat("t", 50_000)) // ≈50K tokens kept
 		}
 		pol := a.Policy()
 		ctx := a.ContextTokens()
-		if ctx < pol.SoftTarget*85/100 {
-			t.Fatalf("setup: ctx %d must reach 85%% of SoftTarget %d", ctx, pol.SoftTarget)
+		if trig := a.Budget().Trigger(); ctx < trig*80/100 {
+			t.Fatalf("setup: ctx %d must reach 80%% of the trigger %d", ctx, trig*80/100)
 		}
 		live, _ := a.liveEntries()
 		plan := a.planElision(live, compact.Prev{}, pol)
@@ -1435,7 +1440,115 @@ func TestWarmElisionAllowsHighYieldOrHighPressureSweep(t *testing.T) {
 			t.Fatal(err)
 		}
 		if _, ok := session.ElidedStubs(a.entries)[old.ID]; !ok {
-			t.Fatal("high pressure must bypass the ROI gate and elide")
+			t.Fatal("window pressure must bypass the ROI gate and elide")
+		}
+	})
+}
+
+// Workstream 3 (2026-12-30): a 50× prefix-LRU route (input 0.15 / cacheRead
+// 0.003, 1M window) is priced at its real ratio R = 50. Crossing 85% of the
+// 120K SoftTarget (105K) or even SoftTarget itself (125K) is a working-set
+// preference, not window pressure: a late sweep that fails S·H > K·(R−1)
+// must not bust the warm cache, and a warm SoftTarget escalation must not
+// compact to the target. A cold cache or genuine window pressure (>= 80% of
+// the trigger) still prunes.
+func TestWarmHighDiscountRouteRespectsROI(t *testing.T) {
+	const model = `"m2":{"contextWindow":1000000,"maxOutputTokens":65536,"cost":{"input":0.15,"output":1.2,"cacheRead":0.003,"cacheWrite":0.15}}`
+	setup := func(t *testing.T, promptChars int) (*Agent, *scriptServer, session.Entry) {
+		t.Helper()
+		s := newScript(t)
+		a, _, _ := startTestWith(t, s, `"model":"fake/m2"`, model)
+		a.opts.Env.Commands = allowAll{}
+		now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+		a.now = func() time.Time { return now }
+		a.lastTurnAt = now.Add(-time.Minute)
+		appendUser(t, a, "go "+strings.Repeat("p", promptChars))
+		old := appendToolResult(t, a, "big old", strings.Repeat("o", 160_000), "") // ≈40K tokens
+		for i := 0; i < 4; i++ {
+			appendErrorToolResult(t, a, fmt.Sprintf("tail %d", i), strings.Repeat("t", 50_000)) // ≈50K tokens kept
+		}
+		return a, s, old
+	}
+	const prompt105, prompt125 = 46_000, 126_000
+	t.Run("warm 105k soft pressure keeps cache", func(t *testing.T) {
+		a, _, old := setup(t, prompt105)
+		pol := a.Policy()
+		ctx := a.ContextTokens()
+		if ctx < pol.SoftTarget*85/100 || ctx >= a.Budget().Trigger()*80/100 {
+			t.Fatalf("setup: ctx %d must sit in soft pressure (>= %d) below window pressure (< %d)",
+				ctx, pol.SoftTarget*85/100, a.Budget().Trigger()*80/100)
+		}
+		if r := warmCacheRatio(a.model, 0); r != 50 {
+			t.Fatalf("warmCacheRatio = %v, want 50", r)
+		}
+		live, _ := a.liveEntries()
+		plan := a.planElision(live, compact.Prev{}, pol)
+		if plan.totalSaved < pol.AgedGateWarmAt(ctx) {
+			t.Fatalf("setup: totalSaved %d must cross the warm gate %d", plan.totalSaved, pol.AgedGateWarmAt(ctx))
+		}
+		if warmSweepWorthIt(plan.totalSaved, plan.keptSuffix, 50, pol.WarmHorizonTurns) {
+			t.Fatalf("setup: late sweep must fail ROI (S=%d K=%d R=50)", plan.totalSaved, plan.keptSuffix)
+		}
+		a.batchesSinceWarmElide = pol.WarmCooldownBatches
+		if err := a.elide(false); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := session.ElidedStubs(a.entries)[old.ID]; ok {
+			t.Fatal("soft pressure on a warm 50x route must not bust the cache for a sweep that cannot amortize")
+		}
+	})
+	t.Run("warm 125k soft target defers compaction", func(t *testing.T) {
+		a, s, old := setup(t, prompt125)
+		pol := a.Policy()
+		ctx := a.ContextTokens()
+		if ctx <= pol.SoftTarget || ctx >= a.Budget().Trigger()*80/100 {
+			t.Fatalf("setup: ctx %d must sit above SoftTarget %d below window pressure %d",
+				ctx, pol.SoftTarget, a.Budget().Trigger()*80/100)
+		}
+		a.batchesSinceWarmElide = pol.WarmCooldownBatches
+		if err := a.prepareRequest(context.Background(), true); err != nil {
+			t.Fatal(err)
+		}
+		if s.bodyCount() != 0 {
+			t.Fatalf("warm SoftTarget must not compact a 50x route below window pressure (requests=%d)", s.bodyCount())
+		}
+		for _, e := range a.entries {
+			if e.Type == session.TypeCompaction {
+				t.Fatal("warm SoftTarget must not compact a 50x route below window pressure")
+			}
+		}
+		if _, ok := session.ElidedStubs(a.entries)[old.ID]; ok {
+			t.Fatal("warm SoftTarget must not bust the cache for a sweep that cannot amortize")
+		}
+	})
+	t.Run("cold cache still prunes", func(t *testing.T) {
+		a, _, old := setup(t, prompt105)
+		pol := a.Policy()
+		a.lastTurnAt = time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC) // cold
+		if err := a.elide(false); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := session.ElidedStubs(a.entries)[old.ID]; !ok {
+			t.Fatalf("a cold cache must not be protected by the warm ROI gate (est %d, horizon %d)", a.ContextTokens(), pol.WarmHorizonTurns)
+		}
+	})
+	t.Run("window pressure still prunes", func(t *testing.T) {
+		a, _, old := setup(t, prompt105)
+		// 10% trigger = 100K, 80% of it = 80K: ctx 105K is genuine window
+		// pressure, which always bypasses the warm ROI gate.
+		pct := 10
+		a.opts.Config.Context.CompactAtPercent = &pct
+		pol := a.Policy()
+		ctx := a.ContextTokens()
+		if trig := a.Budget().Trigger(); ctx < trig*80/100 {
+			t.Fatalf("setup: ctx %d must reach 80%% of the trigger %d", ctx, trig*80/100)
+		}
+		a.batchesSinceWarmElide = pol.WarmCooldownBatches
+		if err := a.elide(false); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := session.ElidedStubs(a.entries)[old.ID]; !ok {
+			t.Fatal("window pressure must bypass the warm ROI gate and prune")
 		}
 	})
 }

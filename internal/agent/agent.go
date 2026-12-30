@@ -530,7 +530,7 @@ func (a *Agent) turnMaxTokens() int {
 
 // rescueBudget is the ceiling for rescue attempt n: double, quadruple, then eight
 // times the configured one, never past the model's own limit. A truncated turn is
-// a thought (or a write) cut in half at min(maxOutput, reserveTokens) — 16 384 by
+// a thought (or a write) cut in half at min(maxOutput, reserveTokens) — 32 768 by
 // default, while deepseek-v4.1-flash can emit 384 000 — so another turn at the
 // same ceiling reproduces the truncation exactly (§14). 0 means no headroom and
 // the configured ceiling stands.

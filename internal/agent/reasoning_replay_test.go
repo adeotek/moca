@@ -571,8 +571,14 @@ func TestSweepPiggybacksThinkingStripBoundary(t *testing.T) {
 		appendUser(t, a, "go")
 		var assistants []session.Entry
 		for i := 0; i < 4; i++ {
+			// The newest batch stays small: at the real 50× deepseek cache
+			// discount the sweep must clear S·H > K·(R−1) (K is ~50× S).
+			rc := resultChars
+			if i == 3 {
+				rc = 200
+			}
 			asst := appendThinkCall(t, a, fmt.Sprintf("thought-%02d ", i)+strings.Repeat("t", 400),
-				"same command", strings.Repeat("z", resultChars))
+				"same command", strings.Repeat("z", rc))
 			assistants = append(assistants, asst)
 		}
 		a.batchesSinceWarmElide = pol.WarmCooldownBatches
@@ -676,8 +682,8 @@ func TestStandaloneReasoningPressureSweep(t *testing.T) {
 			t.Fatalf("setup: S=%d must cross the warm gate %d to exercise the ROI check", plan.stripped, pol.AgedGateWarmAt(ctx))
 		}
 		r := warmCacheRatio(a.model, 0)
-		if r != 20 {
-			t.Fatalf("warmCacheRatio = %v, want 20 for deepseek pricing", r)
+		if r != 50 {
+			t.Fatalf("warmCacheRatio = %v, want 50 for deepseek pricing", r)
 		}
 		if warmSweepWorthIt(plan.stripped, plan.keptSuffix, r, pol.WarmHorizonTurns) {
 			t.Fatalf("setup: strip must fail ROI (S=%d K=%d R=%v)", plan.stripped, plan.keptSuffix, r)
@@ -692,10 +698,15 @@ func TestStandaloneReasoningPressureSweep(t *testing.T) {
 	})
 	t.Run("high pressure bypasses ROI, audit preserved, resume identical", func(t *testing.T) {
 		a, assistants, thoughts := buildReasoningPressureAgent(t, "go "+strings.Repeat("p", 120_000))
+		// Genuine window pressure (ctx >= 80% of the compaction trigger) is
+		// what bypasses the warm ROI gate: SoftTarget alone does not on a
+		// high-discount route. compactAtPercent 10 puts the trigger at 100k.
+		pct := 10
+		a.opts.Config.Context.CompactAtPercent = &pct
 		pol := a.Policy()
 		ctx := a.ContextTokens()
-		if ctx < pol.SoftTarget*85/100 {
-			t.Fatalf("setup: ctx %d must reach 85%% SoftTarget %d", ctx, pol.SoftTarget)
+		if trig := a.Budget().Trigger(); ctx < trig*80/100 {
+			t.Fatalf("setup: ctx %d must reach 80%% of the trigger %d", ctx, trig*80/100)
 		}
 		live, _ := a.liveEntries()
 		capTok := pol.ReasoningCapAt(ctx)
