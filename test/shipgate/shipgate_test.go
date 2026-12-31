@@ -78,6 +78,11 @@ func TestShipGate(t *testing.T) {
 	firstEdit := idx(func(u *use) bool { return u.name == "edit" && strings.HasSuffix(str(u, "path"), "calc.go") && !u.isErr })
 	readTest := idx(func(u *use) bool { return u.name == "read" && strings.HasSuffix(str(u, "path"), "_test.go") })
 	search := idx(func(u *use) bool { return u.name == "search" })
+	// Gate 2 mirrors the investigation gate (internal/tools/tool.go
+	// investigationRefusal): once the failing test is read, the cause is
+	// located by a search call or by reading the file about to be edited —
+	// no post-read search is required when the target itself was read.
+	readTarget := idx(func(u *use) bool { return u.name == "read" && !u.isErr && strings.HasSuffix(str(u, "path"), "calc.go") })
 	testRun := -1
 	for i, u := range uses {
 		c := str(u, "command")
@@ -90,8 +95,8 @@ func TestShipGate(t *testing.T) {
 		t.Fatal("3: no successful edit of calc.go")
 	case readTest < 0 || readTest > firstEdit:
 		t.Fatal("1: the failing test was not read before the fix")
-	case search < 0 || search > firstEdit:
-		t.Fatal("2: the bug was not located with search before the fix")
+	case (search < 0 || search > firstEdit) && (readTarget < 0 || readTarget > firstEdit):
+		t.Fatal("2: the bug was not located with search or by reading calc.go before the fix")
 	case testRun < 0:
 		t.Fatal("4: no green `go test ./...` after the edit")
 	}

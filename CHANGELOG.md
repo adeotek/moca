@@ -121,6 +121,19 @@
 
 ### Gates & counts
 
+- **Shipgate gate 2 aligned with the relaxed investigation gate (2026-12-31):** the live
+  `test/shipgate/run.sh` runs on this tree failed 3/3 on `glm-5.3-flash` — once gate 3 (the bug
+  fixed via shell `cat`/`sed -i`, no `edit`), twice gate 2 (`the bug was not located with search
+  before the fix`) although the model ran `rtk test -- go test ./...`, read the failing test and
+  `calc.go`, edited, verified and committed. The checker was stale, not the binary: the v0.9.6
+  relaxation (`TestSeen && (Searched || target read)`, banner rewritten) never reached
+  `test/shipgate/shipgate_test.go`. Gate 2 now accepts a `search` call or a successful `read` of
+  `calc.go` before the first edit, mirroring `investigationRefusal` (the two recorded gate-2
+  sessions fail the old checker and pass the new one; the shell-only session still fails gate
+  3); the prompt's failing-test bullet reads `then search or read the target file, before
+  changing code` (4 593 bytes built); SPECS §14's banner quote matches the shipped text again.
+  Live runs on the aligned tree: two gate-6 (rtk) model flakes, then green (39 855 tokens,
+  $0.0024; six live runs in all, $0.0132).
 - `make vet` clean (`go vet ./...` + `gofmt -l .` empty), cross-builds (`GOOS=windows`,
   `GOOS=darwin`) clean, `scripts/ci/check-agent-authors.py --range origin/main..HEAD` clean,
   full race suite green at **2438 tests across 23 Go packages** (`TestSpecsTestCount` and the
