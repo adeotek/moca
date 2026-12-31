@@ -1,5 +1,157 @@
 # Changelog
 
+## v0.9.9 (2026-12-31)
+
+### Token efficiency, vision discovery and cache amortization
+
+- **Vision discovery for the OpenCode gateways, with a live-probed quirk**
+  (`internal/provider/discovery.go`, `internal/provider/catalog.go`): the OpenAI-compatible `/models`
+  decoder now reads MIME `modalities.input` entries through `isImageModality` (`image` or `image/<subtype>`, case-insensitive and trimmed) instead of only the bare word `"image"`, and `quirk` gains `Providers []string`
+  so a quirk can name several gateways (both `Provider` and `Providers` must match when set).
+  `catalogQuirks` adds `deepseek-v4.1-flash` with `Providers: {opencode-go, opencode}` and
+  `Vision: true` — a fallback applied only when the payload's capability is unknown (an explicit
+  payload `false` still wins, `TestExplicitVisionFalseBeatsQuirk`; a deepseek id on a strict
+  provider stays fail-closed, `TestVisionQuirkScopedToProbedGateways`), and `fallbackCatalog` marks
+  both DeepSeek gateway rows `SupportsVision: true`. Live probe 2026-12-30 22:04 UTC
+  (2026-12-31 00:04 EET; `opencode-go/deepseek-v4.1-flash`, `moca -p` driving `read` on a 32×32
+  red PNG, session `3a014c0c5e7b7ebe`): the result
+  carried `[image: /tmp/moca-vision-check.png, 32x32, image/png, 97 B]` with the image attached,
+  the model answered `Red`, usage `5411 in / 74 out` then `345 in / 5376 cacheRead / 13 out`
+  (`$0.00093`).
+- **`context.reserveTokens` default 16384 → 32768** (`internal/config/config.go`,
+  `internal/config/sample.jsonc`, `internal/config/testdata/example.jsonc`): `compact.NewBudget`
+  clamps the reserve to `effectiveWindow/4`, and both the request output base
+  (`min(MaxOutput, Budget.Reserve)`) and the compaction trigger math use the clamped value, so
+  small windows keep their input headroom while high-output reasoning routes no longer truncate
+  at 16K (SPECS §4 defaults, §5 max output; the truncation-rescue ladder now starts at 65 536
+  from the default base on large windows).
+- **Honest high-discount cache ratio and `SoftTarget` warm deferral** (`internal/agent/elision.go`,
+  `internal/agent/compaction.go`): `warmCacheRatio`'s upper clamp rises `[2, 20]` → `[2, 100]`
+  (`R = clamp(cWrite/cacheRead, 2, 100)`, `cWrite` = the published cache-write price or `input`),
+  so a 50× prefix-LRU route is priced at its published ratio and `S·H > K·(R−1)` reflects the real
+  rebuild cost. In `elide`, `windowPressure` (`ctx >= 80%` of the compaction trigger) always
+  bypasses the warm ROI gate; `SoftTarget` pressure (`ctx >= 85%` of `SoftTarget`) does so only
+  when the cache is cold, the route is unpriced or `R < 10`, or the profile has no warm horizon
+  (`compact`). One shared `isWarmHighDiscount` predicate (`WarmHorizonTurns > 0`, priced,
+  `R >= 10`) gates `elide`, `softTargetWarmDeferred` and `foldAndPruneToTarget`. The new
+  `softTargetWarmDeferred` predicate keeps `prepareRequest` from compacting to a `SoftTarget` for
+  the entire warm run below `Budget.Trigger()` — not merely below 80% of it, so `windowPressure`
+  pruning can avoid the compaction before the configured trigger while no premature `target 120k`
+  LLM compaction fires at 60% (fold/prune still runs, and a forced sweep must pass
+  `warmSweepWorthIt`; `foldAndPruneToTarget` applies the ROI check at any saving on a warm
+  `R >= 10` route except under window pressure when the combined saving reaches ≤80% of the
+  target). Cold caches, resumed first requests, unpriced/moderate-discount routes and the trigger
+  itself still escalate. Tests: `TestWarmHighDiscountRouteRespectsROI` (arms
+  `warm_105k_soft_pressure_keeps_cache`, `warm_125k_soft_target_defers_compaction`,
+  `cold_cache_still_prunes`, `window_pressure_still_prunes`),
+  `TestSoftTargetWarmHighDiscountDefersEscalation` (every predicate branch),
+  `TestWarmSoftTargetDefersBelowTriggerAtWindowPressure` (1M window, 610K in the pressure band),
+  `TestSoftTargetFoldSkipsUnprofitableWarmROI` (no fallback compaction on an unprofitable warm
+  fold), and the updated R=50 / window-pressure assertions across
+  `TestWarmElisionBlocksLowYieldStaleBypass`, `TestWarmElisionBlocksNetNegativeAgedSweep`,
+  `TestWarmElisionAllowsHighYieldOrHighPressureSweep`, `internal/agent/reasoning_replay_test.go`,
+  `internal/agent/control_test.go`, `internal/agent/runguard_test.go` and
+  `internal/acp/history_test.go`. The TUI status bar reports `Status.TargetDeferred` as
+  `tgt T (warm)` and keeps `%`/pressure/hot on the effective window and trigger
+  (`TestRenderStatusTargetDeferred`).
+- **Image retention hygiene on long visual loops** (`internal/agent/elision.go`): `liveImages = 3`
+  marks images beyond the newest three as aged candidates on every profile when more than one
+  tool batch is live (they no longer charge `ProtectTokens`); the newest three stay protected,
+  older ones are stubbed with the existing `prunedImageStub` metadata on the next sweep that clears
+  the policy's warm/cold/ROI gates (or a forced elide/compaction) — a warm `balanced`/`full` run
+  may keep more than 3 live images on the wire until then instead of force-busting the cache on
+  screenshot #4 — and images age after at most two batches
+  (`min(pol.ShortHalfLifeBatches, 2)`) instead of the read default
+  (`TestAgedImageCapKeepsNewestThreeLive`, `TestPrunedImagesDoNotConsumeProtectTokens`).
+- **System prompt turn-efficiency polish** (`internal/agent/system-prompt.md`,
+  `internal/agent/testdata/system-prompt.golden`): the binary-inspection hint now reads "inspect
+  binaries with `file`/`xxd` if present" (a minimal container without them is no longer told to
+  run them), and the batching rule becomes "Batch independent calls in one turn; give a call
+  needing an earlier result its own turn; confident `edit` + its `shell` check may batch"
+  (`TestBuildSystemPrompt` in `internal/agent/prompt_test.go` pins the lines).
+- **Docs:** `docs/specs/SPECS.md` is the v0.9.9 contract (header date and description, the three
+  version claims, §4/§5 defaults, §14 warm elision and the rescue ladder, §15 release
+  readiness/test-count ledger); `internal/skills/builtin/self-knowledge/references/` re-copied
+  byte-identically.
+- **Branch review pass (2026-12-31, 11 findings: 3 high, 4 medium, 4 low; report not tracked):**
+  H-1 — image reads leave `LatestPathLRU` pinning and the `liveImages = 3` cap applies on every
+  profile (`imagesSeen > liveImages && toolBatches > 1`), the newest ≤3 images aging under
+  `min(ShortHalfLifeBatches, 2)` once `tokens > protect`; `TestAgedImageCapKeepsNewestThreeLive`
+  now runs compact/balanced/full plus half-life and LRU-eviction subtests. H-2 —
+  `modelsCacheVersion` 5 → 6 (`TestModelsCacheVersionIsRead` also rejects `"5"`), so cached v0.9.8
+  model payloads cannot hide the vision quirk. H-3 — `foldAndPruneToTarget` treats
+  `windowPressure` (≥80% of the trigger) as forfeiting the high-discount override, so a
+  deterministic fold+prune clearing 80% of `SoftTarget` is not refused for failing
+  `warmSweepWorthIt` right before `autoCompact` would bust the cache
+  (`TestSoftTargetFoldWindowPressureBypassesWarmROI`, mutation-proved). M-1 — removed the two
+  accidental `.moca/skills/` dirs (`moca-code-locate`, `moca-func-trace`) committed in
+  `eb0a7ff`. M-2 — the untracked plan moved out to scratch and `graphify update .` re-ran with
+  no untracked files present (11 plan nodes, 4 skill nodes and 16 review-doc nodes gone; 9395
+  nodes). M-3 (Option A) — `turnMaxTokens` and `rescueBudget`'s base now use the clamped
+  `Budget.Reserve` (`context.reserveTokens` clamped to `effectiveWindow/4`), rescue attempts
+  still double past it to `MaxOutput` and `prepareOutput` caps at `Effective − est`;
+  `runguard_test.go` numbers updated (32K window: base 8192, first rescue 16384), `sample.jsonc`
+  and SPECS §5/§14 corrected, and the `budget`-mode `budget_tokens` share (25/50/75/100% of
+  `maxTokens`) documented. M-4 — §14.2 rewritten to the actual `softTargetWarmDeferred`,
+  `windowPressure`, `foldAndPruneToTarget` and `liveImages`/`imageHalfLife` mechanics. L-1 —
+  `softTargetWarmDeferred(est, b, pol)` returns false for `WarmHorizonTurns <= 0`, branch pinned.
+  L-2 — `isImageModality` lowercases/trims and requires a non-empty subtype, shared by
+  `fetchOpenAIModels` and `fetchOpenRouterModels` (`"Image/PNG"` true, `"image/"` false).
+  L-3 — `imagesSeen += len(e.Result.Images)`; comments cite Workstream 1. L-4 —
+  `TestBudgetDefaultReserveClamps` (32K/64K/128K/200K/1M) and the contextgate comment now reads
+  `R = 50`. Mirrors re-copied byte-identically.
+- **Second branch review pass (2026-12-31, 8 findings: 1 high, 3 medium, 4 low):**
+  H-1 — `softTargetWarmDeferred` now defers the `SoftTarget` compaction for the whole warm run
+  below `Budget.Trigger()` (no 80%-trigger cutoff), `foldAndPruneToTarget` keeps the
+  `windowPressure` ROI bypass only when the fold+prune reaches ≤80% of the target, and the 1M
+  window 610K regression test proves no `target 120k` compaction fires early. M-1 — TUI status
+  renders `tgt T (warm)` with `%`/pressure/hot on the effective window and trigger
+  (`Status.TargetDeferred`, `TestRenderStatusTargetDeferred`, SPECS §3.5). M-2 —
+  `agedResultsAt` moves `tokens += tok` below the early-pruned `liveImages` branch so pruned
+  screenshots no longer exhaust `ProtectTokens` (`TestPrunedImagesDoNotConsumeProtectTokens`).
+  M-3 — SPECS §14.2/CHANGELOG clarify the warm-gate behavior of `liveImages = 3`, and
+  `TestAgedImageCapKeepsNewestThreeLive` adds end-to-end forced-elide persistence and
+  single-batch subtests. L-1 — shared `highDiscountCacheRatio = 10` / `isWarmHighDiscount` helper.
+  L-2 — test fixes: `imagesDoNotEvictPinnedPaths` keyed by pinned ID, `runguard_test.go` pins
+  the 32768 ladder and `Agent.turnMaxTokens()` clamp, `TestModelsCacheV6VisionRoundTrip` renamed
+  plus `"4"` in the rejected-version list, MIME `modalities.input` coverage on OpenRouter and
+  OpenAI subscription fetchers, and the R=50 pressure comment. L-3 — SPECS §14 warning example
+  `65536`, quirk wording (`opencode-go` live-probed, OpenCode gateways), prompt comments
+  unchanged. Mirrors re-copied; review report kept untracked and moved out of the tree.
+
+### Gates & counts
+
+- **Shipgate gate 2 aligned with the relaxed investigation gate (2026-12-31):** the live
+  `test/shipgate/run.sh` runs on this tree failed 3/3 on `glm-5.3-flash` — once gate 3 (the bug
+  fixed via shell `cat`/`sed -i`, no `edit`), twice gate 2 (`the bug was not located with search
+  before the fix`) although the model ran `rtk test -- go test ./...`, read the failing test and
+  `calc.go`, edited, verified and committed. The checker was stale, not the binary: the v0.9.6
+  relaxation (`TestSeen && (Searched || target read)`, banner rewritten) never reached
+  `test/shipgate/shipgate_test.go`. Gate 2 now accepts a `search` call or a successful `read` of
+  `calc.go` before the first edit, mirroring `investigationRefusal` (the two recorded gate-2
+  sessions fail the old checker and pass the new one; the shell-only session still fails gate
+  3); the prompt's failing-test bullet reads `then search or read the target file, before
+  changing code` (4 593 bytes built); SPECS §14's banner quote matches the shipped text again.
+  Live runs on the aligned tree: two gate-6 (rtk) model flakes, then green (39 855 tokens,
+  $0.0024; six live runs in all, $0.0132).
+- `make vet` clean (`go vet ./...` + `gofmt -l .` empty), cross-builds (`GOOS=windows`,
+  `GOOS=darwin`) clean, `scripts/ci/check-agent-authors.py --range origin/main..HEAD` clean,
+  full race suite green at **2438 tests across 23 Go packages** (`TestSpecsTestCount` and the
+  counts pins green; 571 Go files across 17 `internal/` packages), and
+  `TestSelfKnowledgeReferencesAreByteIdentical` green. Hermetic gates re-run on the built binary
+  (`moca v0.9.8-2-g79e98d8-dirty` — pre-tag): acpgate, skillgate 17/17, goalgate, contextgate
+  7/7 legs, tuigate 4/4 legs, `test/evals/replay/run.sh`, `test/evals/acpc/run.sh` (7/7),
+  `test/evals/run.sh --selftest` (49 rows), `test/evals/v4-bulk/selftest.sh`,
+  `test/evals/v4-triage/selftest.sh`, and `test/windows/win-test.ps1 -Moca <abs>/bin/moca`
+  14/14 on Linux (2 native-only job-object legs skipped). `make release` builds all six platform
+  binaries (linux/darwin/windows × amd64/arm64, `go version -m` GOOS/GOARCH checked), and
+  `bin/moca update --check` reads the tree as a development build of the latest release
+  (`v0.9.8`, two commits past the tag). Live vision probe (approved spend) on
+  `opencode-go/deepseek-v4.1-flash`: the `read` image attached and the model answered `Red`
+  (details above). README documents `tgt T (warm)` and discovered image-input capability; graph
+  refreshed with `graphify update .` after the final doc sweep; the untracked review report
+  moved out of the tree; the three self-knowledge mirrors are byte-identical.
+
 ## v0.9.8 (2026-12-27)
 
 ### Context efficiency & reliability

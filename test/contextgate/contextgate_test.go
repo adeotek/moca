@@ -425,7 +425,7 @@ func sseTextUsage(w http.ResponseWriter, text string, prompt, cached int) {
 }
 
 // Warm elision cache guard: a 200K balanced model (input 0.15, cacheRead
-// 0.003 → R clamps to 20) whose provider reports cached prompt tokens. Seven
+// 0.003 → R = 50) whose provider reports cached prompt tokens. Seven
 // replace_all edits generate four stale 8 KB diff receipts (>6K stale tokens)
 // behind a warm cache. The unified warm gate must not elide mid-run (a prefix
 // mutation would bust the cache), the request history must stay strictly

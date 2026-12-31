@@ -516,9 +516,12 @@ func (a *Agent) request(choice llm.ToolChoice) llm.Request {
 }
 
 // turnMaxTokens is the output ceiling for the next request: the configured one
-// (min(model limit, context.reserveTokens)), raised for a truncation rescue.
+// (min(model limit, Budget.Reserve — context.reserveTokens clamped to
+// effectiveWindow/4)), raised for a truncation rescue. The base uses the
+// clamped Budget.Reserve so a small-window model never requests more than a
+// quarter of its window as default output (M-3, Option A).
 func (a *Agent) turnMaxTokens() int {
-	n := a.model.MaxTokens(a.opts.Config.Context.ReserveTokens)
+	n := a.model.MaxTokens(a.Budget().Reserve)
 	if a.rescueMaxTokens > 0 {
 		n = a.rescueMaxTokens
 	}
@@ -529,11 +532,14 @@ func (a *Agent) turnMaxTokens() int {
 }
 
 // rescueBudget is the ceiling for rescue attempt n: double, quadruple, then eight
-// times the configured one, never past the model's own limit. A truncated turn is
-// a thought (or a write) cut in half at min(maxOutput, reserveTokens) — 16 384 by
-// default, while deepseek-v4.1-flash can emit 384 000 — so another turn at the
-// same ceiling reproduces the truncation exactly (§14). 0 means no headroom and
-// the configured ceiling stands.
+// times the base ceiling, never past the model's own limit. The base is
+// min(maxOutput, reserve) — the clamped Budget.Reserve, so 32 768 by default on
+// a large window while deepseek-v4.1-flash can emit 384 000 — and rescue
+// attempts may double past it up to m.MaxOutput (prepareOutput still caps the
+// request at Effective - est). A truncated turn is a thought (or a write) cut in
+// half at that base, so another turn at the same ceiling reproduces the
+// truncation exactly (§14). 0 means no headroom and the configured ceiling
+// stands.
 func rescueBudget(m provider.Model, reserve, attempt int) int {
 	base := m.MaxTokens(reserve)
 	if base <= 0 || attempt < 1 {
@@ -1003,7 +1009,7 @@ func (a *Agent) run(ctx context.Context, prompt string, o RunOpts) (Outcome, err
 				if truncRescues < maxTruncRescues {
 					truncRescues++
 					a.rescueEffort = rescueLevel(a.effort, a.model)
-					a.rescueMaxTokens = rescueBudget(a.model, a.opts.Config.Context.ReserveTokens, truncRescues)
+					a.rescueMaxTokens = rescueBudget(a.model, a.Budget().Reserve, truncRescues)
 					msg := fmt.Sprintf("the model hit the output token limit without an answer; retry %d of %d at %d output tokens",
 						truncRescues, maxTruncRescues, a.turnMaxTokens())
 					if a.rescueEffort != a.effort {

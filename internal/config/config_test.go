@@ -46,7 +46,7 @@ func TestSpecExampleDecodesIntact(t *testing.T) {
 	if c.MCP.IdleTimeout != 600 || c.RetentionDays() != 30 {
 		t.Fatal("scalars lost")
 	}
-	if c.Context.ReserveTokens != 16384 || c.Context.KeepRecentTokens != 20000 || c.Context.MaxSteps != 40 ||
+	if c.Context.ReserveTokens != 32768 || c.Context.KeepRecentTokens != 20000 || c.Context.MaxSteps != 40 ||
 		c.Context.ProgressNudge() != 12 || c.Context.CompactPercent() != 75 ||
 		c.Context.MaxWindow() != 0 || c.Context.SummaryModel != "" {
 		t.Fatalf("context: %+v", c.Context)
@@ -218,7 +218,7 @@ func TestDefaultsApplied(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.Context.ReserveTokens != 16384 || c.Context.KeepRecentTokens != 20000 || c.Context.MaxSteps != 40 {
+	if c.Context.ReserveTokens != 32768 || c.Context.KeepRecentTokens != 20000 || c.Context.MaxSteps != 40 {
 		t.Fatalf("context defaults: %+v", c.Context)
 	}
 	// The working-window cap is opt-in: no cap means the model's advertised

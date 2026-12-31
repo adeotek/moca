@@ -37,21 +37,33 @@ func coldCacheTTLFor(m provider.Model) time.Duration {
 	return 60 * time.Minute
 }
 
+// highDiscountCacheRatio is the R threshold above which a warm cache is
+// priced as deeply discounted: rewriting the prefix to chase a soft working-set
+// target or a low-yield sweep would repay an R×-priced rebuild for cheaply
+// cached tokens, so those passes defer or require ROI.
+const highDiscountCacheRatio = 10
+
+// isWarmHighDiscount reports whether the route is a priced, warm-horizon
+// (balanced/full) route whose cache rebuild ratio meets highDiscountCacheRatio.
+func (a *Agent) isWarmHighDiscount(pol compact.Policy, lastCache int) bool {
+	return pol.WarmHorizonTurns > 0 && a.model.CostKnown && warmCacheRatio(a.model, lastCache) >= highDiscountCacheRatio
+}
+
 // warmCacheRatio is the rebuild-to-read price ratio R: what one uncached
 // rebuild token costs relative to a cached read. Cache-writing routes use the
-// published write price (clamped to [2, 20] so a 50× vendor cache still lets
-// a massive sweep amortize while every net-negative mid-run bust is
-// rejected); routes with no published cache-write price bill a miss at Input.
-// An unpriced route assumes 4.0 when the provider reported cached tokens (a
-// real prompt cache exists) and 2.0 without cache telemetry (a light
-// KV-prefill guard).
+// published write price (clamped to [2, 100] so a 50× vendor cache is priced
+// honestly — a warm sweep must amortize the real rebuild cost, S·H > K·(R−1)
+// — while a pathological ratio still cannot stall a massive sweep);
+// routes with no published cache-write price bill a miss at Input. An unpriced
+// route assumes 4.0 when the provider reported cached tokens (a real prompt
+// cache exists) and 2.0 without cache telemetry (a light KV-prefill guard).
 func warmCacheRatio(m provider.Model, lastCacheTokens int) float64 {
 	cWrite := m.Cost.CacheWrite
 	if cWrite <= 0 {
 		cWrite = m.Cost.Input
 	}
 	if m.Cost.CacheRead > 0 && cWrite > m.Cost.CacheRead {
-		return math.Min(20, math.Max(2, cWrite/m.Cost.CacheRead))
+		return math.Min(100, math.Max(2, cWrite/m.Cost.CacheRead))
 	}
 	if lastCacheTokens > 0 {
 		return 4.0
@@ -480,6 +492,11 @@ func agedResults(live []compact.Entry, pol compact.Policy) ([]agedCand, int) {
 	return agedResultsAt(live, pol, 4, true)
 }
 
+// liveImages is the concurrent tool-result image cap: the newest liveImages
+// images stay protected, older ones are stubbed with their factual image
+// metadata (Workstream 1, 2026-12-30).
+const liveImages = 3
+
 // agedResultsAt is agedResults with all token estimates at cpt (M-5),
 // gating image tokens on the route's vision support (M-3).
 func agedResultsAt(live []compact.Entry, pol compact.Policy, cpt float64, supportsVision bool) ([]agedCand, int) {
@@ -527,11 +544,14 @@ func agedResultsAt(live []compact.Entry, pol compact.Policy, cpt float64, suppor
 	}
 	// Newest non-error result per path (anywhere in the live window,
 	// protected suffix included), and the pinned-path set from the bounded
-	// LRU: modified paths first, then the most recently read paths.
+	// LRU: modified paths first, then the most recently read paths. Image
+	// results are excluded from the LRU: the liveImages cap bounds them on
+	// every profile (including full, whose LRU is unbounded), and pinning
+	// screenshots must not evict source files from LatestPathLRU (H-1).
 	newestAt := map[string]int{}
 	for i := len(live) - 1; i >= 0; i-- {
 		e := live[i]
-		if e.Kind != compact.KindToolResult || e.Result == nil || e.Result.IsError {
+		if e.Kind != compact.KindToolResult || e.Result == nil || e.Result.IsError || len(e.Result.Images) > 0 {
 			continue
 		}
 		if p := resultPath[i]; p != "" {
@@ -581,7 +601,16 @@ func agedResultsAt(live []compact.Entry, pol compact.Policy, cpt float64, suppor
 			}
 		}
 	}
+	// liveImages bounds how many tool-result images stay live concurrently:
+	// a multi-screenshot loop (read /tmp/screen_01.png, _02.png, …) otherwise
+	// accumulates every screenshot until the token protect window or a
+	// compaction catches up. The newest liveImages images stay protected;
+	// older images become aged candidates and are stubbed with their factual
+	// prunedImageStub metadata, and images age after at most two batches
+	// (a short image half-life) instead of the read default.
+	imageHalfLife := min(pol.ShortHalfLifeBatches, 2)
 	tokens, toolBatches := 0, 0
+	imagesSeen := 0
 	inResultGroup := false
 	var out []agedCand
 	saved := 0
@@ -607,8 +636,23 @@ func agedResultsAt(live []compact.Entry, pol compact.Policy, cpt float64, suppor
 			continue
 		}
 		tok := compact.ResultTokensAt(e.Result, cpt, supportsVision)
+		if len(e.Result.Images) > 0 && !e.Result.IsError {
+			imagesSeen += len(e.Result.Images)
+			if imagesSeen > liveImages && toolBatches > 1 {
+				// The excess image becomes a stub on the next sweep; it must
+				// not charge phantom tokens against ProtectTokens and strip
+				// protection from recent non-image results.
+				out = append(out, agedCand{id: e.ID, content: e.Result.Content, idx: i, tokens: tok,
+					name: resultName[i], input: resultInput[i], images: e.Result.Images})
+				saved += max(0, tok-80)
+				continue
+			}
+		}
 		tokens += tok
 		halfLife := halfLifeBatches(resultName[i], e.Result, pol)
+		if len(e.Result.Images) > 0 {
+			halfLife = min(halfLife, imageHalfLife)
+		}
 		if toolBatches <= halfLife || tokens <= protect || e.Result.IsError || isLatest {
 			continue
 		}
@@ -888,7 +932,17 @@ func (a *Agent) elide(force bool) error {
 	}
 	ctxTok := a.ContextTokens()
 	trig := a.Budget().Trigger()
-	highPressure := (pol.SoftTarget > 0 && ctxTok >= pol.SoftTarget*85/100) || (trig > 0 && ctxTok >= trig*80/100)
+	// windowPressure is approaching the real compaction trigger/overflow: it
+	// always bypasses the warm cache ROI gate (avoiding an LLM compaction or
+	// an overflow is worth any rebuild). SoftTarget is a soft working-set
+	// target, not real pressure; on a warm high-discount route it must still
+	// clear warmSweepWorthIt rather than bust a 50×-cached prefix just to
+	// shave cached tokens. highPressure keeps its historical meaning for the
+	// logging/telemetry call sites.
+	windowPressure := trig > 0 && ctxTok >= trig*80/100
+	softPressure := pol.SoftTarget > 0 && ctxTok >= pol.SoftTarget*85/100
+	highPressure := windowPressure ||
+		(softPressure && (!warmCache || !a.isWarmHighDiscount(pol, lastCache)))
 	live, prev := a.liveEntries()
 	fired, err := a.elideSweep(force, cold, warmCache, highPressure, ctxTok, lastCache, pol, live, prev)
 	if err != nil || fired {
@@ -937,13 +991,16 @@ func (a *Agent) sweepEnv(prev compact.Prev) sweepEnv {
 // first request (whose cache is gone).
 func (a *Agent) warmCacheNow() bool {
 	a.mu.Lock()
-	lastTurn := a.lastTurnAt
-	resumed, turns := a.resumed, a.turnsThisProcess
-	a.mu.Unlock()
-	if lastTurn.IsZero() || (resumed && turns == 0) {
+	defer a.mu.Unlock()
+	return a.warmCacheLocked()
+}
+
+// warmCacheLocked is warmCacheNow's body for callers already holding a.mu.
+func (a *Agent) warmCacheLocked() bool {
+	if a.lastTurnAt.IsZero() || (a.resumed && a.turnsThisProcess == 0) {
 		return false
 	}
-	return a.clock()().Sub(lastTurn) < coldCacheTTLFor(a.model)
+	return a.clock()().Sub(a.lastTurnAt) < coldCacheTTLFor(a.model)
 }
 
 // piggybackFor decides the reasoning-strip boundary a sweep attaches once its

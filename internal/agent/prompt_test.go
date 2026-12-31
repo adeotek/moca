@@ -23,8 +23,10 @@ func TestBuildSystemPromptLineBudget(t *testing.T) {
 	// 4600 bytes are the post-trim built prompt (36 newlines / 4576 bytes after
 	// the Part 2B rewrite that dropped schema duplication, the SQLite WAL
 	// bullet, the shortcut marker and the duplicated injection rule, plus the
-	// 2026-12-25 pre-finish constraint re-check clause) plus one line / ~24
-	// bytes of headroom. Raise either only with a measured reason,
+	// 2026-12-25 pre-finish constraint re-check clause; the 2026-12-30
+	// batching/binary wording took it to 4598 bytes and the 2026-12-31
+	// search-or-read-target wording trims 5 bytes to 4593) plus one line of
+	// headroom (7 bytes left). Raise either only with a measured reason,
 	// never to fit a new rule; TestBuildSystemPrompt's 60-newline cap is the
 	// older, looser guard.
 	built := BuildSystemPrompt(PromptInput{})
@@ -47,10 +49,12 @@ func TestBuildSystemPrompt(t *testing.T) {
 	for _, want := range []string{"/w", "Linux x86_64", "2026-10-04", "branch main",
 		"Never change files through shell", "formatters, generators, git, package managers",
 		"Use read/search/ls for files instead of shell cat/grep/find/ls",
-		"inspect binary files with shell `file`/`xxd`",
-		"give a call that needs an earlier result its own turn",
+		"inspect binaries with `file`/`xxd` if present",
+		"give a call needing an earlier result its own turn",
+		"confident `edit` + its `shell` check may batch",
+		"Calls run in order; a failed call does not stop the rest",
 		"verify with the project runner", "compiling executables to /tmp",
-		"read the failing test file with the read tool", "locate the cause with the search tool",
+		"read the failing test file with the read tool", "search or read the target file",
 		"Validate domain invariants, physical/numeric bounds", "test each boundary case",
 		"missing or bad arguments",
 		"commit when the task asks", "- Project checks: `make vet && make test` (from Makefile)",

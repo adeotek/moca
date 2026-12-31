@@ -772,7 +772,7 @@ func fetchOpenAIModels(ctx context.Context, hc *http.Client, base string, hdr ht
 		// The subscription route publishes no output cap (it rejects
 		// max_output_tokens), so MaxOut stays 0 and the row gets the default.
 		out = append(out, CachedModel{ID: m.Slug, Protocol: defaultProtocolFor("openai"),
-			Ctx: ctxWindow, Efforts: efforts, Vision: slices.Contains(m.InputModalities, "image"),
+			Ctx: ctxWindow, Efforts: efforts, Vision: slices.ContainsFunc(m.InputModalities, isImageModality),
 			VisionKnown: len(m.InputModalities) > 0})
 	}
 	return out, nil
@@ -844,7 +844,7 @@ func fetchOpenAICompatibleModels(ctx context.Context, hc *http.Client, base stri
 		}
 		if field("modalities", r.Modalities, &mod) && len(mod.Input) > 0 {
 			cm.VisionKnown = true
-			if slices.Contains(mod.Input, "image") {
+			if slices.ContainsFunc(mod.Input, isImageModality) {
 				cm.Vision = true
 			}
 		}
@@ -936,6 +936,16 @@ func fetchOpenAICompatibleModels(ctx context.Context, hc *http.Client, base stri
 	return out, nil
 }
 
+// isImageModality reports whether one modalities.input entry names image
+// input. Payloads use both the bare word ("image") and MIME types
+// ("image/jpeg", "image/png", "image/gif", "image/webp") — opencode-go's
+// /models publishes the MIME list for deepseek-v4.1-flash (live-probed
+// 2026-12-30: a 32×32 red PNG answered "Red" over chat-completions).
+func isImageModality(s string) bool {
+	s = strings.ToLower(strings.TrimSpace(s))
+	return s == "image" || (strings.HasPrefix(s, "image/") && len(s) > len("image/"))
+}
+
 // priceValue reads a price that is either a number or an object keyed by a
 // cache TTL (OpenCode publishes cache-write prices as {"30m":0.25,"12h":0.5}).
 // moca's CostConfig holds one rate per kind and a run never asks for a long
@@ -1020,7 +1030,7 @@ func fetchOpenRouterModels(ctx context.Context, hc *http.Client, base string, hd
 		}
 		cm := CachedModel{ID: m.ID, Protocol: "openai-completions", Ctx: m.ContextLen, MaxOut: m.TopProvider.MaxCompletion}
 		if m.Architecture != nil && len(m.Architecture.InputModalities) > 0 {
-			cm.Vision = slices.Contains(m.Architecture.InputModalities, "image")
+			cm.Vision = slices.ContainsFunc(m.Architecture.InputModalities, isImageModality)
 			cm.VisionKnown = true
 		}
 		in := perMillion(rawString(m.Pricing["prompt"]))
