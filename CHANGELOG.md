@@ -61,17 +61,44 @@
   version claims, §4/§5 defaults, §14 warm elision and the rescue ladder, §15 release
   readiness/test-count ledger); `internal/skills/builtin/self-knowledge/references/` re-copied
   byte-identically.
+- **Branch review pass (2026-12-31, 11 findings: 3 high, 4 medium, 4 low; report not tracked):**
+  H-1 — image reads leave `LatestPathLRU` pinning and the `liveImages = 3` cap applies on every
+  profile (`imagesSeen > liveImages && toolBatches > 1`), the newest ≤3 images aging under
+  `min(ShortHalfLifeBatches, 2)` once `tokens > protect`; `TestAgedImageCapKeepsNewestThreeLive`
+  now runs compact/balanced/full plus half-life and LRU-eviction subtests. H-2 —
+  `modelsCacheVersion` 5 → 6 (`TestModelsCacheVersionIsRead` also rejects `"5"`), so cached v0.9.8
+  model payloads cannot hide the vision quirk. H-3 — `foldAndPruneToTarget` treats
+  `windowPressure` (≥80% of the trigger) as forfeiting the high-discount override, so a
+  deterministic fold+prune clearing 80% of `SoftTarget` is not refused for failing
+  `warmSweepWorthIt` right before `autoCompact` would bust the cache
+  (`TestSoftTargetFoldWindowPressureBypassesWarmROI`, mutation-proved). M-1 — removed the two
+  accidental `.moca/skills/` dirs (`moca-code-locate`, `moca-func-trace`) committed in
+  `eb0a7ff`. M-2 — the untracked plan moved out to scratch and `graphify update .` re-ran with
+  no untracked files present (11 plan nodes, 4 skill nodes and 16 review-doc nodes gone; 9395
+  nodes). M-3 (Option A) — `turnMaxTokens` and `rescueBudget`'s base now use the clamped
+  `Budget.Reserve` (`context.reserveTokens` clamped to `effectiveWindow/4`), rescue attempts
+  still double past it to `MaxOutput` and `prepareOutput` caps at `Effective − est`;
+  `runguard_test.go` numbers updated (32K window: base 8192, first rescue 16384), `sample.jsonc`
+  and SPECS §5/§14 corrected, and the `budget`-mode `budget_tokens` share (25/50/75/100% of
+  `maxTokens`) documented. M-4 — §14.2 rewritten to the actual `softTargetWarmDeferred`,
+  `windowPressure`, `foldAndPruneToTarget` and `liveImages`/`imageHalfLife` mechanics. L-1 —
+  `softTargetWarmDeferred(est, b, pol)` returns false for `WarmHorizonTurns <= 0`, branch pinned.
+  L-2 — `isImageModality` lowercases/trims and requires a non-empty subtype, shared by
+  `fetchOpenAIModels` and `fetchOpenRouterModels` (`"Image/PNG"` true, `"image/"` false).
+  L-3 — `imagesSeen += len(e.Result.Images)`; comments cite Workstream 1. L-4 —
+  `TestBudgetDefaultReserveClamps` (32K/64K/128K/200K/1M) and the contextgate comment now reads
+  `R = 50`. Mirrors re-copied byte-identically.
 
 ### Gates & counts
 
 - `make vet` clean (`go vet ./...` + `gofmt -l .` empty), cross-builds (`GOOS=windows`,
-  `GOOS=darwin`) clean, full race suite green at **2421 tests across 23 Go packages**
+  `GOOS=darwin`) clean, full race suite green at **2432 tests across 23 Go packages**
   (`TestSpecsTestCount` and the counts pins green; 571 Go files across 17 `internal/` packages),
   and `TestSelfKnowledgeReferencesAreByteIdentical` green. Hermetic gates re-run on the built
   binary: acpgate, contextgate 7/7 legs, `test/evals/replay/run.sh`, `test/evals/run.sh --selftest`
   (49 rows). Live vision probe (approved spend) on `opencode-go/deepseek-v4.1-flash`: the `read`
   image attached and the model answered `Red` (details above). Graph refreshed with
-  `graphify update .`.
+  `graphify update .` (9395 nodes, no untracked-file nodes).
 
 ## v0.9.8 (2026-12-27)
 

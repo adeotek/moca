@@ -9,8 +9,8 @@ import (
 )
 
 func TestModelsCacheV5VisionRoundTrip(t *testing.T) {
-	if modelsCacheVersion != 5 {
-		t.Fatalf("modelsCacheVersion = %d, want 5 (adds CachedModel.Vision)", modelsCacheVersion)
+	if modelsCacheVersion != 6 {
+		t.Fatalf("modelsCacheVersion = %d, want 6 (MIME modalities.input vision fix)", modelsCacheVersion)
 	}
 	c, _ := newTestCache(t)
 	if err := c.Put("ollama", "http://localhost:11434", "none", []CachedModel{{ID: "llava:7b", Vision: true}}); err != nil {
@@ -98,6 +98,8 @@ func TestFetchVisionCapabilities(t *testing.T) {
 			{"id":"mod","modalities":{"input":["text","image"]}},
 			{"id":"mod-mime","modalities":{"input":["text","image/png"]}},
 			{"id":"mod-mime-list","modalities":{"input":["text","image/jpeg","image/png","image/gif","image/webp"]}},
+			{"id":"mod-mime-case","modalities":{"input":["text","Image/PNG"]}},
+			{"id":"mod-mime-empty","modalities":{"input":["text","image/"]}},
 			{"id":"mod-non-image","modalities":{"input":["text","application/pdf"]}},
 			{"id":"cap-bool","capabilities":{"input":{"image":true}}},
 			{"id":"cap-obj","capabilities":{"input":{"image":{"supported":true}}}},
@@ -115,7 +117,7 @@ func TestFetchVisionCapabilities(t *testing.T) {
 	for _, m := range got {
 		byID[m.ID] = m
 	}
-	want := map[string]bool{"mod": true, "mod-mime": true, "mod-mime-list": true, "mod-non-image": false, "cap-bool": true, "cap-obj": true,
+	want := map[string]bool{"mod": true, "mod-mime": true, "mod-mime-list": true, "mod-mime-case": true, "mod-mime-empty": false, "mod-non-image": false, "cap-bool": true, "cap-obj": true,
 		"img-input": true, "img-input-bare": true, "img-input-false": false, "img-input-false-bare": false, "none": false}
 	for id, w := range want {
 		if byID[id].Vision != w {

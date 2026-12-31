@@ -386,62 +386,163 @@ func TestImageElisionClearsImagesAndAccountsTokens(t *testing.T) {
 	}
 }
 
-// Workstream 3 (2026-12-30): the live-image cap bounds concurrent images at
-// 3 — a screenshot loop keeps only its newest 3 live images, and older ones
-// become aged candidates regardless of the token protect window or the
-// read/batch half-life, each with its image token credit.
+// Workstream 1 (2026-12-30), H-1: the live-image cap bounds concurrent images
+// at 3 on every profile — compact (LatestPathLRU 3), balanced (8) and full
+// (unbounded) — a screenshot loop keeps only its newest 3 live images, and
+// older ones become aged candidates regardless of the token protect window or
+// the read/batch half-life, each with its image token credit. Image results
+// are excluded from the LatestPathLRU so screenshots never evict pinned
+// source files, and the newest <= 3 images age under a short
+// min(ShortHalfLifeBatches, 2) half-life once the token protect window is
+// exceeded.
 func TestAgedImageCapKeepsNewestThreeLive(t *testing.T) {
 	img := llm.Image{MediaType: "image/png", Width: 4000, Height: 4000, Bytes: 2048, SHA256: "s"}
-	// Two images on a fresh agent: both stay live (inside the cap and the
-	// token protect window), so the cap changes nothing below it.
-	two, _, _ := startTestWith(t, newScript(t), "", "")
-	two.model.SupportsVision = true
-	two.syncToolCaps()
-	appendUser(t, two, "screens")
-	appendImageTurn(t, two, "cap-a", "shot-a.png", img, "")
-	appendImageTurn(t, two, "cap-b", "shot-b.png", img, "")
-	live, _ := two.liveEntries()
-	cands, saved := agedResults(live, two.Policy())
-	if len(cands) != 0 || saved != 0 {
-		t.Fatalf("two images: cands=%d saved=%d, want 0/0", len(cands), saved)
+	profiles := []struct {
+		profile   string
+		extraTop  string
+		extraMods string
+	}{
+		{"compact", "", ""},
+		{"balanced", `"context":{"profile":"balanced"}`, `"m":{"contextWindow":1000000}`},
+		{"full", `"context":{"profile":"full"}`, `"m":{"contextWindow":1000000}`},
 	}
-	// Six images: the newest 3 stay live, the oldest 3 are aged candidates.
-	a, _, _ := startTestWith(t, newScript(t), "", "")
-	a.model.SupportsVision = true
-	a.syncToolCaps()
-	pol := a.Policy()
-	appendUser(t, a, "screens")
-	const n = 6
-	ids := make([]string, 0, n)
-	for i := 0; i < n; i++ {
-		e := appendImageTurn(t, a, fmt.Sprintf("cap-%d", i), fmt.Sprintf("shot-%d.png", i), img, "")
-		ids = append(ids, e.ID)
+	for _, tc := range profiles {
+		t.Run(tc.profile, func(t *testing.T) {
+			// Two images on a fresh agent: both stay live (inside the cap and
+			// the token protect window), so the cap changes nothing below it.
+			two, _, _ := startTestWith(t, newScript(t), tc.extraTop, tc.extraMods)
+			two.model.SupportsVision = true
+			two.syncToolCaps()
+			if got := two.Policy().Name; got != tc.profile {
+				t.Fatalf("setup: policy %q, want %q", got, tc.profile)
+			}
+			appendUser(t, two, "screens")
+			appendImageTurn(t, two, "cap-a", "shot-a.png", img, "")
+			appendImageTurn(t, two, "cap-b", "shot-b.png", img, "")
+			live, _ := two.liveEntries()
+			cands, saved := agedResults(live, two.Policy())
+			if len(cands) != 0 || saved != 0 {
+				t.Fatalf("two images: cands=%d saved=%d, want 0/0", len(cands), saved)
+			}
+			// Six distinct screenshots: the newest 3 stay live, the oldest 3
+			// are aged candidates on every profile.
+			a, _, _ := startTestWith(t, newScript(t), tc.extraTop, tc.extraMods)
+			a.model.SupportsVision = true
+			a.syncToolCaps()
+			pol := a.Policy()
+			appendUser(t, a, "screens")
+			const n = 6
+			ids := make([]string, 0, n)
+			for i := 0; i < n; i++ {
+				e := appendImageTurn(t, a, fmt.Sprintf("cap-%d", i), fmt.Sprintf("shot-%d.png", i), img, "")
+				ids = append(ids, e.ID)
+			}
+			live, _ = a.liveEntries()
+			cands, saved = agedResults(live, pol)
+			if len(cands) != n-liveImages {
+				t.Fatalf("six images: cands=%d, want %d (cap %d)", len(cands), n-liveImages, liveImages)
+			}
+			stubbed := map[string]bool{}
+			for _, c := range cands {
+				stubbed[c.id] = true
+				if len(c.images) != 1 || c.tokens < compact.ImageTokens(img) {
+					t.Fatalf("aged image candidate must keep metadata and token credit: %+v", c)
+				}
+			}
+			for _, id := range ids[:n-liveImages] {
+				if !stubbed[id] {
+					t.Fatalf("older image %s must be an aged candidate under the cap", id)
+				}
+			}
+			for _, id := range ids[n-liveImages:] {
+				if stubbed[id] {
+					t.Fatalf("newest image %s must stay live under the cap", id)
+				}
+			}
+			if saved < (n-liveImages)*(compact.ImageTokens(img)-80) {
+				t.Fatalf("saved = %d, want >= %d", saved, (n-liveImages)*(compact.ImageTokens(img)-80))
+			}
+		})
 	}
-	live, _ = a.liveEntries()
-	cands, saved = agedResults(live, pol)
-	if len(cands) != n-liveImages {
-		t.Fatalf("six images: cands=%d, want %d (cap %d)", len(cands), n-liveImages, liveImages)
-	}
-	stubbed := map[string]bool{}
-	for _, c := range cands {
-		stubbed[c.id] = true
-		if len(c.images) != 1 || c.tokens < compact.ImageTokens(img) {
-			t.Fatalf("aged image candidate must keep metadata and token credit: %+v", c)
+
+	// imageHalfLife: the newest <= 3 images are protected as "latest" no
+	// longer; once tokens > protect and more than two batches are live they
+	// age under min(ShortHalfLifeBatches, 2).
+	t.Run("imageHalfLifeAgesNewest", func(t *testing.T) {
+		a, _, _ := startTestWith(t, newScript(t), `"context":{"profile":"balanced","keepRecentTokens":1024,"targetTokens":0}`,
+			`"m":{"contextWindow":100000}`)
+		a.model.SupportsVision = true
+		a.syncToolCaps()
+		pol := a.Policy()
+		if pol.Name != "balanced" || pol.ProtectTokens > 6000 {
+			t.Fatalf("setup: policy %q ProtectTokens = %d, want balanced with a small protect window", pol.Name, pol.ProtectTokens)
 		}
-	}
-	for _, id := range ids[:n-liveImages] {
-		if !stubbed[id] {
-			t.Fatalf("older image %s must be an aged candidate under the cap", id)
+		appendUser(t, a, "screens")
+		ids := make([]string, 0, 4)
+		for i := 0; i < 3; i++ {
+			e := appendImageTurn(t, a, fmt.Sprintf("hl-%d", i), fmt.Sprintf("hl-%d.png", i), img, "")
+			ids = append(ids, e.ID)
 		}
-	}
-	for _, id := range ids[n-liveImages:] {
-		if stubbed[id] {
-			t.Fatalf("newest image %s must stay live under the cap", id)
+		// Two extra text batches so toolBatches > 2 (imageHalfLife = 2) for
+		// every one of the 3 images while only 3 images exist (under the cap).
+		appendToolResult(t, a, "tail-1", strings.Repeat("t", 20_000), "")
+		appendToolResult(t, a, "tail-2", strings.Repeat("t", 20_000), "")
+		live, _ := a.liveEntries()
+		cands, _ := agedResults(live, pol)
+		stubbed := map[string]bool{}
+		for _, c := range cands {
+			stubbed[c.id] = true
 		}
-	}
-	if saved < (n-liveImages)*(compact.ImageTokens(img)-80) {
-		t.Fatalf("saved = %d, want >= %d", saved, (n-liveImages)*(compact.ImageTokens(img)-80))
-	}
+		for _, id := range ids {
+			if !stubbed[id] {
+				t.Fatalf("newest image %s must age under imageHalfLife when tokens > protect and batches > 2 (cands=%d)", id, len(cands))
+			}
+		}
+	})
+
+	// Screenshots never consume LatestPathLRU slots: with a balanced 8-slot
+	// LRU full of source reads, an image read must not evict one of them.
+	t.Run("imagesDoNotEvictPinnedPaths", func(t *testing.T) {
+		a, _, _ := startTestWith(t, newScript(t), `"context":{"profile":"balanced","keepRecentTokens":1024,"targetTokens":0}`,
+			`"m":{"contextWindow":100000}`)
+		a.model.SupportsVision = true
+		a.syncToolCaps()
+		pol := a.Policy()
+		if pol.LatestPathLRU != 8 || pol.ProtectTokens > 6000 {
+			t.Fatalf("setup: LatestPathLRU = %d ProtectTokens = %d, want 8 and a small protect window", pol.LatestPathLRU, pol.ProtectTokens)
+		}
+		appendUser(t, a, "screens")
+		// 8 pinned source reads (non-image) fill the LRU exactly. Each is
+		// large enough to age if it ever lost its isLatest pin, and every one
+		// sits beyond the med half-life (3 batches) by the time the sweep runs.
+		pinnedPaths := make([]string, 0, pol.LatestPathLRU)
+		for i := 0; i < pol.LatestPathLRU; i++ {
+			p := fmt.Sprintf("src_%d.go", i)
+			pinnedPaths = append(pinnedPaths, p)
+			appendReadResult(t, a, p, "package x\n"+strings.Repeat("s", 16_000), "")
+		}
+		// Then a batch of distinct screenshots, more recent than every source.
+		for i := 0; i < liveImages+1; i++ {
+			appendImageTurn(t, a, fmt.Sprintf("evict-%d", i), fmt.Sprintf("screen_%d.png", i), img, "")
+		}
+		live, _ := a.liveEntries()
+		cands, _ := agedResults(live, pol)
+		// None of the source reads may appear as an aged candidate: they are
+		// still pinned by the LRU even though the screenshots are newer.
+		stubbed := map[string]bool{}
+		for _, c := range cands {
+			stubbed[c.id] = true
+		}
+		for _, p := range pinnedPaths {
+			for _, e := range live {
+				if e.Kind == compact.KindToolResult && e.Result != nil && strings.Contains(e.Result.Content, "package x") {
+					if stubbed[e.ID] {
+						t.Fatalf("source read %s was evicted from LatestPathLRU by screenshots", p)
+					}
+				}
+			}
+		}
+	})
 }
 
 // Re-reading the same image path supersedes the older image result as stale,

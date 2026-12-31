@@ -42,7 +42,11 @@ const (
 	// (the payload actually published one, so a curated fallback never
 	// overwrites an explicit false) — old caches refetch once on upgrade
 	// instead of reporting every model text-only for up to 24 h.
-	modelsCacheVersion = 5
+	// v6: v5 cache files written before MIME `modalities.input` parsing may
+	// hold Vision: false, VisionKnown: true for MIME-publishing gateways
+	// (e.g. opencode-go's ["text","image/png"]), which suppresses the
+	// curated Vision quirk for up to 24 h — so they read as a miss.
+	modelsCacheVersion = 6
 )
 
 // CachedModel is one provider model, normalized. An empty Protocol means "the

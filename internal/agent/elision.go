@@ -482,7 +482,7 @@ func agedResults(live []compact.Entry, pol compact.Policy) ([]agedCand, int) {
 
 // liveImages is the concurrent tool-result image cap: the newest liveImages
 // images stay protected, older ones are stubbed with their factual image
-// metadata (Workstream 3, 2026-12-30).
+// metadata (Workstream 1, 2026-12-30).
 const liveImages = 3
 
 // agedResultsAt is agedResults with all token estimates at cpt (M-5),
@@ -532,11 +532,14 @@ func agedResultsAt(live []compact.Entry, pol compact.Policy, cpt float64, suppor
 	}
 	// Newest non-error result per path (anywhere in the live window,
 	// protected suffix included), and the pinned-path set from the bounded
-	// LRU: modified paths first, then the most recently read paths.
+	// LRU: modified paths first, then the most recently read paths. Image
+	// results are excluded from the LRU: the liveImages cap bounds them on
+	// every profile (including full, whose LRU is unbounded), and pinning
+	// screenshots must not evict source files from LatestPathLRU (H-1).
 	newestAt := map[string]int{}
 	for i := len(live) - 1; i >= 0; i-- {
 		e := live[i]
-		if e.Kind != compact.KindToolResult || e.Result == nil || e.Result.IsError {
+		if e.Kind != compact.KindToolResult || e.Result == nil || e.Result.IsError || len(e.Result.Images) > 0 {
 			continue
 		}
 		if p := resultPath[i]; p != "" {
@@ -623,11 +626,8 @@ func agedResultsAt(live []compact.Entry, pol compact.Policy, cpt float64, suppor
 		tok := compact.ResultTokensAt(e.Result, cpt, supportsVision)
 		tokens += tok
 		if len(e.Result.Images) > 0 && !e.Result.IsError {
-			imagesSeen++
-			if imagesSeen > liveImages {
-				if isLatest {
-					continue
-				}
+			imagesSeen += len(e.Result.Images)
+			if imagesSeen > liveImages && toolBatches > 1 {
 				out = append(out, agedCand{id: e.ID, content: e.Result.Content, idx: i, tokens: tok,
 					name: resultName[i], input: resultInput[i], images: e.Result.Images})
 				saved += max(0, tok-80)

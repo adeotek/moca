@@ -113,7 +113,7 @@
   // Context and compaction (SPECS §14).
   // ---------------------------------------------------------------------------
   "context": {
-    "reserveTokens": 32768, // headroom kept for the reply (clamped to effectiveWindow/4)
+    "reserveTokens": 32768, // reply headroom: min(MaxOutput, reserve); the compaction reserve clamps to effectiveWindow/4
     "keepRecentTokens": 20000, // recent turns a compaction never rewrites
     "maxSteps": 40, // tool-call steps before the run is wrapped up
     "progressNudgeAt": 12, // tool batches with no file change before one "start acting" nudge; 0 disables

@@ -487,7 +487,10 @@ func (a *Agent) autoCompact(ctx context.Context, o CompactOpts) error {
 // cheaply cached tokens (~$0.00009/turn at 50×). Genuine window pressure
 // (>= 80% of the compaction trigger), a cold cache, an unpriced/cheap route
 // (R < 10) or a profile without a warm horizon (compact) keep the escalation.
-func (a *Agent) softTargetWarmDeferred(est int, b compact.Budget) bool {
+func (a *Agent) softTargetWarmDeferred(est int, b compact.Budget, pol compact.Policy) bool {
+	if pol.WarmHorizonTurns <= 0 {
+		return false
+	}
 	if !a.warmCacheNow() || !a.model.CostKnown || b.Trigger() <= 0 || est >= b.Trigger()*80/100 {
 		return false
 	}
@@ -509,8 +512,13 @@ func (a *Agent) softTargetWarmDeferred(est int, b compact.Budget) bool {
 // is already forfeit, so the guard does not apply there (M-2). A rewrite this
 // preflight already made (an earlier sweep/fold, tracked by rewriteSeq)
 // forfeited the cache too: the ROI guard measures a cache that no longer
-// exists and must not block the free forced prune.
-func (a *Agent) foldAndPruneToTarget(pol compact.Policy, seq uint64) {
+// exists and must not block the free forced prune. Genuine window pressure
+// (>= 80% of the trigger) disables the high-discount override: a fold + prune
+// that reaches 80% of the target avoids the imminent LLM compaction and its
+// full cache bust, so it must not be refused for failing warmSweepWorthIt
+// (H-3). A saving too small to clear 80% of the target still runs the ROI
+// guard, since compaction follows either way (M-2).
+func (a *Agent) foldAndPruneToTarget(pol compact.Policy, seq uint64, b compact.Budget) {
 	if a.model.HistoryBound() {
 		return
 	}
@@ -554,9 +562,10 @@ func (a *Agent) foldAndPruneToTarget(pol compact.Policy, seq uint64) {
 	if combinedSaved <= 0 || est-combinedSaved > pol.SoftTarget {
 		return
 	}
+	windowPressure := b.Trigger() > 0 && est >= b.Trigger()*80/100
 	if a.rewriteSeqUnchanged(seq) && a.warmCacheNow() {
 		env := a.sweepEnv(prev)
-		highDiscount := a.model.CostKnown && warmCacheRatio(a.model, env.lastCache) >= 10
+		highDiscount := !windowPressure && a.model.CostKnown && warmCacheRatio(a.model, env.lastCache) >= 10
 		if est-combinedSaved > pol.SoftTarget*80/100 || highDiscount {
 			_, kept := a.elisionInvalidation(live, combinedFirst, combinedSaved, env, combinedSaves)
 			if !warmSweepWorthIt(combinedSaved, kept, warmCacheRatio(a.model, env.lastCache), pol.WarmHorizonTurns) {
@@ -639,7 +648,7 @@ func (a *Agent) prepareRequest(ctx context.Context, allowCompact bool) error {
 	pol := a.Policy()
 	if pol.SoftTarget > 0 && est > pol.SoftTarget && !b.Over(est) {
 		if !a.model.HistoryBound() {
-			a.foldAndPruneToTarget(pol, seq)
+			a.foldAndPruneToTarget(pol, seq, b)
 			est = a.ContextTokens()
 		}
 		// On a warm high-discount route the soft target is a working-set
@@ -648,7 +657,7 @@ func (a *Agent) prepareRequest(ctx context.Context, allowCompact bool) error {
 		// reduction cannot reach the target, compacting to it would pay a
 		// summary plus an R×-priced rebuild to shave cheaply cached tokens.
 		// Wait for genuine window pressure instead.
-		if est > pol.SoftTarget && allowCompact && !a.softTargetWarmDeferred(est, b) {
+		if est > pol.SoftTarget && allowCompact && !a.softTargetWarmDeferred(est, b, pol) {
 			if err := a.autoCompact(ctx, CompactOpts{Reason: fmt.Sprintf("target %s", fmtTokensShort(pol.SoftTarget))}); err != nil {
 				return err
 			}
