@@ -1110,9 +1110,12 @@ func TestModelSwitchResetsWarmCacheState(t *testing.T) {
 // the warm ROI check is skipped so prepareRequest pays one clean compaction
 // instead of an elide-then-compact double cache bust.
 func TestSoftTargetSkipsFutileForcedElisionAndCompactsOnce(t *testing.T) {
+	// A moderate-discount route (R = 5, below the high-discount threshold):
+	// the warm cache still activates the amortization ROI guard (the futile
+	// sweep is skipped), while SoftTarget escalation is not deferred.
 	s := newScript(t, textTurn("## Goal\nS"))
 	a, _, evs := startTestWith(t, s, `"model":"fake/m2"`,
-		`"m2":{"contextWindow":200000,"maxOutputTokens":4096,"cost":{"input":1,"output":3,"cacheRead":0.1,"cacheWrite":5}}`)
+		`"m2":{"contextWindow":200000,"maxOutputTokens":4096,"cost":{"input":1,"output":3,"cacheRead":0.2,"cacheWrite":1}}`)
 	a.opts.Env.Commands = allowAll{}
 	// A warm cache activates the amortization ROI guard: the forced elision
 	// frees too little headroom and fails ROI, so it is skipped (M-2).
@@ -1303,8 +1306,11 @@ func TestSoftTargetFoldPrunesToTargetColdCache(t *testing.T) {
 	}
 }
 
-// H-2: on a warm cache whose combined fold + sweep savings fail the warm ROI
-// guard, the preflight must not fold or prune before compacting.
+// H-2: on a warm high-discount (R >= 10) route whose combined fold + sweep
+// savings fail the warm ROI guard, the preflight must not fold or prune, and
+// it must not fall back to an LLM compaction to SoftTarget either: the soft
+// target is a working-set preference, and compacting to it would pay a
+// summary plus an R×-priced cache rebuild. Wait for the configured trigger.
 func TestSoftTargetFoldSkipsUnprofitableWarmROI(t *testing.T) {
 	a, _, foldedID, oldID := softTargetFoldSetup(t)
 	if err := a.prepareRequest(context.Background(), true); err != nil {
@@ -1316,8 +1322,8 @@ func TestSoftTargetFoldSkipsUnprofitableWarmROI(t *testing.T) {
 			nComp++
 		}
 	}
-	if nComp != 1 {
-		t.Fatalf("unprofitable warm fold must leave compaction to autoCompact; got %d", nComp)
+	if nComp != 0 {
+		t.Fatalf("unprofitable warm fold+prune must defer compaction below the trigger; got %d", nComp)
 	}
 	stubs := session.ElidedStubs(a.entries)
 	if _, ok := stubs[foldedID]; ok {
@@ -1668,39 +1674,88 @@ func TestSoftTargetWarmHighDiscountDefersEscalation(t *testing.T) {
 	a.lastTurnAt = now.Add(-time.Minute)
 	b := a.Budget()
 	pol := a.Policy()
-	est := b.Trigger() / 2
-	if est <= 0 {
+	if b.Trigger() <= 0 {
 		t.Fatalf("setup: trigger %d too small", b.Trigger())
 	}
-	if !a.softTargetWarmDeferred(est, b, pol) {
-		t.Fatalf("warm R=50 route below window pressure must defer (est %d trigger %d)", est, b.Trigger())
+	if !a.softTargetWarmDeferred(b, pol) {
+		t.Fatalf("warm R=50 route below the trigger must defer (trigger %d)", b.Trigger())
 	}
-	if a.softTargetWarmDeferred(b.Trigger()*80/100, b, pol) {
-		t.Fatal("window pressure (>= 80% of trigger) must not defer")
+	if !a.Status().TargetDeferred {
+		t.Fatal("Status must report the deferred soft target on a warm R=50 route below the trigger")
 	}
-	if a.softTargetWarmDeferred(est, compact.Budget{}, pol) {
+	if a.softTargetWarmDeferred(compact.Budget{}, pol) {
 		t.Fatal("a budget without a trigger must not defer")
 	}
-	if a.softTargetWarmDeferred(est, b, compact.Policy{}) {
+	if a.softTargetWarmDeferred(b, compact.Policy{}) {
 		t.Fatal("a policy without a warm horizon (compact) must not defer")
 	}
 	a.lastTurnAt = now.Add(-anthropicCacheTTL) // exactly the write-billed TTL: cold
-	if a.softTargetWarmDeferred(est, b, pol) {
+	if a.softTargetWarmDeferred(b, pol) {
 		t.Fatal("a cold cache must not defer")
+	}
+	if a.Status().TargetDeferred {
+		t.Fatal("Status must not report a deferred target on a cold cache")
 	}
 	a.resumed = true
 	a.lastTurnAt = now.Add(-time.Minute)
-	if a.softTargetWarmDeferred(est, b, pol) {
+	if a.softTargetWarmDeferred(b, pol) {
 		t.Fatal("a resumed session's first request must not defer")
 	}
 	a.resumed = false
 	a.model.Cost = config.CostConfig{Input: 1, Output: 3, CacheRead: 0.1, CacheWrite: 0.5} // R = 5
-	if a.softTargetWarmDeferred(est, b, pol) {
+	if a.softTargetWarmDeferred(b, pol) {
 		t.Fatal("a moderate-discount route (R=5 < 10) must not defer")
 	}
 	a.model.Cost = config.CostConfig{Input: 0.15, Output: 1.2, CacheRead: 0.003, CacheWrite: 0.15}
 	a.model.CostKnown = false
-	if a.softTargetWarmDeferred(est, b, pol) {
+	if a.softTargetWarmDeferred(b, pol) {
 		t.Fatal("an unpriced route must not defer")
+	}
+}
+
+// H-1: a 1M-window, 120K SoftTarget, R=50 route at 610K tokens (within 20%
+// of the 750K trigger) must still defer the SoftTarget compaction — the old
+// est >= 80% trigger cutoff let the 80%-of-trigger window pressure re-enable
+// the escalation, turning a 610K/1M request into an autoCompact("target 120k")
+// with a full cache bust. Only the trigger itself (b.Over) may compact.
+func TestWarmSoftTargetDefersBelowTriggerAtWindowPressure(t *testing.T) {
+	const model = `"m2":{"contextWindow":1000000,"maxOutputTokens":65536,"cost":{"input":0.15,"output":1.2,"cacheRead":0.003,"cacheWrite":0.15}}`
+	s := newScript(t)
+	a, _, _ := startTestWith(t, s, `"model":"fake/m2"`, model)
+	a.opts.Env.Commands = allowAll{}
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	a.now = func() time.Time { return now }
+	a.lastTurnAt = now.Add(-time.Minute)
+	appendUser(t, a, "go "+strings.Repeat("p", 2_400_000))
+	appendToolResult(t, a, "big old", strings.Repeat("o", 160_000), "")
+	for i := 0; i < 4; i++ {
+		appendErrorToolResult(t, a, fmt.Sprintf("tail %d", i), strings.Repeat("t", 50_000))
+	}
+	pol := a.Policy()
+	b := a.Budget()
+	ctx := a.ContextTokens()
+	if ctx < b.Trigger()*80/100 || ctx >= b.Trigger() {
+		t.Fatalf("setup: ctx %d must sit in window pressure [%d, %d)", ctx, b.Trigger()*80/100, b.Trigger())
+	}
+	if ctx <= pol.SoftTarget {
+		t.Fatalf("setup: ctx %d must exceed SoftTarget %d", ctx, pol.SoftTarget)
+	}
+	if !a.softTargetWarmDeferred(b, pol) {
+		t.Fatal("setup: warm R=50 route below the trigger must defer")
+	}
+	a.batchesSinceWarmElide = pol.WarmCooldownBatches
+	if err := a.prepareRequest(context.Background(), true); err != nil {
+		t.Fatal(err)
+	}
+	if s.bodyCount() != 0 {
+		t.Fatalf("620K on a 1M window must not call the summarizer (requests=%d)", s.bodyCount())
+	}
+	for _, e := range a.entries {
+		if e.Type == session.TypeCompaction {
+			t.Fatalf("warm 1M route below the trigger must not autoCompact to SoftTarget: %+v", e.Compaction)
+		}
+	}
+	if !a.Status().TargetDeferred {
+		t.Fatal("Status must report the deferred target while the route is warm")
 	}
 }

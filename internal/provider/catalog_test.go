@@ -387,9 +387,10 @@ func TestMidLoopStripScopedToProbedGateways(t *testing.T) {
 	}
 }
 
-// The deepseek-v4.1-flash vision quirk is scoped to the two gateways
-// live-probed on 2026-12-30 (opencode-go, opencode); a deepseek-* id on any
-// other provider stays fail-closed text-only when its payload omits vision.
+// The deepseek-v4.1-flash vision quirk was live-probed on 2026-12-30 on
+// opencode-go and is scoped to the OpenCode gateways (opencode-go, opencode);
+// a deepseek-* id on any other provider stays fail-closed text-only when its
+// payload omits vision.
 func TestVisionQuirkScopedToProbedGateways(t *testing.T) {
 	for _, providerName := range []string{"opencode-go", "opencode"} {
 		q, ok := quirkFor(providerName, "deepseek-v4.1-flash")

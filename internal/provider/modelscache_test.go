@@ -258,7 +258,7 @@ func TestModelsCacheVersionIsRead(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, oldVer := range []string{"2", "3", "5"} {
+	for _, oldVer := range []string{"2", "3", "4", "5"} {
 		// Rewrite the file with an older version, exactly as a previous moca left it.
 		old := strings.Replace(string(raw), `"version":`+strconv.Itoa(modelsCacheVersion), `"version":`+oldVer, 1)
 		if old == string(raw) {

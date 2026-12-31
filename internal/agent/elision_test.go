@@ -1770,8 +1770,9 @@ func TestPiggybackStripAccountsEarliestMutationAndTokens(t *testing.T) {
 		now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
 		a.now = func() time.Time { return now }
 		a.lastTurnAt = now.Add(-time.Minute)
-		// A large prompt pushes ctx into high pressure, where the ROI gate is
-		// bypassed and only AgedGateWarmAt guards the sweep.
+		// A large prompt pushes ctx into the soft-target pressure band. On this
+		// R = 50 route that band is no longer high pressure, so the elideSweep
+		// call passes highPressure=true directly to test the gate bypass.
 		appendUser(t, a, "go "+strings.Repeat("p", 240_000))
 		if _, err := a.append(session.Entry{Type: session.TypeMessage, Message: &llm.Message{
 			Role: llm.RoleAssistant, Content: []llm.ContentBlock{
@@ -1790,7 +1791,7 @@ func TestPiggybackStripAccountsEarliestMutationAndTokens(t *testing.T) {
 		live, _ := a.liveEntries()
 		ctx := a.ContextTokens()
 		if ctx < pol.SoftTarget*85/100 {
-			t.Fatalf("setup: ctx %d must be in high pressure (>= %d)", ctx, pol.SoftTarget*85/100)
+			t.Fatalf("setup: ctx %d must be in the soft-target pressure band (>= %d)", ctx, pol.SoftTarget*85/100)
 		}
 		if capTok := pol.ReasoningCapAt(ctx); capTok <= 0 || liveThinkingTokens(live, a.model, 4, nil) >= capTok {
 			t.Fatalf("setup: standalone strip must be below its cap (cap %d, live thinking %d)", capTok, liveThinkingTokens(live, a.model, 4, nil))

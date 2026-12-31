@@ -515,11 +515,11 @@ func TestAgedImageCapKeepsNewestThreeLive(t *testing.T) {
 		// 8 pinned source reads (non-image) fill the LRU exactly. Each is
 		// large enough to age if it ever lost its isLatest pin, and every one
 		// sits beyond the med half-life (3 batches) by the time the sweep runs.
-		pinnedPaths := make([]string, 0, pol.LatestPathLRU)
+		pinnedIDs := make(map[string]string, pol.LatestPathLRU)
 		for i := 0; i < pol.LatestPathLRU; i++ {
 			p := fmt.Sprintf("src_%d.go", i)
-			pinnedPaths = append(pinnedPaths, p)
-			appendReadResult(t, a, p, "package x\n"+strings.Repeat("s", 16_000), "")
+			e := appendReadResult(t, a, p, "package x\n"+strings.Repeat("s", 16_000), "")
+			pinnedIDs[p] = e.ID
 		}
 		// Then a batch of distinct screenshots, more recent than every source.
 		for i := 0; i < liveImages+1; i++ {
@@ -533,16 +533,155 @@ func TestAgedImageCapKeepsNewestThreeLive(t *testing.T) {
 		for _, c := range cands {
 			stubbed[c.id] = true
 		}
-		for _, p := range pinnedPaths {
-			for _, e := range live {
-				if e.Kind == compact.KindToolResult && e.Result != nil && strings.Contains(e.Result.Content, "package x") {
-					if stubbed[e.ID] {
-						t.Fatalf("source read %s was evicted from LatestPathLRU by screenshots", p)
-					}
-				}
+		for p, id := range pinnedIDs {
+			if stubbed[id] {
+				t.Fatalf("source read %s was evicted from LatestPathLRU by screenshots", p)
 			}
 		}
 	})
+
+	// M-2: a forced sweep persists prunedImageStub entries for the excess
+	// images end-to-end: the rebuilt request keeps only the newest 3 live
+	// images, and the older ones carry their factual stubs.
+	t.Run("forcedElideStubsExcessImages", func(t *testing.T) {
+		a, _, _ := startTestWith(t, newScript(t), "", "")
+		a.model.SupportsVision = true
+		a.syncToolCaps()
+		if got := a.Policy().Name; got != "compact" {
+			t.Fatalf("setup: policy %q, want compact", got)
+		}
+		appendUser(t, a, "screens")
+		const n = 6
+		ids := make([]string, 0, n)
+		wireImg := img
+		wireImg.Data, wireImg.Bytes = "QUJD", 3
+		for i := 0; i < n; i++ {
+			e := appendImageTurn(t, a, fmt.Sprintf("elide-cap-%d", i), fmt.Sprintf("elide_%d.png", i), wireImg, "")
+			ids = append(ids, e.ID)
+		}
+		if err := a.elide(true); err != nil {
+			t.Fatal(err)
+		}
+		stubs := session.ElidedStubs(a.entries)
+		for i, id := range ids {
+			stub, pruned := stubs[id]
+			if i < n-liveImages {
+				if !pruned || !strings.HasPrefix(stub, "[pruned image: ") {
+					t.Fatalf("older image %d must persist a prunedImageStub, got %q (ok=%v)", i, stub, pruned)
+				}
+				continue
+			}
+			if pruned {
+				t.Fatalf("newest image %d must stay live after the sweep, got stub %q", i, stub)
+			}
+		}
+		liveIDs := map[string]bool{}
+		liveImgs := 0
+		for _, m := range a.request(llm.ToolChoiceAuto).Messages {
+			for _, b := range m.Content {
+				if b.Type == llm.BlockToolResult && b.ToolResult != nil && len(b.ToolResult.Images) > 0 {
+					liveIDs[b.ToolResult.CallID] = true
+					liveImgs += len(b.ToolResult.Images)
+				}
+			}
+		}
+		if liveImgs != liveImages {
+			t.Fatalf("rebuilt request carries %d live images, want %d", liveImgs, liveImages)
+		}
+		for i := n - liveImages; i < n; i++ {
+			if !liveIDs[fmt.Sprintf("elide-cap-%d", i)] {
+				t.Fatalf("newest image %d missing from the rebuilt request (live=%v)", i, liveIDs)
+			}
+		}
+	})
+
+	// M-3: the liveImages cap only ages an excess image when more than one
+	// tool batch is live: 4 screenshots read in a single batch all stay live
+	// (the cap does not force-bust an incomplete turn).
+	t.Run("singleBatchLeavesExcessImagesLive", func(t *testing.T) {
+		a, _, _ := startTestWith(t, newScript(t), "", "")
+		a.model.SupportsVision = true
+		a.syncToolCaps()
+		pol := a.Policy()
+		if pol.Name != "compact" {
+			t.Fatalf("setup: policy %q, want compact", pol.Name)
+		}
+		appendUser(t, a, "screens")
+		const n = liveImages + 1
+		var calls []llm.ToolCall
+		for i := 0; i < n; i++ {
+			call := llm.ToolCall{ID: fmt.Sprintf("batch-%d", i), Name: "read",
+				Input: json.RawMessage(fmt.Sprintf(`{"path":"batch_%d.png"}`, i))}
+			calls = append(calls, call)
+		}
+		blocks := []llm.ContentBlock{{Type: llm.BlockText, Text: "reading"}}
+		for _, call := range calls {
+			c := call
+			blocks = append(blocks, llm.ContentBlock{Type: llm.BlockToolUse, ToolCall: &c})
+		}
+		if _, err := a.append(session.Entry{Type: session.TypeMessage, Message: &llm.Message{Role: llm.RoleAssistant, Content: blocks}}); err != nil {
+			t.Fatal(err)
+		}
+		for _, call := range calls {
+			if _, err := a.append(session.Entry{Type: session.TypeToolUse, ToolUse: &session.ToolUse{MessageID: "m", Call: call}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for i, call := range calls {
+			if _, err := a.append(session.Entry{Type: session.TypeToolResult, ToolResult: &llm.ToolResult{
+				CallID:  call.ID,
+				Content: fmt.Sprintf("[image: batch_%d.png, 4000x4000, image/png, 2 KB]", i),
+				Images:  []llm.Image{img},
+			}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		live, _ := a.liveEntries()
+		cands, saved := agedResults(live, pol)
+		if len(cands) != 0 || saved != 0 {
+			t.Fatalf("single-batch screenshots: cands=%d saved=%d, want 0/0 (toolBatches must exceed 1)", len(cands), saved)
+		}
+	})
+}
+
+// M-2: images early-pruned by the liveImages cap must not charge their tokens
+// against ProtectTokens. With 3 retained screenshots (~6.1K) plus a non-image
+// result (~3K) inside a 10K protect window, only the excess screenshots may
+// become aged candidates; the non-image result stays protected.
+func TestPrunedImagesDoNotConsumeProtectTokens(t *testing.T) {
+	img := llm.Image{MediaType: "image/png", Width: 4000, Height: 4000, Bytes: 2048, SHA256: "s"}
+	a, _, _ := startTestWith(t, newScript(t), `"context":{"profile":"balanced","keepRecentTokens":10000,"targetTokens":0}`,
+		`"m":{"contextWindow":100000}`)
+	a.model.SupportsVision = true
+	a.syncToolCaps()
+	pol := a.Policy()
+	if pol.Name != "balanced" || pol.ProtectTokens != 10_000 {
+		t.Fatalf("setup: policy %q ProtectTokens = %d, want balanced/10000", pol.Name, pol.ProtectTokens)
+	}
+	appendUser(t, a, "screens")
+	kept := appendToolResult(t, a, "go test ./...", strings.Repeat("x", 12_000), "") // ≈3000 tokens
+	const excess = 5
+	for i := 0; i < liveImages+excess; i++ {
+		appendImageTurn(t, a, fmt.Sprintf("m2-%d", i), fmt.Sprintf("m2_%d.png", i), img, "")
+	}
+	keptTok := compact.TokensAt(len(kept.ToolResult.Content), 4)
+	if want := liveImages*compact.ImageTokens(img) + keptTok; want > pol.ProtectTokens {
+		t.Fatalf("setup: retained images + kept text = %d must fit ProtectTokens %d", want, pol.ProtectTokens)
+	}
+	live, _ := a.liveEntries()
+	cands, _ := agedResults(live, pol)
+	imageCands := 0
+	for _, c := range cands {
+		if c.id == kept.ID {
+			t.Fatalf("excess images charged phantom tokens against ProtectTokens and aged the non-image result (protect=%d)", pol.ProtectTokens)
+		}
+		if len(c.images) > 0 {
+			imageCands++
+		}
+	}
+	if imageCands != excess {
+		t.Fatalf("aged image candidates = %d, want %d excess screenshots", imageCands, excess)
+	}
 }
 
 // Re-reading the same image path supersedes the older image result as stale,

@@ -44,6 +44,11 @@ type StatusInfo struct {
 	// Target is the active soft working-set target (context.profile balanced
 	// with a targetTokens below the trigger); 0 means no target.
 	Target int
+	// TargetDeferred marks an active soft target the warm high-discount route
+	// is holding off (the soft target is a working-set preference, not the
+	// compaction trigger): it renders as `tgt T (warm)` and the percent and
+	// pressure are measured against the effective window and trigger.
+	TargetDeferred bool
 }
 
 // Context pressure levels of the percent field.
@@ -62,10 +67,16 @@ func (s StatusInfo) effectiveWindow() int {
 	return s.Window
 }
 
-// targetActive reports whether the soft target is in force: set and below the
-// effective window it refines.
-func (s StatusInfo) targetActive() bool {
+// targetShown reports whether a soft target is configured below the effective
+// window (whether or not the warm deferral is holding it off).
+func (s StatusInfo) targetShown() bool {
 	return s.Target > 0 && s.Target < s.effectiveWindow()
+}
+
+// targetActive reports whether the soft target is in force: shown and not
+// deferred, so it is the percent's divisor and the hot threshold.
+func (s StatusInfo) targetActive() bool {
+	return s.targetShown() && !s.TargetDeferred
 }
 
 // percentDivisor is the divisor the context percent and the warn pressure are
@@ -213,6 +224,9 @@ func RenderStatus(s StatusInfo, width int) (l1, l2 []segment) {
 func targetSegment(s StatusInfo) string {
 	if s.targetActive() {
 		return "tgt " + FmtWindow(s.Target)
+	}
+	if s.targetShown() {
+		return "tgt " + FmtWindow(s.Target) + " (warm)"
 	}
 	return ""
 }

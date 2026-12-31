@@ -403,6 +403,7 @@ func (m *model) refreshStatus() {
 	}
 	m.status.Trigger = st.Trigger
 	m.status.Target = st.Target
+	m.status.TargetDeferred = st.TargetDeferred
 	if m.status.Trigger == 0 {
 		m.status.Trigger = st.EffectiveWindow
 	}

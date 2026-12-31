@@ -8,7 +8,7 @@ import (
 	"testing"
 )
 
-func TestModelsCacheV5VisionRoundTrip(t *testing.T) {
+func TestModelsCacheV6VisionRoundTrip(t *testing.T) {
 	if modelsCacheVersion != 6 {
 		t.Fatalf("modelsCacheVersion = %d, want 6 (MIME modalities.input vision fix)", modelsCacheVersion)
 	}
@@ -59,11 +59,18 @@ func TestFetchVisionCapabilities(t *testing.T) {
 		t.Fatalf("anthropic vision: %+v", ant)
 	}
 
-	// OpenRouter: architecture.input_modalities contains "image".
+	// OpenRouter: architecture.input_modalities contains "image" or an
+	// image MIME type (image/png, Image/PNG; a bare "image/" does not).
 	orSrv := jsonServer(t, nil, func(*http.Request) (int, string) {
 		return 200, `{"data":[
 			{"id":"vendor/vision","context_length":400000,"supported_parameters":["tools"],
 			 "architecture":{"input_modalities":["text","image"]}},
+			{"id":"vendor/vision-mime","context_length":400000,"supported_parameters":["tools"],
+			 "architecture":{"input_modalities":["text","image/png"]}},
+			{"id":"vendor/vision-mime-case","context_length":400000,"supported_parameters":["tools"],
+			 "architecture":{"input_modalities":["text","Image/PNG"]}},
+			{"id":"vendor/mime-empty","context_length":400000,"supported_parameters":["tools"],
+			 "architecture":{"input_modalities":["text","image/"]}},
 			{"id":"vendor/text","context_length":400000,"supported_parameters":["tools"],
 			 "architecture":{"input_modalities":["text"]}}]}`
 	})
@@ -71,15 +78,22 @@ func TestFetchVisionCapabilities(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(or) != 2 || !or[0].Vision || or[1].Vision {
+	if len(or) != 5 || !or[0].Vision || !or[1].Vision || !or[2].Vision || or[3].Vision || or[4].Vision {
 		t.Fatalf("openrouter vision: %+v", or)
 	}
 
-	// OpenAI subscription: input_modalities contains "image".
+	// OpenAI subscription: input_modalities contains "image" or an image MIME
+	// type (the shared isImageModality predicate).
 	sub := jsonServer(t, nil, func(*http.Request) (int, string) {
 		return 200, `{"models":[
 			{"slug":"gpt-6-astra","context_window":400000,"supported_reasoning_levels":[{"effort":"low"}],
 			 "input_modalities":["text","image"]},
+			{"slug":"gpt-6-mime","context_window":400000,"supported_reasoning_levels":[{"effort":"low"}],
+			 "input_modalities":["text","image/png"]},
+			{"slug":"gpt-6-mime-case","context_window":400000,"supported_reasoning_levels":[{"effort":"low"}],
+			 "input_modalities":["text","Image/JPEG"]},
+			{"slug":"gpt-6-mime-empty","context_window":400000,"supported_reasoning_levels":[{"effort":"low"}],
+			 "input_modalities":["text","image/"]},
 			{"slug":"gpt-6-luna","context_window":272000,"supported_reasoning_levels":[{"effort":"low"}],
 			 "input_modalities":["text"]}]}`
 	})
@@ -87,7 +101,7 @@ func TestFetchVisionCapabilities(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(subModels) != 2 || !subModels[0].Vision || subModels[1].Vision {
+	if len(subModels) != 5 || !subModels[0].Vision || !subModels[1].Vision || !subModels[2].Vision || subModels[3].Vision || subModels[4].Vision {
 		t.Fatalf("openai subscription vision: %+v", subModels)
 	}
 

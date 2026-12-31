@@ -236,6 +236,50 @@ func TestRenderStatusTarget(t *testing.T) {
 	}
 }
 
+// While softTargetWarmDeferred holds the soft target off on a warm
+// high-discount route, the segment reads "tgt T (warm)", the percent and
+// pressure measure against the effective window, and the percent turns hot at
+// the trigger rather than at the deferred target.
+func TestRenderStatusTargetDeferred(t *testing.T) {
+	s := full
+	s.Target, s.Trigger, s.TargetDeferred = 120_000, 750_000, true
+	s.Used = 120_000
+	_, l2 := RenderStatus(s, 200)
+	want := "opencode-go/glm-5.3-flash · med · ctx 1M · tgt 120k (warm) · 12% · 24k/6k · $0.0412"
+	if got := plainLine(l2); got != want {
+		t.Fatalf("got  %q\nwant %q", got, want)
+	}
+	if s.percentDivisor() != 1_000_000 {
+		t.Fatalf("deferred target percentDivisor = %d, want the effective window", s.percentDivisor())
+	}
+	if got := s.pressure(); got != pressureOK {
+		t.Fatalf("12%% of the effective window with a deferred target = %d, want OK", got)
+	}
+	s.Used = 700_000
+	if got := s.pressure(); got != pressureWarn {
+		t.Fatalf("70%% of the effective window with a deferred target = %d, want warn", got)
+	}
+	s.Used = 750_000
+	_, l2 = RenderStatus(s, 200)
+	if got := plainLine(l2); !strings.Contains(got, "tgt 120k (warm) · 75% · /compact ·") {
+		t.Fatalf("hot at the trigger with a deferred target: %q", got)
+	}
+	if got := s.pressure(); got != pressureHot {
+		t.Fatalf("75%% of the effective window at the trigger = %d, want hot", got)
+	}
+	// The deferred segment shares the cap's shrink rank (drop 3): a narrow
+	// bar sheds in/out and the deferred target, keeping model, percent and cost.
+	_, l2 = RenderStatus(func() StatusInfo {
+		s := s
+		s.Used = 30_000
+		return s
+	}(), 70)
+	if got := plainLine(l2); strings.Contains(got, "tgt 120k (warm)") || strings.Contains(got, "24k/6k") ||
+		!strings.Contains(got, "3.0%") || !strings.Contains(got, "$0.0412") {
+		t.Fatalf("deferred target shrink: %q", got)
+	}
+}
+
 // The target shares the cap's shrink rank: a narrow bar sheds in/out first so
 // the percent never loses its divisor.
 func TestRenderStatusTargetOutlivesInOut(t *testing.T) {

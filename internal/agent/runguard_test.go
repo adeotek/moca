@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -327,23 +328,44 @@ func TestRescueAtTheStepLimitDoesNotLeak(t *testing.T) {
 // TestRescueBudgetEscalatesAndStops: double, quadruple, eight times the configured
 // ceiling, never past the model's own limit, and nothing when there is no headroom.
 func TestRescueBudgetEscalatesAndStops(t *testing.T) {
-	const reserve = 16384
+	const reserve = 32768
 	big := provider.Model{MaxOutput: 384000}
-	for _, c := range []struct{ attempt, want int }{{1, 32768}, {2, 65536}, {3, 131072}} {
+	for _, c := range []struct{ attempt, want int }{{1, 65536}, {2, 131072}, {3, 262144}} {
 		if got := rescueBudget(big, reserve, c.attempt); got != c.want {
 			t.Fatalf("attempt %d = %d, want %d", c.attempt, got, c.want)
 		}
 	}
-	small := provider.Model{MaxOutput: 20000}
-	if got := rescueBudget(small, reserve, 1); got != 20000 {
+	small := provider.Model{MaxOutput: 40000}
+	if got := rescueBudget(small, reserve, 1); got != 40000 {
 		t.Fatalf("capped at the model limit, got %d", got)
 	}
-	if got := rescueBudget(small, reserve, 3); got != 20000 {
+	if got := rescueBudget(small, reserve, 3); got != 40000 {
 		t.Fatalf("still capped at the model limit, got %d", got)
 	}
 	tight := provider.Model{MaxOutput: reserve}
 	if got := rescueBudget(tight, reserve, 1); got != 0 {
 		t.Fatalf("no headroom must mean no override, got %d", got)
+	}
+}
+
+// With the default 32768 reserve, Agent.turnMaxTokens clamps through
+// Budget.Reserve (min(reserve, effective/4)): 8192 on a 32K window, 16384 on
+// 64K, and the full 32768 once the window is 128K or larger.
+func TestTurnMaxTokensDefaultReserveClamps(t *testing.T) {
+	for _, c := range []struct{ window, want int }{
+		{32768, 8192},
+		{65536, 16384},
+		{131072, 32768},
+		{200000, 32768},
+	} {
+		a, _, _ := startTestWith(t, newScript(t), `"model":"fake/m2"`,
+			fmt.Sprintf(`"m2":{"contextWindow":%d,"maxOutputTokens":65536}`, c.window))
+		if got := a.opts.Config.Context.ReserveTokens; got != 32768 {
+			t.Fatalf("window %d: default reserveTokens = %d, want 32768", c.window, got)
+		}
+		if got := a.turnMaxTokens(); got != c.want {
+			t.Errorf("window %d: turnMaxTokens = %d, want %d", c.window, got, c.want)
+		}
 	}
 }
 

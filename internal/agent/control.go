@@ -39,12 +39,16 @@ type Status struct {
 	// with a targetTokens below the trigger); 0 when inactive. The TUI shows
 	// it as the `tgt` segment and measures the percent against it.
 	Target int
-	Usage  llm.Usage
-	Cost   float64
-	Sub    bool
-	Hard   bool
-	Yolo   bool
-	Plan   bool
+	// TargetDeferred marks an active soft target that softTargetWarmDeferred
+	// is holding off on a warm high-discount route below the trigger: the
+	// target is a working-set preference, not the percent's divisor.
+	TargetDeferred bool
+	Usage          llm.Usage
+	Cost           float64
+	Sub            bool
+	Hard           bool
+	Yolo           bool
+	Plan           bool
 }
 
 // Models lists the catalog for /model (sorted by qualified id).
@@ -416,5 +420,6 @@ func (a *Agent) Status() Status {
 	pol := a.policyForLocked(a.contextProfileLocked())
 	return Status{Model: a.model, Effort: a.effort, ContextTokens: a.contextTokensLocked(), Window: a.model.ContextWindow,
 		EffectiveWindow: b.Effective, Trigger: b.Trigger(), Target: pol.SoftTarget,
-		Usage: a.usage, Cost: a.cost, Sub: a.opts.Config.Providers[a.model.Provider].Auth == "oauth", Hard: a.hard != nil, Yolo: a.mode == ModeYolo, Plan: a.plan}
+		TargetDeferred: pol.SoftTarget > 0 && a.softTargetWarmDeferredLocked(b, pol),
+		Usage:          a.usage, Cost: a.cost, Sub: a.opts.Config.Providers[a.model.Provider].Auth == "oauth", Hard: a.hard != nil, Yolo: a.mode == ModeYolo, Plan: a.plan}
 }

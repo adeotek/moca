@@ -37,6 +37,18 @@ func coldCacheTTLFor(m provider.Model) time.Duration {
 	return 60 * time.Minute
 }
 
+// highDiscountCacheRatio is the R threshold above which a warm cache is
+// priced as deeply discounted: rewriting the prefix to chase a soft working-set
+// target or a low-yield sweep would repay an R×-priced rebuild for cheaply
+// cached tokens, so those passes defer or require ROI.
+const highDiscountCacheRatio = 10
+
+// isWarmHighDiscount reports whether the route is a priced, warm-horizon
+// (balanced/full) route whose cache rebuild ratio meets highDiscountCacheRatio.
+func (a *Agent) isWarmHighDiscount(pol compact.Policy, lastCache int) bool {
+	return pol.WarmHorizonTurns > 0 && a.model.CostKnown && warmCacheRatio(a.model, lastCache) >= highDiscountCacheRatio
+}
+
 // warmCacheRatio is the rebuild-to-read price ratio R: what one uncached
 // rebuild token costs relative to a cached read. Cache-writing routes use the
 // published write price (clamped to [2, 100] so a 50× vendor cache is priced
@@ -624,16 +636,19 @@ func agedResultsAt(live []compact.Entry, pol compact.Policy, cpt float64, suppor
 			continue
 		}
 		tok := compact.ResultTokensAt(e.Result, cpt, supportsVision)
-		tokens += tok
 		if len(e.Result.Images) > 0 && !e.Result.IsError {
 			imagesSeen += len(e.Result.Images)
 			if imagesSeen > liveImages && toolBatches > 1 {
+				// The excess image becomes a stub on the next sweep; it must
+				// not charge phantom tokens against ProtectTokens and strip
+				// protection from recent non-image results.
 				out = append(out, agedCand{id: e.ID, content: e.Result.Content, idx: i, tokens: tok,
 					name: resultName[i], input: resultInput[i], images: e.Result.Images})
 				saved += max(0, tok-80)
 				continue
 			}
 		}
+		tokens += tok
 		halfLife := halfLifeBatches(resultName[i], e.Result, pol)
 		if len(e.Result.Images) > 0 {
 			halfLife = min(halfLife, imageHalfLife)
@@ -927,7 +942,7 @@ func (a *Agent) elide(force bool) error {
 	windowPressure := trig > 0 && ctxTok >= trig*80/100
 	softPressure := pol.SoftTarget > 0 && ctxTok >= pol.SoftTarget*85/100
 	highPressure := windowPressure ||
-		(softPressure && (!warmCache || !a.model.CostKnown || warmCacheRatio(a.model, lastCache) < 10 || pol.WarmHorizonTurns == 0))
+		(softPressure && (!warmCache || !a.isWarmHighDiscount(pol, lastCache)))
 	live, prev := a.liveEntries()
 	fired, err := a.elideSweep(force, cold, warmCache, highPressure, ctxTok, lastCache, pol, live, prev)
 	if err != nil || fired {
@@ -976,13 +991,16 @@ func (a *Agent) sweepEnv(prev compact.Prev) sweepEnv {
 // first request (whose cache is gone).
 func (a *Agent) warmCacheNow() bool {
 	a.mu.Lock()
-	lastTurn := a.lastTurnAt
-	resumed, turns := a.resumed, a.turnsThisProcess
-	a.mu.Unlock()
-	if lastTurn.IsZero() || (resumed && turns == 0) {
+	defer a.mu.Unlock()
+	return a.warmCacheLocked()
+}
+
+// warmCacheLocked is warmCacheNow's body for callers already holding a.mu.
+func (a *Agent) warmCacheLocked() bool {
+	if a.lastTurnAt.IsZero() || (a.resumed && a.turnsThisProcess == 0) {
 		return false
 	}
-	return a.clock()().Sub(lastTurn) < coldCacheTTLFor(a.model)
+	return a.clock()().Sub(a.lastTurnAt) < coldCacheTTLFor(a.model)
 }
 
 // piggybackFor decides the reasoning-strip boundary a sweep attaches once its

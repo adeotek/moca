@@ -23,8 +23,9 @@ func TestBuildSystemPromptLineBudget(t *testing.T) {
 	// 4600 bytes are the post-trim built prompt (36 newlines / 4576 bytes after
 	// the Part 2B rewrite that dropped schema duplication, the SQLite WAL
 	// bullet, the shortcut marker and the duplicated injection rule, plus the
-	// 2026-12-25 pre-finish constraint re-check clause) plus one line / ~24
-	// bytes of headroom. Raise either only with a measured reason,
+	// 2026-12-25 pre-finish constraint re-check clause; the 2026-12-30
+	// batching/binary wording takes it to 4598 bytes) plus one line of headroom
+	// (2 bytes left). Raise either only with a measured reason,
 	// never to fit a new rule; TestBuildSystemPrompt's 60-newline cap is the
 	// older, looser guard.
 	built := BuildSystemPrompt(PromptInput{})
